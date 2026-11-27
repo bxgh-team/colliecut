@@ -8,7 +8,7 @@ use audio_engine::{AudioTrackSource, mix_window};
 use ffmpeg_next::ffi;
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::probe::ensure_ffmpeg_init;
 
@@ -493,7 +493,20 @@ fn configure_video_context(
     }
 }
 
-fn probe_video_encoder(name: &str) -> Result<ffi::AVPixelFormat, String> {
+struct OpenedVideoEncoder {
+    name: String,
+    pix_fmt: ffi::AVPixelFormat,
+    ctx: OwnedCodecContext,
+}
+
+fn try_open_video_encoder(
+    name: &str,
+    width: u32,
+    height: u32,
+    fps: FrameRate,
+    bit_rate: i64,
+    global_header: bool,
+) -> Result<OpenedVideoEncoder, String> {
     if is_forbidden_gpl(name) {
         return Err(format!("refusing forbidden GPL encoder '{name}'"));
     }
@@ -509,17 +522,29 @@ fn probe_video_encoder(name: &str) -> Result<ffi::AVPixelFormat, String> {
         let mut ctx = OwnedCodecContext::alloc(codec).map_err(|e| e.to_string())?;
         configure_video_context(
             ctx.as_mut_ptr(),
-            640,
-            360,
-            FrameRate { num: 30, den: 1 },
+            width,
+            height,
+            fps,
             pix_fmt,
-            1_500_000,
-            false,
+            bit_rate,
+            global_header,
         );
         let ret = unsafe { ffi::avcodec_open2(ctx.as_mut_ptr(), codec, ptr::null_mut()) };
         if ret >= 0 {
-            debug!(encoder = name, ?pix_fmt, "probed LGPL video encoder successfully");
-            return Ok(pix_fmt);
+            debug!(
+                encoder = name,
+                ?pix_fmt,
+                width,
+                height,
+                bit_rate,
+                global_header,
+                "opened LGPL video encoder"
+            );
+            return Ok(OpenedVideoEncoder {
+                name: name.to_string(),
+                pix_fmt,
+                ctx,
+            });
         }
         last_err = ffmpeg_err(ret);
     }
@@ -527,18 +552,22 @@ fn probe_video_encoder(name: &str) -> Result<ffi::AVPixelFormat, String> {
     Err(format!("avcodec_open2 failed for '{name}': {last_err}"))
 }
 
-fn select_lgpl_encoder_with_pix_fmt(
+fn open_lgpl_video_encoder(
     codec: ExportCodec,
-) -> Result<(String, ffi::AVPixelFormat), ExportError> {
+    width: u32,
+    height: u32,
+    fps: FrameRate,
+    bit_rate: i64,
+    global_header: bool,
+) -> Result<OpenedVideoEncoder, ExportError> {
     ensure_ffmpeg_init().map_err(|e| ExportError::EncodeFailed(e.to_string()))?;
 
     let candidates = match codec {
         ExportCodec::H264 => h264_candidates(),
         ExportCodec::Hevc => hevc_hw_candidates(),
         ExportCodec::Wav => {
-            return Ok((
-                "pcm_s16le".to_string(),
-                ffi::AVPixelFormat::AV_PIX_FMT_NONE,
+            return Err(ExportError::EncodeFailed(
+                "WAV export does not use a video encoder".to_string(),
             ));
         }
     };
@@ -548,13 +577,19 @@ fn select_lgpl_encoder_with_pix_fmt(
         if is_forbidden_gpl(candidate) {
             continue;
         }
-        match probe_video_encoder(candidate) {
-            Ok(pix_fmt) => {
-                info!(encoder = candidate, ?codec, "selected strict-LGPL video encoder");
-                return Ok((candidate.to_string(), pix_fmt));
+        match try_open_video_encoder(candidate, width, height, fps, bit_rate, global_header) {
+            Ok(opened) => {
+                info!(
+                    encoder = %opened.name,
+                    ?codec,
+                    width,
+                    height,
+                    "selected strict-LGPL video encoder"
+                );
+                return Ok(opened);
             }
             Err(reason) => {
-                debug!(encoder = candidate, reason = %reason, "encoder probe skipped");
+                debug!(encoder = candidate, reason = %reason, "encoder candidate skipped");
                 failures.push(format!("{candidate}: {reason}"));
             }
         }
@@ -582,9 +617,16 @@ pub fn select_lgpl_encoder(codec: ExportCodec) -> Result<String, ExportError> {
     match codec {
         ExportCodec::Wav => Ok("pcm_s16le".to_string()),
         ExportCodec::H264 | ExportCodec::Hevc => {
-            let (name, _) = select_lgpl_encoder_with_pix_fmt(codec)?;
-            debug_assert!(!is_forbidden_gpl(&name));
-            Ok(name)
+            let opened = open_lgpl_video_encoder(
+                codec,
+                640,
+                360,
+                FrameRate { num: 30, den: 1 },
+                1_500_000,
+                false,
+            )?;
+            debug_assert!(!is_forbidden_gpl(&opened.name));
+            Ok(opened.name)
         }
     }
 }
@@ -929,6 +971,31 @@ fn send_frame_and_drain(
     drain_encoder_packets(fmt_ctx, codec_ctx, stream_index, stream_time_base, packet)
 }
 
+fn flush_encoder_and_drain(
+    fmt_ctx: &mut OwnedFormatContext,
+    codec_ctx: &mut OwnedCodecContext,
+    stream_index: c_int,
+    stream_time_base: ffi::AVRational,
+    packet: &mut OwnedPacket,
+    label: &str,
+) -> Result<(), ExportError> {
+    loop {
+        let flush_ret = unsafe { ffi::avcodec_send_frame(codec_ctx.as_mut_ptr(), ptr::null()) };
+        if flush_ret == 0 || flush_ret == ffi::AVERROR_EOF {
+            break;
+        }
+        if flush_ret == ffi::AVERROR(ffi::EAGAIN) {
+            drain_encoder_packets(fmt_ctx, codec_ctx, stream_index, stream_time_base, packet)?;
+            continue;
+        }
+        return Err(ExportError::EncodeFailed(format!(
+            "avcodec_send_frame(flush) failed for {label}: {}",
+            ffmpeg_err(flush_ret)
+        )));
+    }
+    drain_encoder_packets(fmt_ctx, codec_ctx, stream_index, stream_time_base, packet)
+}
+
 fn encode_audio_chunk(
     fmt_ctx: &mut OwnedFormatContext,
     audio: &mut AudioEncoderState,
@@ -1010,12 +1077,7 @@ fn export_mp4<F>(
 where
     F: FnMut(Micros) -> Result<Vec<u8>, ExportError>,
 {
-    let (encoder_name, pix_fmt) = select_lgpl_encoder_with_pix_fmt(config.codec)?;
-    if is_forbidden_gpl(&encoder_name) {
-        return Err(ExportError::EncodeFailed(format!(
-            "strict-LGPL violation: refusing GPL encoder '{encoder_name}'"
-        )));
-    }
+    ensure_ffmpeg_init().map_err(|e| ExportError::EncodeFailed(e.to_string()))?;
 
     let path_str = config.output_path.to_str().ok_or_else(|| {
         ExportError::EncodeFailed("output path is not valid UTF-8".to_string())
@@ -1026,15 +1088,6 @@ where
     let mut fmt_ctx = OwnedFormatContext::alloc_mp4(&path_c)?;
     let global_header = fmt_ctx.needs_global_header();
 
-    let enc_c = CString::new(encoder_name.as_str())
-        .map_err(|_| ExportError::EncodeFailed("invalid encoder name".to_string()))?;
-    let video_codec = unsafe { ffi::avcodec_find_encoder_by_name(enc_c.as_ptr()) };
-    if video_codec.is_null() {
-        return Err(ExportError::EncodeFailed(format!(
-            "selected encoder '{encoder_name}' disappeared"
-        )));
-    }
-
     let bit_rate = compute_target_bitrate(
         config.width,
         config.height,
@@ -1043,23 +1096,21 @@ where
         config.quality,
     );
 
-    let mut video_ctx = OwnedCodecContext::alloc(video_codec)?;
-    configure_video_context(
-        video_ctx.as_mut_ptr(),
+    let OpenedVideoEncoder {
+        name: encoder_name,
+        pix_fmt,
+        ctx: mut video_ctx,
+    } = open_lgpl_video_encoder(
+        config.codec,
         config.width,
         config.height,
         config.fps,
-        pix_fmt,
         bit_rate,
         global_header,
-    );
-
-    let open_ret =
-        unsafe { ffi::avcodec_open2(video_ctx.as_mut_ptr(), video_codec, ptr::null_mut()) };
-    if open_ret < 0 {
+    )?;
+    if is_forbidden_gpl(&encoder_name) {
         return Err(ExportError::EncodeFailed(format!(
-            "avcodec_open2 failed for '{encoder_name}': {}",
-            ffmpeg_err(open_ret)
+            "strict-LGPL violation: refusing GPL encoder '{encoder_name}'"
         )));
     }
 
@@ -1228,16 +1279,13 @@ where
     }
 
     // Flush video encoder.
-    let flush_v = unsafe { ffi::avcodec_send_frame(video_ctx.as_mut_ptr(), ptr::null()) };
-    if flush_v < 0 && flush_v != ffi::AVERROR_EOF {
-        warn!(error = %ffmpeg_err(flush_v), "video flush send_frame returned error");
-    }
-    drain_encoder_packets(
+    flush_encoder_and_drain(
         &mut fmt_ctx,
         &mut video_ctx,
         video_stream_index,
         video_stream_tb,
         &mut packet,
+        "video",
     )?;
 
     // Finish and flush audio encoder if active.
@@ -1245,16 +1293,13 @@ where
         while audio.samples_sent < audio.total_samples {
             encode_audio_chunk(&mut fmt_ctx, audio, audio_tracks, &mut packet)?;
         }
-        let flush_a = unsafe { ffi::avcodec_send_frame(audio.ctx.as_mut_ptr(), ptr::null()) };
-        if flush_a < 0 && flush_a != ffi::AVERROR_EOF {
-            warn!(error = %ffmpeg_err(flush_a), "audio flush send_frame returned error");
-        }
-        drain_encoder_packets(
+        flush_encoder_and_drain(
             &mut fmt_ctx,
             &mut audio.ctx,
             audio.stream_index,
             audio.stream_time_base,
             &mut packet,
+            "audio",
         )?;
     }
 

@@ -258,3 +258,112 @@ fn rejects_mismatched_render_frame_buffer_size() {
     assert!(matches!(err, ExportError::EncodeFailed(_)));
     let _ = std::fs::remove_file(&mp4);
 }
+
+#[test]
+fn exports_non_zero_range_slices_video_timestamps_and_audio_accurately() {
+    // 3-second stereo 48 kHz track: silent [0..1s), 440 Hz tone [1s..2s), silent [2s..3s).
+    let sr = 48_000usize;
+    let mut pcm = vec![0.0f32; sr * 3 * 2];
+    for i in sr..(sr * 2) {
+        let t = (i as f32) / (sr as f32);
+        let sample = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.6;
+        pcm[i * 2] = sample;
+        pcm[i * 2 + 1] = sample;
+    }
+    let tracks = vec![AudioTrackSource {
+        samples_48k_stereo: Arc::new(pcm),
+        offset_us: 0,
+        gain: 1.0,
+        fade_in_us: 0,
+        fade_out_us: 0,
+    }];
+
+    // Export [1_000_000, 2_000_000) as H.264 MP4 with audio.
+    let mp4 = std::env::temp_dir().join("editroom_spike_range_export.mp4");
+    let cfg = ExportConfig {
+        output_path: mp4.clone(),
+        width: 320,
+        height: 180,
+        fps: FrameRate { num: 30, den: 1 },
+        codec: ExportCodec::H264,
+        quality: ExportQuality::Web,
+        start_us: 1_000_000,
+        end_us: 2_000_000,
+    };
+
+    let mut seen_timestamps = Vec::new();
+    let report = export_clip(&cfg, &tracks, |t_us| {
+        seen_timestamps.push(t_us);
+        Ok(vec![160u8; 320 * 180 * 4])
+    })
+    .unwrap();
+
+    assert_ne!(report.encoder_name, "libx264");
+    assert_eq!(report.frames_written, 30);
+    assert_eq!(seen_timestamps.len(), 30);
+    assert_eq!(seen_timestamps[0], 1_000_000);
+    assert_eq!(*seen_timestamps.last().unwrap(), 1_966_666);
+    assert!(seen_timestamps.windows(2).all(|w| w[1] > w[0]));
+    assert!(seen_timestamps.iter().all(|&t| (1_000_000..2_000_000).contains(&t)));
+
+    let info = probe_file(&mp4).unwrap();
+    assert_eq!((info.width, info.height), (320, 180));
+    assert!(info.has_audio);
+    assert_eq!(info.audio_sample_rate, Some(48_000));
+    assert!(
+        (info.duration_us - 1_000_000).abs() <= 100_000,
+        "expected exported MP4 duration ~1_000_000 us, got {}",
+        info.duration_us
+    );
+
+    let decoded_audio = decode_audio_48k_stereo(&mp4).unwrap();
+    let mp4_audio_peak = decoded_audio.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(
+        mp4_audio_peak > 0.2,
+        "expected audible tone from [1s..2s) range in MP4, peak={mp4_audio_peak}"
+    );
+    let _ = std::fs::remove_file(&mp4);
+
+    // Export [1_000_000, 2_000_000) as WAV (audible) and [2_000_000, 2_500_000) as WAV (silent).
+    let wav_active = std::env::temp_dir().join("editroom_spike_range_active.wav");
+    let wav_active_cfg = ExportConfig {
+        output_path: wav_active.clone(),
+        codec: ExportCodec::Wav,
+        ..cfg.clone()
+    };
+    let active_report = export_clip(&wav_active_cfg, &tracks, |_| Ok(vec![])).unwrap();
+    assert_eq!(active_report.output_bytes, 44 + 48_000 * 4);
+    let active_bytes = std::fs::read(&wav_active).unwrap();
+    let active_peak = active_bytes[44..]
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        active_peak > 10_000,
+        "expected audible tone in active WAV slice, peak={active_peak}"
+    );
+    let _ = std::fs::remove_file(&wav_active);
+
+    let wav_silent = std::env::temp_dir().join("editroom_spike_range_silent.wav");
+    let wav_silent_cfg = ExportConfig {
+        output_path: wav_silent.clone(),
+        codec: ExportCodec::Wav,
+        start_us: 2_000_000,
+        end_us: 2_500_000,
+        ..cfg
+    };
+    let silent_report = export_clip(&wav_silent_cfg, &tracks, |_| Ok(vec![])).unwrap();
+    assert_eq!(silent_report.output_bytes, 44 + 24_000 * 4);
+    let silent_bytes = std::fs::read(&wav_silent).unwrap();
+    let silent_peak = silent_bytes[44..]
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        silent_peak, 0,
+        "expected silence in [2.0s..2.5s) WAV slice, peak={silent_peak}"
+    );
+    let _ = std::fs::remove_file(&wav_silent);
+}
