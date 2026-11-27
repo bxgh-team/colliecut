@@ -73,12 +73,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "ffmpeg -buildconf failed with exit code $LASTEXITCODE"
 }
 
-foreach ($Forbidden in @("--enable-gpl", "libx264", "libx265")) {
+foreach ($Forbidden in @("--enable-gpl", "--enable-nonfree", "libx264", "libx265")) {
     if ($BuildConf -match [Regex]::Escape($Forbidden)) {
         throw "LGPL compliance check FAILED: found forbidden '$Forbidden' in ffmpeg -buildconf!"
     }
 }
-Write-Host "Verified: ffmpeg -buildconf contains neither --enable-gpl nor libx264/libx265."
+Write-Host "Verified: ffmpeg -buildconf contains none of --enable-gpl, --enable-nonfree, libx264, or libx265."
 
 $BinDir = Join-Path $InstallDir "bin"
 $ReleaseDir = Join-Path $RepoRoot "target\release"
@@ -95,3 +95,6 @@ Write-Host "FFmpeg LGPL 8.x installed at: $InstallDir"
 Write-Host "Run these commands in PowerShell before building/running CollieCut:"
 Write-Host "  `$env:FFMPEG_DIR = `"$InstallDir`""
 Write-Host "  `$env:PATH = `"$BinDir;`$env:PATH`""
+Write-Host ""
+Write-Host "Tip: If running scripts\gen-test-fixtures.ps1 without hardware 10-bit HEVC support,"
+Write-Host "set `$env:FFMPEG_BIN to a separate dev ffmpeg.exe while keeping `$env:FFMPEG_DIR above."

@@ -9,11 +9,13 @@ use eframe::egui;
 use gpu_compositor::{CompositeLayer, GpuCompositor, LookId, wgpu};
 use media_engine::{
     DecodeBackend, DecodedFrame, ExportCodec, ExportConfig, ExportError, ExportQuality,
-    ExportReport, FrameScheduler, PreviewScale, ProbeInfo, ScheduledTrack, ScrubCache,
+    ExportReport, FrameScheduler, PreviewScale, ProbeInfo, ScheduledTrack, ScrubCache, ScrubThumb,
     VideoDecoder, export_clip, probe_file,
 };
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use tracing::{error, info, warn};
+
+use crate::benchmark::{SecondaryDecodeOp, advance_secondary_with, wrapped_secondary_target};
 
 /// Preview resolution control mode in the spike viewer UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,8 +214,29 @@ fn classify_late_frame(
     LateFrameAction::DropAndContinue
 }
 
+/// Maximum distance between the requested scrub position and the `FrameScheduler`'s best
+/// available frame before showing an instant `ScrubCache` thumbnail fallback.
+const SCRUB_FALLBACK_THRESHOLD_US: Micros = 100_000;
+
 fn should_repaint_on_scrub_transition(was_scrubbing: bool, is_scrubbing: bool) -> bool {
     was_scrubbing && !is_scrubbing
+}
+
+fn should_use_scrub_thumb_fallback(
+    playing: bool,
+    is_scrubbing: bool,
+    target_pos_us: Micros,
+    scheduler_frame_pts_us: Option<Micros>,
+) -> bool {
+    if playing || !is_scrubbing {
+        return false;
+    }
+    match scheduler_frame_pts_us {
+        None => true,
+        Some(pts) => {
+            (pts as i128 - target_pos_us as i128).abs() > SCRUB_FALLBACK_THRESHOLD_US as i128
+        }
+    }
 }
 
 fn playback_worker_loop(
@@ -225,6 +248,7 @@ fn playback_worker_loop(
 ) {
     let mut seen_seek_gen = shared.seek_gen.load(Ordering::Acquire);
     let mut frame_b_cur: Option<Arc<DecodedFrame>> = None;
+    let mut last_target_b: Option<Micros> = None;
     let mut needs_seek = true;
     let mut consecutive_drops: u32 = 0;
 
@@ -252,13 +276,10 @@ fn playback_worker_loop(
             consecutive_drops = 0;
         }
 
+        let did_seek = needs_seek;
         let frame_a = if needs_seek {
             needs_seek = false;
             let target = clock.position_us();
-            if let Some(ref mut db) = dec_b {
-                let dur_b = db.probe_info().duration_us.max(1);
-                frame_b_cur = db.seek_exact(target % dur_b).ok().flatten().map(Arc::new);
-            }
             match dec_a.seek_exact(target) {
                 Ok(Some(f)) => f,
                 Ok(None) => {
@@ -289,18 +310,23 @@ fn playback_worker_loop(
         };
 
         if let Some(ref mut db) = dec_b {
-            while frame_b_cur
-                .as_ref()
-                .is_some_and(|fb| fb.pts_us < frame_a.pts_us)
-            {
-                match db.next_frame() {
-                    Ok(Some(next)) => frame_b_cur = Some(Arc::new(next)),
-                    Ok(None) => {
-                        frame_b_cur = db.seek_exact(0).ok().flatten().map(Arc::new);
-                        break;
-                    }
-                    Err(_) => break,
-                }
+            let dur_b = db.probe_info().duration_us;
+            if did_seek {
+                let target_b = wrapped_secondary_target(frame_a.pts_us, dur_b);
+                frame_b_cur = db.seek_exact(target_b).ok().flatten().map(Arc::new);
+                last_target_b = Some(target_b);
+            } else if let Err(err) = advance_secondary_with(
+                &mut frame_b_cur,
+                &mut last_target_b,
+                |fb| fb.pts_us,
+                frame_a.pts_us,
+                dur_b,
+                |op| match op {
+                    SecondaryDecodeOp::Next => db.next_frame().map(|opt| opt.map(Arc::new)),
+                    SecondaryDecodeOp::SeekZero => db.seek_exact(0).map(|opt| opt.map(Arc::new)),
+                },
+            ) {
+                warn!(error = %err, "secondary playback decode failed");
             }
         }
 
@@ -376,6 +402,9 @@ pub struct SpikeApp {
     render_state: egui_wgpu::RenderState,
     compositor: GpuCompositor,
     preview_target: Option<PreviewTexture>,
+    scrub_thumb_texture: Option<egui::TextureHandle>,
+    scrub_thumb_pts_us: Option<Micros>,
+    using_scrub_thumb_fallback: bool,
 
     clip_a_input: String,
     clip_b_input: String,
@@ -447,6 +476,9 @@ impl SpikeApp {
             render_state,
             compositor,
             preview_target: None,
+            scrub_thumb_texture: None,
+            scrub_thumb_pts_us: None,
+            using_scrub_thumb_fallback: false,
             clip_a_input: initial_clip_a
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -538,6 +570,9 @@ impl SpikeApp {
         self.playback_worker = None;
         self.scheduler = None;
         self.scrub_cache = None;
+        self.scrub_thumb_texture = None;
+        self.scrub_thumb_pts_us = None;
+        self.using_scrub_thumb_fallback = false;
         self.audio_engine = None;
         self.last_render_signature = None;
         self.last_rendered_pts_a = None;
@@ -746,7 +781,29 @@ impl SpikeApp {
             .view
     }
 
-    fn render_preview_if_ready(&mut self) {
+    fn upload_scrub_thumb(&mut self, ctx: &egui::Context, thumb: &ScrubThumb) {
+        if self.scrub_thumb_pts_us == Some(thumb.pts_us) && self.scrub_thumb_texture.is_some() {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [thumb.width as usize, thumb.height as usize],
+            &thumb.rgba,
+        );
+        match self.scrub_thumb_texture.as_mut() {
+            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                let handle = ctx.load_texture(
+                    "spike-app-scrub-thumb",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.scrub_thumb_texture = Some(handle);
+            }
+        }
+        self.scrub_thumb_pts_us = Some(thumb.pts_us);
+    }
+
+    fn render_preview_if_ready(&mut self, ctx: &egui::Context) {
         let Some(ref clip_a) = self.loaded_a else {
             return;
         };
@@ -774,6 +831,25 @@ impl SpikeApp {
         } else {
             (None, None)
         };
+
+        if should_use_scrub_thumb_fallback(
+            self.playing,
+            self.is_scrubbing,
+            self.current_pos_us,
+            frame_a_opt.as_ref().map(|f| f.pts_us),
+        ) && let Some(thumb) = self
+            .scrub_cache
+            .as_ref()
+            .and_then(|cache| cache.nearest(self.current_pos_us))
+            && thumb.width > 0
+            && thumb.height > 0
+            && thumb.rgba.len() == (thumb.width as usize) * (thumb.height as usize) * 4
+        {
+            self.upload_scrub_thumb(ctx, &thumb);
+            self.using_scrub_thumb_fallback = true;
+            return;
+        }
+        self.using_scrub_thumb_fallback = false;
 
         let Some(frame_a) = frame_a_opt else {
             return;
@@ -1009,12 +1085,14 @@ impl eframe::App for SpikeApp {
             }
             ctx.request_repaint();
         } else if self.pending_scrub_timing.is_some()
+            || self.is_scrubbing
+            || self.using_scrub_thumb_fallback
             || matches!(self.export_status, ExportStatus::Running { .. })
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        self.render_preview_if_ready();
+        self.render_preview_if_ready(ctx);
 
         egui::TopBottomPanel::top("top_controls").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1211,15 +1289,28 @@ impl eframe::App for SpikeApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
-            if let Some(ref preview) = self.preview_target {
-                let tex_w = preview.width as f32;
-                let tex_h = preview.height as f32;
+            let active_preview: Option<(egui::TextureId, f32, f32, bool)> = if self
+                .using_scrub_thumb_fallback
+                && let Some(ref thumb_tex) = self.scrub_thumb_texture
+            {
+                let sz = thumb_tex.size_vec2();
+                Some((thumb_tex.id(), sz.x, sz.y, true))
+            } else if let Some(ref preview) = self.preview_target {
+                Some((preview.id, preview.width as f32, preview.height as f32, false))
+            } else if let Some(ref thumb_tex) = self.scrub_thumb_texture {
+                let sz = thumb_tex.size_vec2();
+                Some((thumb_tex.id(), sz.x, sz.y, true))
+            } else {
+                None
+            };
+
+            if let Some((tex_id, tex_w, tex_h, is_thumb_fallback)) = active_preview {
                 let scale = (avail.x / tex_w.max(1.0))
                     .min(avail.y / tex_h.max(1.0))
                     .max(0.1);
                 let display_size = egui::vec2(tex_w * scale, tex_h * scale);
                 let response = ui.centered_and_justified(|ui| {
-                    ui.image((preview.id, display_size))
+                    ui.image((tex_id, display_size))
                 });
 
                 // Live telemetry HUD overlay in top-left of preview area.
@@ -1240,12 +1331,19 @@ impl eframe::App for SpikeApp {
                                     0.0
                                 };
                                 ui.monospace(format!("Backend: {}", self.active_backend_label));
-                                ui.monospace(format!(
-                                    "Scale: {:?} ({}x{})",
-                                    self.last_effective_scale,
-                                    self.last_render_size.0,
-                                    self.last_render_size.1
-                                ));
+                                if is_thumb_fallback {
+                                    ui.monospace(format!(
+                                        "Scale: ScrubThumb ({}x{})",
+                                        tex_w as u32, tex_h as u32
+                                    ));
+                                } else {
+                                    ui.monospace(format!(
+                                        "Scale: {:?} ({}x{})",
+                                        self.last_effective_scale,
+                                        self.last_render_size.0,
+                                        self.last_render_size.1
+                                    ));
+                                }
                                 ui.monospace(format!(
                                     "FPS: {:.1} | Drop: {:.1}%",
                                     self.fps_ema, drop_pct
@@ -1273,6 +1371,9 @@ impl eframe::App for SpikeApp {
         self.playback_worker = None;
         self.scheduler = None;
         self.scrub_cache = None;
+        self.scrub_thumb_texture = None;
+        self.scrub_thumb_pts_us = None;
+        self.using_scrub_thumb_fallback = false;
         self.audio_engine = None;
 
         if let Some(mut job) = self.export_job.take()
@@ -1413,6 +1514,42 @@ mod tests {
         assert!(!should_repaint_on_scrub_transition(false, true));
         assert!(!should_repaint_on_scrub_transition(true, true));
         assert!(!should_repaint_on_scrub_transition(false, false));
+    }
+
+    #[test]
+    fn scrub_thumb_fallback_activates_while_scrubbing_until_scheduler_resolves_target() {
+        // Never use thumb fallback while playing or idle.
+        assert!(!should_use_scrub_thumb_fallback(true, true, 1_000_000, None));
+        assert!(!should_use_scrub_thumb_fallback(false, false, 1_000_000, None));
+
+        // While scrubbing, fall back when scheduler has no frame yet or is > 100 ms away.
+        assert!(should_use_scrub_thumb_fallback(false, true, 1_000_000, None));
+        assert!(should_use_scrub_thumb_fallback(
+            false,
+            true,
+            1_000_000,
+            Some(850_000)
+        ));
+        assert!(should_use_scrub_thumb_fallback(
+            false,
+            true,
+            1_000_000,
+            Some(1_100_001)
+        ));
+
+        // Once scheduler resolves a frame within 100 ms, swap cleanly back to wgpu frame.
+        assert!(!should_use_scrub_thumb_fallback(
+            false,
+            true,
+            1_000_000,
+            Some(900_000)
+        ));
+        assert!(!should_use_scrub_thumb_fallback(
+            false,
+            true,
+            1_000_000,
+            Some(1_033_333)
+        ));
     }
 
     #[test]

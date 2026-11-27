@@ -651,9 +651,19 @@ fn open_codec_context(
 
     if backend == DecodeBackend::Qsv
         && let Some(qsv_name) = qsv_named_decoder(codec_id)
-        && let Ok(result) = open_named_qsv_decoder(params, qsv_name)
     {
-        return Ok(result);
+        return match open_named_qsv_decoder(params, qsv_name) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                warn!(
+                    codec = ?codec_id,
+                    decoder = qsv_name,
+                    error = %err,
+                    "named QSV decoder failed to open"
+                );
+                Err(err)
+            }
+        };
     }
 
     let codec = unsafe { ffi::avcodec_find_decoder(codec_id) };
@@ -1141,4 +1151,26 @@ unsafe fn interleave_uv_16le(
         }
     }
     Ok(uv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_qsv_open_returns_specific_error_instead_of_generic_hwaccel_mismatch() {
+        ensure_ffmpeg_init().expect("ffmpeg init");
+        let mut params = ffmpeg_next::codec::Parameters::new();
+        unsafe {
+            (*params.as_mut_ptr()).codec_id = ffi::AVCodecID::AV_CODEC_ID_H264;
+        }
+
+        if let Err(err) = open_codec_context(&params, DecodeBackend::Qsv) {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("does not advertise hwaccel"),
+                "expected specific named-QSV error, got generic fallback mismatch: {msg}"
+            );
+        }
+    }
 }

@@ -12,6 +12,93 @@ use tracing::info;
 const BENCHMARK_FRAME_COUNT: usize = 90;
 const SEEK_TEST_FRACTIONS: [f64; 10] = [0.50, 0.12, 0.85, 0.28, 0.71, 0.05, 0.63, 0.39, 0.90, 0.19];
 
+/// Maximum sequential decode steps allowed in a single secondary-track advance call.
+pub(crate) const MAX_SECONDARY_ADVANCE_STEPS: usize = 120;
+
+/// Computes the wrapped secondary clip target timestamp for `primary_pts_us` given Clip B's duration.
+pub(crate) fn wrapped_secondary_target(primary_pts_us: Micros, dur_b_us: Micros) -> Micros {
+    let clamped = primary_pts_us.max(0);
+    if dur_b_us > 0 {
+        clamped % dur_b_us
+    } else {
+        clamped
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecondaryDecodeOp {
+    Next,
+    SeekZero,
+}
+
+/// Advances secondary-track frame state to match `primary_pts_us` wrapped modulo `dur_b_us`.
+///
+/// Only seeks back to `0` when the wrapped target actually wraps below `current_b`'s PTS,
+/// and bounds sequential decodes with an EOF and non-advancing-PTS guard so a shorter Clip B
+/// never triggers an O(N) decode storm or endless loop.
+pub(crate) fn advance_secondary_with<T, E, DecodeFn>(
+    current_b: &mut Option<T>,
+    last_target_b: &mut Option<Micros>,
+    pts_of: impl Fn(&T) -> Micros,
+    primary_pts_us: Micros,
+    dur_b_us: Micros,
+    mut decode: DecodeFn,
+) -> Result<(), E>
+where
+    DecodeFn: FnMut(SecondaryDecodeOp) -> Result<Option<T>, E>,
+{
+    let target_b = wrapped_secondary_target(primary_pts_us, dur_b_us);
+
+    let had_current = current_b.is_some();
+    if !had_current {
+        *current_b = decode(SecondaryDecodeOp::Next)?;
+    }
+
+    let wrapped = match *last_target_b {
+        Some(prev) => target_b < prev,
+        None => had_current,
+    };
+    if wrapped && current_b.as_ref().is_some_and(|f| target_b < pts_of(f)) {
+        *current_b = decode(SecondaryDecodeOp::SeekZero)?;
+    }
+    *last_target_b = Some(target_b);
+
+    for _ in 0..MAX_SECONDARY_ADVANCE_STEPS {
+        let Some(cur_pts) = current_b.as_ref().map(&pts_of) else {
+            break;
+        };
+        if cur_pts >= target_b {
+            break;
+        }
+        match decode(SecondaryDecodeOp::Next)? {
+            Some(next) => {
+                let next_pts = pts_of(&next);
+                *current_b = Some(next);
+                if next_pts <= cur_pts {
+                    break;
+                }
+            }
+            None => {
+                // Reached EOF before target_b (e.g. last frame PTS < metadata duration_us);
+                // hold the last decoded frame until target_b wraps below it.
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Computes absolute A/V presentation drift in milliseconds between master clock and frame PTS.
+fn av_drift_ms(clock_pos_us: Micros, timeline_pts_us: Micros) -> f64 {
+    ((clock_pos_us as i128 - timeline_pts_us as i128).abs() as f64) / 1000.0
+}
+
+/// Updates the running maximum end-to-end A/V drift across both dropped and composited frames.
+fn record_av_drift_sample(max_av_drift_ms: &mut f64, clock_pos_us: Micros, timeline_pts_us: Micros) {
+    *max_av_drift_ms = max_av_drift_ms.max(av_drift_ms(clock_pos_us, timeline_pts_us));
+}
+
 /// Phase 0 hard-gate benchmark results for 4K playback, A/V sync, and scrub latency.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkMetrics {
@@ -95,12 +182,12 @@ pub fn run_benchmark(
     let clock = audio_engine.clock();
 
     let mut frame_b_cur: Option<DecodedFrame> = None;
+    let mut last_target_b: Option<Micros> = None;
     let mut loop_base_us: Micros = 0;
     let mut last_raw_pts_a: Micros = 0;
     let mut rendered_frames: usize = 0;
     let mut dropped_frames: usize = 0;
     let mut max_av_drift_ms: f64 = 0.0;
-    let mut fallback_drift_ms: f64 = 0.0;
 
     clock.seek(0);
     clock.play();
@@ -113,6 +200,7 @@ pub fn run_benchmark(
                 loop_base_us = loop_base_us.saturating_add(last_raw_pts_a + frame_dur_us);
                 if let Some(ref mut db) = dec_b {
                     frame_b_cur = db.seek_exact(0)?;
+                    last_target_b = Some(0);
                 }
                 dec_a
                     .seek_exact(0)?
@@ -123,7 +211,7 @@ pub fn run_benchmark(
         let timeline_pts_us = loop_base_us.saturating_add(frame_a.pts_us);
 
         if let Some(ref mut db) = dec_b {
-            advance_secondary_frame(db, &mut frame_b_cur, frame_a.pts_us)?;
+            advance_secondary_frame(db, &mut frame_b_cur, &mut last_target_b, frame_a.pts_us)?;
         }
 
         // Wait if video decode is ahead of MasterClock so presentation stays A/V synced.
@@ -136,13 +224,13 @@ pub fn run_benchmark(
             }
         }
 
-        let present_us = clock.position_us();
-        let late_us = present_us - timeline_pts_us;
-        let drift_ms = (late_us.abs() as f64) / 1000.0;
-        fallback_drift_ms = fallback_drift_ms.max(drift_ms);
+        let pre_composite_us = clock.position_us();
+        let late_us = pre_composite_us - timeline_pts_us;
 
-        // Drop stale frames that fall more than one frame interval behind the master clock.
+        // Drop stale frames that fall more than one frame interval behind the master clock,
+        // while still recording their real lag in max_av_drift_ms.
         if late_us > frame_dur_us {
+            record_av_drift_sample(&mut max_av_drift_ms, pre_composite_us, timeline_pts_us);
             dropped_frames += 1;
             continue;
         }
@@ -155,16 +243,13 @@ pub fn run_benchmark(
             frame_b_cur.as_ref(),
             LookId::WarmFilm,
         )?;
-        max_av_drift_ms = max_av_drift_ms.max(drift_ms);
+        let post_composite_us = clock.position_us();
+        record_av_drift_sample(&mut max_av_drift_ms, post_composite_us, timeline_pts_us);
         rendered_frames += 1;
     }
 
     let elapsed_secs = bench_start.elapsed().as_secs_f64().max(1e-6);
     clock.pause();
-
-    if rendered_frames == 0 {
-        max_av_drift_ms = fallback_drift_ms;
-    }
 
     let fps_achieved = (rendered_frames as f64) / elapsed_secs;
     let dropped_frame_pct = (dropped_frames as f64) * 100.0 / (BENCHMARK_FRAME_COUNT as f64);
@@ -240,24 +325,21 @@ pub fn run_benchmark(
 fn advance_secondary_frame(
     dec_b: &mut VideoDecoder,
     current_b: &mut Option<DecodedFrame>,
-    target_pts_us: Micros,
+    last_target_b: &mut Option<Micros>,
+    primary_pts_us: Micros,
 ) -> Result<()> {
-    if current_b.is_none() {
-        *current_b = dec_b.next_frame()?;
-    }
-    while current_b
-        .as_ref()
-        .is_some_and(|f| f.pts_us < target_pts_us)
-    {
-        match dec_b.next_frame()? {
-            Some(next) => *current_b = Some(next),
-            None => {
-                *current_b = dec_b.seek_exact(0)?;
-                break;
-            }
-        }
-    }
-    Ok(())
+    let dur_b_us = dec_b.probe_info().duration_us;
+    advance_secondary_with(
+        current_b,
+        last_target_b,
+        |f| f.pts_us,
+        primary_pts_us,
+        dur_b_us,
+        |op| match op {
+            SecondaryDecodeOp::Next => dec_b.next_frame().map_err(anyhow::Error::from),
+            SecondaryDecodeOp::SeekZero => dec_b.seek_exact(0).map_err(anyhow::Error::from),
+        },
+    )
 }
 
 fn composite_preview_frame(
@@ -315,5 +397,112 @@ mod tests {
         assert_eq!(median_sorted(&[12.0]), 12.0);
         assert_eq!(median_sorted(&[10.0, 20.0, 40.0]), 20.0);
         assert_eq!(median_sorted(&[10.0, 20.0, 30.0, 40.0]), 25.0);
+    }
+
+    #[test]
+    fn secondary_wrap_avoids_decode_storm_when_primary_exceeds_clip_b_duration() {
+        // Clip B is 1.0s (30 frames @ 33_333 us; last frame PTS = 966_657),
+        // while Clip A plays for 3.0s (90 frames).
+        let dur_b: Micros = 1_000_000;
+        let clip_b_frames: Vec<Micros> = (0..30).map(|i| i * 33_333).collect();
+        let mut cursor: usize = 0;
+        let mut total_next_calls: usize = 0;
+        let mut total_seek_calls: usize = 0;
+
+        let mut current_b: Option<Micros> = None;
+        let mut last_target_b: Option<Micros> = None;
+
+        for frame_idx in 0..90 {
+            let pts_a = frame_idx * 33_333;
+            let next_before = total_next_calls;
+            let seek_before = total_seek_calls;
+
+            advance_secondary_with(
+                &mut current_b,
+                &mut last_target_b,
+                |&pts| pts,
+                pts_a,
+                dur_b,
+                |op| -> Result<Option<Micros>, ()> {
+                    match op {
+                        SecondaryDecodeOp::Next => {
+                            total_next_calls += 1;
+                            if cursor < clip_b_frames.len() {
+                                let pts = clip_b_frames[cursor];
+                                cursor += 1;
+                                Ok(Some(pts))
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        SecondaryDecodeOp::SeekZero => {
+                            total_seek_calls += 1;
+                            cursor = 1;
+                            Ok(Some(clip_b_frames[0]))
+                        }
+                    }
+                },
+            )
+            .unwrap();
+
+            let next_this_frame = total_next_calls - next_before;
+            let seek_this_frame = total_seek_calls - seek_before;
+            assert!(
+                next_this_frame <= 2,
+                "frame {frame_idx} (pts_a={pts_a}) decoded {next_this_frame} frames (expected O(1))"
+            );
+            assert!(seek_this_frame <= 1);
+            assert!(current_b.is_some());
+        }
+
+        // Clip B should have wrapped around at 1.0s and 2.0s (exactly 2 seeks total across 3.0s).
+        assert_eq!(total_seek_calls, 2);
+        assert!(
+            total_next_calls <= 95,
+            "expected ~90 sequential decodes across 3 loops, got {total_next_calls}"
+        );
+    }
+
+    #[test]
+    fn secondary_wrap_guards_against_eof_and_non_advancing_pts() {
+        let mut current_b: Option<Micros> = Some(0);
+        let mut last_target_b: Option<Micros> = Some(0);
+        let mut next_calls = 0usize;
+
+        advance_secondary_with(
+            &mut current_b,
+            &mut last_target_b,
+            |&pts| pts,
+            500_000,
+            1_000_000,
+            |op| -> Result<Option<Micros>, ()> {
+                match op {
+                    SecondaryDecodeOp::Next => {
+                        next_calls += 1;
+                        Ok(Some(0)) // Stuck non-advancing PTS.
+                    }
+                    SecondaryDecodeOp::SeekZero => Ok(Some(0)),
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(next_calls, 1, "must break immediately on non-advancing PTS");
+    }
+
+    #[test]
+    fn av_drift_accounting_includes_dropped_and_post_composite_lag() {
+        let mut max_drift = 0.0;
+        // On-time frame that finishes compositing 8.5 ms after its PTS.
+        record_av_drift_sample(&mut max_drift, 108_500, 100_000);
+        assert!((max_drift - 8.5).abs() < 1e-6);
+
+        // Dropped frame 52.0 ms behind the master clock must not be excluded from max drift.
+        record_av_drift_sample(&mut max_drift, 252_000, 200_000);
+        assert!((max_drift - 52.0).abs() < 1e-6);
+
+        // Subsequent small drift does not reduce the recorded maximum.
+        record_av_drift_sample(&mut max_drift, 304_000, 300_000);
+        assert!((max_drift - 52.0).abs() < 1e-6);
     }
 }
