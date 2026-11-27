@@ -176,6 +176,46 @@ impl Drop for PlaybackWorker {
     }
 }
 
+const CATCHUP_SEEK_MIN_DROPS: u32 = 2;
+const CATCHUP_MAX_SILENT_DROPS: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LateFrameAction {
+    /// Frame is on time; present normally and reset consecutive drop counter.
+    Present,
+    /// Frame is mildly late; drop it and decode the next sequential frame.
+    DropAndContinue,
+    /// Frame fell far behind; drop it and seek forward to the current clock position.
+    DropAndSeekCatchUp,
+    /// Too many consecutive drops; count drop, publish latest frame so preview advances,
+    /// and trigger a forward catch-up seek if still far behind.
+    PublishFallback { seek_catchup: bool },
+}
+
+fn classify_late_frame(
+    late_us: Micros,
+    frame_dur_us: Micros,
+    consecutive_drops: u32,
+) -> LateFrameAction {
+    let dur = frame_dur_us.max(1);
+    if late_us <= dur {
+        return LateFrameAction::Present;
+    }
+    if consecutive_drops >= CATCHUP_MAX_SILENT_DROPS {
+        return LateFrameAction::PublishFallback {
+            seek_catchup: late_us > dur.saturating_mul(2),
+        };
+    }
+    if late_us > dur.saturating_mul(2) && consecutive_drops >= CATCHUP_SEEK_MIN_DROPS {
+        return LateFrameAction::DropAndSeekCatchUp;
+    }
+    LateFrameAction::DropAndContinue
+}
+
+fn should_repaint_on_scrub_transition(was_scrubbing: bool, is_scrubbing: bool) -> bool {
+    was_scrubbing && !is_scrubbing
+}
+
 fn playback_worker_loop(
     mut dec_a: VideoDecoder,
     mut dec_b: Option<VideoDecoder>,
@@ -186,6 +226,7 @@ fn playback_worker_loop(
     let mut seen_seek_gen = shared.seek_gen.load(Ordering::Acquire);
     let mut frame_b_cur: Option<Arc<DecodedFrame>> = None;
     let mut needs_seek = true;
+    let mut consecutive_drops: u32 = 0;
 
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
@@ -200,6 +241,7 @@ fn playback_worker_loop(
                 guard = shared.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             needs_seek = true;
+            consecutive_drops = 0;
             continue;
         }
 
@@ -207,6 +249,7 @@ fn playback_worker_loop(
         if cur_seek_gen != seen_seek_gen {
             seen_seek_gen = cur_seek_gen;
             needs_seek = true;
+            consecutive_drops = 0;
         }
 
         let frame_a = if needs_seek {
@@ -235,6 +278,7 @@ fn playback_worker_loop(
                     // Loop seamlessly back to 0 when reaching EOF.
                     clock.seek(0);
                     needs_seek = true;
+                    consecutive_drops = 0;
                     continue;
                 }
                 Err(err) => {
@@ -284,9 +328,28 @@ fn playback_worker_loop(
         let drift_ms = (late_us.abs() as f64) / 1000.0;
 
         let mut slot = shared.latest.lock().unwrap_or_else(|e| e.into_inner());
-        if late_us > frame_dur_us {
-            slot.dropped_frames += 1;
-            continue;
+        match classify_late_frame(late_us, frame_dur_us, consecutive_drops) {
+            LateFrameAction::Present => {
+                consecutive_drops = 0;
+            }
+            LateFrameAction::DropAndContinue => {
+                slot.dropped_frames += 1;
+                consecutive_drops += 1;
+                continue;
+            }
+            LateFrameAction::DropAndSeekCatchUp => {
+                slot.dropped_frames += 1;
+                consecutive_drops += 1;
+                needs_seek = true;
+                continue;
+            }
+            LateFrameAction::PublishFallback { seek_catchup } => {
+                slot.dropped_frames += 1;
+                consecutive_drops = 0;
+                if seek_catchup {
+                    needs_seek = true;
+                }
+            }
         }
         slot.last_pts_us = frame_a.pts_us;
         slot.av_drift_ms = drift_ms;
@@ -1061,7 +1124,11 @@ impl eframe::App for SpikeApp {
                         .show_value(false)
                         .step_by(0.01),
                 );
+                let was_scrubbing = self.is_scrubbing;
                 self.is_scrubbing = slider_resp.dragged();
+                if should_repaint_on_scrub_transition(was_scrubbing, self.is_scrubbing) {
+                    ctx.request_repaint();
+                }
                 if slider_resp.changed() {
                     let target_us = (pos_secs * (MICROS_PER_SEC as f64)).round() as Micros;
                     self.request_seek(target_us);
@@ -1325,4 +1392,59 @@ fn run_export_job(
             .render_offscreen_rgba(config.width, config.height, &layers)
             .map_err(|e| ExportError::EncodeFailed(e.to_string()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_mode_auto_switches_between_half_and_full() {
+        assert_eq!(ScaleMode::Auto.resolve(true, false), PreviewScale::Half);
+        assert_eq!(ScaleMode::Auto.resolve(false, true), PreviewScale::Half);
+        assert_eq!(ScaleMode::Auto.resolve(false, false), PreviewScale::Full);
+        assert_eq!(ScaleMode::Half.resolve(false, false), PreviewScale::Half);
+        assert_eq!(ScaleMode::Full.resolve(true, true), PreviewScale::Full);
+    }
+
+    #[test]
+    fn scrub_release_triggers_repaint_for_full_resolution_settle() {
+        assert!(should_repaint_on_scrub_transition(true, false));
+        assert!(!should_repaint_on_scrub_transition(false, true));
+        assert!(!should_repaint_on_scrub_transition(true, true));
+        assert!(!should_repaint_on_scrub_transition(false, false));
+    }
+
+    #[test]
+    fn late_frame_catchup_drops_seeks_and_prevents_indefinite_freeze() {
+        let dur = 33_333;
+        assert_eq!(classify_late_frame(0, dur, 0), LateFrameAction::Present);
+        assert_eq!(classify_late_frame(dur, dur, 3), LateFrameAction::Present);
+
+        // Brief jitter drops without seeking right away.
+        assert_eq!(
+            classify_late_frame(dur + 1, dur, 0),
+            LateFrameAction::DropAndContinue
+        );
+        assert_eq!(
+            classify_late_frame(dur * 3, dur, 1),
+            LateFrameAction::DropAndContinue
+        );
+
+        // Sustained >2-frame lag triggers a forward seek catch-up.
+        assert_eq!(
+            classify_late_frame(dur * 3, dur, CATCHUP_SEEK_MIN_DROPS),
+            LateFrameAction::DropAndSeekCatchUp
+        );
+
+        // Reaching max silent drops publishes the latest decoded frame so preview never freezes.
+        assert_eq!(
+            classify_late_frame(dur + 5_000, dur, CATCHUP_MAX_SILENT_DROPS),
+            LateFrameAction::PublishFallback { seek_catchup: false }
+        );
+        assert_eq!(
+            classify_late_frame(dur * 3, dur, CATCHUP_MAX_SILENT_DROPS),
+            LateFrameAction::PublishFallback { seek_catchup: true }
+        );
+    }
 }

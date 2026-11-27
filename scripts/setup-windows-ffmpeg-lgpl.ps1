@@ -23,7 +23,7 @@ if ([string]::IsNullOrWhiteSpace($AssetUrl)) {
 
         if (-not $Asset) {
             $Asset = $Release.assets | Where-Object {
-                $_.name -match "win64-lgpl-shared.*\.zip$" -and $_.name -notmatch "gpl"
+                $_.name -match "win64-lgpl-shared.*\.zip$" -and $_.name -notmatch "(^|[-_])gpl"
             } | Select-Object -First 1
         }
 
