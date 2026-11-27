@@ -3,3 +3,4 @@
 /vendor/
 *.mp4
 *.wav
+/.cargo/config.toml

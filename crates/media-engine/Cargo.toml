@@ -5,4 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+audio-engine = { path = "../audio-engine" }
+ffmpeg-next.workspace = true
 project-model = { path = "../project-model" }
+thiserror.workspace = true
+tracing.workspace = true

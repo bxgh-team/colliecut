@@ -5,4 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
+egui-wgpu.workspace = true
+media-engine = { path = "../media-engine" }
+pollster.workspace = true
 project-model = { path = "../project-model" }
+thiserror.workspace = true
+tracing.workspace = true
