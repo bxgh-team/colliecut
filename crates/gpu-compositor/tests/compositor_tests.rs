@@ -183,9 +183,11 @@ fn make_solid_p010_frame(
 #[test]
 fn p010_pq_and_hlg_without_16bit_norm_feature_match_headless_output() {
     // Synthetic mid-gray BT.2020 HLG (Y=512, Cb=512, Cr=512 -> neutral gray),
+    // pure-black BT.2020 PQ (Y=64, Cb=512, Cr=512 -> exact black without pow(0.0, ...) NaN),
     // mid-level BT.2020 PQ red (~170 nits: Y=460, Cb=460, Cr=580 -> R > G, B without clipping),
     // and peak 10,000-nit PQ white (Y=940, Cb=512, Cr=512 -> finite bounded white, no NaN).
     let hlg_gray = make_solid_p010_frame(64, 64, ColorSpace::Bt2020Hlg, 512, 512, 512);
+    let pq_black = make_solid_p010_frame(64, 64, ColorSpace::Bt2020Pq, 64, 512, 512);
     let pq_red = make_solid_p010_frame(64, 64, ColorSpace::Bt2020Pq, 460, 460, 580);
     let pq_peak = make_solid_p010_frame(64, 64, ColorSpace::Bt2020Pq, 940, 512, 512);
 
@@ -211,7 +213,7 @@ fn p010_pq_and_hlg_without_16bit_norm_feature_match_headless_output() {
     let mut comp_fallback = GpuCompositor::new_with_device(
         Arc::new(device),
         Arc::new(queue),
-        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
     )
     .unwrap();
     let mut comp_headless = GpuCompositor::new_headless().unwrap();
@@ -283,6 +285,25 @@ fn p010_pq_and_hlg_without_16bit_norm_feature_match_headless_output() {
         "PQ mid-level signal should render in SDR mid-highlights without clipping: {pq_px:?}"
     );
 
+    // Pure-black P010 PQ (y10=64, u10=512, v10=512) must produce exact opaque black with no NaN.
+    let pq_black_out = comp_fallback
+        .render_offscreen_rgba(
+            64,
+            64,
+            &[CompositeLayer {
+                frame: &pq_black,
+                opacity: 1.0,
+                look: LookId::None,
+            }],
+        )
+        .unwrap();
+    let black_px = &pq_black_out[(32 * 64 + 32) * 4..][..4];
+    assert_eq!(
+        black_px,
+        &[0, 0, 0, 255],
+        "PQ pure black must evaluate cleanly to (0, 0, 0, 255): {black_px:?}"
+    );
+
     // Peak 10,000-nit PQ white must roll off cleanly to valid bounded white without NaN/wraparound.
     let pq_peak_out = comp_fallback
         .render_offscreen_rgba(
@@ -304,7 +325,11 @@ fn p010_pq_and_hlg_without_16bit_norm_feature_match_headless_output() {
 
 #[test]
 fn render_to_texture_and_render_offscreen_rgba_share_exact_pipeline() {
-    let frame = make_solid_p010_frame(64, 64, ColorSpace::Bt2020Hlg, 600, 440, 620);
+    // Black bottom layer + bright top layer at opacity 0.5 exercises linear *Srgb blending:
+    // linear-light 50% blend of black and white yields ~188/255 (vs ~128/255 in gamma space),
+    // catching any sRGB/linear blending parity drift between preview and export.
+    let black = make_solid_p010_frame(64, 64, ColorSpace::Rec709, 64, 512, 512);
+    let white = make_solid_p010_frame(64, 64, ColorSpace::Rec709, 940, 512, 512);
 
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -329,17 +354,24 @@ fn render_to_texture_and_render_offscreen_rgba_share_exact_pipeline() {
     let mut comp = GpuCompositor::new_with_device(
         Arc::clone(&device),
         Arc::clone(&queue),
-        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
     )
     .unwrap();
 
-    let layer = [CompositeLayer {
-        frame: &frame,
-        opacity: 1.0,
-        look: LookId::FilmPrint,
-    }];
+    let layers = [
+        CompositeLayer {
+            frame: &black,
+            opacity: 1.0,
+            look: LookId::None,
+        },
+        CompositeLayer {
+            frame: &white,
+            opacity: 0.5,
+            look: LookId::FilmPrint,
+        },
+    ];
 
-    let offscreen = comp.render_offscreen_rgba(64, 64, &layer).unwrap();
+    let offscreen = comp.render_offscreen_rgba(64, 64, &layers).unwrap();
 
     let target_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("preview-parity-target"),
@@ -351,12 +383,12 @@ fn render_to_texture_and_render_offscreen_rgba_share_exact_pipeline() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    comp.render_to_texture(&view, 64, 64, &layer).unwrap();
+    comp.render_to_texture(&view, 64, 64, &layers).unwrap();
 
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("preview-parity-readback"),
@@ -400,6 +432,31 @@ fn render_to_texture_and_render_offscreen_rgba_share_exact_pipeline() {
 
     assert_eq!(
         preview_bytes, offscreen,
-        "render_to_texture and render_offscreen_rgba must produce identical pixels"
+        "Rgba8UnormSrgb render_to_texture and render_offscreen_rgba must produce identical dual-layer blended pixels"
+    );
+
+    // Also verify a plain black+white 50% cross-dissolve (LookId::None) blends in linear light (~188/255).
+    let linear_blend = comp
+        .render_offscreen_rgba(
+            64,
+            64,
+            &[
+                CompositeLayer {
+                    frame: &black,
+                    opacity: 1.0,
+                    look: LookId::None,
+                },
+                CompositeLayer {
+                    frame: &white,
+                    opacity: 0.5,
+                    look: LookId::None,
+                },
+            ],
+        )
+        .unwrap();
+    let mid = &linear_blend[(32 * 64 + 32) * 4..][..4];
+    assert!(
+        (180..=195).contains(&mid[0]) && mid[3] == 255,
+        "expected linear-light 50% blend near ~188/255, got {mid:?}"
     );
 }

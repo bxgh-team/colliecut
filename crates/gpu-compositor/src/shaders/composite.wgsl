@@ -134,6 +134,9 @@ fn hlg_to_linear_sdr_relative(signal: vec3<f32>) -> vec3<f32> {
 // ITU-R BT.2100 PQ (SMPTE ST 2084) inverse EOTF scaled to SDR-relative linear (203 nits = 1.0).
 fn pq_inverse_eotf_channel(v_in: f32) -> f32 {
     let v = clamp(v_in, 0.0, 1.0);
+    if (v <= 0.0) {
+        return 0.0;
+    }
     let m1 = 0.1593017578125; // 2610 / 16384
     let m2 = 78.84375;        // 2523 / 32
     let c1 = 0.8359375;       // 3424 / 4096
@@ -141,7 +144,10 @@ fn pq_inverse_eotf_channel(v_in: f32) -> f32 {
     let c3 = 18.6875;         // 2392 / 128
 
     let vp = pow(v, 1.0 / m2);
-    let num = max(vp - c1, 0.0);
+    let num = vp - c1;
+    if (num <= 0.0) {
+        return 0.0;
+    }
     let den = max(c2 - c3 * vp, 1e-6);
     return pow(num / den, 1.0 / m1);
 }

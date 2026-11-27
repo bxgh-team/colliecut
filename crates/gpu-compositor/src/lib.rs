@@ -182,7 +182,7 @@ impl OffscreenTarget {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -224,7 +224,7 @@ pub struct GpuCompositor {
 }
 
 impl GpuCompositor {
-    /// Creates a headless compositor targeting `Rgba8Unorm` (for tests, CLI tools, and export).
+    /// Creates a headless compositor targeting `Rgba8UnormSrgb` (for tests, CLI tools, and export).
     pub fn new_headless() -> Result<Self, CompositorError> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -270,7 +270,7 @@ impl GpuCompositor {
         Self::new_with_device(
             Arc::new(device),
             Arc::new(queue),
-            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
         )
     }
 
@@ -352,14 +352,14 @@ impl GpuCompositor {
 
         let surface_pipeline =
             create_composite_pipeline(&device, &pipeline_layout, &shader, surface_format);
-        let offscreen_pipeline = if surface_format == wgpu::TextureFormat::Rgba8Unorm {
+        let offscreen_pipeline = if surface_format == wgpu::TextureFormat::Rgba8UnormSrgb {
             None
         } else {
             Some(create_composite_pipeline(
                 &device,
                 &pipeline_layout,
                 &shader,
-                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
             ))
         };
 
@@ -468,8 +468,8 @@ impl GpuCompositor {
         Ok(())
     }
 
-    /// Renders `layers` offscreen into `Rgba8Unorm` using the exact same shader pipeline and
-    /// reads back tightly packed `width * height * 4` RGBA8 bytes (unpadding 256-byte row alignment).
+    /// Renders `layers` offscreen into `Rgba8UnormSrgb` using the exact same shader pipeline and
+    /// reads back tightly packed `width * height * 4` sRGB-encoded RGBA8 bytes (unpadding 256-byte row alignment).
     pub fn render_offscreen_rgba(
         &mut self,
         width: u32,
@@ -488,7 +488,7 @@ impl GpuCompositor {
             self.offscreen = Some(OffscreenTarget::new(&self.device, width, height));
         }
 
-        let bind_groups = self.prepare_layers(layers, false)?;
+        let bind_groups = self.prepare_layers(layers, true)?;
         let pipeline = self
             .offscreen_pipeline
             .as_ref()
