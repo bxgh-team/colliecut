@@ -84,8 +84,12 @@ struct CallbackState {
     clock: MasterClock,
     device_rate: u32,
     channels: usize,
-    rem_num: u128,
+    scratch: Vec<f32>,
+    was_playing: bool,
     last_seek_epoch: u64,
+    sample_48k_int: usize,
+    sample_48k_rem: u128,
+    clock_rem_num: u128,
 }
 
 impl CallbackState {
@@ -95,15 +99,36 @@ impl CallbackState {
         device_rate: u32,
         channels: usize,
     ) -> Self {
-        let last_seek_epoch = clock.seek_epoch();
+        let (_, epoch, _) = clock.snapshot();
         Self {
             tracks,
             clock,
             device_rate: device_rate.max(1),
             channels: channels.max(1),
-            rem_num: 0,
-            last_seek_epoch,
+            scratch: vec![0.0f32; SCRATCH_48K_FRAMES * TARGET_CHANNELS],
+            was_playing: false,
+            last_seek_epoch: epoch,
+            sample_48k_int: 0,
+            sample_48k_rem: 0,
+            clock_rem_num: 0,
         }
+    }
+
+    fn seed_cursor_from_us(&mut self, pos_us: i64) {
+        let us = pos_us.max(0) as u128;
+        let prod = us * (TARGET_SAMPLE_RATE as u128);
+        let micro_scale = MICROS_PER_SEC as u128;
+        let mut int_frames = (prod / micro_scale) as usize;
+        let rem_micros = prod % micro_scale;
+        let dev_rate = self.device_rate as u128;
+        let mut rem_dev = (rem_micros * dev_rate + micro_scale / 2) / micro_scale;
+        if rem_dev >= dev_rate {
+            int_frames += 1;
+            rem_dev -= dev_rate;
+        }
+        self.sample_48k_int = int_frames;
+        self.sample_48k_rem = rem_dev;
+        self.clock_rem_num = 0;
     }
 
     fn render<T: Sample + FromSample<f32>>(&mut self, data: &mut [T]) {
@@ -112,103 +137,92 @@ impl CallbackState {
             return;
         }
 
-        if !self.clock.is_playing() {
+        let (playing, seek_epoch, start_pos_us) = self.clock.snapshot();
+        if !playing {
             for sample in data.iter_mut() {
                 *sample = T::EQUILIBRIUM;
             }
-            self.rem_num = 0;
+            self.was_playing = false;
+            self.clock_rem_num = 0;
             return;
         }
 
-        let seek_epoch = self.clock.seek_epoch();
-        if seek_epoch != self.last_seek_epoch {
-            self.rem_num = 0;
+        if !self.was_playing || seek_epoch != self.last_seek_epoch {
+            self.seed_cursor_from_us(start_pos_us);
+            self.was_playing = true;
             self.last_seek_epoch = seek_epoch;
         }
 
-        let start_pos_us = self.clock.position_us();
-        let mut scratch = [0.0f32; SCRATCH_48K_FRAMES * TARGET_CHANNELS];
-
-        if self.device_rate == TARGET_SAMPLE_RATE {
+        if self.device_rate == TARGET_SAMPLE_RATE && self.sample_48k_rem == 0 {
             let mut written = 0usize;
-            let start_48k = us_to_48k_floor(start_pos_us);
             while written < total_dev_frames {
                 let chunk = (total_dev_frames - written).min(SCRATCH_48K_FRAMES);
-                mix_window(
-                    &self.tracks,
-                    start_48k + written,
-                    chunk,
-                    &mut scratch[..chunk * TARGET_CHANNELS],
-                );
+                let scratch_slice = &mut self.scratch[..chunk * TARGET_CHANNELS];
+                mix_window(&self.tracks, self.sample_48k_int + written, chunk, scratch_slice);
                 write_interleaved_chunk(
-                    &scratch[..chunk * TARGET_CHANNELS],
+                    scratch_slice,
                     &mut data[written * self.channels..(written + chunk) * self.channels],
                     self.channels,
                 );
                 written += chunk;
             }
+            self.sample_48k_int += total_dev_frames;
         } else {
-            let rate_ratio = TARGET_SAMPLE_RATE as f64 / self.device_rate as f64;
-            let max_dev_chunk = ((SCRATCH_48K_FRAMES - 2) as f64 / rate_ratio)
-                .floor()
-                .max(1.0) as usize;
-            let start_48k_f = (start_pos_us as f64) * (TARGET_SAMPLE_RATE as f64)
-                / (MICROS_PER_SEC as f64);
+            let dev_rate = self.device_rate as u128;
+            let tgt_rate = TARGET_SAMPLE_RATE as u128;
+            let max_dev_chunk = (((SCRATCH_48K_FRAMES - 3) as u128 * dev_rate) / tgt_rate)
+                .max(1) as usize;
 
             let mut dev_written = 0usize;
             while dev_written < total_dev_frames {
                 let chunk_dev = (total_dev_frames - dev_written).min(max_dev_chunk);
-                let chunk_start_48k_f = start_48k_f + (dev_written as f64) * rate_ratio;
-                let chunk_end_48k_f =
-                    start_48k_f + ((dev_written + chunk_dev) as f64) * rate_ratio;
+                let first_num = self.sample_48k_rem + (dev_written as u128) * tgt_rate;
+                let last_num =
+                    self.sample_48k_rem + ((dev_written + chunk_dev - 1) as u128) * tgt_rate;
 
-                let base_48k = chunk_start_48k_f.floor().max(0.0) as usize;
-                let end_48k = (chunk_end_48k_f.ceil().max(0.0) as usize) + 1;
-                let needed_48k = (end_48k.saturating_sub(base_48k) + 1).min(SCRATCH_48K_FRAMES);
+                let base_48k = self.sample_48k_int + (first_num / dev_rate) as usize;
+                let last_idx1 = self.sample_48k_int + (last_num / dev_rate) as usize + 1;
+                let needed_48k = (last_idx1 - base_48k + 1).min(SCRATCH_48K_FRAMES);
 
-                mix_window(
-                    &self.tracks,
-                    base_48k,
-                    needed_48k,
-                    &mut scratch[..needed_48k * TARGET_CHANNELS],
-                );
+                let scratch_slice = &mut self.scratch[..needed_48k * TARGET_CHANNELS];
+                mix_window(&self.tracks, base_48k, needed_48k, scratch_slice);
 
                 let out_slice =
                     &mut data[dev_written * self.channels..(dev_written + chunk_dev) * self.channels];
                 for j in 0..chunk_dev {
-                    let pos_48k = start_48k_f + ((dev_written + j) as f64) * rate_ratio;
-                    let rel = (pos_48k - base_48k as f64).max(0.0);
-                    let idx0 = (rel.floor() as usize).min(needed_48k.saturating_sub(1));
+                    let num = self.sample_48k_rem + ((dev_written + j) as u128) * tgt_rate;
+                    let abs_idx0 = self.sample_48k_int + (num / dev_rate) as usize;
+                    let idx0 = (abs_idx0 - base_48k).min(needed_48k.saturating_sub(1));
                     let idx1 = (idx0 + 1).min(needed_48k.saturating_sub(1));
-                    let frac = (rel - idx0 as f64) as f32;
+                    let frac = ((num % dev_rate) as f32) / (dev_rate as f32);
 
-                    let l0 = scratch[idx0 * 2];
-                    let r0 = scratch[idx0 * 2 + 1];
-                    let l1 = scratch[idx1 * 2];
-                    let r1 = scratch[idx1 * 2 + 1];
+                    let l0 = scratch_slice[idx0 * 2];
+                    let r0 = scratch_slice[idx0 * 2 + 1];
+                    let l1 = scratch_slice[idx1 * 2];
+                    let r1 = scratch_slice[idx1 * 2 + 1];
                     let l = l0 + (l1 - l0) * frac;
                     let r = r0 + (r1 - r0) * frac;
-                    write_frame(&mut out_slice[j * self.channels..(j + 1) * self.channels], l, r);
+                    write_frame(
+                        &mut out_slice[j * self.channels..(j + 1) * self.channels],
+                        l,
+                        r,
+                    );
                 }
 
                 dev_written += chunk_dev;
             }
+
+            let end_num = self.sample_48k_rem + (total_dev_frames as u128) * tgt_rate;
+            self.sample_48k_int += (end_num / dev_rate) as usize;
+            self.sample_48k_rem = end_num % dev_rate;
         }
 
         let total_num =
-            (total_dev_frames as u128) * (MICROS_PER_SEC as u128) + self.rem_num;
+            (total_dev_frames as u128) * (MICROS_PER_SEC as u128) + self.clock_rem_num;
         let delta_us = (total_num / (self.device_rate as u128)) as u64;
-        self.rem_num = total_num % (self.device_rate as u128);
-        let _ = self.clock.advance_if_playing(delta_us);
+        self.clock_rem_num = total_num % (self.device_rate as u128);
+        let _ = self.clock.advance_if_playing(delta_us, seek_epoch);
     }
-}
-
-#[inline]
-fn us_to_48k_floor(us: i64) -> usize {
-    if us <= 0 {
-        return 0;
-    }
-    ((us as u128 * TARGET_SAMPLE_RATE as u128) / (MICROS_PER_SEC as u128)) as usize
 }
 
 #[inline]
@@ -346,7 +360,7 @@ fn run_wall_clock_fallback(clock: &MasterClock, stop_flag: &AtomicBool) {
     let mut was_playing = false;
     let mut last_tick = Instant::now();
     let mut sub_us_nanos: u128 = 0;
-    let mut last_seek_epoch = clock.seek_epoch();
+    let (_, mut last_seek_epoch, _) = clock.snapshot();
 
     while !stop_flag.load(Ordering::Acquire) {
         thread::park_timeout(FALLBACK_TICK_INTERVAL);
@@ -355,9 +369,8 @@ fn run_wall_clock_fallback(clock: &MasterClock, stop_flag: &AtomicBool) {
         }
 
         let now = Instant::now();
-        let playing = clock.is_playing();
+        let (playing, seek_epoch, _) = clock.snapshot();
         if playing {
-            let seek_epoch = clock.seek_epoch();
             if !was_playing || seek_epoch != last_seek_epoch {
                 last_tick = now;
                 sub_us_nanos = 0;
@@ -368,12 +381,111 @@ fn run_wall_clock_fallback(clock: &MasterClock, stop_flag: &AtomicBool) {
                 let total_nanos = elapsed_nanos + sub_us_nanos;
                 let delta_us = (total_nanos / 1_000) as u64;
                 sub_us_nanos = total_nanos % 1_000;
-                let _ = clock.advance_if_playing(delta_us);
+                let _ = clock.advance_if_playing(delta_us, seek_epoch);
             }
         } else {
             last_tick = now;
             sub_us_nanos = 0;
         }
         was_playing = playing;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ramp_track(frame_count: usize) -> Arc<Vec<AudioTrackSource>> {
+        let mut samples = Vec::with_capacity(frame_count * 2);
+        let scale = 1.0 / (frame_count as f32);
+        for i in 0..frame_count {
+            let v = (i as f32) * scale;
+            samples.push(v);
+            samples.push(-v);
+        }
+        Arc::new(vec![AudioTrackSource {
+            samples_48k_stereo: Arc::new(samples),
+            offset_us: 0,
+            gain: 1.0,
+            fade_in_us: 0,
+            fade_out_us: 0,
+        }])
+    }
+
+    #[test]
+    fn callback_48khz_512_frame_buffers_have_no_duplication_or_drops() {
+        let total_frames = 4096;
+        let tracks = make_ramp_track(total_frames);
+        let clock = MasterClock::new();
+        clock.play();
+
+        let mut state = CallbackState::new(Arc::clone(&tracks), clock.clone(), 48_000, 2);
+        let mut buf = vec![0.0f32; 512 * 2];
+
+        for cb in 0..6 {
+            state.render(&mut buf);
+            for i in 0..512 {
+                let global_frame = cb * 512 + i;
+                let expected = (global_frame as f32) / (total_frames as f32);
+                assert!(
+                    (buf[i * 2] - expected).abs() < 1e-6,
+                    "48kHz discontinuity at cb={cb} frame={i}: got {}, expected {expected}",
+                    buf[i * 2]
+                );
+                assert!(
+                    (buf[i * 2 + 1] + expected).abs() < 1e-6,
+                    "48kHz R-channel mismatch at cb={cb} frame={i}"
+                );
+            }
+        }
+
+        // Exact microseconds for 6 * 512 = 3072 frames at 48_000 Hz: 3072 * 1_000_000 / 48_000 = 64_000.
+        assert_eq!(clock.position_us(), 64_000);
+    }
+
+    #[test]
+    fn callback_44_1khz_512_frame_buffers_progress_monotonically_across_boundaries() {
+        let total_frames = 8192;
+        let tracks = make_ramp_track(total_frames);
+        let clock = MasterClock::new();
+        clock.play();
+
+        let mut state = CallbackState::new(Arc::clone(&tracks), clock.clone(), 44_100, 2);
+        let mut buf = vec![0.0f32; 512 * 2];
+
+        let mut prev_l = -1.0f32;
+        for cb in 0..6 {
+            state.render(&mut buf);
+            for i in 0..512 {
+                let l = buf[i * 2];
+                assert!(
+                    l > prev_l,
+                    "44.1kHz backward or flat phase jump at cb={cb} frame={i}: prev={prev_l}, cur={l}"
+                );
+                prev_l = l;
+            }
+        }
+    }
+
+    #[test]
+    fn callback_re_seeds_cursor_only_on_seek_or_resume() {
+        let total_frames = 100_000;
+        let tracks = make_ramp_track(total_frames);
+        let clock = MasterClock::new();
+        clock.play();
+
+        let mut state = CallbackState::new(Arc::clone(&tracks), clock.clone(), 48_000, 2);
+        let mut buf = vec![0.0f32; 512 * 2];
+        state.render(&mut buf);
+
+        // Seek to 1_000_000 us == 48_000 frames.
+        clock.seek(1_000_000);
+        state.render(&mut buf);
+        let expected_first = 48_000.0f32 / (total_frames as f32);
+        assert!(
+            (buf[0] - expected_first).abs() < 1e-6,
+            "expected seek re-seed to frame 48000 ({expected_first}), got {}",
+            buf[0]
+        );
     }
 }
