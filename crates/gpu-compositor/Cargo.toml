@@ -12,3 +12,4 @@ pollster.workspace = true
 project-model = { path = "../project-model" }
 thiserror.workspace = true
 tracing.workspace = true
+wgpu.workspace = true
