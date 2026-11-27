@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/project-model",
+    "crates/media-engine",
+    "crates/gpu-compositor",
+    "crates/audio-engine",
+    "crates/spike-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
