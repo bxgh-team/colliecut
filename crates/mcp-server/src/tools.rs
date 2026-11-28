@@ -41,6 +41,7 @@ const FRAME_PREVIEW_MAX_SIDE: u32 = 640;
 const FRAME_JPEG_QUALITY: u8 = 80;
 const MAX_TRACK_INDEX: usize = 32;
 const MAX_IMPORT_WALK_DEPTH: usize = 8;
+const MAX_TIMELINE_SECS: f64 = 86_400.0 * 365.0;
 
 /// High-level editor instructions returned during MCP `initialize` and shared with `magic-agent`.
 pub const SERVER_INSTRUCTIONS: &str = "CollieCut is a video editor. Times are in seconds. \
@@ -887,7 +888,29 @@ fn secs_to_us(name: &'static str, secs: f64) -> Result<Micros, McpToolError> {
             message: "must be a finite number".to_string(),
         });
     }
+    if secs.abs() > MAX_TIMELINE_SECS {
+        return Err(McpToolError::InvalidArg {
+            name,
+            message: format!("exceeds maximum allowed duration ({MAX_TIMELINE_SECS}s)"),
+        });
+    }
     Ok((secs * (MICROS_PER_SEC as f64)).round() as Micros)
+}
+
+fn non_neg_secs_to_us(name: &'static str, secs: f64) -> Result<Micros, McpToolError> {
+    if !secs.is_finite() {
+        return Err(McpToolError::InvalidArg {
+            name,
+            message: "must be a finite number".to_string(),
+        });
+    }
+    if secs < 0.0 {
+        return Err(McpToolError::InvalidArg {
+            name,
+            message: "must be non-negative".to_string(),
+        });
+    }
+    secs_to_us(name, secs)
 }
 
 fn req_str<'a>(args: &'a Value, name: &'static str) -> Result<&'a str, McpToolError> {
@@ -1287,35 +1310,43 @@ fn tool_list_media(
     host: &SharedProjectHost,
     draft_token: Option<&str>,
 ) -> Result<ToolResult, McpToolError> {
-    let mut guard = host.state();
-    let project = match draft_token {
-        Some(tok) => {
-            let entry = guard
-                .drafts
-                .get_mut(tok)
-                .ok_or_else(|| McpToolError::DraftNotFound(tok.to_string()))?;
-            entry.calls += 1;
-            Arc::clone(entry.history.current())
+    let ctx = snapshot_active(host, draft_token)?;
+    let keys: Vec<String> = ctx
+        .project
+        .assets
+        .iter()
+        .map(|a| file_fingerprint_hash(Path::new(&a.path)))
+        .collect();
+
+    let notes_by_idx: Vec<Option<String>> = {
+        let guard = host.state();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in &keys {
+            out.push(guard.notes.get_note_by_key(key)?);
         }
-        None => Arc::clone(guard.history.current()),
+        out
     };
 
-    let mut assets = Vec::with_capacity(project.assets.len());
-    for a in &project.assets {
-        let note = guard.notes.get_note(&a.path)?;
-        assets.push(json!({
-            "asset_id": a.id.as_str(),
-            "name": a.name,
-            "kind": media_kind_str(a.kind),
-            "path": a.path,
-            "duration_s": us_to_secs(a.duration_us),
-            "width": a.width,
-            "height": a.height,
-            "fps": fps_as_f64(a.fps),
-            "has_audio": a.has_audio,
-            "notes": note,
-        }));
-    }
+    let assets: Vec<Value> = ctx
+        .project
+        .assets
+        .iter()
+        .zip(notes_by_idx)
+        .map(|(a, note)| {
+            json!({
+                "asset_id": a.id.as_str(),
+                "name": a.name,
+                "kind": media_kind_str(a.kind),
+                "path": a.path,
+                "duration_s": us_to_secs(a.duration_us),
+                "width": a.width,
+                "height": a.height,
+                "fps": fps_as_f64(a.fps),
+                "has_audio": a.has_audio,
+                "notes": note,
+            })
+        })
+        .collect();
 
     Ok(ToolResult::json(&json!({
         "count": assets.len(),
@@ -1337,39 +1368,53 @@ fn tool_search_media(
     }
     let limit = opt_u64(args, "limit")?.unwrap_or(20).clamp(1, 200) as usize;
 
-    let mut guard = host.state();
-    let project = match draft_token {
-        Some(tok) => {
-            let entry = guard
-                .drafts
-                .get_mut(tok)
-                .ok_or_else(|| McpToolError::DraftNotFound(tok.to_string()))?;
-            entry.calls += 1;
-            Arc::clone(entry.history.current())
-        }
-        None => Arc::clone(guard.history.current()),
-    };
-
-    let note_hits = guard.notes.search_notes(query, limit.saturating_mul(4))?;
-    let mut hit_by_key: HashMap<String, (String, String)> = HashMap::new();
-    for h in note_hits {
-        hit_by_key.insert(h.file_key, (h.notes, h.snippet));
-    }
-
+    let ctx = snapshot_active(host, draft_token)?;
     let query_terms: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|t| !t.is_empty())
         .collect();
 
-    let mut matches = Vec::new();
-    for asset in &project.assets {
-        let key = file_fingerprint_hash(Path::new(&asset.path));
-        let note_match = hit_by_key.get(&key);
+    // Compute filesystem fingerprints and filename matches outside the host mutex.
+    let asset_keys: Vec<String> = ctx
+        .project
+        .assets
+        .iter()
+        .map(|a| file_fingerprint_hash(Path::new(&a.path)))
+        .collect();
+    let name_matches: Vec<bool> = ctx
+        .project
+        .assets
+        .iter()
+        .map(|asset| {
+            let haystack = format!("{} {}", asset.name.to_lowercase(), asset.path.to_lowercase());
+            !query_terms.is_empty() && query_terms.iter().all(|term| haystack.contains(term))
+        })
+        .collect();
 
-        let haystack = format!("{} {}", asset.name.to_lowercase(), asset.path.to_lowercase());
-        let name_match = !query_terms.is_empty()
-            && query_terms.iter().all(|term| haystack.contains(term));
+    // Briefly acquire the host mutex ONLY for SQLite queries.
+    let (hit_by_key, extra_notes) = {
+        let guard = host.state();
+        let note_hits = guard.notes.search_notes(query, limit.saturating_mul(4))?;
+        let mut hit_by_key: HashMap<String, (String, String)> = HashMap::new();
+        for h in note_hits {
+            hit_by_key.insert(h.file_key, (h.notes, h.snippet));
+        }
+
+        let mut extra_notes: HashMap<usize, Option<String>> = HashMap::new();
+        for (idx, &is_name_match) in name_matches.iter().enumerate() {
+            if is_name_match && !hit_by_key.contains_key(&asset_keys[idx]) {
+                extra_notes.insert(idx, guard.notes.get_note_by_key(&asset_keys[idx])?);
+            }
+        }
+        (hit_by_key, extra_notes)
+    };
+
+    let mut matches = Vec::new();
+    for (idx, asset) in ctx.project.assets.iter().enumerate() {
+        let key = &asset_keys[idx];
+        let note_match = hit_by_key.get(key);
+        let name_match = name_matches[idx];
 
         if note_match.is_none() && !name_match {
             continue;
@@ -1385,7 +1430,7 @@ fn tool_search_media(
                 }
                 (false, Some((n, s))) => ("notes", Some(n.clone()), s.clone()),
                 (true, None) => {
-                    let existing_note = guard.notes.get_note_by_key(&key)?;
+                    let existing_note = extra_notes.get(&idx).cloned().flatten();
                     let snip = existing_note.clone().unwrap_or_else(|| asset.name.clone());
                     ("name", existing_note, snip)
                 }
@@ -1407,8 +1452,6 @@ fn tool_search_media(
             break;
         }
     }
-
-    drop(guard);
 
     Ok(ToolResult::json(&json!({
         "query": query,
@@ -1638,7 +1681,7 @@ fn tool_look_at_media(
                     name: "times",
                     message: "all times must be numbers".to_string(),
                 })?;
-                ts.push(secs_to_us("times", s)?.max(0));
+                ts.push(non_neg_secs_to_us("times", s)?);
             }
             Some(ts)
         }
@@ -1732,7 +1775,7 @@ fn tool_get_frame(
 ) -> Result<ToolResult, McpToolError> {
     let ctx = snapshot_active(host, draft_token)?;
     let time_us = match opt_f64(args, "time")? {
-        Some(s) => secs_to_us("time", s)?.max(0),
+        Some(s) => non_neg_secs_to_us("time", s)?,
         None => ctx.playhead_us.max(0),
     };
 
@@ -1934,33 +1977,36 @@ fn tool_import_media(
         )));
     }
 
-    let imported_json: Vec<Value> = mutate_active(host, draft_token, "Import media", |project, _| {
-        let mut added = Vec::new();
-        for asset in probed_new {
-            let key = normalized_path_key(Path::new(&asset.path));
-            if let Some(existing) = project
+    let (imported_json, concurrent_existing): (Vec<Value>, Vec<Value>) =
+        mutate_active(host, draft_token, "Import media", |project, _| {
+            let mut current_keys: HashMap<String, AssetId> = project
                 .assets
                 .iter()
-                .find(|a| normalized_path_key(Path::new(&a.path)) == key)
-            {
+                .map(|a| (normalized_path_key(Path::new(&a.path)), a.id.clone()))
+                .collect();
+            let mut added = Vec::new();
+            let mut concurrent_dups = Vec::new();
+            for asset in probed_new {
+                let key = normalized_path_key(Path::new(&asset.path));
+                if let Some(existing_id) = current_keys.get(&key) {
+                    concurrent_dups.push(json!({
+                        "asset_id": existing_id.as_str(),
+                        "path": asset.path,
+                    }));
+                    continue;
+                }
+                current_keys.insert(key, asset.id.clone());
                 added.push(json!({
-                    "asset_id": existing.id.as_str(),
-                    "name": existing.name,
-                    "kind": media_kind_str(existing.kind),
-                    "duration_s": us_to_secs(existing.duration_us),
+                    "asset_id": asset.id.as_str(),
+                    "name": asset.name,
+                    "kind": media_kind_str(asset.kind),
+                    "duration_s": us_to_secs(asset.duration_us),
                 }));
-                continue;
+                project.add_asset(asset);
             }
-            added.push(json!({
-                "asset_id": asset.id.as_str(),
-                "name": asset.name,
-                "kind": media_kind_str(asset.kind),
-                "duration_s": us_to_secs(asset.duration_us),
-            }));
-            project.add_asset(asset);
-        }
-        Ok((!added.is_empty(), added))
-    })?;
+            Ok((!added.is_empty(), (added, concurrent_dups)))
+        })?;
+    already_present.extend(concurrent_existing);
 
     Ok(ToolResult::json(&json!({
         "imported": imported_json,
@@ -1977,10 +2023,10 @@ fn tool_add_clip(
     let asset_id = AssetId::from_string(req_str(args, "asset_id")?);
     let track_spec = opt_str(args, "track")?.map(str::to_string);
     let req_start_us = opt_f64(args, "start")?
-        .map(|s| secs_to_us("start", s))
+        .map(|s| non_neg_secs_to_us("start", s))
         .transpose()?;
     let req_source_start_us = opt_f64(args, "source_start")?
-        .map(|s| secs_to_us("source_start", s))
+        .map(|s| non_neg_secs_to_us("source_start", s))
         .transpose()?;
     let req_duration_us = opt_f64(args, "duration")?
         .map(|s| secs_to_us("duration", s))
@@ -2164,18 +2210,19 @@ fn tool_add_title(
 ) -> Result<ToolResult, McpToolError> {
     let text = req_str(args, "text")?.to_string();
     let start_us = match opt_f64(args, "start")? {
-        Some(s) => secs_to_us("start", s)?.max(0),
+        Some(s) => non_neg_secs_to_us("start", s)?,
         None => 0,
     };
     let dur_us = match opt_f64(args, "duration")? {
         Some(d) => {
-            if d <= 0.0 {
+            let us = secs_to_us("duration", d)?;
+            if us <= 0 {
                 return Err(McpToolError::InvalidArg {
                     name: "duration",
                     message: "duration must be positive".to_string(),
                 });
             }
-            secs_to_us("duration", d)?
+            us
         }
         None => DEFAULT_TITLE_DURATION_US,
     };
@@ -2232,18 +2279,19 @@ fn tool_add_solid(
     args: &Value,
 ) -> Result<ToolResult, McpToolError> {
     let start_us = match opt_f64(args, "start")? {
-        Some(s) => secs_to_us("start", s)?.max(0),
+        Some(s) => non_neg_secs_to_us("start", s)?,
         None => 0,
     };
     let dur_us = match opt_f64(args, "duration")? {
         Some(d) => {
-            if d <= 0.0 {
+            let us = secs_to_us("duration", d)?;
+            if us <= 0 {
                 return Err(McpToolError::InvalidArg {
                     name: "duration",
                     message: "duration must be positive".to_string(),
                 });
             }
-            secs_to_us("duration", d)?
+            us
         }
         None => DEFAULT_SOLID_DURATION_US,
     };
@@ -2293,7 +2341,7 @@ fn tool_move_clip(
     args: &Value,
 ) -> Result<ToolResult, McpToolError> {
     let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
-    let new_start_us = secs_to_us("start", req_f64(args, "start")?)?.max(0);
+    let new_start_us = non_neg_secs_to_us("start", req_f64(args, "start")?)?;
     let track_spec = opt_str(args, "track")?.map(str::to_string);
 
     let out = mutate_active(host, draft_token, "Move clip", |project, _| {
@@ -2344,10 +2392,10 @@ fn tool_trim_clip(
 ) -> Result<ToolResult, McpToolError> {
     let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
     let req_start = opt_f64(args, "start")?
-        .map(|s| secs_to_us("start", s).map(|v| v.max(0)))
+        .map(|s| non_neg_secs_to_us("start", s))
         .transpose()?;
     let req_end = opt_f64(args, "end")?
-        .map(|s| secs_to_us("end", s).map(|v| v.max(0)))
+        .map(|s| non_neg_secs_to_us("end", s))
         .transpose()?;
 
     if req_start.is_none() && req_end.is_none() {
@@ -2423,7 +2471,7 @@ fn tool_split_clip(
     args: &Value,
 ) -> Result<ToolResult, McpToolError> {
     let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
-    let at_us = secs_to_us("at", req_f64(args, "at")?)?.max(0);
+    let at_us = non_neg_secs_to_us("at", req_f64(args, "at")?)?;
 
     let out = mutate_active(host, draft_token, "Split clip", |project, _| {
         let clip = project
@@ -2547,6 +2595,12 @@ fn tool_set_speed(
                 "speed applies only to video and audio clips".to_string(),
             ));
         }
+        if project.is_track_locked(&clip.track_id) {
+            return Err(McpToolError::OperationFailed(format!(
+                "track '{}' is locked",
+                track_label(project, &clip.track_id)
+            )));
+        }
         let linked = project.linked_clip_ids(&HashSet::from([clip_id.clone()]));
         let changed = project.set_clips_speed(&linked, speed);
         let updated = project
@@ -2578,6 +2632,21 @@ fn tool_set_transform(
     let x = opt_f64(args, "x")?;
     let y = opt_f64(args, "y")?;
 
+    if !reset && scale.is_none() && x.is_none() && y.is_none() {
+        return Err(McpToolError::InvalidArg {
+            name: "scale",
+            message: "provide at least one of scale, x, y, or reset=true".to_string(),
+        });
+    }
+    if let Some(s) = scale
+        && s <= 0.0
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "scale",
+            message: "scale must be positive".to_string(),
+        });
+    }
+
     let out = mutate_active(host, draft_token, "Set transform", |project, _| {
         let track_id = {
             let clip = project
@@ -2598,6 +2667,7 @@ fn tool_set_transform(
         }
 
         let clip = project.clip_mut(&clip_id).expect("clip exists");
+        let prev = clip.transform;
         if reset {
             clip.transform = None;
         } else {
@@ -2614,11 +2684,13 @@ fn tool_set_transform(
             clip.transform = (!t.is_identity()).then_some(t);
         }
 
+        let changed = clip.transform != prev;
         let final_t = clip.transform.unwrap_or_default();
         Ok((
-            true,
+            changed,
             json!({
                 "clip_id": clip_id.as_str(),
+                "changed": changed,
                 "transform": {
                     "scale": final_t.scale,
                     "x": final_t.x,
@@ -2649,6 +2721,35 @@ fn tool_set_grade(
     let contrast = opt_f64(args, "contrast")?;
     let saturation = opt_f64(args, "saturation")?;
 
+    if !reset
+        && look_arg.is_none()
+        && exposure.is_none()
+        && contrast.is_none()
+        && saturation.is_none()
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "look",
+            message: "provide at least one of look, exposure, contrast, saturation, or reset=true"
+                .to_string(),
+        });
+    }
+    if let Some(c) = contrast
+        && c < 0.0
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "contrast",
+            message: "contrast must be non-negative".to_string(),
+        });
+    }
+    if let Some(s) = saturation
+        && s < 0.0
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "saturation",
+            message: "saturation must be non-negative".to_string(),
+        });
+    }
+
     let resolved_look: Option<String> = if let Some(ref raw) = look_arg {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
@@ -2671,6 +2772,7 @@ fn tool_set_grade(
 
     let out = mutate_active(host, draft_token, "Set grade", |project, _| {
         let mut updated = Vec::new();
+        let mut any_changed = false;
         for raw in &raw_ids {
             let cid = ClipId::from_string(raw);
             let track_id = {
@@ -2692,6 +2794,7 @@ fn tool_set_grade(
             }
 
             let clip = project.clip_mut(&cid).expect("clip exists");
+            let prev = clip.grade.clone();
             if reset {
                 clip.grade = None;
             } else {
@@ -2710,12 +2813,16 @@ fn tool_set_grade(
                 }
                 clip.grade = (!g.is_identity()).then_some(g);
             }
+            if clip.grade != prev {
+                any_changed = true;
+            }
             updated.push(raw.clone());
         }
         Ok((
-            !updated.is_empty(),
+            any_changed,
             json!({
                 "updated_clip_ids": updated,
+                "changed": any_changed,
             }),
         ))
     })?;
@@ -2731,10 +2838,10 @@ fn tool_set_audio(
     let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
     let gain_db = opt_f64(args, "gain_db")?.map(|v| (v as f32).clamp(-60.0, 12.0));
     let fade_in_us = opt_f64(args, "fade_in")?
-        .map(|s| secs_to_us("fade_in", s).map(|v| v.max(0)))
+        .map(|s| non_neg_secs_to_us("fade_in", s))
         .transpose()?;
     let fade_out_us = opt_f64(args, "fade_out")?
-        .map(|s| secs_to_us("fade_out", s).map(|v| v.max(0)))
+        .map(|s| non_neg_secs_to_us("fade_out", s))
         .transpose()?;
 
     if gain_db.is_none() && fade_in_us.is_none() && fade_out_us.is_none() {
@@ -3037,7 +3144,7 @@ fn tool_set_marker(
 ) -> Result<ToolResult, McpToolError> {
     let action = req_str(args, "action")?.trim().to_ascii_lowercase();
     let req_time = opt_f64(args, "time")?
-        .map(|s| secs_to_us("time", s).map(|v| v.max(0)))
+        .map(|s| non_neg_secs_to_us("time", s))
         .transpose()?;
     let name = opt_str(args, "name")?.map(str::to_string);
     let tint = opt_str(args, "tint")?.map(parse_marker_tint).transpose()?;
@@ -3115,10 +3222,10 @@ fn tool_set_in_out(
 ) -> Result<ToolResult, McpToolError> {
     let clear = opt_bool(args, "clear")?.unwrap_or(false);
     let in_us = opt_f64(args, "in")?
-        .map(|s| secs_to_us("in", s).map(|v| v.max(0)))
+        .map(|s| non_neg_secs_to_us("in", s))
         .transpose()?;
     let out_us = opt_f64(args, "out")?
-        .map(|s| secs_to_us("out", s).map(|v| v.max(0)))
+        .map(|s| non_neg_secs_to_us("out", s))
         .transpose()?;
 
     if !clear && in_us.is_none() && out_us.is_none() {
@@ -3291,7 +3398,14 @@ fn tool_export_video(
     draft_token: Option<&str>,
     args: &Value,
 ) -> Result<ToolResult, McpToolError> {
-    let output_path = PathBuf::from(req_str(args, "output_path")?);
+    let raw_output = req_str(args, "output_path")?.trim();
+    if raw_output.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "output_path",
+            message: "output_path cannot be empty".to_string(),
+        });
+    }
+    let output_path = PathBuf::from(raw_output);
     let codec_str = opt_str(args, "codec")?.unwrap_or("h264").to_ascii_lowercase();
     let quality_str = opt_str(args, "quality")?.unwrap_or("high").to_ascii_lowercase();
     let use_in_out = opt_bool(args, "use_in_out")?.unwrap_or(false);

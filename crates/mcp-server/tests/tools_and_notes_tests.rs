@@ -927,3 +927,197 @@ fn error_handling_resets_and_directory_import_dedup() {
     assert_eq!(by_name["matches"][0]["matched_in"], "name");
     assert_eq!(by_name["matches"][0]["notes"], "Blue studio backdrop");
 }
+
+#[test]
+fn notes_fts5_integrity_like_wildcards_and_unicode_case_expansion() {
+    let dir = TempDirGuard::new("notes-hardening");
+    let db_path = dir.path().join("notes.sqlite");
+    let f1 = dir.path().join("wildcards.png");
+    let f2 = dir.path().join("istanbul.png");
+    write_test_png(&f1, 32, 32, 10, 20, 30);
+    write_test_png(&f2, 32, 32, 40, 50, 60);
+
+    let store = MediaNotesStore::open(&db_path).expect("open store");
+
+    // Insert -> integrity-check
+    store
+        .upsert_note(
+            f1.to_str().unwrap(),
+            "wildcards.png",
+            "Exposure 100% locked; tag a_b and path C:\\clips\\take1.",
+        )
+        .expect("insert f1");
+    store.verify_fts_integrity().expect("integrity after insert");
+
+    // ON CONFLICT update -> integrity-check
+    store
+        .upsert_note(
+            f1.to_str().unwrap(),
+            "wildcards.png",
+            "Updated: 100% sharp; marker a_b; backslash \\ preserved.",
+        )
+        .expect("update f1");
+    store.verify_fts_integrity().expect("integrity after upsert");
+
+    // Unicode 'İ' (U+0130) expands from 1 char to 2 chars on to_lowercase();
+    // repeated 'İ' pushes byte_pos / lower_src char count past source.chars().count()!
+    let repeated_i = "İ".repeat(40);
+    let unicode_note = format!("{repeated_i}海边尾标");
+    store
+        .upsert_note(f2.to_str().unwrap(), "istanbul.png", &unicode_note)
+        .expect("insert unicode note");
+    store.verify_fts_integrity().expect("integrity after unicode insert");
+
+    let uni_hits = store
+        .search_notes("海边尾标", 10)
+        .expect("unicode snippet search must not panic");
+    assert_eq!(uni_hits.len(), 1);
+    assert_eq!(uni_hits[0].name, "istanbul.png");
+
+    // LIKE wildcard characters must match literally, NOT as SQL wildcards
+    let pct_hits = store.search_notes("100%", 10).expect("100% search");
+    assert_eq!(pct_hits.len(), 1);
+    assert_eq!(pct_hits[0].name, "wildcards.png");
+
+    let under_hits = store.search_notes("a_b", 10).expect("a_b search");
+    assert_eq!(under_hits.len(), 1);
+    assert_eq!(under_hits[0].name, "wildcards.png");
+
+    let slash_hits = store.search_notes("\\", 10).expect("backslash search");
+    assert_eq!(slash_hits.len(), 1);
+    assert_eq!(slash_hits[0].name, "wildcards.png");
+
+    // Verify "100%" does NOT match a note containing only "1000"
+    let f3 = dir.path().join("other.png");
+    write_test_png(&f3, 32, 32, 70, 80, 90);
+    store
+        .upsert_note(f3.to_str().unwrap(), "other.png", "Frame rate 1000 and axby")
+        .expect("insert f3");
+    assert_eq!(store.search_notes("100%", 10).unwrap().len(), 1);
+    assert_eq!(store.search_notes("a_b", 10).unwrap().len(), 1);
+
+    // Delete -> integrity-check
+    assert!(store.delete_note(f1.to_str().unwrap()).unwrap());
+    store.verify_fts_integrity().expect("integrity after delete");
+}
+
+#[test]
+fn rejects_negative_overflow_locked_track_noop_undo_and_stale_draft_tokens() {
+    let dir = TempDirGuard::new("validation-hardening");
+    let wav = dir.path().join("tone.wav");
+    write_synthetic_120bpm_wav(&wav, 7);
+
+    let host = SharedProjectHost::in_memory(Project::new("Validation")).expect("host");
+    let imp = first_json(&execute_tool(
+        &host,
+        None,
+        "import_media",
+        &json!({ "paths": [wav.to_str().unwrap()] }),
+    ));
+    let wav_id = imp["imported"][0]["asset_id"].as_str().unwrap().to_string();
+
+    // Negative & 1e20 overflow rejections
+    assert!(execute_tool(&host, None, "add_title", &json!({ "text": "x", "start": -1.0 })).is_error);
+    assert!(execute_tool(&host, None, "add_title", &json!({ "text": "x", "start": 1e20 })).is_error);
+    assert!(execute_tool(&host, None, "add_title", &json!({ "text": "x", "duration": 1e-12 })).is_error);
+    assert!(execute_tool(&host, None, "add_solid", &json!({ "start": -0.5 })).is_error);
+    assert!(execute_tool(&host, None, "add_solid", &json!({ "duration": 1e-12 })).is_error);
+    assert!(execute_tool(&host, None, "add_clip", &json!({ "asset_id": wav_id, "start": -1.0 })).is_error);
+    assert!(execute_tool(&host, None, "add_clip", &json!({ "asset_id": wav_id, "source_start": -0.5 })).is_error);
+    assert!(execute_tool(&host, None, "add_clip", &json!({ "asset_id": wav_id, "duration": 1e20 })).is_error);
+    assert!(execute_tool(&host, None, "set_in_out", &json!({ "in": -1.0 })).is_error);
+    assert!(execute_tool(&host, None, "set_in_out", &json!({ "out": 1e20 })).is_error);
+    assert!(execute_tool(&host, None, "set_marker", &json!({ "action": "add", "time": -2.0 })).is_error);
+    assert!(execute_tool(&host, None, "get_frame", &json!({ "time": -1.0 })).is_error);
+    assert!(execute_tool(&host, None, "export_video", &json!({ "output_path": "   " })).is_error);
+
+    // Add a solid and audio clip to test transform/grade/speed/fade validation
+    let solid = first_json(&execute_tool(
+        &host,
+        None,
+        "add_solid",
+        &json!({ "start": 0.0, "duration": 3.0, "track": "V1" }),
+    ));
+    let solid_id = solid["clip_id"].as_str().unwrap().to_string();
+
+    let audio = first_json(&execute_tool(
+        &host,
+        None,
+        "add_clip",
+        &json!({ "asset_id": wav_id, "start": 0.0, "duration": 4.0, "track": "A1" }),
+    ));
+    let audio_id = audio["primary_clip_id"].as_str().unwrap().to_string();
+
+    assert!(execute_tool(&host, None, "move_clip", &json!({ "clip_id": solid_id, "start": -1.0 })).is_error);
+    assert!(execute_tool(&host, None, "trim_clip", &json!({ "clip_id": solid_id, "start": -0.1 })).is_error);
+    assert!(execute_tool(&host, None, "split_clip", &json!({ "clip_id": solid_id, "at": -0.5 })).is_error);
+    assert!(execute_tool(&host, None, "set_audio", &json!({ "clip_id": audio_id, "fade_in": -0.2 })).is_error);
+    assert!(execute_tool(&host, None, "set_audio", &json!({ "clip_id": audio_id, "fade_out": 1e20 })).is_error);
+    assert!(execute_tool(&host, None, "set_transform", &json!({ "clip_id": solid_id })).is_error);
+    assert!(execute_tool(&host, None, "set_transform", &json!({ "clip_id": solid_id, "scale": 0.0 })).is_error);
+    assert!(execute_tool(&host, None, "set_transform", &json!({ "clip_id": solid_id, "scale": -1.0 })).is_error);
+    assert!(execute_tool(&host, None, "set_grade", &json!({ "clip_ids": [solid_id] })).is_error);
+    assert!(execute_tool(&host, None, "set_grade", &json!({ "clip_ids": [solid_id], "contrast": -0.1 })).is_error);
+    assert!(execute_tool(&host, None, "set_grade", &json!({ "clip_ids": [solid_id], "saturation": -0.5 })).is_error);
+
+    // No-op reset on already-default transform/grade must NOT push Undo steps
+    let undo_before = host.state().history.undo_len();
+    let t_noop = first_json(&execute_tool(
+        &host,
+        None,
+        "set_transform",
+        &json!({ "clip_id": solid_id, "reset": true }),
+    ));
+    assert_eq!(t_noop["changed"], false);
+    let g_noop = first_json(&execute_tool(
+        &host,
+        None,
+        "set_grade",
+        &json!({ "clip_ids": [solid_id], "reset": true }),
+    ));
+    assert_eq!(g_noop["changed"], false);
+    assert_eq!(host.state().history.undo_len(), undo_before);
+
+    // Locked-track check in set_speed
+    {
+        let mut guard = host.state();
+        let mut p = (**guard.history.current()).clone();
+        p.audio_tracks[0].locked = true;
+        guard.history.commit(p, "Lock A1");
+    }
+    let locked_speed = execute_tool(
+        &host,
+        None,
+        "set_speed",
+        &json!({ "clip_id": audio_id, "speed": 2.0 }),
+    );
+    assert!(locked_speed.is_error);
+
+    // Nonexistent and discarded draft_token mutations must fail and leave live_history untouched
+    let live_rev = host.state().history.current_revision();
+    let live_clips = host.project_snapshot().clips.len();
+
+    assert!(
+        execute_tool(
+            &host,
+            Some("never-existed"),
+            "add_title",
+            &json!({ "text": "Ghost" }),
+        )
+        .is_error
+    );
+
+    let tok = host.begin_draft(Some("ephemeral-draft".into()));
+    assert!(host.discard_draft(&tok));
+    assert!(
+        execute_tool(
+            &host,
+            Some(&tok),
+            "add_title",
+            &json!({ "text": "After discard" }),
+        )
+        .is_error
+    );
+    assert_eq!(host.state().history.current_revision(), live_rev);
+    assert_eq!(host.project_snapshot().clips.len(), live_clips);
+}

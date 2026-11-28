@@ -203,6 +203,16 @@ impl MediaNotesStore {
         Ok(deleted > 0)
     }
 
+    /// Runs SQLite FTS5's built-in `'integrity-check'` to verify the external-content FTS5 index
+    /// matches the `media_notes` base table.
+    pub fn verify_fts_integrity(&self) -> Result<(), NotesError> {
+        self.conn.execute(
+            "INSERT INTO media_notes_fts(media_notes_fts) VALUES('integrity-check')",
+            [],
+        )?;
+        Ok(())
+    }
+
     /// Searches stored notes using FTS5 token search (with safe special-character escaping) and
     /// CJK / substring `LIKE` fallback so Chinese queries without spaces match reliably.
     pub fn search_notes(&self, query: &str, limit: usize) -> Result<Vec<NoteHit>, NotesError> {
@@ -213,6 +223,7 @@ impl MediaNotesStore {
         let capped_limit = limit.min(200) as i64;
 
         if !contains_cjk(trimmed)
+            && !trimmed.chars().any(|c| matches!(c, '%' | '_' | '\\'))
             && let Some(fts_query) = build_safe_fts5_query(trimmed)
             && let Ok(hits) = self.search_fts5(&fts_query, capped_limit)
             && !hits.is_empty()
@@ -383,10 +394,12 @@ fn build_like_snippet(notes: &str, name: &str, terms: &[&str]) -> String {
     for term in terms {
         let lower_term = term.to_lowercase();
         if let Some(byte_pos) = lower_src.find(&lower_term) {
-            let char_idx = lower_src[..byte_pos].chars().count();
             let chars: Vec<char> = source.chars().collect();
+            let char_idx = lower_src[..byte_pos].chars().count().min(chars.len());
             let start = char_idx.saturating_sub(24);
-            let end = (char_idx + term.chars().count() + 48).min(chars.len());
+            let end = (char_idx + term.chars().count() + 48)
+                .min(chars.len())
+                .max(start);
             let mut snippet = String::new();
             if start > 0 {
                 snippet.push_str("...");
