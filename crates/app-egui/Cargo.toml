@@ -17,6 +17,7 @@ eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 gpu-compositor = { path = "../gpu-compositor" }
+image.workspace = true
 magic-agent = { path = "../magic-agent" }
 mcp-server = { path = "../mcp-server" }
 media-analyzer = { path = "../media-analyzer" }

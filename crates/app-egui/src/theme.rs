@@ -97,6 +97,20 @@ pub fn build_dark_visuals() -> Visuals {
     visuals
 }
 
+/// Embedded 128x128 PNG bytes for CollieCut's Border Collie app icon.
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/colliecut-icon-128.png");
+
+/// Decodes the embedded CollieCut application icon for native window / Dock / taskbar display.
+pub fn load_app_icon() -> Option<egui::IconData> {
+    let decoded = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = decoded.dimensions();
+    Some(egui::IconData {
+        rgba: decoded.into_raw(),
+        width,
+        height,
+    })
+}
+
 /// Installs runtime OS CJK fonts and Editroom dark minimalist styling onto `ctx`.
 pub fn configure_fonts_and_style(ctx: &egui::Context) {
     let fonts = build_font_definitions(find_system_cjk_font_bytes());
@@ -163,5 +177,14 @@ mod tests {
         assert!(style.visuals.dark_mode);
         assert_eq!(style.visuals.panel_fill, BG_PANEL);
         assert_eq!(style.visuals.selection.bg_fill, ACCENT);
+    }
+
+    #[test]
+    fn load_app_icon_decodes_128x128_rgba_with_visible_pixels() {
+        let icon = load_app_icon().expect("embedded colliecut app icon should decode");
+        assert_eq!(icon.width, 128);
+        assert_eq!(icon.height, 128);
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] > 200));
     }
 }

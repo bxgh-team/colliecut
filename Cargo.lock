@@ -171,6 +171,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "gpu-compositor",
+ "image",
  "magic-agent",
  "mcp-server",
  "media-analyzer",
