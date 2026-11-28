@@ -1,0 +1,23 @@
+[package]
+name = "magic-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+auto-planner = { path = "../auto-planner" }
+mcp-server = { path = "../mcp-server" }
+media-analyzer = { path = "../media-analyzer" }
+project-model = { path = "../project-model" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+audio-engine = { path = "../audio-engine" }
+media-engine = { path = "../media-engine" }
+timeline-engine = { path = "../timeline-engine" }
+tiny_http.workspace = true

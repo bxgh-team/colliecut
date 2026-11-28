@@ -6,6 +6,10 @@ members = [
     "crates/gpu-compositor",
     "crates/audio-engine",
     "crates/timeline-engine",
+    "crates/media-analyzer",
+    "crates/auto-planner",
+    "crates/mcp-server",
+    "crates/magic-agent",
     "crates/spike-app",
     "crates/app-egui",
 ]
@@ -28,9 +32,12 @@ ffmpeg-next = "8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pollster = "0.4"
 ringbuf = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tiny_http = "0.12"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2", features = ["json"] }
 wgpu = "24"

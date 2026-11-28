@@ -1,0 +1,12 @@
+[package]
+name = "auto-planner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+media-analyzer = { path = "../media-analyzer" }
+project-model = { path = "../project-model" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
