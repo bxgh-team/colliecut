@@ -22,6 +22,7 @@ use crate::i18n::{Lang, TextKey, tr};
 const DEFAULT_OVERLAY_DURATION_US: Micros = 3_000_000;
 const DEFAULT_SCRUB_THUMBS: usize = 16;
 const DEFAULT_WAVEFORM_BUCKETS: usize = 256;
+pub const DEFAULT_ZOOM_PX_PER_SEC: f32 = 80.0;
 pub const MIN_ZOOM_PX_PER_SEC: f32 = 10.0;
 pub const MAX_ZOOM_PX_PER_SEC: f32 = 600.0;
 
@@ -144,6 +145,7 @@ pub struct EditorState {
     pub is_scrubbing: bool,
     pub zoom_px_per_sec: f32,
     pub scroll_x_px: f32,
+    pub last_timeline_lane_width: f32,
     pub lang: Lang,
     pub scale_mode: ScaleMode,
     pub decode_backend: DecodeBackend,
@@ -180,6 +182,7 @@ pub struct EditorState {
     pub magic_last_changed: bool,
     pub magic_last_error: Option<String>,
     pub settings_modal_open: bool,
+    pub help_modal_open: bool,
     pub settings_draft: MagicConfig,
     pub settings_show_api_key: bool,
     pub settings_probe_running: bool,
@@ -208,8 +211,9 @@ impl EditorState {
             playhead_us: 0,
             playing: false,
             is_scrubbing: false,
-            zoom_px_per_sec: 80.0,
+            zoom_px_per_sec: DEFAULT_ZOOM_PX_PER_SEC,
             scroll_x_px: 0.0,
+            last_timeline_lane_width: 800.0,
             lang: Lang::detect_system(),
             scale_mode: ScaleMode::Auto,
             decode_backend: DecodeBackend::Auto,
@@ -244,6 +248,7 @@ impl EditorState {
             magic_last_changed: false,
             magic_last_error: None,
             settings_modal_open: false,
+            help_modal_open: false,
             settings_draft: MagicConfig::default(),
             settings_show_api_key: false,
             settings_probe_running: false,

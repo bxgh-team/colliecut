@@ -363,3 +363,71 @@ fn bilingual_i18n_keys_for_phase3_polish_are_complete_and_non_empty() {
         );
     }
 }
+
+#[test]
+fn bilingual_i18n_keys_and_groups_for_help_modal_are_complete() {
+    use app_egui::ui::help_modal::{primary_mod_label, shortcut_help_groups};
+
+    let help_keys = [
+        TextKey::HelpButtonTooltip,
+        TextKey::HelpTitle,
+        TextKey::HelpSubtitle,
+        TextKey::HelpGroupPlayback,
+        TextKey::HelpGroupEditing,
+        TextKey::HelpGroupZoom,
+        TextKey::HelpGroupProjectAi,
+        TextKey::HelpPlayPause,
+        TextKey::HelpShuttleJkl,
+        TextKey::HelpStepFrames,
+        TextKey::HelpJumpEdits,
+        TextKey::HelpJumpStartEnd,
+        TextKey::HelpSelectBlade,
+        TextKey::HelpSplitSnap,
+        TextKey::HelpDeleteRipple,
+        TextKey::HelpDuplicate,
+        TextKey::HelpInOutRange,
+        TextKey::HelpAddMarker,
+        TextKey::HelpZoomInOut,
+        TextKey::HelpZoomFit,
+        TextKey::HelpZoomScroll,
+        TextKey::HelpFileOps,
+        TextKey::HelpSaveExport,
+        TextKey::HelpUndoRedo,
+        TextKey::HelpToggleMagic,
+        TextKey::HelpOpenSettings,
+        TextKey::HelpToggleHelp,
+    ];
+
+    for key in help_keys {
+        assert!(
+            TextKey::ALL.contains(&key),
+            "TextKey::ALL missing {key:?}"
+        );
+        assert!(
+            !tr(Lang::ZhCn, key).trim().is_empty(),
+            "ZhCn translation empty for {key:?}"
+        );
+        assert!(
+            !tr(Lang::En, key).trim().is_empty(),
+            "En translation empty for {key:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    assert_eq!(primary_mod_label(), "⌘");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(primary_mod_label(), "Ctrl");
+
+    for lang in [Lang::ZhCn, Lang::En] {
+        let groups = shortcut_help_groups(lang);
+        assert_eq!(groups.len(), 4);
+        for group in &groups {
+            assert!(!group.title.trim().is_empty());
+            assert!(!group.entries.is_empty());
+            for entry in &group.entries {
+                assert!(!entry.keys.trim().is_empty());
+                assert!(!entry.description.trim().is_empty());
+            }
+        }
+    }
+}

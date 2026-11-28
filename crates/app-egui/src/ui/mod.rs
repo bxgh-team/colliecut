@@ -1,4 +1,5 @@
 pub mod export_modal;
+pub mod help_modal;
 pub mod inspector;
 pub mod magic_panel;
 pub mod media_bin;
@@ -26,6 +27,8 @@ pub struct UiActions {
     pub add_text_at_playhead: bool,
     pub add_solid_at_playhead: bool,
     pub toggle_play: bool,
+    pub start_playback: bool,
+    pub pause_playback: bool,
     pub seek_to_us: Option<Micros>,
     pub step_frames: i64,
     pub jump_prev_edit: bool,

@@ -2,7 +2,9 @@ use egui::{Key, Modifiers};
 
 use crate::state::{EditTool, EditorState, ExportUiState};
 use crate::ui::UiActions;
-use crate::ui::timeline::TimelineInteraction;
+use crate::ui::timeline::{
+    TimelineInteraction, compute_zoom_fit_px_per_sec, zoom_around_x,
+};
 
 /// Pure modifier snapshot decoupled from `egui::InputState` for deterministic unit testing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -39,6 +41,11 @@ pub enum ShortcutEvent {
     StepFrame(i64),
     JumpPrevEdit,
     JumpNextEdit,
+    JumpStart,
+    JumpEnd,
+    ShuttleBack,
+    ShuttlePause,
+    ShuttleForward,
     SetToolSelect,
     SetToolBlade,
     ToggleSnap,
@@ -51,10 +58,18 @@ pub enum ShortcutEvent {
     Undo,
     Redo,
     DuplicateSelected,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ImportMedia,
+    NewProject,
     SaveProject,
     SaveProjectAs,
     OpenProject,
     OpenExportModal,
+    ToggleMagic,
+    OpenSettings,
+    ToggleHelpModal,
     Escape,
 }
 
@@ -63,7 +78,12 @@ impl ShortcutEvent {
     pub const fn allows_repeat(self) -> bool {
         matches!(
             self,
-            ShortcutEvent::StepFrame(_) | ShortcutEvent::Undo | ShortcutEvent::Redo
+            ShortcutEvent::StepFrame(_)
+                | ShortcutEvent::Undo
+                | ShortcutEvent::Redo
+                | ShortcutEvent::ZoomIn
+                | ShortcutEvent::ZoomOut
+                | ShortcutEvent::ShuttleBack
         )
     }
 }
@@ -94,6 +114,15 @@ pub fn resolve_shortcut_key(
             Key::Z => Some(ShortcutEvent::Undo),
             Key::Y if !modifiers.shift => Some(ShortcutEvent::Redo),
             Key::D if !modifiers.shift => Some(ShortcutEvent::DuplicateSelected),
+            Key::I if !modifiers.shift => Some(ShortcutEvent::ImportMedia),
+            Key::N if !modifiers.shift => Some(ShortcutEvent::NewProject),
+            Key::K if !modifiers.shift => Some(ShortcutEvent::ToggleMagic),
+            Key::M if modifiers.shift => Some(ShortcutEvent::ToggleMagic),
+            Key::Comma if !modifiers.shift => Some(ShortcutEvent::OpenSettings),
+            Key::Equals | Key::Plus => Some(ShortcutEvent::ZoomIn),
+            Key::Minus if !modifiers.shift => Some(ShortcutEvent::ZoomOut),
+            Key::Num0 if !modifiers.shift => Some(ShortcutEvent::ZoomFit),
+            Key::Slash => Some(ShortcutEvent::ToggleHelpModal),
             Key::S if modifiers.shift => Some(ShortcutEvent::SaveProjectAs),
             Key::S => Some(ShortcutEvent::SaveProject),
             Key::O if !modifiers.shift => Some(ShortcutEvent::OpenProject),
@@ -110,7 +139,7 @@ pub fn resolve_shortcut_key(
         };
     }
 
-    // Delete / Backspace (optional Shift for Ripple Delete)
+    // Delete / Backspace (optional Shift for Ripple Delete) and `?` / `Shift+/` Help toggle
     if !modifiers.primary() && !modifiers.alt {
         match key {
             Key::Backspace | Key::Delete => {
@@ -118,6 +147,8 @@ pub fn resolve_shortcut_key(
                     ripple: modifiers.shift,
                 });
             }
+            Key::Questionmark => return Some(ShortcutEvent::ToggleHelpModal),
+            Key::Slash if modifiers.shift => return Some(ShortcutEvent::ToggleHelpModal),
             _ => {}
         }
     }
@@ -130,6 +161,12 @@ pub fn resolve_shortcut_key(
             Key::ArrowRight => Some(ShortcutEvent::StepFrame(1)),
             Key::ArrowUp => Some(ShortcutEvent::JumpPrevEdit),
             Key::ArrowDown => Some(ShortcutEvent::JumpNextEdit),
+            Key::Home => Some(ShortcutEvent::JumpStart),
+            Key::End => Some(ShortcutEvent::JumpEnd),
+            Key::J => Some(ShortcutEvent::ShuttleBack),
+            Key::K => Some(ShortcutEvent::ShuttlePause),
+            Key::L => Some(ShortcutEvent::ShuttleForward),
+            Key::F1 => Some(ShortcutEvent::ToggleHelpModal),
             Key::V => Some(ShortcutEvent::SetToolSelect),
             Key::B => Some(ShortcutEvent::SetToolBlade),
             Key::N => Some(ShortcutEvent::ToggleSnap),
@@ -144,6 +181,21 @@ pub fn resolve_shortcut_key(
     None
 }
 
+/// Returns whether `event` is permitted to fire given currently open modal overlays.
+///
+/// - When Help modal is open, suppresses all background timeline/project shortcuts while still
+///   allowing `Escape` and `ToggleHelpModal` (`F1`, `?`, `Cmd/Ctrl+/`) to dismiss it.
+/// - When Export or Settings modal is open, suppresses all shortcuts except `Escape`.
+pub fn is_shortcut_allowed_with_modals(event: ShortcutEvent, state: &EditorState) -> bool {
+    if state.help_modal_open {
+        return matches!(event, ShortcutEvent::Escape | ShortcutEvent::ToggleHelpModal);
+    }
+    if state.export_modal_open || state.settings_modal_open {
+        return event == ShortcutEvent::Escape;
+    }
+    true
+}
+
 /// Applies a resolved [`ShortcutEvent`] to `state`, `timeline`, and `actions`.
 pub fn apply_shortcut(
     event: ShortcutEvent,
@@ -156,6 +208,13 @@ pub fn apply_shortcut(
         ShortcutEvent::StepFrame(delta) => actions.step_frames += delta,
         ShortcutEvent::JumpPrevEdit => actions.jump_prev_edit = true,
         ShortcutEvent::JumpNextEdit => actions.jump_next_edit = true,
+        ShortcutEvent::JumpStart => actions.seek_to_us = Some(0),
+        ShortcutEvent::JumpEnd => {
+            actions.seek_to_us = Some(state.active_project().duration_us().max(0));
+        }
+        ShortcutEvent::ShuttleBack => actions.step_frames -= 10,
+        ShortcutEvent::ShuttlePause => actions.pause_playback = true,
+        ShortcutEvent::ShuttleForward => actions.start_playback = true,
         ShortcutEvent::SetToolSelect => state.tool = EditTool::Select,
         ShortcutEvent::SetToolBlade => state.tool = EditTool::Blade,
         ShortcutEvent::ToggleSnap => state.snap_enabled = !state.snap_enabled,
@@ -174,13 +233,46 @@ pub fn apply_shortcut(
         ShortcutEvent::DuplicateSelected => {
             state.duplicate_selected();
         }
+        ShortcutEvent::ZoomIn => {
+            let (nz, ns) = zoom_around_x(
+                state.zoom_px_per_sec,
+                state.scroll_x_px,
+                1.25,
+                state.last_timeline_lane_width * 0.5,
+            );
+            state.set_zoom(nz);
+            state.scroll_x_px = ns;
+        }
+        ShortcutEvent::ZoomOut => {
+            let (nz, ns) = zoom_around_x(
+                state.zoom_px_per_sec,
+                state.scroll_x_px,
+                1.0 / 1.25,
+                state.last_timeline_lane_width * 0.5,
+            );
+            state.set_zoom(nz);
+            state.scroll_x_px = ns;
+        }
+        ShortcutEvent::ZoomFit => {
+            let dur = state.active_project().duration_us();
+            let fit = compute_zoom_fit_px_per_sec(dur, state.last_timeline_lane_width);
+            state.set_zoom(fit);
+            state.scroll_x_px = 0.0;
+        }
+        ShortcutEvent::ImportMedia => actions.import_media_dialog = true,
+        ShortcutEvent::NewProject => actions.new_project = true,
         ShortcutEvent::SaveProject => actions.save_project = true,
         ShortcutEvent::SaveProjectAs => actions.save_project_as = true,
         ShortcutEvent::OpenProject => actions.open_project_dialog = true,
         ShortcutEvent::OpenExportModal => actions.open_export_modal = true,
+        ShortcutEvent::ToggleMagic => state.magic_panel_open = !state.magic_panel_open,
+        ShortcutEvent::OpenSettings => actions.open_settings_modal = true,
+        ShortcutEvent::ToggleHelpModal => state.help_modal_open = !state.help_modal_open,
         ShortcutEvent::Escape => {
             if timeline.is_dragging() || state.is_dragging_edit() {
                 timeline.cancel_drag(state);
+            } else if state.help_modal_open {
+                state.help_modal_open = false;
             } else if state.settings_modal_open {
                 state.settings_modal_open = false;
             } else if state.export_modal_open {
@@ -231,9 +323,7 @@ pub fn handle_shortcuts(
         if repeat && !event.allows_repeat() {
             continue;
         }
-        // When Export or Settings modal is open, suppress background timeline editing shortcuts.
-        if (state.export_modal_open || state.settings_modal_open) && event != ShortcutEvent::Escape
-        {
+        if !is_shortcut_allowed_with_modals(event, state) {
             continue;
         }
         apply_shortcut(event, state, timeline, actions);

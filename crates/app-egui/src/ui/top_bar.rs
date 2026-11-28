@@ -222,6 +222,40 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                 actions.open_settings_modal = true;
             }
 
+            let help_active = state.help_modal_open;
+            let help_btn = egui::Button::new(
+                RichText::new("?")
+                    .size(13.0)
+                    .strong()
+                    .color(if help_active {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+            )
+            .fill(if help_active {
+                theme::BG_ELEVATED
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if help_active {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(13))
+            .min_size(Vec2::new(28.0, 26.0));
+            if ui
+                .add(help_btn)
+                .on_hover_text(tr(lang, TextKey::HelpButtonTooltip))
+                .clicked()
+            {
+                state.help_modal_open = !state.help_modal_open;
+            }
+
             let magic_active = state.magic_panel_open || state.magic_running;
             let magic_btn = egui::Button::new(
                 RichText::new(tr(lang, TextKey::MagicButton))

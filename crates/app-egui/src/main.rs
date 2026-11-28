@@ -490,6 +490,22 @@ impl CollieCutApp {
         }
     }
 
+    fn start_playback(&mut self) {
+        if self.state.playing {
+            return;
+        }
+        let dur = self.state.active_project().duration_us();
+        if dur > 0 {
+            if self.state.playhead_us >= dur {
+                self.state.playhead_us = 0;
+            }
+            self.sync_project_to_playback();
+            self.playback.seek(self.state.playhead_us);
+            self.playback.play();
+            self.state.playing = true;
+        }
+    }
+
     fn pause_playback(&mut self) {
         if self.state.playing {
             self.playback.pause();
@@ -765,17 +781,14 @@ impl CollieCutApp {
             if self.state.playing {
                 self.pause_playback();
             } else {
-                let dur = self.state.active_project().duration_us();
-                if dur > 0 {
-                    if self.state.playhead_us >= dur {
-                        self.state.playhead_us = 0;
-                    }
-                    self.sync_project_to_playback();
-                    self.playback.seek(self.state.playhead_us);
-                    self.playback.play();
-                    self.state.playing = true;
-                }
+                self.start_playback();
             }
+        }
+        if actions.pause_playback {
+            self.pause_playback();
+        }
+        if actions.start_playback {
+            self.start_playback();
         }
 
         if let Some(t_us) = actions.seek_to_us {
@@ -1091,9 +1104,10 @@ impl eframe::App for CollieCutApp {
                 ui::monitor::show(ui, &mut self.state, &self.renderer, telemetry, &mut actions);
             });
 
-        // 6. Floating Magic drawer, Settings modal, Export Modal & New Project confirmation modal
+        // 6. Floating Magic drawer, Settings modal, Help modal, Export Modal & New Project confirmation modal
         ui::magic_panel::show(ctx, &mut self.state, &mut actions);
         ui::settings_modal::show(ctx, &mut self.state, &mut actions);
+        ui::help_modal::show(ctx, &mut self.state);
         ui::export_modal::show(ctx, &mut self.state, &mut actions);
         self.show_confirm_new_project_modal(ctx);
 

@@ -1,16 +1,19 @@
 use std::collections::{HashMap, HashSet};
 
 use app_egui::shortcuts::{
-    ShortcutEvent, ShortcutModifiers, apply_shortcut, resolve_shortcut_key,
+    ShortcutEvent, ShortcutModifiers, apply_shortcut, handle_shortcuts,
+    is_shortcut_allowed_with_modals, resolve_shortcut_key,
 };
-use app_egui::state::{EditTool, EditorState, MAX_ZOOM_PX_PER_SEC, MIN_ZOOM_PX_PER_SEC};
+use app_egui::state::{
+    DEFAULT_ZOOM_PX_PER_SEC, EditTool, EditorState, MAX_ZOOM_PX_PER_SEC, MIN_ZOOM_PX_PER_SEC,
+};
 use app_egui::ui::UiActions;
 use app_egui::ui::timeline::{
     ClipHitZone, SNAP_THRESHOLD_PX, TIMELINE_DRAG_OWNER, TimelineInteraction,
-    classify_clip_hit_zone, compute_ruler_scrub_seek, fit_zoom_for_duration, format_ruler_label,
-    resolve_media_drop_track, resolve_vertical_move_tracks, scrub_readout_pill_rect,
-    select_ruler_tick_interval, snap_clip_span_us, snap_time_us, us_to_x, waveform_slice_range,
-    x_to_us, zoom_around_x,
+    classify_clip_hit_zone, compute_ruler_scrub_seek, compute_zoom_fit_px_per_sec,
+    fit_zoom_for_duration, format_ruler_label, resolve_media_drop_track,
+    resolve_vertical_move_tracks, scrub_readout_pill_rect, select_ruler_tick_interval,
+    snap_clip_span_us, snap_time_us, us_to_x, waveform_slice_range, x_to_us, zoom_around_x,
 };
 use egui::{Key, Rect, pos2, vec2};
 use project_model::time::{FrameRate, MICROS_PER_SEC};
@@ -548,5 +551,372 @@ fn scrub_readout_pill_places_right_by_default_and_flips_left_near_right_edge() {
     let clamped = scrub_readout_pill_rect(140.0, narrow, pill_w);
     assert!(clamped.min.x >= narrow.min.x);
     assert!(clamped.max.x <= narrow.max.x);
+}
+
+#[test]
+fn phase3_nle_shortcuts_resolve_all_new_bindings_and_repeat_policies() {
+    let none = ShortcutModifiers::default();
+    let shift = ShortcutModifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let cmd = ShortcutModifiers {
+        command: true,
+        ..Default::default()
+    };
+    let ctrl = ShortcutModifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let cmd_shift = ShortcutModifiers {
+        command: true,
+        shift: true,
+        ..Default::default()
+    };
+
+    // Project / App / Modal primary shortcuts (Cmd and Ctrl)
+    assert_eq!(
+        resolve_shortcut_key(Key::I, cmd, false, false),
+        Some(ShortcutEvent::ImportMedia)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::I, ctrl, false, false),
+        Some(ShortcutEvent::ImportMedia)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::N, cmd, false, false),
+        Some(ShortcutEvent::NewProject)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::N, ctrl, false, false),
+        Some(ShortcutEvent::NewProject)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::K, cmd, false, false),
+        Some(ShortcutEvent::ToggleMagic)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::K, ctrl, false, false),
+        Some(ShortcutEvent::ToggleMagic)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::M, cmd_shift, false, false),
+        Some(ShortcutEvent::ToggleMagic)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Comma, cmd, false, false),
+        Some(ShortcutEvent::OpenSettings)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Comma, ctrl, false, false),
+        Some(ShortcutEvent::OpenSettings)
+    );
+
+    // Zoom shortcuts (Cmd/Ctrl + = / + / - / 0)
+    assert_eq!(
+        resolve_shortcut_key(Key::Equals, cmd, false, false),
+        Some(ShortcutEvent::ZoomIn)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Plus, ctrl, false, false),
+        Some(ShortcutEvent::ZoomIn)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Equals, cmd_shift, false, false),
+        Some(ShortcutEvent::ZoomIn)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Minus, cmd, false, false),
+        Some(ShortcutEvent::ZoomOut)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Minus, ctrl, false, false),
+        Some(ShortcutEvent::ZoomOut)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Num0, cmd, false, false),
+        Some(ShortcutEvent::ZoomFit)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Num0, ctrl, false, false),
+        Some(ShortcutEvent::ZoomFit)
+    );
+
+    // Navigation & J/K/L shuttle
+    assert_eq!(
+        resolve_shortcut_key(Key::Home, none, false, false),
+        Some(ShortcutEvent::JumpStart)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::End, none, false, false),
+        Some(ShortcutEvent::JumpEnd)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::J, none, false, false),
+        Some(ShortcutEvent::ShuttleBack)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::K, none, false, false),
+        Some(ShortcutEvent::ShuttlePause)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::L, none, false, false),
+        Some(ShortcutEvent::ShuttleForward)
+    );
+
+    // Help modal toggle (F1, Cmd/Ctrl+/, ?, Shift+/)
+    assert_eq!(
+        resolve_shortcut_key(Key::F1, none, false, false),
+        Some(ShortcutEvent::ToggleHelpModal)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Slash, cmd, false, false),
+        Some(ShortcutEvent::ToggleHelpModal)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Slash, ctrl, false, false),
+        Some(ShortcutEvent::ToggleHelpModal)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Questionmark, none, false, false),
+        Some(ShortcutEvent::ToggleHelpModal)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Questionmark, shift, false, false),
+        Some(ShortcutEvent::ToggleHelpModal)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::Slash, shift, false, false),
+        Some(ShortcutEvent::ToggleHelpModal)
+    );
+
+    // All new bindings remain suppressed while a text widget wants keyboard input.
+    for (key, mods) in [
+        (Key::I, cmd),
+        (Key::N, cmd),
+        (Key::K, cmd),
+        (Key::Comma, cmd),
+        (Key::Equals, cmd),
+        (Key::Minus, cmd),
+        (Key::Num0, cmd),
+        (Key::Home, none),
+        (Key::End, none),
+        (Key::J, none),
+        (Key::K, none),
+        (Key::L, none),
+        (Key::F1, none),
+        (Key::Slash, cmd),
+        (Key::Questionmark, none),
+    ] {
+        assert_eq!(
+            resolve_shortcut_key(key, mods, true, false),
+            None,
+            "({key:?}, {mods:?}) must be suppressed while wants_keyboard_input is true"
+        );
+    }
+
+    // Repeat policies
+    assert!(ShortcutEvent::ZoomIn.allows_repeat());
+    assert!(ShortcutEvent::ZoomOut.allows_repeat());
+    assert!(ShortcutEvent::ShuttleBack.allows_repeat());
+    assert!(!ShortcutEvent::ZoomFit.allows_repeat());
+    assert!(!ShortcutEvent::ToggleHelpModal.allows_repeat());
+    assert!(!ShortcutEvent::ImportMedia.allows_repeat());
+    assert!(!ShortcutEvent::NewProject.allows_repeat());
+    assert!(!ShortcutEvent::ShuttlePause.allows_repeat());
+    assert!(!ShortcutEvent::ShuttleForward.allows_repeat());
+}
+
+#[test]
+fn apply_new_nle_shortcuts_updates_state_and_ui_actions_cleanly() {
+    let mut state = EditorState::new();
+    let mut timeline = TimelineInteraction::new();
+    let mut actions = UiActions::default();
+
+    // Add a 6s clip so duration > 0 for JumpEnd and ZoomFit.
+    state.commit_edit("Add Clip", |p| {
+        p.insert_solid_clip(Rgba::BLACK, None, 0, 6 * MICROS_PER_SEC);
+    });
+    state.last_timeline_lane_width = 1000.0;
+    state.scroll_x_px = 120.0;
+
+    // ZoomIn (* 1.25) and ZoomOut (/ 1.25)
+    let start_zoom = state.zoom_px_per_sec;
+    apply_shortcut(ShortcutEvent::ZoomIn, &mut state, &mut timeline, &mut actions);
+    assert!((state.zoom_px_per_sec - start_zoom * 1.25).abs() < 1e-3);
+    apply_shortcut(ShortcutEvent::ZoomOut, &mut state, &mut timeline, &mut actions);
+    assert!((state.zoom_px_per_sec - start_zoom).abs() < 1e-3);
+
+    // ZoomFit sets fitted zoom and resets scroll_x_px to 0.0
+    apply_shortcut(ShortcutEvent::ZoomFit, &mut state, &mut timeline, &mut actions);
+    let expected_fit = compute_zoom_fit_px_per_sec(6 * MICROS_PER_SEC, 1000.0);
+    assert!((state.zoom_px_per_sec - expected_fit).abs() < 1e-3);
+    assert_eq!(state.scroll_x_px, 0.0);
+
+    // JumpStart & JumpEnd
+    apply_shortcut(ShortcutEvent::JumpEnd, &mut state, &mut timeline, &mut actions);
+    assert_eq!(actions.seek_to_us, Some(6 * MICROS_PER_SEC));
+    apply_shortcut(ShortcutEvent::JumpStart, &mut state, &mut timeline, &mut actions);
+    assert_eq!(actions.seek_to_us, Some(0));
+
+    // J / K / L shuttle
+    apply_shortcut(ShortcutEvent::ShuttleBack, &mut state, &mut timeline, &mut actions);
+    assert!(actions.step_frames < 0);
+    apply_shortcut(ShortcutEvent::ShuttlePause, &mut state, &mut timeline, &mut actions);
+    assert!(actions.pause_playback);
+    apply_shortcut(ShortcutEvent::ShuttleForward, &mut state, &mut timeline, &mut actions);
+    assert!(actions.start_playback);
+
+    // Import, New, ToggleMagic, OpenSettings, ToggleHelpModal
+    apply_shortcut(ShortcutEvent::ImportMedia, &mut state, &mut timeline, &mut actions);
+    assert!(actions.import_media_dialog);
+    apply_shortcut(ShortcutEvent::NewProject, &mut state, &mut timeline, &mut actions);
+    assert!(actions.new_project);
+    assert!(!state.magic_panel_open);
+    apply_shortcut(ShortcutEvent::ToggleMagic, &mut state, &mut timeline, &mut actions);
+    assert!(state.magic_panel_open);
+    apply_shortcut(ShortcutEvent::ToggleMagic, &mut state, &mut timeline, &mut actions);
+    assert!(!state.magic_panel_open);
+    apply_shortcut(ShortcutEvent::OpenSettings, &mut state, &mut timeline, &mut actions);
+    assert!(actions.open_settings_modal);
+
+    assert!(!state.help_modal_open);
+    apply_shortcut(ShortcutEvent::ToggleHelpModal, &mut state, &mut timeline, &mut actions);
+    assert!(state.help_modal_open);
+    apply_shortcut(ShortcutEvent::ToggleHelpModal, &mut state, &mut timeline, &mut actions);
+    assert!(!state.help_modal_open);
+}
+
+#[test]
+fn help_modal_gates_background_shortcuts_and_dismisses_on_escape_or_toggle() {
+    let mut state = EditorState::new();
+    let mut timeline = TimelineInteraction::new();
+    let mut actions = UiActions::default();
+
+    state.help_modal_open = true;
+    state.tool = EditTool::Blade;
+
+    // Background shortcuts are blocked while Help modal is open.
+    for blocked in [
+        ShortcutEvent::TogglePlay,
+        ShortcutEvent::DeleteSelected { ripple: false },
+        ShortcutEvent::SplitAtPlayhead,
+        ShortcutEvent::ZoomIn,
+        ShortcutEvent::ShuttleForward,
+        ShortcutEvent::ImportMedia,
+        ShortcutEvent::NewProject,
+        ShortcutEvent::ToggleMagic,
+        ShortcutEvent::OpenSettings,
+    ] {
+        assert!(
+            !is_shortcut_allowed_with_modals(blocked, &state),
+            "{blocked:?} must be suppressed while help_modal_open is true"
+        );
+    }
+
+    // Escape and ToggleHelpModal remain allowed while Help modal is open.
+    assert!(is_shortcut_allowed_with_modals(ShortcutEvent::Escape, &state));
+    assert!(is_shortcut_allowed_with_modals(
+        ShortcutEvent::ToggleHelpModal,
+        &state
+    ));
+
+    // Escape closes Help modal without resetting active tool.
+    apply_shortcut(ShortcutEvent::Escape, &mut state, &mut timeline, &mut actions);
+    assert!(!state.help_modal_open);
+    assert_eq!(state.tool, EditTool::Blade);
+}
+
+#[test]
+fn compute_zoom_fit_px_per_sec_handles_empty_short_medium_and_ten_hour_timelines() {
+    let lane_w = 1000.0;
+
+    // Empty timeline or non-positive viewport falls back to DEFAULT_ZOOM_PX_PER_SEC.
+    assert_eq!(compute_zoom_fit_px_per_sec(0, lane_w), DEFAULT_ZOOM_PX_PER_SEC);
+    assert_eq!(
+        compute_zoom_fit_px_per_sec(-5_000_000, lane_w),
+        DEFAULT_ZOOM_PX_PER_SEC
+    );
+    assert_eq!(
+        compute_zoom_fit_px_per_sec(10 * MICROS_PER_SEC, 0.0),
+        DEFAULT_ZOOM_PX_PER_SEC
+    );
+    assert_eq!(
+        compute_zoom_fit_px_per_sec(10 * MICROS_PER_SEC, -200.0),
+        DEFAULT_ZOOM_PX_PER_SEC
+    );
+
+    // 5s timeline on 1000px lane -> ~920px / 5s = 184 px/s
+    let fit_5s = compute_zoom_fit_px_per_sec(5 * MICROS_PER_SEC, lane_w);
+    assert!((MIN_ZOOM_PX_PER_SEC..=MAX_ZOOM_PX_PER_SEC).contains(&fit_5s));
+    assert!((fit_5s - 184.0).abs() < 1.0, "expected ~184.0, got {fit_5s}");
+
+    // 60s timeline on 1000px lane -> ~920px / 60s = 15.33 px/s
+    let fit_60s = compute_zoom_fit_px_per_sec(60 * MICROS_PER_SEC, lane_w);
+    assert!((MIN_ZOOM_PX_PER_SEC..=MAX_ZOOM_PX_PER_SEC).contains(&fit_60s));
+    assert!((fit_60s - 15.333).abs() < 0.5, "expected ~15.33, got {fit_60s}");
+
+    // 10-hour timeline -> clamped cleanly to MIN_ZOOM_PX_PER_SEC
+    let ten_hours_us = 10 * 3600 * MICROS_PER_SEC;
+    let fit_10h = compute_zoom_fit_px_per_sec(ten_hours_us, lane_w);
+    assert_eq!(fit_10h, MIN_ZOOM_PX_PER_SEC);
+
+    // Ultra-short 0.1s timeline -> clamped cleanly to MAX_ZOOM_PX_PER_SEC
+    let fit_tiny = compute_zoom_fit_px_per_sec(100_000, lane_w);
+    assert_eq!(fit_tiny, MAX_ZOOM_PX_PER_SEC);
+}
+
+#[test]
+fn handle_shortcuts_end_to_end_gates_help_modal_and_renders_help_modal_bilingually() {
+    use app_egui::i18n::Lang;
+    use app_egui::ui::help_modal;
+
+    let ctx = egui::Context::default();
+    let mut state = EditorState::new();
+    let mut timeline = TimelineInteraction::new();
+    let mut actions = UiActions::default();
+
+    // Open Help modal and render it in both zh-CN and en without panicking.
+    state.help_modal_open = true;
+    for lang in [Lang::ZhCn, Lang::En] {
+        state.lang = lang;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            help_modal::show(ctx, &mut state);
+        });
+        assert!(state.help_modal_open);
+    }
+
+    // Pressing Space while Help modal is open must NOT trigger playback.
+    let space_input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(space_input, |ctx| {
+        handle_shortcuts(ctx, &mut state, &mut timeline, &mut actions);
+    });
+    assert!(!actions.toggle_play);
+    assert!(state.help_modal_open);
+
+    // Pressing F1 while Help modal is open toggles it closed cleanly.
+    let f1_input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::F1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(f1_input, |ctx| {
+        handle_shortcuts(ctx, &mut state, &mut timeline, &mut actions);
+    });
+    assert!(!state.help_modal_open);
 }
 

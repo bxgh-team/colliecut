@@ -13,7 +13,8 @@ use project_model::{
 
 use crate::i18n::{TextKey, tr};
 use crate::state::{
-    AssetRuntimeCache, EditTool, EditorState, MAX_ZOOM_PX_PER_SEC, MIN_ZOOM_PX_PER_SEC,
+    AssetRuntimeCache, DEFAULT_ZOOM_PX_PER_SEC, EditTool, EditorState, MAX_ZOOM_PX_PER_SEC,
+    MIN_ZOOM_PX_PER_SEC,
 };
 use crate::theme;
 use crate::ui::UiActions;
@@ -302,14 +303,22 @@ pub fn zoom_around_x(
     (new_zoom, new_scroll)
 }
 
+/// Computes a zoom level (`px/sec`) that fits `duration_us` comfortably inside ~92% of
+/// `lane_width_px`, leaving subtle right-side breathing room, clamped to
+/// `[MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC]`.
+/// Returns [`DEFAULT_ZOOM_PX_PER_SEC`] when `duration_us <= 0` or `lane_width_px <= 0.0`.
+pub fn compute_zoom_fit_px_per_sec(duration_us: Micros, lane_width_px: f32) -> f32 {
+    if duration_us <= 0 || !lane_width_px.is_finite() || lane_width_px <= 0.0 {
+        return DEFAULT_ZOOM_PX_PER_SEC;
+    }
+    let dur_sec = (duration_us as f64) / (MICROS_PER_SEC as f64);
+    let usable_w = (lane_width_px as f64) * 0.92;
+    (usable_w / dur_sec).clamp(MIN_ZOOM_PX_PER_SEC as f64, MAX_ZOOM_PX_PER_SEC as f64) as f32
+}
+
 /// Computes a zoom level that fits `duration_us` comfortably inside `viewport_width_px`.
 pub fn fit_zoom_for_duration(duration_us: Micros, viewport_width_px: f32) -> f32 {
-    if duration_us <= 0 || viewport_width_px <= 20.0 {
-        return 80.0;
-    }
-    let dur_sec = (duration_us as f64 / MICROS_PER_SEC as f64).max(0.5);
-    let usable_w = (viewport_width_px * 0.92).max(20.0) as f64;
-    (usable_w / dur_sec).clamp(MIN_ZOOM_PX_PER_SEC as f64, MAX_ZOOM_PX_PER_SEC as f64) as f32
+    compute_zoom_fit_px_per_sec(duration_us, viewport_width_px)
 }
 
 /// Snaps `raw_us` to the closest candidate timestamp within `threshold_px` screen pixels.
@@ -632,6 +641,7 @@ pub fn show(
 ) {
     let total_rect = ui.available_rect_before_wrap();
     let lane_viewport_w = (total_rect.width() - HEADER_WIDTH).max(120.0);
+    state.last_timeline_lane_width = lane_viewport_w;
 
     // 1. Compact Toolbar (32px)
     render_toolbar(ui, state, lane_viewport_w);
@@ -961,7 +971,7 @@ fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_viewport_w: f
                 ui.spacing_mut().item_spacing.x = 4.0;
 
                 if toolbar_btn(ui, tr(lang, TextKey::FitToView), true).clicked() {
-                    let fit = fit_zoom_for_duration(duration_us, lane_viewport_w);
+                    let fit = compute_zoom_fit_px_per_sec(duration_us, lane_viewport_w);
                     state.set_zoom(fit);
                     state.scroll_x_px = 0.0;
                 }
