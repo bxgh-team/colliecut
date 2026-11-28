@@ -792,6 +792,9 @@ impl SpikeApp {
             audio_tracks.push(AudioTrackSource {
                 samples_48k_stereo: Arc::clone(&clip_a.audio_samples),
                 offset_us: 0,
+                source_start_us: 0,
+                duration_us: None,
+                speed: 1.0,
                 gain,
                 fade_in_us: 0,
                 fade_out_us: 0,
@@ -803,6 +806,9 @@ impl SpikeApp {
             audio_tracks.push(AudioTrackSource {
                 samples_48k_stereo: Arc::clone(&clip_b.audio_samples),
                 offset_us: 0,
+                source_start_us: 0,
+                duration_us: None,
+                speed: 1.0,
                 gain,
                 fade_in_us: 0,
                 fade_out_us: 0,
@@ -1189,6 +1195,9 @@ impl SpikeApp {
             audio_tracks.push(AudioTrackSource {
                 samples_48k_stereo: Arc::clone(&clip_a.audio_samples),
                 offset_us: 0,
+                source_start_us: 0,
+                duration_us: None,
+                speed: 1.0,
                 gain,
                 fade_in_us: 0,
                 fade_out_us: 0,
@@ -1200,6 +1209,9 @@ impl SpikeApp {
             audio_tracks.push(AudioTrackSource {
                 samples_48k_stereo: Arc::clone(&clip_b.audio_samples),
                 offset_us: 0,
+                source_start_us: 0,
+                duration_us: None,
+                speed: 1.0,
                 gain,
                 fade_in_us: 0,
                 fade_out_us: 0,

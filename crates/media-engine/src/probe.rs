@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ffmpeg_next::ffi;
+use project_model::MediaKind;
 use project_model::time::{FrameRate, Micros, Rational, pts_to_micros};
 use thiserror::Error;
 
@@ -28,6 +29,20 @@ pub struct ProbeInfo {
     pub audio_sample_rate: Option<u32>,
 }
 
+/// Unified media metadata for video, audio-only, and still image files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaProbeInfo {
+    pub kind: MediaKind,
+    pub duration_us: Micros,
+    pub width: u32,
+    pub height: u32,
+    pub fps: FrameRate,
+    pub has_audio: bool,
+    pub color_space: ColorSpace,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+}
+
 /// Errors produced while probing, opening, seeking, or decoding media files.
 #[derive(Debug, Error)]
 pub enum MediaError {
@@ -43,6 +58,12 @@ pub enum MediaError {
 
     #[error("no video stream found in '{0}'")]
     NoVideoStream(PathBuf),
+
+    #[error("no video or audio stream found in '{0}'")]
+    NoMediaStream(PathBuf),
+
+    #[error("failed to decode image '{path}': {message}")]
+    ImageFailed { path: PathBuf, message: String },
 
     #[error("video codec not found: {0}")]
     CodecNotFound(String),
@@ -91,6 +112,95 @@ pub fn probe_file(path: &Path) -> Result<ProbeInfo, MediaError> {
     })?;
     let (info, _, _) = probe_from_input(&input, path)?;
     Ok(info)
+}
+
+const DEFAULT_IMAGE_DURATION_US: Micros = 5_000_000;
+const DEFAULT_MEDIA_FPS: FrameRate = FrameRate { num: 30, den: 1 };
+
+fn codec_name_from_params(params: &ffmpeg_next::codec::Parameters) -> String {
+    unsafe {
+        let par = params.as_ptr();
+        let name_ptr = ffi::avcodec_get_name((*par).codec_id);
+        if name_ptr.is_null() {
+            "unknown".to_string()
+        } else {
+            CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Probes any supported media file (video, audio-only, or still image PNG/JPEG).
+pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, MediaError> {
+    if crate::image_loader::is_image_extension(path) {
+        let (width, height) = crate::image_loader::probe_image_dimensions(path)?;
+        return Ok(MediaProbeInfo {
+            kind: MediaKind::Image,
+            duration_us: DEFAULT_IMAGE_DURATION_US,
+            width,
+            height,
+            fps: DEFAULT_MEDIA_FPS,
+            has_audio: false,
+            color_space: ColorSpace::Rec709,
+            video_codec: None,
+            audio_codec: None,
+        });
+    }
+
+    ensure_ffmpeg_init()?;
+    let input = ffmpeg_next::format::input(path).map_err(|source| MediaError::OpenFailed {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let audio_stream = input.streams().best(ffmpeg_next::media::Type::Audio);
+    let audio_codec = audio_stream
+        .as_ref()
+        .map(|s| codec_name_from_params(&s.parameters()));
+
+    let has_real_video = input
+        .streams()
+        .best(ffmpeg_next::media::Type::Video)
+        .is_some_and(|s| {
+            let disposition = unsafe { (*s.as_ptr()).disposition };
+            (disposition & ffi::AV_DISPOSITION_ATTACHED_PIC) == 0
+        });
+
+    if has_real_video {
+        let (info, _, _) = probe_from_input(&input, path)?;
+        return Ok(MediaProbeInfo {
+            kind: MediaKind::Video,
+            duration_us: info.duration_us,
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+            has_audio: info.has_audio,
+            color_space: info.color_space,
+            video_codec: Some(info.video_codec),
+            audio_codec,
+        });
+    }
+
+    if let Some(audio_s) = audio_stream {
+        let tb = audio_s.time_base();
+        let audio_tb = Rational {
+            num: tb.numerator() as i64,
+            den: tb.denominator() as i64,
+        };
+        let duration_us = extract_duration_us(&input, &audio_s, audio_tb);
+        return Ok(MediaProbeInfo {
+            kind: MediaKind::Audio,
+            duration_us,
+            width: 0,
+            height: 0,
+            fps: DEFAULT_MEDIA_FPS,
+            has_audio: true,
+            color_space: ColorSpace::Unknown,
+            video_codec: None,
+            audio_codec,
+        });
+    }
+
+    Err(MediaError::NoMediaStream(path.to_path_buf()))
 }
 
 /// Extracts `ProbeInfo`, best video stream index, and video stream timebase from an open input.

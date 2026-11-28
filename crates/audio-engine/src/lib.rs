@@ -7,9 +7,8 @@ pub use clock::MasterClock;
 pub use mixer::{AudioTrackSource, mix_window};
 pub use project_model;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,10 +26,49 @@ pub fn crate_ready() -> bool {
     true
 }
 
+struct TracksSlot {
+    version: AtomicU64,
+    tracks: Mutex<Arc<Vec<AudioTrackSource>>>,
+}
+
+impl TracksSlot {
+    fn new(tracks: Vec<AudioTrackSource>) -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            tracks: Mutex::new(Arc::new(tracks)),
+        }
+    }
+
+    fn set(&self, tracks: Vec<AudioTrackSource>) {
+        {
+            let mut guard = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Arc::new(tracks);
+        }
+        self.version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn current(&self) -> (u64, Arc<Vec<AudioTrackSource>>) {
+        let ver = self.version.load(Ordering::Acquire);
+        let guard = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+        (ver, Arc::clone(&*guard))
+    }
+
+    fn try_refresh(&self, current_ver: &mut u64, local: &mut Arc<Vec<AudioTrackSource>>) {
+        let ver = self.version.load(Ordering::Acquire);
+        if ver != *current_ver
+            && let Ok(guard) = self.tracks.try_lock()
+        {
+            *local = Arc::clone(&*guard);
+            *current_ver = ver;
+        }
+    }
+}
+
 /// Real-time audio playback engine driving [`MasterClock`] via `cpal` or a monotonic wall-clock
 /// fallback when no audio output device is available.
 pub struct AudioEngine {
     clock: MasterClock,
+    tracks_slot: Arc<TracksSlot>,
     stop_flag: Arc<AtomicBool>,
     host_thread: Option<JoinHandle<()>>,
 }
@@ -40,17 +78,18 @@ impl AudioEngine {
     /// and falling back cleanly to a monotonic `Instant` driver thread otherwise.
     pub fn start(tracks: Vec<AudioTrackSource>) -> Self {
         let clock = MasterClock::new();
+        let tracks_slot = Arc::new(TracksSlot::new(tracks));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
         let thread_clock = clock.clone();
+        let thread_tracks = Arc::clone(&tracks_slot);
         let thread_stop = Arc::clone(&stop_flag);
-        let tracks = Arc::new(tracks);
 
         let host_thread = thread::Builder::new()
             .name("audio-engine-host".to_string())
             .spawn(move || {
-                run_audio_host(tracks, thread_clock, thread_stop, ready_tx);
+                run_audio_host(thread_tracks, thread_clock, thread_stop, ready_tx);
             })
             .expect("failed to spawn audio-engine-host thread");
 
@@ -58,6 +97,7 @@ impl AudioEngine {
 
         Self {
             clock,
+            tracks_slot,
             stop_flag,
             host_thread: Some(host_thread),
         }
@@ -66,6 +106,11 @@ impl AudioEngine {
     /// Returns a cloneable handle to the shared [`MasterClock`].
     pub fn clock(&self) -> MasterClock {
         self.clock.clone()
+    }
+
+    /// Replaces the active audio tracks smoothly without reopening the audio output stream.
+    pub fn set_tracks(&self, tracks: Vec<AudioTrackSource>) {
+        self.tracks_slot.set(tracks);
     }
 }
 
@@ -80,6 +125,8 @@ impl Drop for AudioEngine {
 }
 
 struct CallbackState {
+    tracks_slot: Arc<TracksSlot>,
+    tracks_ver: u64,
     tracks: Arc<Vec<AudioTrackSource>>,
     clock: MasterClock,
     device_rate: u32,
@@ -94,13 +141,16 @@ struct CallbackState {
 
 impl CallbackState {
     fn new(
-        tracks: Arc<Vec<AudioTrackSource>>,
+        tracks_slot: Arc<TracksSlot>,
         clock: MasterClock,
         device_rate: u32,
         channels: usize,
     ) -> Self {
         let (_, epoch, _) = clock.snapshot();
+        let (tracks_ver, tracks) = tracks_slot.current();
         Self {
+            tracks_slot,
+            tracks_ver,
             tracks,
             clock,
             device_rate: device_rate.max(1),
@@ -137,6 +187,9 @@ impl CallbackState {
             return;
         }
 
+        self.tracks_slot
+            .try_refresh(&mut self.tracks_ver, &mut self.tracks);
+
         let (playing, seek_epoch, start_pos_us) = self.clock.snapshot();
         if !playing {
             for sample in data.iter_mut() {
@@ -158,7 +211,12 @@ impl CallbackState {
             while written < total_dev_frames {
                 let chunk = (total_dev_frames - written).min(SCRATCH_48K_FRAMES);
                 let scratch_slice = &mut self.scratch[..chunk * TARGET_CHANNELS];
-                mix_window(&self.tracks, self.sample_48k_int + written, chunk, scratch_slice);
+                mix_window(
+                    &self.tracks,
+                    self.sample_48k_int + written,
+                    chunk,
+                    scratch_slice,
+                );
                 write_interleaved_chunk(
                     scratch_slice,
                     &mut data[written * self.channels..(written + chunk) * self.channels],
@@ -170,8 +228,8 @@ impl CallbackState {
         } else {
             let dev_rate = self.device_rate as u128;
             let tgt_rate = TARGET_SAMPLE_RATE as u128;
-            let max_dev_chunk = (((SCRATCH_48K_FRAMES - 3) as u128 * dev_rate) / tgt_rate)
-                .max(1) as usize;
+            let max_dev_chunk =
+                (((SCRATCH_48K_FRAMES - 3) as u128 * dev_rate) / tgt_rate).max(1) as usize;
 
             let mut dev_written = 0usize;
             while dev_written < total_dev_frames {
@@ -187,8 +245,8 @@ impl CallbackState {
                 let scratch_slice = &mut self.scratch[..needed_48k * TARGET_CHANNELS];
                 mix_window(&self.tracks, base_48k, needed_48k, scratch_slice);
 
-                let out_slice =
-                    &mut data[dev_written * self.channels..(dev_written + chunk_dev) * self.channels];
+                let out_slice = &mut data
+                    [dev_written * self.channels..(dev_written + chunk_dev) * self.channels];
                 for j in 0..chunk_dev {
                     let num = self.sample_48k_rem + ((dev_written + j) as u128) * tgt_rate;
                     let abs_idx0 = self.sample_48k_int + (num / dev_rate) as usize;
@@ -266,14 +324,14 @@ fn write_interleaved_chunk<T: Sample + FromSample<f32>>(
 fn build_typed_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    tracks: Arc<Vec<AudioTrackSource>>,
+    tracks_slot: Arc<TracksSlot>,
     clock: MasterClock,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
     let mut state = CallbackState::new(
-        tracks,
+        tracks_slot,
         clock,
         config.sample_rate.0,
         config.channels as usize,
@@ -293,7 +351,7 @@ where
 }
 
 fn try_start_cpal(
-    tracks: Arc<Vec<AudioTrackSource>>,
+    tracks_slot: Arc<TracksSlot>,
     clock: MasterClock,
 ) -> Result<(cpal::Stream, u32, u16, SampleFormat), String> {
     let host = cpal::default_host();
@@ -310,11 +368,11 @@ fn try_start_cpal(
     let config: cpal::StreamConfig = supported.into();
 
     let stream = match sample_format {
-        SampleFormat::F32 => build_typed_stream::<f32>(&device, &config, tracks, clock)?,
-        SampleFormat::F64 => build_typed_stream::<f64>(&device, &config, tracks, clock)?,
-        SampleFormat::I16 => build_typed_stream::<i16>(&device, &config, tracks, clock)?,
-        SampleFormat::I32 => build_typed_stream::<i32>(&device, &config, tracks, clock)?,
-        SampleFormat::U16 => build_typed_stream::<u16>(&device, &config, tracks, clock)?,
+        SampleFormat::F32 => build_typed_stream::<f32>(&device, &config, tracks_slot, clock)?,
+        SampleFormat::F64 => build_typed_stream::<f64>(&device, &config, tracks_slot, clock)?,
+        SampleFormat::I16 => build_typed_stream::<i16>(&device, &config, tracks_slot, clock)?,
+        SampleFormat::I32 => build_typed_stream::<i32>(&device, &config, tracks_slot, clock)?,
+        SampleFormat::U16 => build_typed_stream::<u16>(&device, &config, tracks_slot, clock)?,
         other => return Err(format!("unsupported cpal sample format: {other}")),
     };
 
@@ -326,12 +384,12 @@ fn try_start_cpal(
 }
 
 fn run_audio_host(
-    tracks: Arc<Vec<AudioTrackSource>>,
+    tracks_slot: Arc<TracksSlot>,
     clock: MasterClock,
     stop_flag: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<()>,
 ) {
-    match try_start_cpal(tracks, clock.clone()) {
+    match try_start_cpal(tracks_slot, clock.clone()) {
         Ok((stream, sample_rate, channels, sample_format)) => {
             info!(
                 sample_rate,
@@ -395,7 +453,7 @@ fn run_wall_clock_fallback(clock: &MasterClock, stop_flag: &AtomicBool) {
 mod tests {
     use super::*;
 
-    fn make_ramp_track(frame_count: usize) -> Arc<Vec<AudioTrackSource>> {
+    fn make_ramp_slot(frame_count: usize) -> Arc<TracksSlot> {
         let mut samples = Vec::with_capacity(frame_count * 2);
         let scale = 1.0 / (frame_count as f32);
         for i in 0..frame_count {
@@ -403,23 +461,26 @@ mod tests {
             samples.push(v);
             samples.push(-v);
         }
-        Arc::new(vec![AudioTrackSource {
+        Arc::new(TracksSlot::new(vec![AudioTrackSource {
             samples_48k_stereo: Arc::new(samples),
             offset_us: 0,
+            source_start_us: 0,
+            duration_us: None,
+            speed: 1.0,
             gain: 1.0,
             fade_in_us: 0,
             fade_out_us: 0,
-        }])
+        }]))
     }
 
     #[test]
     fn callback_48khz_512_frame_buffers_have_no_duplication_or_drops() {
         let total_frames = 4096;
-        let tracks = make_ramp_track(total_frames);
+        let slot = make_ramp_slot(total_frames);
         let clock = MasterClock::new();
         clock.play();
 
-        let mut state = CallbackState::new(Arc::clone(&tracks), clock.clone(), 48_000, 2);
+        let mut state = CallbackState::new(Arc::clone(&slot), clock.clone(), 48_000, 2);
         let mut buf = vec![0.0f32; 512 * 2];
 
         for cb in 0..6 {
@@ -446,11 +507,11 @@ mod tests {
     #[test]
     fn callback_44_1khz_512_frame_buffers_progress_monotonically_across_boundaries() {
         let total_frames = 8192;
-        let tracks = make_ramp_track(total_frames);
+        let slot = make_ramp_slot(total_frames);
         let clock = MasterClock::new();
         clock.play();
 
-        let mut state = CallbackState::new(Arc::clone(&tracks), clock.clone(), 44_100, 2);
+        let mut state = CallbackState::new(Arc::clone(&slot), clock.clone(), 44_100, 2);
         let mut buf = vec![0.0f32; 512 * 2];
 
         let mut prev_l = -1.0f32;
@@ -470,11 +531,11 @@ mod tests {
     #[test]
     fn callback_re_seeds_cursor_only_on_seek_or_resume() {
         let total_frames = 100_000;
-        let tracks = make_ramp_track(total_frames);
+        let slot = make_ramp_slot(total_frames);
         let clock = MasterClock::new();
         clock.play();
 
-        let mut state = CallbackState::new(Arc::clone(&tracks), clock.clone(), 48_000, 2);
+        let mut state = CallbackState::new(Arc::clone(&slot), clock.clone(), 48_000, 2);
         let mut buf = vec![0.0f32; 512 * 2];
         state.render(&mut buf);
 

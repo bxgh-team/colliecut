@@ -4,11 +4,17 @@ use project_model::time::{MICROS_PER_SEC, Micros};
 
 use crate::audio_decoder::{TARGET_CHANNELS, TARGET_SAMPLE_RATE};
 
+const MIN_SPEED: f64 = 0.25;
+const MAX_SPEED: f64 = 4.0;
+
 /// A pre-decoded 48 kHz interleaved stereo audio track placed on the timeline.
 #[derive(Debug, Clone)]
 pub struct AudioTrackSource {
     pub samples_48k_stereo: Arc<Vec<f32>>,
     pub offset_us: Micros,
+    pub source_start_us: Micros,
+    pub duration_us: Option<Micros>,
+    pub speed: f64,
     pub gain: f32,
     pub fade_in_us: Micros,
     pub fade_out_us: Micros,
@@ -50,7 +56,9 @@ fn soft_clip(x: f32) -> f32 {
 }
 
 /// Mixes active `tracks` for `[start_sample, start_sample + frame_count)` into interleaved stereo
-/// `out`, applying gain, linear fade-in/out envelopes, and soft-clipping to `[-1.0, 1.0]`.
+/// `out`, respecting `source_start_us`, `duration_us`, constant-speed linear resampling (`speed`
+/// clamped to `[0.25, 4.0]`), gain, linear fade-in/out envelopes over the trimmed clip duration,
+/// and soft-clipping to `[-1.0, 1.0]`.
 pub fn mix_window(
     tracks: &[AudioTrackSource],
     start_sample: usize,
@@ -71,6 +79,41 @@ pub fn mix_window(
             continue;
         }
 
+        let speed = if track.speed.is_finite() {
+            track.speed.clamp(MIN_SPEED, MAX_SPEED)
+        } else {
+            1.0
+        };
+        let is_unit_speed = (speed - 1.0).abs() < 1e-9;
+
+        let src_start_frames = us_to_48k_frames(track.source_start_us.max(0)).max(0) as usize;
+        if src_start_frames >= track_frames {
+            continue;
+        }
+        let avail_src_frames = track_frames - src_start_frames;
+        let max_timeline_frames_from_src = if is_unit_speed {
+            avail_src_frames
+        } else {
+            ((avail_src_frames as f64) / speed).ceil().max(0.0) as usize
+        };
+
+        let (clip_timeline_frames, clip_dur_us) = match track.duration_us {
+            Some(dur_us) => {
+                if dur_us <= 0 {
+                    continue;
+                }
+                let requested_frames = us_to_48k_frames(dur_us).max(0) as usize;
+                (requested_frames.min(max_timeline_frames_from_src), dur_us)
+            }
+            None => (
+                max_timeline_frames_from_src,
+                frame_to_us(max_timeline_frames_from_src),
+            ),
+        };
+        if clip_timeline_frames == 0 {
+            continue;
+        }
+
         let offset_frames = us_to_48k_frames(track.offset_us);
         let start_rel = (start_sample as i128) - (offset_frames as i128);
         let i_start = if start_rel < 0 {
@@ -78,29 +121,46 @@ pub fn mix_window(
         } else {
             0
         };
-        let i_end = ((track_frames as i128 - start_rel).max(0) as usize).min(frames);
+        let i_end = ((clip_timeline_frames as i128 - start_rel).max(0) as usize).min(frames);
         if i_start >= i_end {
             continue;
         }
 
         let samples = &track.samples_48k_stereo;
         let has_fades = track.fade_in_us > 0 || track.fade_out_us > 0;
-        let track_duration_us = if has_fades {
-            frame_to_us(track_frames)
-        } else {
-            0
-        };
 
         for i in i_start..i_end {
-            let src_frame = (start_rel + i as i128) as usize;
+            let rel_frame = (start_rel + i as i128) as usize;
+            let (l, r) = if is_unit_speed {
+                let src_frame = src_start_frames + rel_frame;
+                if src_frame >= track_frames {
+                    break;
+                }
+                let src_idx = src_frame * TARGET_CHANNELS;
+                (samples[src_idx], samples[src_idx + 1])
+            } else {
+                let src_pos = (src_start_frames as f64) + (rel_frame as f64) * speed;
+                if src_pos < 0.0 || src_pos >= (track_frames as f64) {
+                    continue;
+                }
+                let idx0 = src_pos.floor() as usize;
+                let idx1 = (idx0 + 1).min(track_frames - 1);
+                let frac = (src_pos - (idx0 as f64)) as f32;
+                let i0 = idx0 * TARGET_CHANNELS;
+                let i1 = idx1 * TARGET_CHANNELS;
+                let l = samples[i0] + (samples[i1] - samples[i0]) * frac;
+                let r = samples[i0 + 1] + (samples[i1 + 1] - samples[i0 + 1]) * frac;
+                (l, r)
+            };
+
             let gain = if has_fades {
-                let local_us = frame_to_us(src_frame);
+                let local_us = frame_to_us(rel_frame);
                 let mut env = 1.0f32;
                 if track.fade_in_us > 0 && local_us < track.fade_in_us {
                     env *= (local_us.max(0) as f32) / (track.fade_in_us as f32);
                 }
                 if track.fade_out_us > 0 {
-                    let remaining_us = track_duration_us.saturating_sub(local_us);
+                    let remaining_us = clip_dur_us.saturating_sub(local_us);
                     if remaining_us < track.fade_out_us {
                         env *= (remaining_us.max(0) as f32) / (track.fade_out_us as f32);
                     }
@@ -110,10 +170,9 @@ pub fn mix_window(
                 track.gain
             };
 
-            let src_idx = src_frame * TARGET_CHANNELS;
             let dst_idx = i * TARGET_CHANNELS;
-            out[dst_idx] += samples[src_idx] * gain;
-            out[dst_idx + 1] += samples[src_idx + 1] * gain;
+            out[dst_idx] += l * gain;
+            out[dst_idx + 1] += r * gain;
         }
     }
 

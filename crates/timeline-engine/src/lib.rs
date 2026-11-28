@@ -1,0 +1,518 @@
+pub mod export;
+pub mod player;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+
+pub use audio_engine;
+use gpu_compositor::{
+    BasicGrade, CompositorError, GpuCompositor, LayerSource, LayerTransform, LookId,
+    RasterizedText, RenderLayer, TextRasterizer, wgpu,
+};
+pub use gpu_compositor;
+use media_engine::{DecodeBackend, DecodedFrame, MediaError, RgbaFrame, VideoDecoder, load_image_rgba};
+pub use media_engine;
+use project_model::{AssetId, Clip, ClipKind, Project, time::Micros};
+pub use project_model;
+use tracing::warn;
+
+pub use export::{ProjectExportConfig, export_project};
+pub use player::{PlaybackTelemetry, TimelinePlaybackController, build_audio_tracks_from_project};
+
+/// Maximum number of open [`VideoDecoder`] instances retained in [`TimelineDecoderPool`].
+pub const MAX_OPEN_DECODERS: usize = 8;
+
+/// Maximum number of decoded still images cached in [`TimelineDecoderPool`].
+const MAX_CACHED_IMAGES: usize = 32;
+
+/// Maximum forward sequential frames stepped via `next_frame()` before falling back to `seek_exact`.
+const SEQUENTIAL_STEP_LIMIT_FRAMES: i64 = 3;
+
+/// Maximum `next_frame()` calls allowed inside one sequential step (guards VFR streams).
+const MAX_SEQUENTIAL_NEXT_CALLS: usize = 8;
+
+/// Resolved CPU-side pixel payload for a single visual layer at a timeline timestamp.
+#[derive(Debug, Clone)]
+pub enum ResolvedLayerSource {
+    Video(Arc<DecodedFrame>),
+    Image(Arc<RgbaFrame>),
+    Solid([f32; 4]),
+    Text(Arc<RasterizedText>),
+}
+
+/// Fully resolved visual layer ready to submit to [`GpuCompositor`].
+#[derive(Debug, Clone)]
+pub struct ResolvedLayer {
+    pub source: ResolvedLayerSource,
+    pub opacity: f32,
+    pub look: LookId,
+    pub grade: BasicGrade,
+    pub transform: LayerTransform,
+    pub apply_aspect_fit: bool,
+}
+
+/// All visual layers evaluated and decoded for one timeline timestamp.
+#[derive(Debug, Clone)]
+pub struct ResolvedFrame {
+    pub timeline_pts_us: Micros,
+    pub layers: Vec<ResolvedLayer>,
+    pub primary_backend: Option<DecodeBackend>,
+}
+
+type DecoderKey = (AssetId, usize);
+
+struct DecoderEntry {
+    path: PathBuf,
+    decoder: VideoDecoder,
+    last_pts_us: Option<Micros>,
+    last_frame: Option<Arc<DecodedFrame>>,
+    last_used: u64,
+}
+
+struct ImageCacheEntry {
+    path: PathBuf,
+    frame: Arc<RgbaFrame>,
+    last_used: u64,
+}
+
+/// Bounded LRU decoder pool + still-image cache + OS-font text rasterizer for resolving timeline frames.
+pub struct TimelineDecoderPool {
+    backend: DecodeBackend,
+    decoders: HashMap<DecoderKey, DecoderEntry>,
+    images: HashMap<AssetId, ImageCacheEntry>,
+    text_rasterizer: TextRasterizer,
+    access_seq: u64,
+}
+
+impl TimelineDecoderPool {
+    /// Creates an empty decoder pool using `backend` for video decoding.
+    pub fn new(backend: DecodeBackend) -> Self {
+        Self {
+            backend,
+            decoders: HashMap::new(),
+            images: HashMap::new(),
+            text_rasterizer: TextRasterizer::new(),
+            access_seq: 0,
+        }
+    }
+
+    /// Updates the preferred decode backend, clearing cached decoders if it changed.
+    pub fn set_backend(&mut self, backend: DecodeBackend) {
+        if self.backend != backend {
+            self.backend = backend;
+            self.decoders.clear();
+        }
+    }
+
+    /// Drops all open FFmpeg video decoders.
+    pub fn clear_decoders(&mut self) {
+        self.decoders.clear();
+    }
+
+    /// Number of currently open video decoders in the bounded LRU pool.
+    pub fn open_decoder_count(&self) -> usize {
+        self.decoders.len()
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    fn load_image_cached(
+        &mut self,
+        asset_id: &AssetId,
+        path: &Path,
+    ) -> Result<Arc<RgbaFrame>, MediaError> {
+        let seq = self.next_seq();
+        if let Some(entry) = self.images.get_mut(asset_id)
+            && entry.path == path
+        {
+            entry.last_used = seq;
+            return Ok(Arc::clone(&entry.frame));
+        }
+
+        let loaded = Arc::new(load_image_rgba(path)?);
+        if self.images.len() >= MAX_CACHED_IMAGES
+            && let Some(lru_id) = self
+                .images
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.images.remove(&lru_id);
+        }
+        self.images.insert(
+            asset_id.clone(),
+            ImageCacheEntry {
+                path: path.to_path_buf(),
+                frame: Arc::clone(&loaded),
+                last_used: seq,
+            },
+        );
+        Ok(loaded)
+    }
+
+    fn evict_lru_decoders(&mut self) {
+        while self.decoders.len() > MAX_OPEN_DECODERS {
+            let Some(lru_key) = self
+                .decoders
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.decoders.remove(&lru_key);
+        }
+    }
+
+    /// Evaluates active visual layers at `timeline_t_us`, decodes video layers (in parallel when
+    /// `>= 2` video clips overlap such as V1+V2 or Cross-Dissolve), loads cached still images,
+    /// and rasterizes text clips at `(canvas_w, canvas_h)`.
+    pub fn resolve_frame_at(
+        &mut self,
+        project: &Project,
+        timeline_t_us: Micros,
+        canvas_w: u32,
+        canvas_h: u32,
+        sequential: bool,
+    ) -> Result<ResolvedFrame, MediaError> {
+        let active_layers = project.active_video_layers_at(timeline_t_us);
+        if active_layers.is_empty() {
+            return Ok(ResolvedFrame {
+                timeline_pts_us: timeline_t_us,
+                layers: Vec::new(),
+                primary_backend: None,
+            });
+        }
+
+        struct VideoJob {
+            layer_idx: usize,
+            key: DecoderKey,
+            path: PathBuf,
+            source_time_us: Micros,
+            existing: Option<DecoderEntry>,
+        }
+
+        let mut key_occurrences: HashMap<(AssetId, usize), usize> = HashMap::new();
+        let mut video_jobs: Vec<VideoJob> = Vec::new();
+
+        for (layer_idx, active) in active_layers.iter().enumerate() {
+            if active.kind != ClipKind::Video {
+                continue;
+            }
+            let Some(clip) = project.clip(&active.clip_id) else {
+                continue;
+            };
+            let Some(asset_id) = clip.asset_id.as_ref() else {
+                continue;
+            };
+            let Some(asset) = project.asset(asset_id) else {
+                continue;
+            };
+
+            let base = (asset_id.clone(), active.track_index);
+            let occ = key_occurrences.entry(base).or_insert(0);
+            let slot_track = active.track_index.saturating_add((*occ).saturating_mul(10_000));
+            *occ += 1;
+            let key = (asset_id.clone(), slot_track);
+            let path = PathBuf::from(&asset.path);
+
+            let existing = self.decoders.remove(&key).filter(|entry| entry.path == path);
+
+            video_jobs.push(VideoJob {
+                layer_idx,
+                key,
+                path,
+                source_time_us: active.source_time_us,
+                existing,
+            });
+        }
+
+        struct DecodedVideoResult {
+            layer_idx: usize,
+            key: DecoderKey,
+            entry: DecoderEntry,
+            frame: Option<Arc<DecodedFrame>>,
+            backend: DecodeBackend,
+        }
+
+        let backend = self.backend;
+        let decode_job = |job: VideoJob| -> Result<DecodedVideoResult, MediaError> {
+            let mut entry = match job.existing {
+                Some(entry) => entry,
+                None => {
+                    let decoder = VideoDecoder::open(&job.path, backend)?;
+                    DecoderEntry {
+                        path: job.path,
+                        decoder,
+                        last_pts_us: None,
+                        last_frame: None,
+                        last_used: 0,
+                    }
+                }
+            };
+            let active_backend = entry.decoder.active_backend();
+            let frame = decode_entry_at(&mut entry, job.source_time_us, sequential)?;
+            Ok(DecodedVideoResult {
+                layer_idx: job.layer_idx,
+                key: job.key,
+                entry,
+                frame,
+                backend: active_backend,
+            })
+        };
+
+        let mut decoded_video: HashMap<usize, (Arc<DecodedFrame>, DecodeBackend)> =
+            HashMap::with_capacity(video_jobs.len());
+
+        if video_jobs.len() >= 2 {
+            let results: Vec<_> = thread::scope(|s| {
+                let handles: Vec<_> = video_jobs
+                    .into_iter()
+                    .map(|job| s.spawn(move || decode_job(job)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(MediaError::DecodeFailed(
+                                "parallel video decode thread panicked".to_string(),
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+
+            for res in results {
+                let mut item = res?;
+                item.entry.last_used = self.next_seq();
+                self.decoders.insert(item.key, item.entry);
+                if let Some(frame) = item.frame {
+                    decoded_video.insert(item.layer_idx, (frame, item.backend));
+                }
+            }
+        } else if let Some(job) = video_jobs.into_iter().next() {
+            let mut item = decode_job(job)?;
+            item.entry.last_used = self.next_seq();
+            self.decoders.insert(item.key, item.entry);
+            if let Some(frame) = item.frame {
+                decoded_video.insert(item.layer_idx, (frame, item.backend));
+            }
+        }
+
+        self.evict_lru_decoders();
+
+        let mut layers = Vec::with_capacity(active_layers.len());
+        let mut primary_backend: Option<DecodeBackend> = None;
+
+        for (layer_idx, active) in active_layers.iter().enumerate() {
+            if active.opacity <= 0.0005 {
+                continue;
+            }
+            let Some(clip) = project.clip(&active.clip_id) else {
+                continue;
+            };
+            let (look, grade) = resolve_clip_color(clip);
+            let transform = resolve_clip_transform(clip);
+
+            match active.kind {
+                ClipKind::Video => {
+                    if let Some((frame, dec_backend)) = decoded_video.remove(&layer_idx) {
+                        if primary_backend.is_none() {
+                            primary_backend = Some(dec_backend);
+                        }
+                        layers.push(ResolvedLayer {
+                            source: ResolvedLayerSource::Video(frame),
+                            opacity: active.opacity,
+                            look,
+                            grade,
+                            transform,
+                            apply_aspect_fit: true,
+                        });
+                    }
+                }
+                ClipKind::Image => {
+                    let Some(asset_id) = clip.asset_id.as_ref() else {
+                        continue;
+                    };
+                    let Some(asset) = project.asset(asset_id) else {
+                        continue;
+                    };
+                    match self.load_image_cached(asset_id, Path::new(&asset.path)) {
+                        Ok(img) => {
+                            layers.push(ResolvedLayer {
+                                source: ResolvedLayerSource::Image(img),
+                                opacity: active.opacity,
+                                look,
+                                grade,
+                                transform,
+                                apply_aspect_fit: true,
+                            });
+                        }
+                        Err(err) => {
+                            warn!(
+                                path = %asset.path,
+                                error = %err,
+                                "failed to load still image layer; skipping"
+                            );
+                        }
+                    }
+                }
+                ClipKind::Solid => {
+                    layers.push(ResolvedLayer {
+                        source: ResolvedLayerSource::Solid(clip.color.to_array()),
+                        opacity: active.opacity,
+                        look,
+                        grade,
+                        transform,
+                        apply_aspect_fit: false,
+                    });
+                }
+                ClipKind::Text => {
+                    let raster = self.text_rasterizer.rasterize(&clip.text, canvas_w, canvas_h);
+                    layers.push(ResolvedLayer {
+                        source: ResolvedLayerSource::Text(raster),
+                        opacity: active.opacity,
+                        look: LookId::None,
+                        grade: BasicGrade::default(),
+                        transform: LayerTransform::default(),
+                        apply_aspect_fit: false,
+                    });
+                }
+                ClipKind::Audio => {}
+            }
+        }
+
+        Ok(ResolvedFrame {
+            timeline_pts_us: timeline_t_us,
+            layers,
+            primary_backend,
+        })
+    }
+}
+
+fn resolve_clip_color(clip: &Clip) -> (LookId, BasicGrade) {
+    match clip.grade.as_ref() {
+        Some(g) => (LookId::from_name(&g.look), BasicGrade::from(g)),
+        None => (LookId::None, BasicGrade::default()),
+    }
+}
+
+fn resolve_clip_transform(clip: &Clip) -> LayerTransform {
+    match clip.transform.as_ref() {
+        Some(t) => LayerTransform::from(t),
+        None => LayerTransform::default(),
+    }
+}
+
+fn decode_entry_at(
+    entry: &mut DecoderEntry,
+    source_time_us: Micros,
+    sequential: bool,
+) -> Result<Option<Arc<DecodedFrame>>, MediaError> {
+    let target_us = source_time_us.max(0);
+    let frame_dur_us = entry.decoder.probe_info().fps.frame_duration_us().max(1);
+    let half_frame_us = (frame_dur_us / 2).max(1);
+
+    if let (Some(last_pts), Some(last_frame)) = (entry.last_pts_us, entry.last_frame.as_ref()) {
+        let delta = target_us - last_pts;
+        // Reuse cached frame with zero decode when target lands within half a frame (or slightly
+        // precedes last_pts during slow-motion < 1.0x or PTS quantization).
+        if delta.abs() <= half_frame_us || (sequential && delta < 0 && -delta <= frame_dur_us) {
+            return Ok(Some(Arc::clone(last_frame)));
+        }
+
+        // During sequential playback/export, step forward cheaply via next_frame() when slightly
+        // ahead instead of paying for a full keyframe seek + preroll.
+        if sequential && delta > 0 && delta <= frame_dur_us.saturating_mul(SEQUENTIAL_STEP_LIMIT_FRAMES)
+        {
+            for _ in 0..MAX_SEQUENTIAL_NEXT_CALLS {
+                match entry.decoder.next_frame()? {
+                    Some(frame) => {
+                        let pts = frame.pts_us;
+                        let arc = Arc::new(frame);
+                        entry.last_pts_us = Some(pts);
+                        entry.last_frame = Some(Arc::clone(&arc));
+                        if pts.saturating_add(half_frame_us) >= target_us {
+                            return Ok(Some(arc));
+                        }
+                    }
+                    None => {
+                        // Hold the tail frame cleanly on EOF (e.g. end of a cross-dissolve tail).
+                        return Ok(entry.last_frame.clone());
+                    }
+                }
+            }
+            return Ok(entry.last_frame.clone());
+        }
+    }
+
+    match entry.decoder.seek_exact(target_us)? {
+        Some(frame) => {
+            let pts = frame.pts_us;
+            let arc = Arc::new(frame);
+            entry.last_pts_us = Some(pts);
+            entry.last_frame = Some(Arc::clone(&arc));
+            Ok(Some(arc))
+        }
+        None => Ok(entry.last_frame.clone()),
+    }
+}
+
+fn to_render_layers(frame: &ResolvedFrame) -> Vec<RenderLayer<'_>> {
+    frame
+        .layers
+        .iter()
+        .map(|layer| {
+            let source = match &layer.source {
+                ResolvedLayerSource::Video(decoded) => LayerSource::Video(decoded.as_ref()),
+                ResolvedLayerSource::Image(img) => LayerSource::Rgba {
+                    data: img.rgba.as_slice(),
+                    width: img.width,
+                    height: img.height,
+                },
+                ResolvedLayerSource::Solid(color) => LayerSource::Solid(*color),
+                ResolvedLayerSource::Text(text) => LayerSource::Rgba {
+                    data: text.rgba.as_slice(),
+                    width: text.width,
+                    height: text.height,
+                },
+            };
+            RenderLayer {
+                source,
+                opacity: layer.opacity,
+                look: layer.look,
+                grade: layer.grade,
+                transform: layer.transform,
+                apply_aspect_fit: layer.apply_aspect_fit,
+            }
+        })
+        .collect()
+}
+
+/// Renders a [`ResolvedFrame`] directly into an on-screen or preview `wgpu::TextureView`.
+pub fn render_resolved_to_texture(
+    compositor: &mut GpuCompositor,
+    target_view: &wgpu::TextureView,
+    width: u32,
+    height: u32,
+    frame: &ResolvedFrame,
+) -> Result<(), CompositorError> {
+    let layers = to_render_layers(frame);
+    compositor.render_layers_to_texture(target_view, width, height, &layers)
+}
+
+/// Renders a [`ResolvedFrame`] offscreen into tightly-packed sRGB RGBA8 bytes.
+pub fn render_resolved_offscreen_rgba(
+    compositor: &mut GpuCompositor,
+    width: u32,
+    height: u32,
+    frame: &ResolvedFrame,
+) -> Result<Vec<u8>, CompositorError> {
+    let layers = to_render_layers(frame);
+    compositor.render_layers_offscreen_rgba(width, height, &layers)
+}

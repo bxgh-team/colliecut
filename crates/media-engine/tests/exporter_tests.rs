@@ -70,6 +70,9 @@ fn exports_mp4_and_wav_with_mixed_audio_tracks() {
     let tracks = vec![AudioTrackSource {
         samples_48k_stereo: Arc::new(pcm),
         offset_us: 0,
+        source_start_us: 0,
+        duration_us: None,
+        speed: 1.0,
         gain: 1.0,
         fade_in_us: 10_000,
         fade_out_us: 10_000,
@@ -273,6 +276,9 @@ fn exports_non_zero_range_slices_video_timestamps_and_audio_accurately() {
     let tracks = vec![AudioTrackSource {
         samples_48k_stereo: Arc::new(pcm),
         offset_us: 0,
+        source_start_us: 0,
+        duration_us: None,
+        speed: 1.0,
         gain: 1.0,
         fade_in_us: 0,
         fade_out_us: 0,

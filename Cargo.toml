@@ -5,6 +5,7 @@ members = [
     "crates/media-engine",
     "crates/gpu-compositor",
     "crates/audio-engine",
+    "crates/timeline-engine",
     "crates/spike-app",
 ]
 
@@ -23,6 +24,7 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 egui = "0.31"
 egui-wgpu = "0.31"
 ffmpeg-next = "8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pollster = "0.4"
 ringbuf = "0.4"
 serde = { version = "1", features = ["derive"] }

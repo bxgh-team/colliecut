@@ -1338,6 +1338,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1589,6 +1591,7 @@ version = "0.1.0"
 dependencies = [
  "audio-engine",
  "ffmpeg-next",
+ "image",
  "project-model",
  "thiserror 2.0.21",
  "tracing",
@@ -2884,6 +2887,19 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg",
+]
+
+[[package]]
+name = "timeline-engine"
+version = "0.1.0"
+dependencies = [
+ "audio-engine",
+ "gpu-compositor",
+ "image",
+ "media-engine",
+ "project-model",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

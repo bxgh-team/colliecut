@@ -150,6 +150,9 @@ pub fn run_benchmark(
         audio_tracks.push(AudioTrackSource {
             samples_48k_stereo: std::sync::Arc::new(samples_a),
             offset_us: 0,
+            source_start_us: 0,
+            duration_us: None,
+            speed: 1.0,
             gain: track_gain,
             fade_in_us: 0,
             fade_out_us: 0,
@@ -162,6 +165,9 @@ pub fn run_benchmark(
             audio_tracks.push(AudioTrackSource {
                 samples_48k_stereo: std::sync::Arc::new(samples_b),
                 offset_us: 0,
+                source_start_us: 0,
+                duration_us: None,
+                speed: 1.0,
                 gain: track_gain,
                 fade_in_us: 0,
                 fade_out_us: 0,

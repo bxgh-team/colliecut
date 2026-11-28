@@ -1,0 +1,16 @@
+[package]
+name = "timeline-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+audio-engine = { path = "../audio-engine" }
+gpu-compositor = { path = "../gpu-compositor" }
+media-engine = { path = "../media-engine" }
+project-model = { path = "../project-model" }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+image.workspace = true
