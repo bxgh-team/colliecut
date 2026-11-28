@@ -231,6 +231,93 @@ fn should_seek_from_slider(
     changed && (dragged || clicked || has_focus)
 }
 
+fn unescape_posix_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn percent_decode_utf8(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Normalizes a user-pasted file path from Finder, Terminal, PowerShell, or `file://` URLs.
+///
+/// Preserves existing verbatim paths, strips matching outer quotes, decodes `file://` URLs,
+/// unescapes POSIX shell backslashes (e.g. `\ `), and expands leading `~/`.
+fn parse_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
+    if Path::new(trimmed).exists() {
+        return PathBuf::from(trimmed);
+    }
+
+    let (unquoted, was_single_quoted) =
+        if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+            (&trimmed[1..trimmed.len() - 1], true)
+        } else if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+            (&trimmed[1..trimmed.len() - 1], false)
+        } else {
+            (trimmed, false)
+        };
+
+    let normalized = if let Some(rest) = unquoted.strip_prefix("file://") {
+        let stripped = rest.strip_prefix("localhost").unwrap_or(rest);
+        percent_decode_utf8(stripped)
+    } else if !was_single_quoted
+        && (cfg!(unix) || unquoted.starts_with('/') || unquoted.starts_with("~/"))
+    {
+        unescape_posix_path(unquoted)
+    } else {
+        unquoted.to_string()
+    };
+
+    if let Some(rest) = normalized.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+
+    PathBuf::from(normalized)
+}
+
 fn should_use_scrub_thumb_fallback(
     playing: bool,
     is_scrubbing: bool,
@@ -695,18 +782,31 @@ impl SpikeApp {
 
         self.duration_us = dur_us;
         self.current_pos_us = 0;
-        self.status_message = Some(format!(
-            "Loaded {} ({}x{} @ {:.2} fps, backend={})",
-            clip_a
+        let name_a = clip_a
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("clip");
+        let fps_a = f64::from(clip_a.probe.fps.num) / f64::from(clip_a.probe.fps.den.max(1));
+        self.status_message = Some(if let Some(ref clip_b) = self.loaded_b {
+            let name_b = clip_b
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("clip"),
-            clip_a.probe.width,
-            clip_a.probe.height,
-            f64::from(clip_a.probe.fps.num) / f64::from(clip_a.probe.fps.den.max(1)),
-            self.active_backend_label
-        ));
+                .unwrap_or("clip_b");
+            format!(
+                "Loaded A: {name_a} ({}x{} @ {fps_a:.2} fps) + B: {name_b} (Cross-Dissolve {:.0}%, backend={})",
+                clip_a.probe.width,
+                clip_a.probe.height,
+                self.dissolve_opacity * 100.0,
+                self.active_backend_label
+            )
+        } else {
+            format!(
+                "Loaded {name_a} ({}x{} @ {fps_a:.2} fps, backend={})",
+                clip_a.probe.width, clip_a.probe.height, self.active_backend_label
+            )
+        });
     }
 
     fn toggle_play(&mut self) {
@@ -1004,7 +1104,7 @@ impl SpikeApp {
             return;
         };
 
-        let out_path = PathBuf::from(self.export_output_input.trim());
+        let out_path = parse_user_path(&self.export_output_input);
         let width = clip_a.probe.width.max(2);
         let height = clip_a.probe.height.max(2);
         let fps = if clip_a.probe.fps.num > 0 && clip_a.probe.fps.den > 0 {
@@ -1132,24 +1232,28 @@ impl eframe::App for SpikeApp {
                 ui.separator();
 
                 ui.label("Clip A:");
-                ui.add(
+                let edit_a = ui.add(
                     egui::TextEdit::singleline(&mut self.clip_a_input)
                         .desired_width(240.0)
                         .hint_text("Path to Clip A (.mp4/.mov)"),
                 );
-                if ui.button("Load A").clicked() {
-                    let path = PathBuf::from(self.clip_a_input.trim());
+                let enter_a =
+                    edit_a.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Load A").clicked() || enter_a {
+                    let path = parse_user_path(&self.clip_a_input);
                     self.load_clip_a(&path);
                 }
 
                 ui.label("Clip B:");
-                ui.add(
+                let edit_b = ui.add(
                     egui::TextEdit::singleline(&mut self.clip_b_input)
                         .desired_width(200.0)
                         .hint_text("Optional Clip B"),
                 );
-                if ui.button("Load B").clicked() {
-                    let path = PathBuf::from(self.clip_b_input.trim());
+                let enter_b =
+                    edit_b.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Load B").clicked() || enter_b {
+                    let path = parse_user_path(&self.clip_b_input);
                     self.load_clip_b(&path);
                 }
                 if self.loaded_b.is_some() && ui.button("Clear B").clicked() {
@@ -1392,6 +1496,12 @@ impl eframe::App for SpikeApp {
                                 if let Some(ref cache) = self.scrub_cache {
                                     ui.monospace(format!("Thumbs: {}/12", cache.ready_count()));
                                 }
+                                if self.loaded_b.is_some() {
+                                    ui.monospace(format!(
+                                        "Layers: A + B (Dissolve {:.0}%)",
+                                        self.dissolve_opacity * 100.0
+                                    ));
+                                }
                             });
                     });
             } else {
@@ -1631,5 +1741,29 @@ mod tests {
         assert!(should_seek_from_slider(true, true, false, false));
         assert!(should_seek_from_slider(true, false, true, false));
         assert!(should_seek_from_slider(true, false, false, true));
+    }
+
+    #[test]
+    fn parse_user_path_handles_spaces_shell_escapes_quotes_and_file_urls() {
+        assert_eq!(
+            parse_user_path("/Users/weiwu/Downloads/Test Jellyfin 4K AVC 150M.mp4"),
+            PathBuf::from("/Users/weiwu/Downloads/Test Jellyfin 4K AVC 150M.mp4")
+        );
+        assert_eq!(
+            parse_user_path(r"  /Users/weiwu/Downloads/Test\ Jellyfin\ 4K\ \(HDR\)\ 150M.mp4  "),
+            PathBuf::from("/Users/weiwu/Downloads/Test Jellyfin 4K (HDR) 150M.mp4")
+        );
+        assert_eq!(
+            parse_user_path("'/Users/weiwu/Downloads/Test Jellyfin 4K.mp4'"),
+            PathBuf::from("/Users/weiwu/Downloads/Test Jellyfin 4K.mp4")
+        );
+        assert_eq!(
+            parse_user_path("\"/Users/weiwu/Downloads/Test Jellyfin 4K.mp4\""),
+            PathBuf::from("/Users/weiwu/Downloads/Test Jellyfin 4K.mp4")
+        );
+        assert_eq!(
+            parse_user_path("file:///Users/weiwu/Downloads/Test%20Jellyfin%204K%20%E6%B5%8B%E8%AF%95.mp4"),
+            PathBuf::from("/Users/weiwu/Downloads/Test Jellyfin 4K 测试.mp4")
+        );
     }
 }
