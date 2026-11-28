@@ -301,9 +301,11 @@ impl CollieCutApp {
         }
 
         if actions.undo {
+            self.timeline_interaction.cancel_drag(&mut self.state);
             self.state.undo();
         }
         if actions.redo {
+            self.timeline_interaction.cancel_drag(&mut self.state);
             self.state.redo();
         }
 

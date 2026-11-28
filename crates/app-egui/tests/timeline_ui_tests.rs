@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use app_egui::shortcuts::{
     ShortcutEvent, ShortcutModifiers, apply_shortcut, resolve_shortcut_key,
@@ -7,11 +7,13 @@ use app_egui::state::{EditTool, EditorState, MAX_ZOOM_PX_PER_SEC, MIN_ZOOM_PX_PE
 use app_egui::ui::UiActions;
 use app_egui::ui::timeline::{
     ClipHitZone, SNAP_THRESHOLD_PX, TIMELINE_DRAG_OWNER, TimelineInteraction,
-    classify_clip_hit_zone, fit_zoom_for_duration, format_ruler_label, select_ruler_tick_interval,
+    classify_clip_hit_zone, compute_ruler_scrub_seek, fit_zoom_for_duration, format_ruler_label,
+    resolve_media_drop_track, resolve_vertical_move_tracks, select_ruler_tick_interval,
     snap_clip_span_us, snap_time_us, us_to_x, waveform_slice_range, x_to_us, zoom_around_x,
 };
 use egui::{Key, Rect, pos2, vec2};
 use project_model::time::{FrameRate, MICROS_PER_SEC};
+use project_model::{Project, Rgba, TrackKind};
 
 #[test]
 fn us_and_pixel_coordinate_conversion_roundtrips_with_scroll_and_zoom() {
@@ -418,3 +420,102 @@ fn apply_shortcut_and_timeline_drag_coalescing_escape_and_undo() {
         orig_start + 1_500_000
     );
 }
+
+#[test]
+fn multi_clip_vertical_move_validates_atomically_against_bounds_and_locked_tracks() {
+    let mut project = Project::default();
+    // Add V3 so we have V1 (idx 0), V2 (idx 1), V3 (idx 2).
+    project.add_track(TrackKind::Video);
+    let v1 = project.video_tracks[0].id.clone();
+    let v2 = project.video_tracks[1].id.clone();
+    let v3 = project.video_tracks[2].id.clone();
+
+    let c1 = project
+        .insert_solid_clip(Rgba::BLACK, Some(&v1), 0, 2 * MICROS_PER_SEC)
+        .unwrap();
+    let c2 = project
+        .insert_solid_clip(Rgba::WHITE, Some(&v2), 0, 2 * MICROS_PER_SEC)
+        .unwrap();
+
+    let mut offsets = HashMap::new();
+    offsets.insert(c1.clone(), (TrackKind::Video, 0));
+    offsets.insert(c2.clone(), (TrackKind::Video, 1));
+
+    // Moving +1 (V1->V2, V2->V3) succeeds when V3 is unlocked.
+    let ok = resolve_vertical_move_tracks(&project, TrackKind::Video, &offsets, 1)
+        .expect("both clips fit on unlocked tracks");
+    assert_eq!(ok.get(&c1), Some(&v2));
+    assert_eq!(ok.get(&c2), Some(&v3));
+
+    // Moving +2 would push c2 out of bounds (idx 3 >= 3) -> must reject atomically so c1/c2 don't collide.
+    assert_eq!(
+        resolve_vertical_move_tracks(&project, TrackKind::Video, &offsets, 2),
+        None
+    );
+
+    // Moving -1 would push c1 out of bounds (idx -1 < 0) -> must reject atomically.
+    assert_eq!(
+        resolve_vertical_move_tracks(&project, TrackKind::Video, &offsets, -1),
+        None
+    );
+
+    // Locking V3 causes +1 to reject atomically as well.
+    project.track_mut(&v3).unwrap().locked = true;
+    assert_eq!(
+        resolve_vertical_move_tracks(&project, TrackKind::Video, &offsets, 1),
+        None
+    );
+}
+
+#[test]
+fn media_bin_drop_rejects_locked_hovered_track_and_prefers_v1_on_empty_space() {
+    let mut project = Project::default();
+    let v1 = project.video_tracks[0].id.clone();
+    let v2 = project.video_tracks[1].id.clone();
+    let a1 = project.audio_tracks[0].id.clone();
+
+    // Hovering unlocked V2 selects V2.
+    assert_eq!(
+        resolve_media_drop_track(&project, TrackKind::Video, Some(&v2)),
+        Some(v2.clone())
+    );
+
+    // Hovering empty space prefers V1 (lowest index unlocked track), not V2.
+    assert_eq!(
+        resolve_media_drop_track(&project, TrackKind::Video, None),
+        Some(v1.clone())
+    );
+
+    // Locking V2 and hovering V2 MUST reject the drop cleanly instead of redirecting to V1.
+    project.track_mut(&v2).unwrap().locked = true;
+    assert_eq!(
+        resolve_media_drop_track(&project, TrackKind::Video, Some(&v2)),
+        None
+    );
+
+    // Hovering locked A1 while dragging audio also rejects cleanly.
+    project.track_mut(&a1).unwrap().locked = true;
+    assert_eq!(
+        resolve_media_drop_track(&project, TrackKind::Audio, Some(&a1)),
+        None
+    );
+}
+
+#[test]
+fn ruler_scrub_deduplicates_stationary_pointer_seeks() {
+    // Stationary drag (same timestamp, not forced) emits None -> prevents 60Hz seek storms.
+    assert_eq!(compute_ruler_scrub_seek(2_000_000, 2_000_000, false), None);
+
+    // Moving pointer emits the new timestamp.
+    assert_eq!(
+        compute_ruler_scrub_seek(2_033_333, 2_000_000, false),
+        Some(2_033_333)
+    );
+
+    // Initial click / drag start can force emit even when equal.
+    assert_eq!(
+        compute_ruler_scrub_seek(2_000_000, 2_000_000, true),
+        Some(2_000_000)
+    );
+}
+

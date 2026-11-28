@@ -30,6 +30,7 @@ pub const SNAP_THRESHOLD_PX: f32 = 8.0;
 pub const TRIM_EDGE_PX: f32 = 6.0;
 pub const TIMELINE_DRAG_OWNER: &str = "timeline_drag";
 pub const MAX_FILMSTRIP_TEXTURES: usize = 256;
+pub const MAX_STILL_TEXTURES: usize = 64;
 const FILMSTRIP_BUCKETS: usize = 16;
 const WAVEFORM_COLOR: Color32 = Color32::from_rgb(0x6C, 0xC0, 0x8B);
 const SNAP_GUIDE_COLOR: Color32 = Color32::from_rgb(0xF2, 0xB3, 0x3D);
@@ -86,14 +87,14 @@ pub enum ActiveTimelineDrag {
     },
 }
 
-/// Transient UI interaction and bounded GPU filmstrip texture cache for the timeline panel.
+/// Transient UI interaction and bounded LRU GPU filmstrip/still texture cache for the timeline panel.
 #[derive(Default)]
 pub struct TimelineInteraction {
     pub active_drag: Option<ActiveTimelineDrag>,
     pub active_snap_guide_us: Option<Micros>,
-    filmstrip_textures: HashMap<(AssetId, usize), egui::TextureHandle>,
-    filmstrip_pts: HashMap<(AssetId, usize), Micros>,
-    still_textures: HashMap<AssetId, egui::TextureHandle>,
+    access_tick: u64,
+    filmstrip_textures: HashMap<(AssetId, usize), (egui::TextureHandle, Micros, u64)>,
+    still_textures: HashMap<AssetId, (egui::TextureHandle, u64)>,
 }
 
 impl TimelineInteraction {
@@ -117,15 +118,19 @@ impl TimelineInteraction {
         let active: HashSet<&AssetId> = assets.iter().map(|a| &a.id).collect();
         self.filmstrip_textures
             .retain(|(aid, _), _| active.contains(aid));
-        self.filmstrip_pts.retain(|(aid, _), _| active.contains(aid));
         self.still_textures.retain(|aid, _| active.contains(aid));
     }
 
     /// Releases all cached filmstrip and still texture handles (e.g. on project reset or `on_exit`).
     pub fn clear_textures(&mut self) {
         self.filmstrip_textures.clear();
-        self.filmstrip_pts.clear();
         self.still_textures.clear();
+        self.access_tick = 0;
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
     }
 
     fn filmstrip_texture(
@@ -153,18 +158,24 @@ impl TimelineInteraction {
         };
         let key = (asset_id.clone(), bucket);
 
-        if let Some(handle) = self.filmstrip_textures.get(&key)
-            && self.filmstrip_pts.get(&key) == Some(&thumb.pts_us)
+        if let Some((handle, pts, last_used)) = self.filmstrip_textures.get_mut(&key)
+            && *pts == thumb.pts_us
         {
-            return Some(handle.id());
+            let tex_id = handle.id();
+            self.access_tick = self.access_tick.wrapping_add(1);
+            *last_used = self.access_tick;
+            return Some(tex_id);
         }
 
         if self.filmstrip_textures.len() >= MAX_FILMSTRIP_TEXTURES
             && !self.filmstrip_textures.contains_key(&key)
+            && let Some(lru_key) = self
+                .filmstrip_textures
+                .iter()
+                .min_by_key(|(_, (_, _, tick))| *tick)
+                .map(|(k, _)| k.clone())
         {
-            // Keep texture cache strictly bounded.
-            self.filmstrip_textures.clear();
-            self.filmstrip_pts.clear();
+            self.filmstrip_textures.remove(&lru_key);
         }
 
         let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -177,8 +188,9 @@ impl TimelineInteraction {
             egui::TextureOptions::LINEAR,
         );
         let tex_id = handle.id();
-        self.filmstrip_textures.insert(key.clone(), handle);
-        self.filmstrip_pts.insert(key, thumb.pts_us);
+        let tick = self.next_tick();
+        self.filmstrip_textures
+            .insert(key, (handle, thumb.pts_us, tick));
         Some(tex_id)
     }
 
@@ -188,8 +200,11 @@ impl TimelineInteraction {
         asset_id: &AssetId,
         cache: &AssetRuntimeCache,
     ) -> Option<egui::TextureId> {
-        if let Some(handle) = self.still_textures.get(asset_id) {
-            return Some(handle.id());
+        if let Some((handle, last_used)) = self.still_textures.get_mut(asset_id) {
+            let tex_id = handle.id();
+            self.access_tick = self.access_tick.wrapping_add(1);
+            *last_used = self.access_tick;
+            return Some(tex_id);
         }
         let frame = cache.still_thumbs.get(asset_id)?;
         if frame.width == 0
@@ -197,6 +212,15 @@ impl TimelineInteraction {
             || frame.rgba.len() != (frame.width as usize) * (frame.height as usize) * 4
         {
             return None;
+        }
+        if self.still_textures.len() >= MAX_STILL_TEXTURES
+            && let Some(lru_key) = self
+                .still_textures
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone())
+        {
+            self.still_textures.remove(&lru_key);
         }
         // Downscale wide still frames for fast timeline tiling.
         let max_w = 192u32;
@@ -230,7 +254,9 @@ impl TimelineInteraction {
             egui::TextureOptions::LINEAR,
         );
         let tex_id = handle.id();
-        self.still_textures.insert(asset_id.clone(), handle);
+        let tick = self.next_tick();
+        self.still_textures
+            .insert(asset_id.clone(), (handle, tick));
         Some(tex_id)
     }
 }
@@ -480,6 +506,78 @@ pub fn classify_clip_hit_zone(clip_rect: Rect, pointer_x: f32) -> ClipHitZone {
     } else {
         ClipHitZone::Body
     }
+}
+
+/// Deduplicates stationary ruler scrub seeks: emits `Some(scrub_us)` only when `force_emit` is
+/// set (e.g., initial click / drag start) or when `scrub_us != current_playhead_us`.
+pub fn compute_ruler_scrub_seek(
+    scrub_us: Micros,
+    current_playhead_us: Micros,
+    force_emit: bool,
+) -> Option<Micros> {
+    if force_emit || scrub_us != current_playhead_us {
+        Some(scrub_us)
+    } else {
+        None
+    }
+}
+
+/// Resolves the target track for dropping a Media Bin asset of `needed_kind`.
+/// - If hovering over a locked track, rejects the drop cleanly (`None`) instead of redirecting.
+/// - If hovering over an unlocked track of `needed_kind`, selects it.
+/// - Otherwise (hovering empty space or an unlocked track of the opposite kind), prefers the
+///   lowest-index unlocked track of `needed_kind` (`V1` / `A1` first).
+pub fn resolve_media_drop_track(
+    project: &Project,
+    needed_kind: TrackKind,
+    hovered_track: Option<&TrackId>,
+) -> Option<TrackId> {
+    if let Some(tid) = hovered_track
+        && let Some(track) = project.track(tid)
+    {
+        if track.locked {
+            return None;
+        }
+        if track.kind == needed_kind {
+            return Some(track.id.clone());
+        }
+    }
+    project
+        .tracks(needed_kind)
+        .iter()
+        .find(|t| !t.locked)
+        .map(|t| t.id.clone())
+}
+
+/// Atomically validates a vertical multi-clip shift of `track_delta` lanes along `anchor_kind`.
+/// Returns `Some(target_map)` only when EVERY dragged clip of `anchor_kind` maps to an in-bounds,
+/// unlocked track (avoiding partial clamping that would overlap clips on the same lane).
+pub fn resolve_vertical_move_tracks(
+    project: &Project,
+    anchor_kind: TrackKind,
+    track_offsets: &HashMap<ClipId, (TrackKind, usize)>,
+    track_delta: isize,
+) -> Option<HashMap<ClipId, TrackId>> {
+    if track_delta == 0 {
+        return Some(HashMap::new());
+    }
+    let tracks = project.tracks(anchor_kind);
+    let mut target_tracks = HashMap::new();
+    for (cid, &(kind, orig_idx)) in track_offsets {
+        if kind != anchor_kind {
+            continue;
+        }
+        let next_idx = (orig_idx as isize) + track_delta;
+        if next_idx < 0 || (next_idx as usize) >= tracks.len() {
+            return None;
+        }
+        let dest = &tracks[next_idx as usize];
+        if dest.locked {
+            return None;
+        }
+        target_tracks.insert(cid.clone(), dest.id.clone());
+    }
+    Some(target_tracks)
 }
 
 // ============================================================================
@@ -1078,8 +1176,9 @@ fn render_ruler(
 
     // Markers along the ruler (left-click jump, right-click delete)
     let mut marker_handled_click = false;
-    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
-    let primary_clicked = ruler_resp.clicked();
+    let interact_pos = ruler_resp.interact_pointer_pos();
+    let hover_pos = ruler_resp.hovered().then(|| ruler_resp.hover_pos()).flatten();
+    let primary_clicked = ruler_resp.clicked_by(egui::PointerButton::Primary);
     let secondary_clicked = ruler_resp.secondary_clicked();
 
     for marker in markers {
@@ -1103,7 +1202,7 @@ fn render_ruler(
         ));
 
         let hit_rect = Rect::from_center_size(center, Vec2::splat(14.0));
-        if let Some(pos) = pointer_pos
+        if let Some(pos) = interact_pos
             && hit_rect.contains(pos)
         {
             if primary_clicked {
@@ -1113,6 +1212,10 @@ fn render_ruler(
                 *remove_marker_id = Some(marker.id.clone());
                 marker_handled_click = true;
             }
+        }
+        if let Some(pos) = hover_pos
+            && hit_rect.contains(pos)
+        {
             egui::show_tooltip_at_pointer(
                 ui.ctx(),
                 ui.layer_id(),
@@ -1131,10 +1234,15 @@ fn render_ruler(
         }
     }
 
-    // Ruler scrubbing
+    // Ruler scrubbing (primary button only; deduplicates stationary pointer seeks)
+    let primary_drag_started = ruler_resp.drag_started_by(egui::PointerButton::Primary);
+    let scrubbing_now = ruler_resp.dragged_by(egui::PointerButton::Primary);
+    let scrub_stopped = ruler_resp.drag_stopped_by(egui::PointerButton::Primary);
     if !marker_handled_click {
-        let scrubbing_now = ruler_resp.dragged();
-        if scrubbing_now || ruler_resp.clicked() {
+        if scrubbing_now || primary_clicked {
+            if state.playing {
+                actions.toggle_play = true;
+            }
             let scrub_pos = ruler_resp
                 .interact_pointer_pos()
                 .or_else(|| ui.ctx().pointer_latest_pos());
@@ -1143,9 +1251,15 @@ fn render_ruler(
                 let scrub_us = project_model::time::snap_to_frame(raw_us, fps)
                     .clamp(0, duration_us.max(0));
                 state.is_scrubbing = scrubbing_now;
-                actions.seek_to_us = Some(scrub_us);
+                if let Some(seek) = compute_ruler_scrub_seek(
+                    scrub_us,
+                    state.playhead_us,
+                    primary_clicked || primary_drag_started,
+                ) {
+                    actions.seek_to_us = Some(seek);
+                }
             }
-        } else if ruler_resp.drag_stopped() {
+        } else if scrub_stopped {
             state.is_scrubbing = false;
             let scrub_pos = ruler_resp
                 .interact_pointer_pos()
@@ -1154,12 +1268,15 @@ fn render_ruler(
                 let raw_us = x_to_us(pos.x, lane_left_x, scroll_x, zoom);
                 let scrub_us = project_model::time::snap_to_frame(raw_us, fps)
                     .clamp(0, duration_us.max(0));
-                actions.seek_to_us = Some(scrub_us);
-            } else {
-                actions.seek_to_us = Some(state.playhead_us);
+                if let Some(seek) = compute_ruler_scrub_seek(scrub_us, state.playhead_us, false) {
+                    actions.seek_to_us = Some(seek);
+                }
             }
             ui.ctx().request_repaint();
         }
+    }
+    if state.is_scrubbing && !scrubbing_now {
+        state.is_scrubbing = false;
     }
 }
 
@@ -1439,8 +1556,8 @@ fn render_and_interact_lanes(
     // ------------------------------------------------------------------------
     let dnd_asset = egui::DragAndDrop::payload::<AssetId>(ui.ctx());
     if let Some(asset_id_arc) = dnd_asset
+        && lanes_resp.contains_pointer()
         && let Some(pointer) = ui.ctx().pointer_hover_pos()
-        && lanes_rect.contains(pointer)
     {
         let asset_id = asset_id_arc.as_ref();
         if let Some(asset) = project_snapshot.asset(asset_id) {
@@ -1448,12 +1565,16 @@ fn render_and_interact_lanes(
                 MediaKind::Audio => TrackKind::Audio,
                 MediaKind::Video | MediaKind::Image => TrackKind::Video,
             };
-            let target_row = row_at_y(rows, area_top_y, pointer.y)
-                .filter(|r| r.track.kind == needed_kind && !r.track.locked)
-                .or_else(|| {
-                    rows.iter()
-                        .find(|r| r.track.kind == needed_kind && !r.track.locked)
-                });
+            let hovered_row = row_at_y(rows, area_top_y, pointer.y);
+            let target_track_id = resolve_media_drop_track(
+                &project_snapshot,
+                needed_kind,
+                hovered_row.map(|r| &r.track.id),
+            );
+            let target_row = target_track_id
+                .as_ref()
+                .and_then(|tid| track_meta_by_id.get(tid).copied());
+
             if let Some(row) = target_row {
                 let raw_us = x_to_us(pointer.x, lane_left_x, scroll_x, zoom);
                 let drop_dur = asset.duration_us.max(project_snapshot.min_clip_duration_us());
@@ -1510,6 +1631,9 @@ fn render_and_interact_lanes(
                     state.insert_asset_on_track(asset_id, Some(&tid), drop_us);
                     interaction.active_snap_guide_us = None;
                 }
+            } else {
+                interaction.active_snap_guide_us = None;
+                ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
             }
         }
         return;
@@ -1616,7 +1740,7 @@ fn render_and_interact_lanes(
             }
         }
 
-        if lanes_resp.drag_started() {
+        if lanes_resp.drag_started_by(egui::PointerButton::Primary) {
             let press_pos = ui
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| lanes_resp.interact_pointer_pos());
@@ -1710,10 +1834,18 @@ fn render_and_interact_lanes(
         }
     }
 
+    // Guard against stale active_drag if an external action (Undo/Redo/Shortcut) cancelled drag ownership
+    if interaction.active_drag.is_some() && state.drag_owner() != Some(TIMELINE_DRAG_OWNER) {
+        interaction.active_drag = None;
+        interaction.active_snap_guide_us = None;
+    }
+
     // Active drag continuation & completion
     if let Some(drag_clone) = interaction.active_drag.clone() {
         let primary_down = ui.input(|i| i.pointer.primary_down());
-        if (lanes_resp.dragged() || primary_down)
+        let dragged_primary = lanes_resp.dragged_by(egui::PointerButton::Primary);
+        let stopped_primary = lanes_resp.drag_stopped_by(egui::PointerButton::Primary);
+        if (dragged_primary || primary_down)
             && let Some(pointer) = ui.ctx().pointer_latest_pos()
         {
             match drag_clone {
@@ -1727,7 +1859,6 @@ fn render_and_interact_lanes(
                     ref track_offsets,
                     ..
                 } => {
-                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                     let dx = pointer.x - origin_pointer_x;
                     let delta_sec = (dx as f64) / (zoom.max(1.0) as f64);
                     let raw_delta_us = (delta_sec * (MICROS_PER_SEC as f64)).round() as Micros;
@@ -1736,6 +1867,7 @@ fn render_and_interact_lanes(
                     let snap_enabled = state.snap_enabled;
                     let playhead_us = state.playhead_us;
                     let hovered_row = row_at_y(rows, area_top_y, pointer.y);
+                    let hovered_locked = hovered_row.is_some_and(|r| r.track.locked);
                     let track_delta: isize = match hovered_row {
                         Some(r) if r.track.kind == anchor_kind => {
                             (r.track_index as isize) - (anchor_track_index as isize)
@@ -1744,6 +1876,7 @@ fn render_and_interact_lanes(
                     };
 
                     let mut snap_guide: Option<Micros> = None;
+                    let mut vertical_blocked = hovered_locked;
                     state.update_drag_edit_from_baseline_for(TIMELINE_DRAG_OWNER, |p| {
                         let snapped_start = if snap_enabled {
                             let mut cands = p.snap_targets(clip_ids);
@@ -1764,22 +1897,24 @@ fn render_and_interact_lanes(
                         };
                         let final_delta = snapped_start.saturating_sub(origin_start_us);
 
-                        let mut target_tracks = HashMap::new();
-                        if track_delta != 0 {
-                            for (cid, &(kind, orig_idx)) in track_offsets {
-                                if kind == anchor_kind {
-                                    let list = p.tracks(kind);
-                                    if !list.is_empty() {
-                                        let next_idx = (orig_idx as isize + track_delta)
-                                            .clamp(0, (list.len() - 1) as isize)
-                                            as usize;
-                                        target_tracks
-                                            .insert(cid.clone(), list[next_idx].id.clone());
-                                    }
-                                }
+                        let target_tracks = match resolve_vertical_move_tracks(
+                            p,
+                            anchor_kind,
+                            track_offsets,
+                            track_delta,
+                        ) {
+                            Some(map) => map,
+                            None => {
+                                vertical_blocked = true;
+                                HashMap::new()
                             }
-                        }
+                        };
                         p.move_clips(clip_ids, final_delta, &target_tracks);
+                    });
+                    ui.ctx().set_cursor_icon(if vertical_blocked {
+                        CursorIcon::NotAllowed
+                    } else {
+                        CursorIcon::Grabbing
                     });
                     interaction.active_snap_guide_us = snap_guide;
                 }
@@ -1890,7 +2025,7 @@ fn render_and_interact_lanes(
             }
         }
 
-        if lanes_resp.drag_stopped() || !primary_down {
+        if stopped_primary || !primary_down {
             let label = match interaction.active_drag.take() {
                 Some(ActiveTimelineDrag::Move { .. }) => "Move Clip",
                 Some(ActiveTimelineDrag::TrimHead { .. })
@@ -2382,6 +2517,9 @@ fn handle_timeline_scroll_zoom(
     lane_left_x: f32,
     state: &mut EditorState,
 ) {
+    if state.export_modal_open {
+        return;
+    }
     let Some(pointer) = ui.ctx().pointer_hover_pos() else {
         return;
     };
@@ -2395,7 +2533,8 @@ fn handle_timeline_scroll_zoom(
 
     let cursor_local_x = (pointer.x - lane_left_x).max(0.0);
 
-    // Trackpad pinch or Cmd/Ctrl + vertical wheel zooms anchored at cursor X
+    // Trackpad pinch or Cmd/Ctrl + vertical wheel zooms anchored at cursor X; consume handled axes
+    // so zoom / horizontal pan never bleeds into the vertical track ScrollArea.
     if (pinch_zoom - 1.0).abs() > 0.001 {
         let (nz, ns) = zoom_around_x(
             state.zoom_px_per_sec,
@@ -2405,6 +2544,10 @@ fn handle_timeline_scroll_zoom(
         );
         state.set_zoom(nz);
         state.scroll_x_px = ns;
+        ui.ctx().input_mut(|i| {
+            i.smooth_scroll_delta = Vec2::ZERO;
+            i.raw_scroll_delta = Vec2::ZERO;
+        });
     } else if (mods.command || mods.ctrl) && scroll_delta.y.abs() > 0.01 {
         let factor = (1.0 + scroll_delta.y * 0.004).clamp(0.5, 2.0);
         let (nz, ns) = zoom_around_x(
@@ -2415,10 +2558,22 @@ fn handle_timeline_scroll_zoom(
         );
         state.set_zoom(nz);
         state.scroll_x_px = ns;
+        ui.ctx().input_mut(|i| {
+            i.smooth_scroll_delta.y = 0.0;
+            i.raw_scroll_delta.y = 0.0;
+        });
     } else if mods.shift && scroll_delta.y.abs() > 0.01 {
         state.scroll_x_px = (state.scroll_x_px - scroll_delta.y).max(0.0);
+        ui.ctx().input_mut(|i| {
+            i.smooth_scroll_delta.y = 0.0;
+            i.raw_scroll_delta.y = 0.0;
+        });
     } else if scroll_delta.x.abs() > 0.01 {
         state.scroll_x_px = (state.scroll_x_px - scroll_delta.x).max(0.0);
+        ui.ctx().input_mut(|i| {
+            i.smooth_scroll_delta.x = 0.0;
+            i.raw_scroll_delta.x = 0.0;
+        });
     }
 }
 
