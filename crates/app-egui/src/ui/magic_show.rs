@@ -605,7 +605,17 @@ impl MagicShow {
 
         if let Some((idx, target_us)) = latest_new {
             self.last_previewed_clip_idx = Some(idx);
-            Some(target_us)
+            // Offset slightly inside the clip so fade-ins at t=0 never flash solid black.
+            let sample_us = self.actions[idx]
+                .clip_id
+                .as_ref()
+                .and_then(|cid| self.pending_project.clips.iter().find(|c| &c.id == cid))
+                .map(|c| {
+                    let half = (c.duration_us / 2).clamp(0, 500_000);
+                    c.start_us.saturating_add(half)
+                })
+                .unwrap_or(target_us);
+            Some(sample_us)
         } else {
             None
         }
@@ -884,8 +894,18 @@ pub fn paint_overlay(
     anchors: &UiLayoutAnchors,
     lang: Lang,
 ) {
+    paint_overlay_at(ctx, show, show.elapsed_sec(), anchors, lang);
+}
+
+/// Deterministic timestamp variant of [`paint_overlay`] for offline/fixed-step rendering & tests.
+pub fn paint_overlay_at(
+    ctx: &egui::Context,
+    show: &MagicShow,
+    elapsed: f32,
+    anchors: &UiLayoutAnchors,
+    lang: Lang,
+) {
     let screen = ctx.screen_rect();
-    let elapsed = show.elapsed_sec();
 
     egui::Area::new(egui::Id::new("colliecut_magic_show_overlay"))
         .order(egui::Order::Foreground)

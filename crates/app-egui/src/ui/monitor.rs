@@ -455,7 +455,7 @@ pub fn show(
 
         if show_hero {
             paint_empty_canvas_hero(ui, fitted, lang, actions);
-        } else if is_empty {
+        } else if is_empty && !state.magic_show_active {
             ui.painter().text(
                 fitted.center(),
                 Align2::CENTER_CENTER,
