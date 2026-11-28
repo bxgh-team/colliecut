@@ -44,6 +44,46 @@ impl LookId {
         }
     }
 
+    /// Canonical snake_case identifier matching `project_model::ColorGrade.look`.
+    pub const fn id_str(self) -> &'static str {
+        match self {
+            LookId::None => "none",
+            LookId::WarmFilm => "warm_film",
+            LookId::GoldenHour => "golden_hour",
+            LookId::FilmPrint => "film_print",
+            LookId::TealAndOrange => "teal_and_orange",
+            LookId::Pastel => "pastel",
+            LookId::BleachBypass => "bleach_bypass",
+            LookId::Mono => "mono",
+            LookId::CoolNight => "cool_night",
+        }
+    }
+
+    /// Parses a look identifier or display name (case-insensitive, flexible separators).
+    /// Unrecognized or empty strings resolve to [`LookId::None`].
+    pub fn from_name(name: &str) -> Self {
+        let normalized: String = name
+            .trim()
+            .chars()
+            .map(|c| match c {
+                ' ' | '-' => '_',
+                other => other.to_ascii_lowercase(),
+            })
+            .collect();
+        match normalized.as_str() {
+            "" | "none" => LookId::None,
+            "warm_film" | "warmfilm" => LookId::WarmFilm,
+            "golden_hour" | "goldenhour" => LookId::GoldenHour,
+            "film_print" | "filmprint" => LookId::FilmPrint,
+            "teal_and_orange" | "tealandorange" => LookId::TealAndOrange,
+            "pastel" => LookId::Pastel,
+            "bleach_bypass" | "bleachbypass" => LookId::BleachBypass,
+            "mono" | "monochrome" => LookId::Mono,
+            "cool_night" | "coolnight" => LookId::CoolNight,
+            _ => LookId::None,
+        }
+    }
+
     /// Dense index in `0..9` matching `LookId::ALL`.
     pub const fn index(self) -> usize {
         match self {

@@ -1,0 +1,659 @@
+//! Runtime OS CJK/Latin font discovery and CPU `ab_glyph` text rasterization with LRU caching.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, point};
+use project_model::TextStyle;
+use tracing::{debug, warn};
+
+/// Maximum number of rasterized text bitmaps retained in [`TextRasterizer`]'s LRU cache.
+pub const MAX_TEXT_CACHE_ENTRIES: usize = 32;
+
+/// Pre-rasterized sRGB RGBA8 text layer bitmap (straight alpha).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RasterizedText {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl RasterizedText {
+    fn transparent_1x1() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 0],
+        }
+    }
+}
+
+/// Attempts to load and validate a font file at `path` and TTC face `index`.
+fn try_read_font(path: &Path, index: u32) -> Option<(Vec<u8>, u32)> {
+    let bytes = std::fs::read(path).ok()?;
+    // Validate that ab_glyph can parse this font face before returning its bytes.
+    let _ = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    Some((bytes, index))
+}
+
+/// Discovers a runtime OS font with CJK + Latin coverage, returning `(file_bytes, ttc_face_index)`.
+///
+/// Searches platform system font paths without bundling any font binaries.
+pub fn find_system_cjk_font_bytes() -> Option<(Vec<u8>, u32)> {
+    #[cfg(target_os = "macos")]
+    const CANDIDATES: &[(&str, u32)] = &[
+        ("/System/Library/Fonts/PingFang.ttc", 0),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+        ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+        ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
+        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+        ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
+        ("/System/Library/Fonts/Helvetica.ttc", 0),
+    ];
+
+    #[cfg(target_os = "windows")]
+    const CANDIDATES: &[(&str, u32)] = &[
+        (r"C:\Windows\Fonts\msyh.ttc", 0),
+        (r"C:\Windows\Fonts\msyhbd.ttc", 0),
+        (r"C:\Windows\Fonts\simhei.ttf", 0),
+        (r"C:\Windows\Fonts\simsun.ttc", 0),
+        (r"C:\Windows\Fonts\segoeui.ttf", 0),
+        (r"C:\Windows\Fonts\arial.ttf", 0),
+    ];
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    const CANDIDATES: &[(&str, u32)] = &[
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+        ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+        ("/usr/share/fonts/TTF/DejaVuSans.ttf", 0),
+    ];
+
+    for &(path_str, index) in CANDIDATES {
+        let path = Path::new(path_str);
+        if path.is_file()
+            && let Some(found) = try_read_font(path, index)
+        {
+            debug!(path = path_str, index, "loaded system CJK/UI font");
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn system_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/System/Library/Fonts/Supplemental"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local_app).join(r"Microsoft\Windows\Fonts"));
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(home).join(".local/share/fonts"));
+        }
+    }
+    dirs
+}
+
+fn is_font_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ttf" | "otf" | "ttc" | "otc"
+            )
+        })
+}
+
+fn search_dir_for_family(dir: &Path, needle_compact: &str, depth: usize) -> Option<(Vec<u8>, u32)> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+            continue;
+        }
+        if !is_font_file(&path) {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let compact: String = stem
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if compact.contains(needle_compact)
+            && let Some(found) = try_read_font(&path, 0)
+        {
+            return Some(found);
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = search_dir_for_family(&sub, needle_compact, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Discovers a system font matching `family_hint` (or falls back to [`find_system_cjk_font_bytes`]).
+pub fn find_system_font_bytes(family_hint: &str) -> Option<(Vec<u8>, u32)> {
+    let trimmed = family_hint.trim();
+    if !trimmed.is_empty() {
+        let hint_path = Path::new(trimmed);
+        if hint_path.is_file()
+            && let Some(found) = try_read_font(hint_path, 0)
+        {
+            return Some(found);
+        }
+
+        let needle_compact: String = trimmed
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if !needle_compact.is_empty() {
+            for dir in system_font_dirs() {
+                if let Some(found) = search_dir_for_family(&dir, &needle_compact, 3) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    find_system_cjk_font_bytes()
+}
+
+fn load_font_arc(bytes: Vec<u8>, index: u32) -> Option<FontArc> {
+    let font_vec = FontVec::try_from_vec_and_index(bytes, index).ok()?;
+    Some(FontArc::new(font_vec))
+}
+
+#[inline]
+fn f32_canonical_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else if v.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextCacheKey {
+    text: String,
+    font_name: String,
+    bold: bool,
+    size_bits: u32,
+    color_bits: [u32; 4],
+    x_bits: u32,
+    y_bits: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+}
+
+impl TextCacheKey {
+    fn from_style(style: &TextStyle, canvas_w: u32, canvas_h: u32) -> Self {
+        Self {
+            text: style.text.clone(),
+            font_name: style.font_name.clone(),
+            bold: style.bold,
+            size_bits: f32_canonical_bits(style.size),
+            color_bits: [
+                f32_canonical_bits(style.color.r),
+                f32_canonical_bits(style.color.g),
+                f32_canonical_bits(style.color.b),
+                f32_canonical_bits(style.color.a),
+            ],
+            x_bits: f32_canonical_bits(style.x),
+            y_bits: f32_canonical_bits(style.y),
+            canvas_w,
+            canvas_h,
+        }
+    }
+}
+
+/// CPU `ab_glyph` text rasterizer with OS CJK font discovery and a bounded 32-entry LRU cache.
+#[derive(Debug)]
+pub struct TextRasterizer {
+    default_font: Option<FontArc>,
+    family_fonts: HashMap<String, Option<FontArc>>,
+    cache: VecDeque<(TextCacheKey, Arc<RasterizedText>)>,
+    transparent_empty: Arc<RasterizedText>,
+}
+
+impl Default for TextRasterizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextRasterizer {
+    /// Initializes a rasterizer using the host OS CJK/system font.
+    pub fn new() -> Self {
+        let default_font = find_system_cjk_font_bytes().and_then(|(b, idx)| load_font_arc(b, idx));
+        if default_font.is_none() {
+            warn!("no system font discovered; text overlays will render transparent");
+        }
+        Self::from_font_arc(default_font)
+    }
+
+    /// Initializes a rasterizer with an explicit font (or `None` for graceful transparent fallback).
+    pub fn from_font_arc(default_font: Option<FontArc>) -> Self {
+        Self {
+            default_font,
+            family_fonts: HashMap::new(),
+            cache: VecDeque::with_capacity(MAX_TEXT_CACHE_ENTRIES),
+            transparent_empty: Arc::new(RasterizedText::transparent_1x1()),
+        }
+    }
+
+    /// Returns `true` if a default font was loaded successfully.
+    pub fn has_font(&self) -> bool {
+        self.default_font.is_some()
+    }
+
+    /// Current number of cached rasterized text bitmaps.
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    fn resolve_primary_font(&mut self, font_name: &str) -> Option<FontArc> {
+        let trimmed = font_name.trim();
+        if trimmed.is_empty() {
+            return self.default_font.clone();
+        }
+        if let Some(cached) = self.family_fonts.get(trimmed) {
+            return cached.clone().or_else(|| self.default_font.clone());
+        }
+        let loaded = find_system_font_bytes(trimmed).and_then(|(b, idx)| load_font_arc(b, idx));
+        self.family_fonts.insert(trimmed.to_string(), loaded.clone());
+        loaded.or_else(|| self.default_font.clone())
+    }
+
+    /// Rasterizes `style` onto a `(canvas_w, canvas_h)` sRGB RGBA8 buffer (with soft drop shadow).
+    ///
+    /// Empty/whitespace text, zero dimensions, or missing fonts return a transparent 1×1 bitmap
+    /// without panicking. Identical inputs return an `Arc`-shared cached bitmap.
+    pub fn rasterize(
+        &mut self,
+        style: &TextStyle,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> Arc<RasterizedText> {
+        if canvas_w == 0 || canvas_h == 0 || style.text.trim().is_empty() {
+            return Arc::clone(&self.transparent_empty);
+        }
+
+        let key = TextCacheKey::from_style(style, canvas_w, canvas_h);
+        if let Some(pos) = self.cache.iter().position(|(k, _)| k == &key) {
+            let entry = self.cache.remove(pos).expect("valid cache index");
+            let result = Arc::clone(&entry.1);
+            self.cache.push_back(entry);
+            return result;
+        }
+
+        let Some(primary_font) = self.resolve_primary_font(&style.font_name) else {
+            return Arc::clone(&self.transparent_empty);
+        };
+        let fallback_font = self.default_font.as_ref();
+
+        let rendered = Arc::new(rasterize_with_fonts(
+            &primary_font,
+            fallback_font,
+            style,
+            canvas_w,
+            canvas_h,
+        ));
+
+        if self.cache.len() >= MAX_TEXT_CACHE_ENTRIES {
+            self.cache.pop_front();
+        }
+        self.cache.push_back((key, Arc::clone(&rendered)));
+        rendered
+    }
+}
+
+struct PositionedGlyph {
+    use_fallback: bool,
+    glyph: ab_glyph::Glyph,
+}
+
+fn rasterize_with_fonts(
+    primary: &FontArc,
+    fallback: Option<&FontArc>,
+    style: &TextStyle,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> RasterizedText {
+    let scale_factor = (canvas_h as f32 / 1080.0).max(0.01);
+    let raw_size = if style.size.is_finite() {
+        style.size
+    } else {
+        110.0
+    };
+    let px_size = (raw_size * scale_factor).clamp(4.0, (canvas_h as f32 * 2.0).max(4.0));
+    let scale = PxScale::from(px_size);
+
+    let p_scaled = primary.as_scaled(scale);
+    let f_scaled = fallback.map(|f| f.as_scaled(scale));
+
+    let ascent = p_scaled.ascent();
+    let descent = p_scaled.descent();
+    let line_height = (ascent - descent + p_scaled.line_gap()).max(px_size * 1.15);
+
+    let lines: Vec<&str> = style.text.split('\n').collect();
+    let num_lines = lines.len().max(1);
+    let total_height = (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
+
+    let norm_x = if style.x.is_finite() {
+        style.x.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let norm_y = if style.y.is_finite() {
+        style.y.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let center_x = norm_x * canvas_w as f32;
+    let center_y = norm_y * canvas_h as f32;
+    let first_baseline = center_y - total_height * 0.5 + ascent;
+
+    let mut placed: Vec<PositionedGlyph> = Vec::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        let mut cursor_x = 0.0_f32;
+        let mut prev_primary: Option<GlyphId> = None;
+        let mut prev_fallback: Option<GlyphId> = None;
+        let mut line_glyphs: Vec<(bool, GlyphId, f32)> = Vec::with_capacity(line.len());
+
+        for ch in line.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            let p_id = p_scaled.glyph_id(ch);
+            let use_fallback = p_id.0 == 0
+                && f_scaled.as_ref().is_some_and(|fs| fs.glyph_id(ch).0 != 0);
+
+            if use_fallback {
+                let fs = f_scaled.as_ref().expect("fallback exists");
+                let gid = fs.glyph_id(ch);
+                if let Some(prev) = prev_fallback {
+                    cursor_x += fs.kern(prev, gid);
+                }
+                line_glyphs.push((true, gid, cursor_x));
+                cursor_x += fs.h_advance(gid);
+                prev_fallback = Some(gid);
+                prev_primary = None;
+            } else {
+                if let Some(prev) = prev_primary {
+                    cursor_x += p_scaled.kern(prev, p_id);
+                }
+                line_glyphs.push((false, p_id, cursor_x));
+                cursor_x += p_scaled.h_advance(p_id);
+                prev_primary = Some(p_id);
+                prev_fallback = None;
+            }
+        }
+
+        let start_x = center_x - cursor_x * 0.5;
+        let baseline_y = first_baseline + (line_idx as f32) * line_height;
+        for (use_fallback, gid, x_off) in line_glyphs {
+            placed.push(PositionedGlyph {
+                use_fallback,
+                glyph: gid.with_scale_and_position(scale, point(start_x + x_off, baseline_y)),
+            });
+        }
+    }
+
+    let bold_shift = if style.bold {
+        (0.75 * scale_factor).clamp(0.5, 2.0)
+    } else {
+        0.0
+    };
+    let shadow_dx = (2.0 * scale_factor).round().max(1.0) as i32;
+    let shadow_dy = (2.0 * scale_factor).round().max(1.0) as i32;
+
+    // Outline all glyphs once and compute a tight pixel bounding box on the canvas.
+    let mut outlined = Vec::with_capacity(placed.len() * if style.bold { 2 } else { 1 });
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for pg in placed {
+        let font_ref: &FontArc = if pg.use_fallback {
+            fallback.unwrap_or(primary)
+        } else {
+            primary
+        };
+        if let Some(og) = font_ref.outline_glyph(pg.glyph.clone()) {
+            let bb = og.px_bounds();
+            min_x = min_x.min(bb.min.x.floor() as i32);
+            min_y = min_y.min(bb.min.y.floor() as i32);
+            max_x = max_x.max(bb.max.x.ceil() as i32);
+            max_y = max_y.max(bb.max.y.ceil() as i32);
+            outlined.push(og);
+        }
+        if bold_shift > 0.0 {
+            let mut shifted = pg.glyph;
+            shifted.position.x += bold_shift;
+            if let Some(og) = font_ref.outline_glyph(shifted) {
+                let bb = og.px_bounds();
+                min_x = min_x.min(bb.min.x.floor() as i32);
+                min_y = min_y.min(bb.min.y.floor() as i32);
+                max_x = max_x.max(bb.max.x.ceil() as i32);
+                max_y = max_y.max(bb.max.y.ceil() as i32);
+                outlined.push(og);
+            }
+        }
+    }
+
+    let mut rgba = vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4];
+    if outlined.is_empty() || min_x >= max_x || min_y >= max_y {
+        return RasterizedText {
+            width: canvas_w,
+            height: canvas_h,
+            rgba,
+        };
+    }
+
+    // Pad bounding box for drop shadow + 1px soft blur kernel, clamped to canvas.
+    let pad_left = 2;
+    let pad_top = 2;
+    let pad_right = shadow_dx + 2;
+    let pad_bottom = shadow_dy + 2;
+
+    let box_x0 = (min_x - pad_left).max(0);
+    let box_y0 = (min_y - pad_top).max(0);
+    let box_x1 = (max_x + pad_right).min(canvas_w as i32);
+    let box_y1 = (max_y + pad_bottom).min(canvas_h as i32);
+
+    if box_x0 >= box_x1 || box_y0 >= box_y1 {
+        return RasterizedText {
+            width: canvas_w,
+            height: canvas_h,
+            rgba,
+        };
+    }
+
+    let bw = (box_x1 - box_x0) as usize;
+    let bh = (box_y1 - box_y0) as usize;
+    let mut fg_cov = vec![0.0_f32; bw * bh];
+
+    for og in &outlined {
+        let bb = og.px_bounds();
+        let gx0 = bb.min.x.floor() as i32;
+        let gy0 = bb.min.y.floor() as i32;
+        og.draw(|rx, ry, cov| {
+            let px = gx0 + rx as i32;
+            let py = gy0 + ry as i32;
+            if px >= box_x0 && px < box_x1 && py >= box_y0 && py < box_y1 {
+                let idx = ((py - box_y0) as usize) * bw + ((px - box_x0) as usize);
+                if cov > fg_cov[idx] {
+                    fg_cov[idx] = cov.clamp(0.0, 1.0);
+                }
+            }
+        });
+    }
+
+    // Soft 3x3 blurred drop shadow shifted by (shadow_dx, shadow_dy).
+    let mut shadow_cov = vec![0.0_f32; bw * bh];
+    let sdx = shadow_dx as isize;
+    let sdy = shadow_dy as isize;
+    for y in 0..bh {
+        for x in 0..bw {
+            let src_cx = x as isize - sdx;
+            let src_cy = y as isize - sdy;
+            let mut acc = 0.0_f32;
+            for ky in -1..=1_isize {
+                let sy = src_cy + ky;
+                if sy < 0 || sy >= bh as isize {
+                    continue;
+                }
+                let row = (sy as usize) * bw;
+                for kx in -1..=1_isize {
+                    let sx = src_cx + kx;
+                    if sx < 0 || sx >= bw as isize {
+                        continue;
+                    }
+                    let weight = match (kx.abs(), ky.abs()) {
+                        (0, 0) => 4.0,
+                        (1, 0) | (0, 1) => 2.0,
+                        _ => 1.0,
+                    };
+                    acc += fg_cov[row + sx as usize] * weight;
+                }
+            }
+            shadow_cov[y * bw + x] = (acc / 16.0).clamp(0.0, 1.0);
+        }
+    }
+
+    let fg_r = style.color.r.clamp(0.0, 1.0);
+    let fg_g = style.color.g.clamp(0.0, 1.0);
+    let fg_b = style.color.b.clamp(0.0, 1.0);
+    let fg_alpha = style.color.a.clamp(0.0, 1.0);
+    let shadow_alpha = 0.55 * fg_alpha;
+
+    let canvas_w_usize = canvas_w as usize;
+    for by in 0..bh {
+        let cy = (box_y0 as usize) + by;
+        let out_row = cy * canvas_w_usize;
+        let box_row = by * bw;
+        for bx in 0..bw {
+            let idx = box_row + bx;
+            let sa = (fg_cov[idx] * fg_alpha).clamp(0.0, 1.0);
+            let da = (shadow_cov[idx] * shadow_alpha).clamp(0.0, 1.0);
+            let out_a = sa + da * (1.0 - sa);
+            if out_a <= 1e-5 {
+                continue;
+            }
+            // Drop shadow RGB is (0, 0, 0), so premultiplied output RGB is simply fg_rgb * sa.
+            let factor = sa / out_a;
+            let r = (fg_r * factor).clamp(0.0, 1.0);
+            let g = (fg_g * factor).clamp(0.0, 1.0);
+            let b = (fg_b * factor).clamp(0.0, 1.0);
+
+            let cx = (box_x0 as usize) + bx;
+            let dst = (out_row + cx) * 4;
+            rgba[dst] = (r * 255.0).round() as u8;
+            rgba[dst + 1] = (g * 255.0).round() as u8;
+            rgba[dst + 2] = (b * 255.0).round() as u8;
+            rgba[dst + 3] = (out_a * 255.0).round() as u8;
+        }
+    }
+
+    RasterizedText {
+        width: canvas_w,
+        height: canvas_h,
+        rgba,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_model::Rgba;
+
+    #[test]
+    fn empty_or_zero_dimensions_return_transparent_1x1() {
+        let mut r = TextRasterizer::new();
+        let style = TextStyle {
+            text: String::new(),
+            ..TextStyle::default()
+        };
+        let out = r.rasterize(&style, 640, 360);
+        assert_eq!((out.width, out.height), (1, 1));
+        assert_eq!(out.rgba, vec![0, 0, 0, 0]);
+
+        let non_empty = TextStyle::default();
+        let zero = r.rasterize(&non_empty, 0, 360);
+        assert_eq!((zero.width, zero.height), (1, 1));
+    }
+
+    #[test]
+    fn missing_font_returns_transparent_without_panicking() {
+        let mut r = TextRasterizer::from_font_arc(None);
+        assert!(!r.has_font());
+        let style = TextStyle {
+            text: "Hello 世界".to_string(),
+            color: Rgba::WHITE,
+            ..TextStyle::default()
+        };
+        let out = r.rasterize(&style, 320, 180);
+        assert_eq!((out.width, out.height), (1, 1));
+        assert_eq!(out.rgba, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn lru_cache_evicts_oldest_at_cap() {
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let first_style = TextStyle {
+            text: "Entry 0".to_string(),
+            ..TextStyle::default()
+        };
+        let first = r.rasterize(&first_style, 160, 90);
+        for i in 1..=(MAX_TEXT_CACHE_ENTRIES + 5) {
+            let s = TextStyle {
+                text: format!("Entry {i}"),
+                ..TextStyle::default()
+            };
+            let _ = r.rasterize(&s, 160, 90);
+        }
+        assert_eq!(r.cache_len(), MAX_TEXT_CACHE_ENTRIES);
+        // Entry 0 was evicted, so re-rasterizing produces a fresh Arc allocation.
+        let reloaded = r.rasterize(&first_style, 160, 90);
+        assert!(!Arc::ptr_eq(&first, &reloaded));
+    }
+}

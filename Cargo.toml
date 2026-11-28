@@ -14,6 +14,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+ab_glyph = "0.2.32"
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }

@@ -1,6 +1,9 @@
 //! `wgpu`-based GPU video compositor supporting NV12/P010 upload,
-//! Rec.709 and BT.2020 HLG/PQ tone-mapping, and Editroom's 8 baked 3D film LUTs.
+//! Rec.709 and BT.2020 HLG/PQ tone-mapping, aspect-fit & scale/pan transforms,
+//! exposure/contrast/saturation grading, Editroom's 8 baked 3D film LUTs,
+//! sRGB RGBA8 image/solid layers, and OS CJK `ab_glyph` text rasterization.
 
+pub mod font;
 pub mod lut;
 
 use std::sync::Arc;
@@ -12,6 +15,10 @@ pub use project_model;
 use thiserror::Error;
 use tracing::{debug, info};
 
+pub use font::{
+    MAX_TEXT_CACHE_ENTRIES, RasterizedText, TextRasterizer, find_system_cjk_font_bytes,
+    find_system_font_bytes,
+};
 pub use lut::{DEFAULT_LUT_SIZE, LookId, bake_lut3d};
 
 /// Keep workspace smoke test helper intact.
@@ -45,12 +52,176 @@ pub enum CompositorError {
     BufferMapFailed(String),
 }
 
-/// A single video layer submitted to [`GpuCompositor`] in bottom-to-top draw order.
+/// Basic exposure/contrast/saturation adjustment applied right before the 3D LUT pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BasicGrade {
+    /// Exposure shift in EV stops (`0.0` = identity).
+    pub exposure: f32,
+    /// Contrast multiplier around mid-gray `0.5` (`1.0` = identity).
+    pub contrast: f32,
+    /// Saturation mix factor against Rec.709 luma (`1.0` = identity, `0.0` = grayscale).
+    pub saturation: f32,
+}
+
+impl Default for BasicGrade {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        }
+    }
+}
+
+impl BasicGrade {
+    /// Returns `true` when this grade performs no visual change.
+    pub fn is_identity(&self) -> bool {
+        self.exposure.abs() < 1e-6
+            && (self.contrast - 1.0).abs() < 1e-6
+            && (self.saturation - 1.0).abs() < 1e-6
+    }
+}
+
+impl From<&project_model::ColorGrade> for BasicGrade {
+    fn from(grade: &project_model::ColorGrade) -> Self {
+        Self {
+            exposure: grade.exposure,
+            contrast: grade.contrast,
+            saturation: grade.saturation,
+        }
+    }
+}
+
+/// Scale and normalized screen-space pan offset for a composited layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerTransform {
+    /// Uniform scale factor (`1.0` = fitted size).
+    pub scale: f32,
+    /// Normalized horizontal pan offset (`+` moves right).
+    pub offset_x: f32,
+    /// Normalized vertical pan offset (`+` moves down).
+    pub offset_y: f32,
+}
+
+impl Default for LayerTransform {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        }
+    }
+}
+
+impl LayerTransform {
+    /// Returns `true` when this transform is identity (`scale == 1.0`, zero pan).
+    pub fn is_identity(&self) -> bool {
+        (self.scale - 1.0).abs() < 1e-6
+            && self.offset_x.abs() < 1e-6
+            && self.offset_y.abs() < 1e-6
+    }
+}
+
+impl From<&project_model::ClipTransform> for LayerTransform {
+    fn from(xform: &project_model::ClipTransform) -> Self {
+        Self {
+            scale: xform.scale,
+            offset_x: xform.x,
+            offset_y: xform.y,
+        }
+    }
+}
+
+/// Pixel source backing a [`RenderLayer`].
+#[derive(Debug, Clone, Copy)]
+pub enum LayerSource<'a> {
+    /// Decoded video frame (`NV12` or `P010`).
+    Video(&'a DecodedFrame),
+    /// Tightly packed sRGB RGBA8 bitmap (still images, overlays, rasterized text).
+    Rgba {
+        data: &'a [u8],
+        width: u32,
+        height: u32,
+    },
+    /// Uniform sRGB RGBA color in `[0.0, 1.0]`.
+    Solid([f32; 4]),
+}
+
+/// Full Phase 1 compositing layer submitted to [`GpuCompositor`] in bottom-to-top draw order.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderLayer<'a> {
+    pub source: LayerSource<'a>,
+    pub opacity: f32,
+    pub look: LookId,
+    pub grade: BasicGrade,
+    pub transform: LayerTransform,
+    /// When `true`, aspect-fits the source inside the target canvas at `scale == 1.0`
+    /// (letterbox/pillarbox) before applying user `scale` and pan.
+    pub apply_aspect_fit: bool,
+}
+
+impl<'a> RenderLayer<'a> {
+    /// Creates a video layer with aspect-fit enabled and identity grade/transform.
+    pub fn video(frame: &'a DecodedFrame) -> Self {
+        Self {
+            source: LayerSource::Video(frame),
+            opacity: 1.0,
+            look: LookId::None,
+            grade: BasicGrade::default(),
+            transform: LayerTransform::default(),
+            apply_aspect_fit: true,
+        }
+    }
+
+    /// Creates an sRGB RGBA8 image or text layer with aspect-fit enabled and identity grade/transform.
+    pub fn rgba(data: &'a [u8], width: u32, height: u32) -> Self {
+        Self {
+            source: LayerSource::Rgba {
+                data,
+                width,
+                height,
+            },
+            opacity: 1.0,
+            look: LookId::None,
+            grade: BasicGrade::default(),
+            transform: LayerTransform::default(),
+            apply_aspect_fit: true,
+        }
+    }
+
+    /// Creates a full-canvas solid color layer (`apply_aspect_fit: false` so 1×1 fills canvas).
+    pub fn solid(rgba: [f32; 4]) -> Self {
+        Self {
+            source: LayerSource::Solid(rgba),
+            opacity: 1.0,
+            look: LookId::None,
+            grade: BasicGrade::default(),
+            transform: LayerTransform::default(),
+            apply_aspect_fit: false,
+        }
+    }
+}
+
+/// Phase 0 single video layer API kept intact for full backward compatibility.
 #[derive(Debug, Clone, Copy)]
 pub struct CompositeLayer<'a> {
     pub frame: &'a DecodedFrame,
     pub opacity: f32,
     pub look: LookId,
+}
+
+impl<'a> From<&CompositeLayer<'a>> for RenderLayer<'a> {
+    fn from(layer: &CompositeLayer<'a>) -> Self {
+        Self {
+            source: LayerSource::Video(layer.frame),
+            opacity: layer.opacity,
+            look: layer.look,
+            grade: BasicGrade::default(),
+            transform: LayerTransform::default(),
+            // Preserve exact Phase 0 stretch-to-target behavior for legacy CompositeLayer callers.
+            apply_aspect_fit: false,
+        }
+    }
 }
 
 #[repr(C)]
@@ -61,17 +232,32 @@ struct LayerUniforms {
     target_is_srgb: u32,
     lut_size: f32,
     opacity: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    exposure: f32,
+    contrast: f32,
+    saturation: f32,
+    uv_scale_x: f32,
+    uv_scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+    apply_grade: u32,
+    apply_lut: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotLayout {
+    width: u32,
+    height: u32,
+    uv_width: u32,
+    uv_height: u32,
+    y_format: wgpu::TextureFormat,
+    uv_format: wgpu::TextureFormat,
 }
 
 /// Reusable GPU upload resources for one composited layer index.
 struct LayerGpuSlot {
-    width: u32,
-    height: u32,
-    y_format: wgpu::TextureFormat,
-    uv_format: wgpu::TextureFormat,
+    layout: SlotLayout,
     y_tex: wgpu::Texture,
     y_view: wgpu::TextureView,
     uv_tex: wgpu::Texture,
@@ -80,27 +266,18 @@ struct LayerGpuSlot {
 }
 
 impl LayerGpuSlot {
-    fn new(
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        y_format: wgpu::TextureFormat,
-        uv_format: wgpu::TextureFormat,
-    ) -> Self {
-        let chroma_w = width.div_ceil(2);
-        let chroma_h = height.div_ceil(2);
-
+    fn new(device: &wgpu::Device, layout: SlotLayout) -> Self {
         let y_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("compositor-y-plane"),
+            label: Some("compositor-primary-plane"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: layout.width,
+                height: layout.height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: y_format,
+            format: layout.y_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -109,14 +286,14 @@ impl LayerGpuSlot {
         let uv_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("compositor-uv-plane"),
             size: wgpu::Extent3d {
-                width: chroma_w,
-                height: chroma_h,
+                width: layout.uv_width,
+                height: layout.uv_height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: uv_format,
+            format: layout.uv_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -130,10 +307,7 @@ impl LayerGpuSlot {
         });
 
         Self {
-            width,
-            height,
-            y_format,
-            uv_format,
+            layout,
             y_tex,
             y_view,
             uv_tex,
@@ -142,17 +316,8 @@ impl LayerGpuSlot {
         }
     }
 
-    fn matches(
-        &self,
-        width: u32,
-        height: u32,
-        y_format: wgpu::TextureFormat,
-        uv_format: wgpu::TextureFormat,
-    ) -> bool {
-        self.width == width
-            && self.height == height
-            && self.y_format == y_format
-            && self.uv_format == uv_format
+    fn matches(&self, layout: SlotLayout) -> bool {
+        self.layout == layout
     }
 }
 
@@ -443,7 +608,7 @@ impl GpuCompositor {
         })
     }
 
-    /// Renders `layers` in bottom-to-top order directly into `target` (for live preview).
+    /// Renders Phase 0 `CompositeLayer`s directly into `target` (delegates to [`Self::render_layers_to_texture`]).
     pub fn render_to_texture(
         &mut self,
         target: &wgpu::TextureView,
@@ -451,12 +616,36 @@ impl GpuCompositor {
         height: u32,
         layers: &[CompositeLayer<'_>],
     ) -> Result<(), CompositorError> {
+        let adapted: Vec<RenderLayer<'_>> = layers.iter().map(RenderLayer::from).collect();
+        self.render_layers_to_texture(target, width, height, &adapted)
+    }
+
+    /// Renders Phase 0 `CompositeLayer`s offscreen into tightly packed sRGB RGBA8 bytes
+    /// (delegates to [`Self::render_layers_offscreen_rgba`]).
+    pub fn render_offscreen_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        layers: &[CompositeLayer<'_>],
+    ) -> Result<Vec<u8>, CompositorError> {
+        let adapted: Vec<RenderLayer<'_>> = layers.iter().map(RenderLayer::from).collect();
+        self.render_layers_offscreen_rgba(width, height, &adapted)
+    }
+
+    /// Renders `layers` in bottom-to-top order directly into `target` (for live preview).
+    pub fn render_layers_to_texture(
+        &mut self,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        layers: &[RenderLayer<'_>],
+    ) -> Result<(), CompositorError> {
         if width == 0 || height == 0 {
             return Err(CompositorError::InvalidDimensions { width, height });
         }
 
         let target_is_srgb = self.surface_format.is_srgb();
-        let bind_groups = self.prepare_layers(layers, target_is_srgb)?;
+        let bind_groups = self.prepare_render_layers(layers, width, height, target_is_srgb)?;
 
         let mut encoder = self
             .device
@@ -470,11 +659,11 @@ impl GpuCompositor {
 
     /// Renders `layers` offscreen into `Rgba8UnormSrgb` using the exact same shader pipeline and
     /// reads back tightly packed `width * height * 4` sRGB-encoded RGBA8 bytes (unpadding 256-byte row alignment).
-    pub fn render_offscreen_rgba(
+    pub fn render_layers_offscreen_rgba(
         &mut self,
         width: u32,
         height: u32,
-        layers: &[CompositeLayer<'_>],
+        layers: &[RenderLayer<'_>],
     ) -> Result<Vec<u8>, CompositorError> {
         if width == 0 || height == 0 {
             return Err(CompositorError::InvalidDimensions { width, height });
@@ -488,7 +677,7 @@ impl GpuCompositor {
             self.offscreen = Some(OffscreenTarget::new(&self.device, width, height));
         }
 
-        let bind_groups = self.prepare_layers(layers, true)?;
+        let bind_groups = self.prepare_render_layers(layers, width, height, true)?;
         let pipeline = self
             .offscreen_pipeline
             .as_ref()
@@ -560,152 +749,317 @@ impl GpuCompositor {
         Ok(rgba)
     }
 
-    fn prepare_layers(
+    fn ensure_slot(&mut self, slot_idx: usize, layout: SlotLayout) {
+        if slot_idx == self.layer_slots.len() {
+            self.layer_slots.push(LayerGpuSlot::new(&self.device, layout));
+        } else if !self.layer_slots[slot_idx].matches(layout) {
+            self.layer_slots[slot_idx] = LayerGpuSlot::new(&self.device, layout);
+        }
+    }
+
+    fn prepare_render_layers(
         &mut self,
-        layers: &[CompositeLayer<'_>],
+        layers: &[RenderLayer<'_>],
+        target_w: u32,
+        target_h: u32,
         target_is_srgb: bool,
     ) -> Result<Vec<wgpu::BindGroup>, CompositorError> {
         let mut bind_groups = Vec::with_capacity(layers.len());
 
         for (slot_idx, layer) in layers.iter().enumerate() {
-            let frame = layer.frame;
-            if frame.width == 0 || frame.height == 0 {
-                return Err(CompositorError::InvalidFrameDimensions {
-                    width: frame.width,
-                    height: frame.height,
-                });
-            }
+            let (src_w, src_h, pixel_mode, color_space_code) = match layer.source {
+                LayerSource::Video(frame) => {
+                    if frame.width == 0 || frame.height == 0 {
+                        return Err(CompositorError::InvalidFrameDimensions {
+                            width: frame.width,
+                            height: frame.height,
+                        });
+                    }
 
-            let chroma_w = frame.width.div_ceil(2);
-            let chroma_h = frame.height.div_ceil(2);
-            let (pixel_mode, y_format, uv_format, min_y_row, min_uv_row) = match frame.layout {
-                PixelLayout::Nv12 => (
-                    0u32,
-                    wgpu::TextureFormat::R8Unorm,
-                    wgpu::TextureFormat::Rg8Unorm,
-                    frame.width as usize,
-                    (chroma_w as usize) * 2,
-                ),
-                PixelLayout::P010 if self.supports_16bit_norm => (
-                    1u32,
-                    wgpu::TextureFormat::R16Unorm,
-                    wgpu::TextureFormat::Rg16Unorm,
-                    (frame.width as usize) * 2,
-                    (chroma_w as usize) * 4,
-                ),
-                PixelLayout::P010 => (
-                    2u32,
-                    wgpu::TextureFormat::Rg8Unorm,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                    (frame.width as usize) * 2,
-                    (chroma_w as usize) * 4,
-                ),
+                    let chroma_w = frame.width.div_ceil(2);
+                    let chroma_h = frame.height.div_ceil(2);
+                    let (pixel_mode, y_format, uv_format, min_y_row, min_uv_row) =
+                        match frame.layout {
+                            PixelLayout::Nv12 => (
+                                0u32,
+                                wgpu::TextureFormat::R8Unorm,
+                                wgpu::TextureFormat::Rg8Unorm,
+                                frame.width as usize,
+                                (chroma_w as usize) * 2,
+                            ),
+                            PixelLayout::P010 if self.supports_16bit_norm => (
+                                1u32,
+                                wgpu::TextureFormat::R16Unorm,
+                                wgpu::TextureFormat::Rg16Unorm,
+                                (frame.width as usize) * 2,
+                                (chroma_w as usize) * 4,
+                            ),
+                            PixelLayout::P010 => (
+                                2u32,
+                                wgpu::TextureFormat::Rg8Unorm,
+                                wgpu::TextureFormat::Rgba8Unorm,
+                                (frame.width as usize) * 2,
+                                (chroma_w as usize) * 4,
+                            ),
+                        };
+
+                    let y_stride = frame.y_stride as usize;
+                    let uv_stride = frame.uv_stride as usize;
+                    let required_y_bytes = if frame.height == 1 {
+                        min_y_row
+                    } else {
+                        y_stride * (frame.height as usize - 1) + min_y_row
+                    };
+                    if y_stride < min_y_row || frame.y_plane.len() < required_y_bytes {
+                        return Err(CompositorError::InvalidFramePlane {
+                            plane: "Y",
+                            expected: required_y_bytes.max(min_y_row * frame.height as usize),
+                            actual: frame.y_plane.len(),
+                        });
+                    }
+
+                    let required_uv_bytes = if chroma_h == 1 {
+                        min_uv_row
+                    } else {
+                        uv_stride * (chroma_h as usize - 1) + min_uv_row
+                    };
+                    if uv_stride < min_uv_row || frame.uv_plane.len() < required_uv_bytes {
+                        return Err(CompositorError::InvalidFramePlane {
+                            plane: "UV",
+                            expected: required_uv_bytes.max(min_uv_row * chroma_h as usize),
+                            actual: frame.uv_plane.len(),
+                        });
+                    }
+
+                    self.ensure_slot(
+                        slot_idx,
+                        SlotLayout {
+                            width: frame.width,
+                            height: frame.height,
+                            uv_width: chroma_w,
+                            uv_height: chroma_h,
+                            y_format,
+                            uv_format,
+                        },
+                    );
+
+                    let slot = &self.layer_slots[slot_idx];
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &slot.y_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &frame.y_plane,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(frame.y_stride),
+                            rows_per_image: Some(frame.height),
+                        },
+                        wgpu::Extent3d {
+                            width: frame.width,
+                            height: frame.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &slot.uv_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &frame.uv_plane,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(frame.uv_stride),
+                            rows_per_image: Some(chroma_h),
+                        },
+                        wgpu::Extent3d {
+                            width: chroma_w,
+                            height: chroma_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+
+                    let cs = match frame.color_space {
+                        ColorSpace::Rec709 | ColorSpace::Unknown => 0u32,
+                        ColorSpace::Bt2020Hlg => 1u32,
+                        ColorSpace::Bt2020Pq => 2u32,
+                    };
+                    (frame.width, frame.height, pixel_mode, cs)
+                }
+                LayerSource::Rgba {
+                    data,
+                    width,
+                    height,
+                } => {
+                    if width == 0 || height == 0 {
+                        return Err(CompositorError::InvalidFrameDimensions { width, height });
+                    }
+                    let expected = (width as usize) * (height as usize) * 4;
+                    if data.len() < expected {
+                        return Err(CompositorError::InvalidFramePlane {
+                            plane: "RGBA",
+                            expected,
+                            actual: data.len(),
+                        });
+                    }
+
+                    self.ensure_slot(
+                        slot_idx,
+                        SlotLayout {
+                            width,
+                            height,
+                            uv_width: 1,
+                            uv_height: 1,
+                            y_format: wgpu::TextureFormat::Rgba8Unorm,
+                            uv_format: wgpu::TextureFormat::R8Unorm,
+                        },
+                    );
+                    let slot = &self.layer_slots[slot_idx];
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &slot.y_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &data[..expected],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(width * 4),
+                            rows_per_image: Some(height),
+                        },
+                        wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    (width, height, 3u32, 0u32)
+                }
+                LayerSource::Solid(rgba) => {
+                    let pixel = [
+                        pack_srgb_channel(rgba[0]),
+                        pack_srgb_channel(rgba[1]),
+                        pack_srgb_channel(rgba[2]),
+                        pack_srgb_channel(rgba[3]),
+                    ];
+                    self.ensure_slot(
+                        slot_idx,
+                        SlotLayout {
+                            width: 1,
+                            height: 1,
+                            uv_width: 1,
+                            uv_height: 1,
+                            y_format: wgpu::TextureFormat::Rgba8Unorm,
+                            uv_format: wgpu::TextureFormat::R8Unorm,
+                        },
+                    );
+                    let slot = &self.layer_slots[slot_idx];
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &slot.y_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &pixel,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(4),
+                            rows_per_image: Some(1),
+                        },
+                        wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    (target_w, target_h, 3u32, 0u32)
+                }
             };
 
-            let y_stride = frame.y_stride as usize;
-            let uv_stride = frame.uv_stride as usize;
-            let required_y_bytes = if frame.height == 1 {
-                min_y_row
+            let (fit_w, fit_h) = if layer.apply_aspect_fit {
+                let src_aspect = (src_w as f32) / (src_h as f32);
+                let dst_aspect = (target_w as f32) / (target_h as f32);
+                if src_aspect > dst_aspect {
+                    (1.0_f32, dst_aspect / src_aspect)
+                } else if src_aspect < dst_aspect {
+                    (src_aspect / dst_aspect, 1.0_f32)
+                } else {
+                    (1.0_f32, 1.0_f32)
+                }
             } else {
-                y_stride * (frame.height as usize - 1) + min_y_row
+                (1.0_f32, 1.0_f32)
             };
-            if y_stride < min_y_row || frame.y_plane.len() < required_y_bytes {
-                return Err(CompositorError::InvalidFramePlane {
-                    plane: "Y",
-                    expected: required_y_bytes.max(min_y_row * frame.height as usize),
-                    actual: frame.y_plane.len(),
-                });
-            }
 
-            let required_uv_bytes = if chroma_h == 1 {
-                min_uv_row
+            let raw_scale = layer.transform.scale;
+            let (uv_scale_x, uv_scale_y, effective_opacity) =
+                if raw_scale.is_finite() && raw_scale > 1e-4 {
+                    (
+                        1.0 / (fit_w * raw_scale),
+                        1.0 / (fit_h * raw_scale),
+                        layer.opacity.clamp(0.0, 1.0),
+                    )
+                } else {
+                    (1.0, 1.0, 0.0)
+                };
+
+            let offset_x = if layer.transform.offset_x.is_finite() {
+                layer.transform.offset_x
             } else {
-                uv_stride * (chroma_h as usize - 1) + min_uv_row
+                0.0
             };
-            if uv_stride < min_uv_row || frame.uv_plane.len() < required_uv_bytes {
-                return Err(CompositorError::InvalidFramePlane {
-                    plane: "UV",
-                    expected: required_uv_bytes.max(min_uv_row * chroma_h as usize),
-                    actual: frame.uv_plane.len(),
-                });
-            }
+            let offset_y = if layer.transform.offset_y.is_finite() {
+                layer.transform.offset_y
+            } else {
+                0.0
+            };
 
-            if slot_idx == self.layer_slots.len() {
-                self.layer_slots.push(LayerGpuSlot::new(
-                    &self.device,
-                    frame.width,
-                    frame.height,
-                    y_format,
-                    uv_format,
-                ));
-            } else if !self.layer_slots[slot_idx]
-                .matches(frame.width, frame.height, y_format, uv_format)
-            {
-                self.layer_slots[slot_idx] = LayerGpuSlot::new(
-                    &self.device,
-                    frame.width,
-                    frame.height,
-                    y_format,
-                    uv_format,
-                );
-            }
-
-            let slot = &self.layer_slots[slot_idx];
-
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &slot.y_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &frame.y_plane,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(frame.y_stride),
-                    rows_per_image: Some(frame.height),
-                },
-                wgpu::Extent3d {
-                    width: frame.width,
-                    height: frame.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &slot.uv_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &frame.uv_plane,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(frame.uv_stride),
-                    rows_per_image: Some(chroma_h),
-                },
-                wgpu::Extent3d {
-                    width: chroma_w,
-                    height: chroma_h,
-                    depth_or_array_layers: 1,
-                },
-            );
+            let exposure = if layer.grade.exposure.is_finite() {
+                layer.grade.exposure
+            } else {
+                0.0
+            };
+            let contrast = if layer.grade.contrast.is_finite() {
+                layer.grade.contrast
+            } else {
+                1.0
+            };
+            let saturation = if layer.grade.saturation.is_finite() {
+                layer.grade.saturation
+            } else {
+                1.0
+            };
+            let sanitized_grade = BasicGrade {
+                exposure,
+                contrast,
+                saturation,
+            };
 
             let uniforms = LayerUniforms {
-                color_space: match frame.color_space {
-                    ColorSpace::Rec709 | ColorSpace::Unknown => 0,
-                    ColorSpace::Bt2020Hlg => 1,
-                    ColorSpace::Bt2020Pq => 2,
-                },
+                color_space: color_space_code,
                 pixel_mode,
                 target_is_srgb: u32::from(target_is_srgb),
                 lut_size: DEFAULT_LUT_SIZE as f32,
-                opacity: layer.opacity.clamp(0.0, 1.0),
-                _pad0: 0.0,
-                _pad1: 0.0,
-                _pad2: 0.0,
+                opacity: effective_opacity,
+                exposure: sanitized_grade.exposure,
+                contrast: sanitized_grade.contrast,
+                saturation: sanitized_grade.saturation,
+                uv_scale_x,
+                uv_scale_y,
+                offset_x,
+                offset_y,
+                apply_grade: u32::from(!sanitized_grade.is_identity()),
+                apply_lut: u32::from(layer.look != LookId::None),
+                _pad0: 0,
+                _pad1: 0,
             };
+
+            let slot = &self.layer_slots[slot_idx];
             self.queue
                 .write_buffer(&slot.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -742,6 +1096,16 @@ impl GpuCompositor {
 
         Ok(bind_groups)
     }
+}
+
+#[inline]
+fn pack_srgb_channel(v: f32) -> u8 {
+    let clamped = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (clamped * 255.0).round() as u8
 }
 
 fn create_composite_pipeline(
@@ -815,5 +1179,16 @@ fn record_composite_pass(
     for bg in bind_groups {
         pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_uniforms_matches_wgsl_16_byte_alignment() {
+        assert_eq!(std::mem::size_of::<LayerUniforms>(), 64);
+        assert_eq!(std::mem::size_of::<LayerUniforms>() % 16, 0);
     }
 }
