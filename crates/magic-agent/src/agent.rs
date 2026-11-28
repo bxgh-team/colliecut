@@ -346,6 +346,10 @@ fn run_ai_agent(
                 Err(err_msg) => ToolResult::error(err_msg),
             };
 
+            if cancel.load(Ordering::Acquire) {
+                return Err(MagicError::Cancelled);
+            }
+
             let tool_msg = build_tool_response_message(
                 &call.id,
                 &call.name,
@@ -373,6 +377,10 @@ fn run_ai_agent(
             }
             messages.push(ChatMessage::user_parts(parts));
         }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(MagicError::Cancelled);
     }
 
     let final_proj = (*host

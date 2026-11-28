@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use magic_agent::{
-    MagicConfig, MagicError, MagicMode, MagicPointers, MagicProgressEvent, Mention,
-    ProviderPreset, ToolImageMode, build_editor_system_prompt, build_user_brief, load_config,
-    parse_mentions, probe_provider_contract, run_magic_on_draft, save_config,
+    ChatMessage, MagicConfig, MagicError, MagicMode, MagicPointers, MagicProgressEvent, Mention,
+    OpenAiCompatClient, ProviderPreset, ToolImageMode, build_editor_system_prompt,
+    build_user_brief, load_config, parse_mentions, parse_time_span, parse_times,
+    probe_provider_contract, run_magic_on_draft, save_config,
 };
 use mcp_server::MediaNotesStore;
 use media_engine::DecodeBackend;
@@ -904,4 +905,491 @@ fn fast_beat_cut_runs_offline_without_api_key_and_preserves_original_project() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_redacts_api_key_and_custom_preset_never_inherits_provider_env_keys() {
+    let secret = "sk-super-secret-value-987654321";
+    let cfg_with_key = MagicConfig {
+        api_key: secret.to_string(),
+        ..MagicConfig::default()
+    };
+    let dbg_with_key = format!("{cfg_with_key:?}");
+    assert!(!dbg_with_key.contains(secret), "MagicConfig Debug leaked API key");
+    assert!(dbg_with_key.contains("<redacted>"));
+
+    let cfg_empty_key = MagicConfig {
+        preset: ProviderPreset::Ollama,
+        base_url: ProviderPreset::Ollama.default_base_url().to_string(),
+        model: ProviderPreset::Ollama.default_model().to_string(),
+        api_key: String::new(),
+        ..MagicConfig::default()
+    };
+    let dbg_empty = format!("{cfg_empty_key:?}");
+    assert!(dbg_empty.contains("<empty>"));
+
+    let client_with_key = OpenAiCompatClient::new(&cfg_with_key).expect("client");
+    let client_dbg = format!("{client_with_key:?}");
+    assert!(
+        !client_dbg.contains(secret),
+        "OpenAiCompatClient Debug leaked API key"
+    );
+    assert!(client_dbg.contains("<redacted>"));
+
+    let client_empty = OpenAiCompatClient::new(&cfg_empty_key).expect("ollama client");
+    assert!(format!("{client_empty:?}").contains("<empty>"));
+
+    // Verify strict preset-scoped env-var mapping (no cross-provider or Custom leakage).
+    assert_eq!(ProviderPreset::DeepSeekV41.env_api_key_vars(), &["DEEPSEEK_API_KEY"]);
+    assert_eq!(ProviderPreset::OpenAI.env_api_key_vars(), &["OPENAI_API_KEY"]);
+    assert_eq!(ProviderPreset::QwenVl.env_api_key_vars(), &["DASHSCOPE_API_KEY"]);
+    assert_eq!(ProviderPreset::GeminiOpenAi.env_api_key_vars(), &["GEMINI_API_KEY"]);
+    assert!(ProviderPreset::Ollama.env_api_key_vars().is_empty());
+    assert!(ProviderPreset::Custom.env_api_key_vars().is_empty());
+
+    // RAII env-var test proving Custom never inherits DEEPSEEK_API_KEY/OPENAI_API_KEY,
+    // while DeepSeekV41 picks up DEEPSEEK_API_KEY.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap();
+
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    let _r1 = EnvRestore {
+        key: "DEEPSEEK_API_KEY",
+        prev: std::env::var("DEEPSEEK_API_KEY").ok(),
+    };
+    let _r2 = EnvRestore {
+        key: "OPENAI_API_KEY",
+        prev: std::env::var("OPENAI_API_KEY").ok(),
+    };
+    unsafe {
+        std::env::set_var("DEEPSEEK_API_KEY", "sk-env-deepseek-only");
+        std::env::set_var("OPENAI_API_KEY", "sk-env-openai-only");
+    }
+
+    let dir = temp_test_dir("env_scope");
+    let custom_path = dir.join("custom.json");
+    let custom_cfg = MagicConfig {
+        preset: ProviderPreset::Custom,
+        base_url: "https://my-private-gateway.example/v1".to_string(),
+        model: "my-model".to_string(),
+        api_key: String::new(),
+        ..MagicConfig::default()
+    };
+    save_config(&custom_cfg, Some(&custom_path)).expect("save custom");
+    let loaded_custom = load_config(Some(&custom_path));
+    assert!(
+        loaded_custom.api_key.is_empty(),
+        "Custom preset must NEVER inherit DEEPSEEK_API_KEY or OPENAI_API_KEY"
+    );
+
+    let ds_path = dir.join("deepseek.json");
+    save_config(&MagicConfig::default(), Some(&ds_path)).expect("save deepseek");
+    let loaded_ds = load_config(Some(&ds_path));
+    assert_eq!(loaded_ds.api_key, "sk-env-deepseek-only");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reasoning_content_omitted_when_none_and_never_serialized_on_non_assistant() {
+    let assistant_no_rc = ChatMessage::assistant("Hello", Vec::new(), None).to_openai_json();
+    assert!(
+        assistant_no_rc.get("reasoning_content").is_none(),
+        "reasoning_content key must be absent (not null) when None"
+    );
+
+    let mut user_msg = ChatMessage::user_text("Hi");
+    user_msg.reasoning_content = Some("should not serialize".to_string());
+    let user_json = user_msg.to_openai_json();
+    assert!(
+        user_json.get("reasoning_content").is_none(),
+        "reasoning_content must only serialize on role=assistant"
+    );
+
+    let dir = temp_test_dir("no_rc");
+    let notes_db = dir.join("notes.sqlite");
+    let project = Project::new("NoRC");
+
+    let server = MockServerHandle::spawn(2, |turn, _body| match turn {
+        0 => (
+            200,
+            json!({
+                "model": "gpt-4o",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_proj",
+                            "type": "function",
+                            "function": { "name": "get_project", "arguments": "{}" }
+                        }]
+                    }
+                }]
+            }),
+        ),
+        _ => (
+            200,
+            json!({
+                "model": "gpt-4o",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "Checked." }
+                }]
+            }),
+        ),
+    });
+
+    let cfg = MagicConfig {
+        base_url: server.base_url.clone(),
+        api_key: "sk-norc".to_string(),
+        ..MagicConfig::default()
+    };
+    let cancel = AtomicBool::new(false);
+    run_magic_on_draft(
+        &project,
+        &MagicPointers::default(),
+        "Check timeline",
+        MagicMode::AiAgent,
+        &cfg,
+        Some(&notes_db),
+        Some(&dir),
+        DecodeBackend::Software,
+        false,
+        &cancel,
+        |_| {},
+    )
+    .expect("run succeeds");
+
+    let (bodies, _) = server.finish();
+    let msgs = bodies[1]["messages"].as_array().unwrap();
+    let assistant_msg = msgs.iter().find(|m| m["role"] == "assistant").unwrap();
+    assert!(
+        assistant_msg.get("reasoning_content").is_none(),
+        "assistant message must not contain reasoning_content key when provider omitted it"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn follow_up_user_message_orders_all_tool_responses_before_single_trailing_user_image() {
+    let dir = temp_test_dir("multi_tool_followup");
+    let png_path = dir.join("frame.png");
+    write_test_png(&png_path, 90, 150, 210);
+    let notes_db = dir.join("notes.sqlite");
+
+    let mut project = Project::new("MultiTool");
+    let asset = make_image_asset(&png_path, "frame.png");
+    let asset_id_str = asset.id.as_str().to_string();
+    project.assets.push(asset);
+
+    let server = MockServerHandle::spawn(2, move |turn, _body| match turn {
+        0 => (
+            200,
+            json!({
+                "model": "deepseek-flash",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_look",
+                                "type": "function",
+                                "function": {
+                                    "name": "look_at_media",
+                                    "arguments": json!({ "asset_id": asset_id_str }).to_string()
+                                }
+                            },
+                            {
+                                "id": "call_proj",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_project",
+                                    "arguments": "{}"
+                                }
+                            }
+                        ]
+                    }
+                }]
+            }),
+        ),
+        _ => (
+            200,
+            json!({
+                "model": "deepseek-flash",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "Done." }
+                }]
+            }),
+        ),
+    });
+
+    let cfg = MagicConfig {
+        base_url: server.base_url.clone(),
+        api_key: "sk-multi".to_string(),
+        tool_image_mode: ToolImageMode::FollowUpUserMessage,
+        ..MagicConfig::default()
+    };
+    let cancel = AtomicBool::new(false);
+    run_magic_on_draft(
+        &project,
+        &MagicPointers::default(),
+        "Inspect both",
+        MagicMode::AiAgent,
+        &cfg,
+        Some(&notes_db),
+        Some(&dir),
+        DecodeBackend::Software,
+        false,
+        &cancel,
+        |_| {},
+    )
+    .expect("run succeeds");
+
+    let (bodies, _) = server.finish();
+    let msgs = bodies[1]["messages"].as_array().unwrap();
+    // Expected order: [system, user, assistant, tool(call_look), tool(call_proj), user(image)]
+    assert_eq!(msgs.len(), 6);
+    assert_eq!(msgs[2]["role"], "assistant");
+    assert_eq!(msgs[3]["role"], "tool");
+    assert_eq!(msgs[3]["tool_call_id"], "call_look");
+    assert_eq!(msgs[4]["role"], "tool");
+    assert_eq!(msgs[4]["tool_call_id"], "call_proj");
+    assert_eq!(msgs[5]["role"], "user");
+    let parts = msgs[5]["content"].as_array().unwrap();
+    assert_eq!(
+        parts.iter().filter(|p| p["type"] == "image_url").count(),
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_tool_json_self_correction_max_turns_and_probe_429() {
+    let dir = temp_test_dir("self_correct_and_limits");
+    let notes_db = dir.join("notes.sqlite");
+    let project = Project::new("SelfCorrect");
+
+    // 1. Malformed JSON arguments on turn 0 -> error tool response -> model self-corrects on turn 1
+    let sc_server = MockServerHandle::spawn(3, |turn, _body| match turn {
+        0 => (
+            200,
+            json!({
+                "model": "deepseek-flash",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_bad",
+                            "type": "function",
+                            "function": { "name": "add_title", "arguments": "{not-valid-json" }
+                        }]
+                    }
+                }]
+            }),
+        ),
+        1 => (
+            200,
+            json!({
+                "model": "deepseek-flash",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_good",
+                            "type": "function",
+                            "function": {
+                                "name": "add_title",
+                                "arguments": json!({ "text": "Recovered Title" }).to_string()
+                            }
+                        }]
+                    }
+                }]
+            }),
+        ),
+        _ => (
+            200,
+            json!({
+                "model": "deepseek-flash",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "Added Recovered Title." }
+                }]
+            }),
+        ),
+    });
+
+    let cfg = MagicConfig {
+        base_url: sc_server.base_url.clone(),
+        api_key: "sk-sc".to_string(),
+        ..MagicConfig::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let outcome = run_magic_on_draft(
+        &project,
+        &MagicPointers::default(),
+        "Add a title",
+        MagicMode::AiAgent,
+        &cfg,
+        Some(&notes_db),
+        Some(&dir),
+        DecodeBackend::Software,
+        false,
+        &cancel,
+        |_| {},
+    )
+    .expect("self-correction succeeds");
+    let (sc_bodies, _) = sc_server.finish();
+    let bad_tool_resp = sc_bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_bad")
+        .unwrap();
+    assert!(
+        bad_tool_resp["content"]
+            .as_str()
+            .unwrap()
+            .contains("invalid JSON")
+    );
+    let updated = outcome.updated_project.expect("title added on retry");
+    assert_eq!(updated.clips.len(), 1);
+    assert_eq!(updated.clips[0].text.text, "Recovered Title");
+
+    // 2. max_turns enforcement stops loop cleanly at max_turns
+    let loop_server = MockServerHandle::spawn(2, |turn, _body| {
+        (
+            200,
+            json!({
+                "model": "deepseek-flash",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": format!("call_loop_{turn}"),
+                            "type": "function",
+                            "function": { "name": "get_project", "arguments": "{}" }
+                        }]
+                    }
+                }]
+            }),
+        )
+    });
+    let capped_cfg = MagicConfig {
+        base_url: loop_server.base_url.clone(),
+        api_key: "sk-cap".to_string(),
+        max_turns: 2,
+        ..MagicConfig::default()
+    };
+    let capped_outcome = run_magic_on_draft(
+        &project,
+        &MagicPointers::default(),
+        "Keep checking",
+        MagicMode::AiAgent,
+        &capped_cfg,
+        Some(&notes_db),
+        Some(&dir),
+        DecodeBackend::Software,
+        false,
+        &cancel,
+        |_| {},
+    )
+    .expect("max_turns returns cleanly");
+    let (loop_bodies, _) = loop_server.finish();
+    assert_eq!(loop_bodies.len(), 2);
+    assert_eq!(capped_outcome.tool_calls_used, 2);
+    assert!(capped_outcome.summary.contains("max turn limit (2)"));
+
+    // 3. HTTP 429 on probe vision step must propagate as Err(ProviderHttp { status: 429 })
+    let rate_limit_server = MockServerHandle::spawn(2, |turn, _body| {
+        if turn == 0 {
+            (
+                200,
+                json!({
+                    "model": "deepseek-flash",
+                    "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "OK" } }]
+                }),
+            )
+        } else {
+            (
+                429,
+                json!({ "error": { "message": "Rate limit exceeded" } }),
+            )
+        }
+    });
+    let rl_cfg = MagicConfig {
+        base_url: rate_limit_server.base_url.clone(),
+        api_key: "sk-rl".to_string(),
+        tool_image_mode: ToolImageMode::FollowUpUserMessage,
+        ..MagicConfig::default()
+    };
+    let err = probe_provider_contract(&rl_cfg).expect_err("429 on vision probe must fail");
+    let _ = rate_limit_server.finish();
+    match err {
+        MagicError::ProviderHttp { status, message } => {
+            assert_eq!(status, 429);
+            assert!(message.contains("Rate limit"));
+        }
+        other => panic!("expected ProviderHttp 429, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cjk_time_and_span_parsing_and_empty_asset_name_safety() {
+    let fps = FrameRate { num: 30, den: 1 };
+
+    let span = parse_time_span("请保留从5秒到10秒的画面", fps).expect("CJK span");
+    assert!((span.start_s - 5.0).abs() < 1e-6);
+    assert!((span.end_s - 10.0).abs() < 1e-6);
+    assert_eq!(span.text, "从5秒到10秒");
+
+    let times = parse_times("在0:12处切开，再保留0:25.5", fps);
+    assert_eq!(times.len(), 2);
+    assert!(!times[0].unit_only);
+    assert!((times[0].seconds - 12.0).abs() < 1e-6);
+    assert!((times[1].seconds - 25.5).abs() < 1e-6);
+
+    // Empty-named asset must never match arbitrary `@foo` tokens
+    let mut project = Project::new("EmptyAsset");
+    project.assets.push(MediaAsset {
+        id: AssetId::new(),
+        path: "/tmp/unnamed.mp4".to_string(),
+        relative_path: None,
+        name: "   ".to_string(),
+        kind: MediaKind::Video,
+        duration_us: 2 * MICROS_PER_SEC,
+        width: 1920,
+        height: 1080,
+        fps,
+        has_audio: false,
+    });
+    assert!(parse_mentions("cut @anything here", &project).is_empty());
 }

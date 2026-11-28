@@ -246,6 +246,9 @@ pub fn parse_mentions(request: &str, project: &Project) -> Vec<Mention> {
 
     let mut media_candidates: Vec<(String, Mention)> = Vec::new();
     for asset in &project.assets {
+        if asset.name.trim().is_empty() {
+            continue;
+        }
         media_candidates.push((asset.name.clone(), Mention::Media(asset.id.clone())));
         if let Some(stem) = file_stem(&asset.name) {
             media_candidates.push((stem.to_string(), Mention::Media(asset.id.clone())));

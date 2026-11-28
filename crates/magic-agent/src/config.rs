@@ -1,5 +1,6 @@
 //! Persistent configuration and provider presets for Magic AI and the local MCP server.
 
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,17 @@ impl ProviderPreset {
     pub const fn requires_api_key(self) -> bool {
         !matches!(self, ProviderPreset::Ollama)
     }
+
+    /// Environment variable name(s) allowed as API key fallback strictly for this preset.
+    pub const fn env_api_key_vars(self) -> &'static [&'static str] {
+        match self {
+            ProviderPreset::DeepSeekV41 => &["DEEPSEEK_API_KEY"],
+            ProviderPreset::OpenAI => &["OPENAI_API_KEY"],
+            ProviderPreset::QwenVl => &["DASHSCOPE_API_KEY"],
+            ProviderPreset::GeminiOpenAi => &["GEMINI_API_KEY"],
+            ProviderPreset::Ollama | ProviderPreset::Custom => &[],
+        }
+    }
 }
 
 /// Strategy for delivering visual tool results (`look_at_media`, `get_frame`) to the model.
@@ -116,7 +128,7 @@ impl ToolImageMode {
 }
 
 /// Persisted user configuration for Magic AI & local MCP Server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MagicConfig {
     #[serde(default)]
     pub preset: ProviderPreset,
@@ -136,6 +148,27 @@ pub struct MagicConfig {
     pub mcp_enabled: bool,
     #[serde(default = "default_mcp_port")]
     pub mcp_port: u16,
+}
+
+impl fmt::Debug for MagicConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key_display = if self.api_key.trim().is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("MagicConfig")
+            .field("preset", &self.preset)
+            .field("base_url", &self.base_url)
+            .field("api_key", &key_display)
+            .field("model", &self.model)
+            .field("tool_image_mode", &self.tool_image_mode)
+            .field("max_turns", &self.max_turns)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("mcp_enabled", &self.mcp_enabled)
+            .field("mcp_port", &self.mcp_port)
+            .finish()
+    }
 }
 
 impl Default for MagicConfig {
@@ -242,7 +275,7 @@ pub fn default_config_path() -> PathBuf {
 }
 
 /// Loads [`MagicConfig`] from `path` (or [`default_config_path`]), falling back to [`MagicConfig::default`]
-/// and `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` environment variables when `api_key` is empty.
+/// and the preset-specific environment variable when `api_key` is empty.
 pub fn load_config(path: Option<&Path>) -> MagicConfig {
     let target = path
         .map(Path::to_path_buf)
@@ -255,12 +288,8 @@ pub fn load_config(path: Option<&Path>) -> MagicConfig {
 
     cfg.normalize();
 
-    if cfg.api_key.trim().is_empty() && cfg.preset != ProviderPreset::Ollama {
-        let env_order: [&str; 2] = match cfg.preset {
-            ProviderPreset::OpenAI => ["OPENAI_API_KEY", "DEEPSEEK_API_KEY"],
-            _ => ["DEEPSEEK_API_KEY", "OPENAI_API_KEY"],
-        };
-        for var in env_order {
+    if cfg.api_key.trim().is_empty() {
+        for var in cfg.preset.env_api_key_vars() {
             if let Ok(val) = std::env::var(var)
                 && !val.trim().is_empty()
             {

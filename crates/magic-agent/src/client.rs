@@ -1,6 +1,7 @@
 //! OpenAI-compatible & DeepSeek V4.1 multimodal Chat Completions HTTP client (`ureq`)
 //! with verbatim `reasoning_content` preservation and live provider contract probing.
 
+use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -180,7 +181,9 @@ impl ChatMessage {
             }
         }
 
-        if let Some(ref rc) = self.reasoning_content {
+        if self.role == "assistant"
+            && let Some(ref rc) = self.reasoning_content
+        {
             obj.insert("reasoning_content".to_string(), Value::String(rc.clone()));
         }
 
@@ -225,12 +228,29 @@ pub struct ChatTurnResponse {
 }
 
 /// Blocking OpenAI-compatible HTTP client backed by `ureq`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiCompatClient {
     base_url: String,
     api_key: String,
     model: String,
     timeout: Duration,
+    agent: ureq::Agent,
+}
+
+impl fmt::Debug for OpenAiCompatClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key_display = if self.api_key.trim().is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("OpenAiCompatClient")
+            .field("base_url", &self.base_url)
+            .field("api_key", &key_display)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl OpenAiCompatClient {
@@ -256,11 +276,15 @@ impl OpenAiCompatClient {
             )));
         }
 
+        let timeout = Duration::from_secs(config.effective_timeout_secs());
+        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+
         Ok(Self {
             base_url,
             api_key,
             model,
-            timeout: Duration::from_secs(config.effective_timeout_secs()),
+            timeout,
+            agent,
         })
     }
 
@@ -296,8 +320,8 @@ impl OpenAiCompatClient {
             payload.insert("max_tokens".to_string(), json!(limit));
         }
 
-        let agent = ureq::AgentBuilder::new().timeout(self.timeout).build();
-        let mut req = agent
+        let mut req = self
+            .agent
             .post(&url)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json");
@@ -498,7 +522,9 @@ pub fn probe_provider_contract(config: &MagicConfig) -> Result<ProbeReport, Magi
             suggested_image_mode: config.tool_image_mode,
             detail: "Connected: tools and multimodal vision input both succeeded.".to_string(),
         }),
-        Err(MagicError::ProviderHttp { status, message }) if (400..500).contains(&status) => {
+        Err(MagicError::ProviderHttp { status, message })
+            if matches!(status, 400 | 404 | 415 | 422) =>
+        {
             Ok(ProbeReport {
                 ok: true,
                 model_replied,
