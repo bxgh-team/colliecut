@@ -149,8 +149,11 @@ pub struct EditorState {
     pub show_telemetry_hud: bool,
     pub media_search: String,
     pub manual_import_path: String,
+    pub show_manual_import: bool,
+    pub selected_asset: Option<AssetId>,
     pub asset_cache: AssetRuntimeCache,
     pub project_revision_synced: u64,
+    live_revision: u64,
     drag_baseline: Option<Arc<Project>>,
     drag_preview: Option<Project>,
     pub export_modal_open: bool,
@@ -188,8 +191,11 @@ impl EditorState {
             show_telemetry_hud: false,
             media_search: String::new(),
             manual_import_path: String::new(),
+            show_manual_import: false,
+            selected_asset: None,
             asset_cache: AssetRuntimeCache::new(),
-            project_revision_synced: 0,
+            project_revision_synced: u64::MAX,
+            live_revision: 0,
             drag_baseline: None,
             drag_preview: None,
             export_modal_open: false,
@@ -213,6 +219,16 @@ impl EditorState {
         self.drag_preview.is_some()
     }
 
+    /// Monotonic revision counter bumped on every committed edit, undo/redo, project load, or
+    /// live drag-preview update so playback controllers can sync without polling deep equality.
+    pub fn live_revision(&self) -> u64 {
+        self.live_revision
+    }
+
+    fn bump_live_revision(&mut self) {
+        self.live_revision = self.live_revision.wrapping_add(1);
+    }
+
     /// Starts a coalesced drag-edit session from the current committed project snapshot.
     pub fn begin_drag_edit(&mut self) {
         if self.drag_preview.is_none() {
@@ -229,6 +245,22 @@ impl EditorState {
         }
         if let Some(preview) = self.drag_preview.as_mut() {
             f(preview);
+            self.bump_live_revision();
+        }
+    }
+
+    /// Recomputes the provisional drag-preview project from the unmodified drag baseline,
+    /// preventing cumulative rounding drift or irreversible ripple shifts during continuous drags
+    /// (such as speed retiming).
+    pub fn update_drag_edit_from_baseline(&mut self, f: impl FnOnce(&mut Project)) {
+        if self.drag_baseline.is_none() {
+            self.begin_drag_edit();
+        }
+        if let Some(baseline) = self.drag_baseline.as_ref() {
+            let mut preview = (**baseline).clone();
+            f(&mut preview);
+            self.drag_preview = Some(preview);
+            self.bump_live_revision();
         }
     }
 
@@ -241,6 +273,7 @@ impl EditorState {
         {
             self.history.commit(next, label);
             self.prune_selection();
+            self.bump_live_revision();
             return true;
         }
         false
@@ -248,8 +281,12 @@ impl EditorState {
 
     /// Discards any in-progress drag preview and restores the committed project state.
     pub fn cancel_drag_edit(&mut self) {
+        let had_preview = self.drag_preview.is_some();
         self.drag_baseline = None;
         self.drag_preview = None;
+        if had_preview {
+            self.bump_live_revision();
+        }
     }
 
     pub fn set_zoom(&mut self, px_per_sec: f32) {
@@ -268,8 +305,10 @@ impl EditorState {
         self.is_scrubbing = false;
         self.scroll_x_px = 0.0;
         self.show_inspector = false;
+        self.selected_asset = None;
         self.asset_cache.clear();
         self.project_revision_synced = u64::MAX;
+        self.bump_live_revision();
         self.status_message = Some(tr(self.lang, TextKey::StatusProjectCreated).to_string());
     }
 
@@ -284,6 +323,7 @@ impl EditorState {
         self.is_scrubbing = false;
         self.scroll_x_px = 0.0;
         self.show_inspector = false;
+        self.selected_asset = None;
         self.asset_cache.clear();
 
         let assets = self.history.current().assets.clone();
@@ -291,6 +331,7 @@ impl EditorState {
             self.asset_cache.load_asset_extras(asset);
         }
         self.project_revision_synced = u64::MAX;
+        self.bump_live_revision();
 
         self.status_message = Some(if !loaded.missing_assets.is_empty() {
             format!(
@@ -459,6 +500,7 @@ impl EditorState {
         if &next != self.history.current().as_ref() {
             self.history.commit(next, label);
             self.prune_selection();
+            self.bump_live_revision();
         }
         result
     }
@@ -473,12 +515,18 @@ impl EditorState {
         if self.selected_clips.is_empty() {
             self.show_inspector = false;
         }
+        if let Some(ref aid) = self.selected_asset
+            && current.asset(aid).is_none()
+        {
+            self.selected_asset = None;
+        }
     }
 
     pub fn undo(&mut self) -> bool {
         self.cancel_drag_edit();
         if self.history.undo().is_some() {
             self.prune_selection();
+            self.bump_live_revision();
             self.status_message = Some(tr(self.lang, TextKey::StatusUndone).to_string());
             true
         } else {
@@ -491,6 +539,7 @@ impl EditorState {
         self.cancel_drag_edit();
         if self.history.redo().is_some() {
             self.prune_selection();
+            self.bump_live_revision();
             self.status_message = Some(tr(self.lang, TextKey::StatusRedone).to_string());
             true
         } else {

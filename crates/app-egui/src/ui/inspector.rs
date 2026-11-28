@@ -1,0 +1,966 @@
+use std::collections::HashSet;
+use std::ops::RangeInclusive;
+
+use egui::{Align, Color32, CornerRadius, Layout, RichText, SliderClamping, Stroke, Vec2};
+use gpu_compositor::LookId;
+use project_model::time::MICROS_PER_SEC;
+use project_model::{
+    ClipId, ClipKind, ClipTransform, ColorGrade, FadeCurve, Project, Rgba, TrackId, Transition,
+    TransitionKind,
+};
+
+use crate::i18n::{Lang, TextKey, tr};
+use crate::state::EditorState;
+use crate::theme;
+
+const TEXT_COLOR_PRESETS: [(&str, Rgba); 5] = [
+    ("White", Rgba::WHITE),
+    ("Black", Rgba::new(0.07, 0.07, 0.08, 1.0)),
+    ("Yellow", Rgba::new(0.95, 0.79, 0.30, 1.0)),
+    ("Vermilion", Rgba::new(0.95, 0.36, 0.23, 1.0)),
+    ("Sky", Rgba::new(0.34, 0.80, 0.95, 1.0)),
+];
+
+/// Widget interaction snapshot fed to [`apply_coalesced_edit`] so every continuous Inspector
+/// drag coalesces into exactly 1 Undo step upon release.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CoalescedEvent {
+    pub drag_started: bool,
+    pub changed: bool,
+    pub dragged: bool,
+    pub has_focus: bool,
+    pub drag_stopped: bool,
+    pub lost_focus: bool,
+}
+
+impl CoalescedEvent {
+    pub fn from_response(resp: &egui::Response) -> Self {
+        Self {
+            drag_started: resp.drag_started(),
+            changed: resp.changed(),
+            dragged: resp.dragged(),
+            has_focus: resp.has_focus(),
+            drag_stopped: resp.drag_stopped(),
+            lost_focus: resp.lost_focus(),
+        }
+    }
+}
+
+/// Applies a coalesced slider/control edit to `state`, updating live preview during drags and
+/// committing a single Undo step on drag stop or discrete edit.
+pub fn apply_coalesced_edit(
+    state: &mut EditorState,
+    event: CoalescedEvent,
+    undo_label: &str,
+    apply: impl FnOnce(&mut Project),
+) {
+    apply_coalesced_edit_mode(state, event, undo_label, false, apply);
+}
+
+/// Applies a coalesced edit either incrementally or recomputed from the drag baseline on every
+/// drag frame (ideal for retiming operations like Speed to prevent cumulative quantization drift).
+pub fn apply_coalesced_edit_mode(
+    state: &mut EditorState,
+    event: CoalescedEvent,
+    undo_label: &str,
+    from_baseline: bool,
+    apply: impl FnOnce(&mut Project),
+) {
+    if event.drag_started {
+        state.begin_drag_edit();
+    }
+    if event.changed {
+        if event.dragged || event.has_focus || state.is_dragging_edit() {
+            if from_baseline {
+                state.update_drag_edit_from_baseline(apply);
+            } else {
+                state.update_drag_edit(apply);
+            }
+        } else {
+            state.commit_edit(undo_label, apply);
+        }
+    }
+    if event.drag_stopped || (event.lost_focus && state.is_dragging_edit()) {
+        state.finish_drag_edit(undo_label);
+    }
+}
+
+/// Resolves the primary clip ID to inspect: returns `Some` for a single selected clip or a linked
+/// Video+Audio pair (preferring the visual clip), and `None` for empty or multi-clip selections.
+pub fn inspected_clip_id(state: &EditorState) -> Option<ClipId> {
+    let project = state.active_project();
+    let existing: Vec<&project_model::Clip> = state
+        .selected_clips
+        .iter()
+        .filter_map(|id| project.clip(id))
+        .collect();
+
+    match existing.as_slice() {
+        [single] => Some(single.id.clone()),
+        [a, b] => {
+            if a.link_id.is_some() && a.link_id == b.link_id {
+                if a.kind != ClipKind::Audio {
+                    Some(a.id.clone())
+                } else {
+                    Some(b.id.clone())
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Finds a linked `ClipKind::Audio` partner clip ID for `clip_id`, if any.
+fn linked_audio_clip_id(project: &Project, clip_id: &ClipId) -> Option<ClipId> {
+    let clip = project.clip(clip_id)?;
+    if clip.kind == ClipKind::Audio {
+        return Some(clip.id.clone());
+    }
+    let link = clip.link_id.as_ref()?;
+    project
+        .clips
+        .iter()
+        .find(|c| c.kind == ClipKind::Audio && c.link_id.as_ref() == Some(link))
+        .map(|c| c.id.clone())
+}
+
+/// Formats the short track badge label (`V1`, `V2`, `A1`, `A2`, ...) for `track_id`.
+pub fn track_badge_label(project: &Project, track_id: &TrackId) -> String {
+    if let Some(idx) = project.video_tracks.iter().position(|t| &t.id == track_id) {
+        return format!("V{}", idx + 1);
+    }
+    if let Some(idx) = project.audio_tracks.iter().position(|t| &t.id == track_id) {
+        return format!("A{}", idx + 1);
+    }
+    "?".to_string()
+}
+
+/// Renders the right collapsible Inspector panel. Caller should only mount the side panel when
+/// `state.show_inspector && inspected_clip_id(state).is_some()`.
+pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
+    let Some(clip_id) = inspected_clip_id(state) else {
+        return;
+    };
+    let lang = state.lang;
+
+    let (clip, clip_name, track_badge, fps, audio_clip_id, audio_gain_db) = {
+        let project = state.active_project();
+        let Some(c) = project.clip(&clip_id) else {
+            return;
+        };
+        let audio_id = linked_audio_clip_id(project, &clip_id);
+        let gain_db = audio_id
+            .as_ref()
+            .and_then(|aid| project.clip(aid))
+            .map(|ac| ac.gain_db)
+            .unwrap_or(c.gain_db);
+        (
+            c.clone(),
+            project.clip_name(c),
+            track_badge_label(project, &c.track_id),
+            project.fps,
+            audio_id,
+            gain_db,
+        )
+    };
+
+    // Header: clip name, track badge, start-end timecode, close button
+    ui.horizontal(|ui| {
+        egui::Frame::new()
+            .fill(match clip.kind {
+                ClipKind::Audio => theme::CLIP_AUDIO,
+                ClipKind::Text => theme::CLIP_TEXT,
+                ClipKind::Solid => theme::CLIP_SOLID,
+                ClipKind::Video | ClipKind::Image => theme::CLIP_VIDEO,
+            })
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(egui::Margin::symmetric(5, 2))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(&track_badge)
+                        .monospace()
+                        .strong()
+                        .size(11.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+            });
+
+        let name_w = (ui.available_width() - 28.0).max(60.0);
+        ui.add_sized(
+            Vec2::new(name_w, 20.0),
+            egui::Label::new(
+                RichText::new(&clip_name)
+                    .strong()
+                    .size(12.5)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .truncate(),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("×").size(13.0).color(theme::TEXT_MUTED))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(22.0, 22.0)),
+                )
+                .on_hover_text(tr(lang, TextKey::CloseInspector))
+                .clicked()
+            {
+                state.show_inspector = false;
+            }
+        });
+    });
+
+    let start_tc = EditorState::format_timecode(clip.start_us, fps);
+    let end_tc = EditorState::format_timecode(clip.end_us(), fps);
+    ui.label(
+        RichText::new(format!("{start_tc} – {end_tc}"))
+            .monospace()
+            .size(11.0)
+            .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt("inspector_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // 1. Playback (Video / Audio)
+            if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+                section_header(ui, tr(lang, TextKey::SectionPlayback), None);
+                render_playback_section(
+                    ui,
+                    state,
+                    &clip_id,
+                    clip.clamped_speed(),
+                    audio_clip_id.as_ref(),
+                    audio_gain_db,
+                    lang,
+                );
+                ui.separator();
+            }
+
+            // 2. Transform (Video / Image / Solid)
+            if clip.kind.is_transformable() {
+                let reset_transform = section_header(
+                    ui,
+                    tr(lang, TextKey::SectionTransform),
+                    Some(tr(lang, TextKey::Reset)),
+                );
+                if reset_transform {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Reset Transform", |p| {
+                        if let Some(c) = p.clip_mut(&cid) {
+                            c.transform = None;
+                        }
+                    });
+                }
+                render_transform_section(
+                    ui,
+                    state,
+                    &clip_id,
+                    clip.transform.unwrap_or_default(),
+                    lang,
+                );
+                ui.separator();
+            }
+
+            // 3. Color (Video / Image)
+            if matches!(clip.kind, ClipKind::Video | ClipKind::Image) {
+                let reset_color = section_header(
+                    ui,
+                    tr(lang, TextKey::SectionColor),
+                    Some(tr(lang, TextKey::Reset)),
+                );
+                if reset_color {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Reset Color", |p| {
+                        if let Some(c) = p.clip_mut(&cid) {
+                            c.grade = None;
+                        }
+                    });
+                }
+                render_color_section(
+                    ui,
+                    state,
+                    &clip_id,
+                    clip.grade.clone().unwrap_or_default(),
+                    lang,
+                );
+                ui.separator();
+            }
+
+            // Solid fill color (Solid clips)
+            if clip.kind == ClipKind::Solid {
+                section_header(ui, tr(lang, TextKey::SolidColor), None);
+                render_solid_color_section(ui, state, &clip_id, clip.color);
+                ui.separator();
+            }
+
+            // 4. Text (Text clips)
+            if clip.kind == ClipKind::Text {
+                section_header(ui, tr(lang, TextKey::SectionText), None);
+                render_text_section(ui, state, &clip_id, &clip.text, lang);
+                ui.separator();
+            }
+
+            // 5. Fades & Transitions (all clips)
+            section_header(ui, tr(lang, TextKey::SectionFadeTransition), None);
+            render_fade_transition_section(ui, state, &clip_id, &clip, lang);
+        });
+}
+
+fn section_header(ui: &mut egui::Ui, title: &str, reset_label: Option<&str>) -> bool {
+    let mut reset_clicked = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .size(11.5)
+                .strong()
+                .color(theme::TEXT_MUTED),
+        );
+        if let Some(lbl) = reset_label {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(lbl).size(10.5).color(theme::TEXT_MUTED))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    reset_clicked = true;
+                }
+            });
+        }
+    });
+    reset_clicked
+}
+
+fn render_playback_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    current_speed: f64,
+    audio_clip_id: Option<&ClipId>,
+    current_gain_db: f32,
+    lang: Lang,
+) {
+    let mut speed_f32 = current_speed as f32;
+    let cid = clip_id.clone();
+    inspector_slider_from_baseline(
+        ui,
+        state,
+        tr(lang, TextKey::Speed),
+        &mut speed_f32,
+        0.25..=4.0,
+        "x",
+        "Change Speed",
+        move |p, v| {
+            let targets = p.linked_clip_ids(&HashSet::from([cid.clone()]));
+            p.set_clips_speed(&targets, f64::from(v));
+        },
+    );
+
+    // Quick speed chips (0.5x / 1x / 2x)
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (label, spd) in [("0.5x", 0.5_f64), ("1x", 1.0_f64), ("2x", 2.0_f64)] {
+            let active = (current_speed - spd).abs() < 0.01;
+            let btn = egui::Button::new(RichText::new(label).size(11.0).color(if active {
+                theme::ACCENT
+            } else {
+                theme::TEXT_PRIMARY
+            }))
+            .fill(if active {
+                theme::BG_ELEVATED
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if active { theme::ACCENT } else { theme::BORDER },
+            ));
+            if ui.add(btn).clicked() {
+                let cid_chip = clip_id.clone();
+                state.commit_edit("Change Speed", |p| {
+                    let targets = p.linked_clip_ids(&HashSet::from([cid_chip]));
+                    p.set_clips_speed(&targets, spd);
+                });
+            }
+        }
+    });
+
+    if let Some(aid) = audio_clip_id {
+        let mut gain = current_gain_db;
+        let aid_owned = aid.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::VolumeDb),
+            &mut gain,
+            -40.0..=12.0,
+            " dB",
+            "Change Volume",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&aid_owned) {
+                    c.gain_db = v;
+                }
+            },
+        );
+    }
+}
+
+fn render_transform_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    mut transform: ClipTransform,
+    lang: Lang,
+) {
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::Scale),
+        &mut transform.scale,
+        0.1..=4.0,
+        "",
+        "Adjust Scale",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut t = c.transform.unwrap_or_default();
+                t.scale = v;
+                c.transform = (!t.is_identity()).then_some(t);
+            }
+        },
+    );
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::PositionX),
+        &mut transform.x,
+        -1.0..=1.0,
+        "",
+        "Adjust Position X",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut t = c.transform.unwrap_or_default();
+                t.x = v;
+                c.transform = (!t.is_identity()).then_some(t);
+            }
+        },
+    );
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::PositionY),
+        &mut transform.y,
+        -1.0..=1.0,
+        "",
+        "Adjust Position Y",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut t = c.transform.unwrap_or_default();
+                t.y = v;
+                c.transform = (!t.is_identity()).then_some(t);
+            }
+        },
+    );
+}
+
+fn render_color_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    mut grade: ColorGrade,
+    lang: Lang,
+) {
+    let current_look = LookId::from_name(&grade.look);
+    let mut chosen_look: Option<LookId> = None;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::Look))
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt("inspector_film_look")
+                .selected_text(look_display_label(lang, current_look))
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for look in LookId::ALL {
+                        if ui
+                            .selectable_label(current_look == look, look_display_label(lang, look))
+                            .clicked()
+                        {
+                            chosen_look = Some(look);
+                        }
+                    }
+                });
+        });
+    });
+
+    if let Some(look) = chosen_look {
+        let cid = clip_id.clone();
+        state.commit_edit("Change Film Look", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut g = c.grade.clone().unwrap_or_default();
+                g.look = if look == LookId::None {
+                    String::new()
+                } else {
+                    look.id_str().to_string()
+                };
+                c.grade = (!g.is_identity()).then_some(g);
+            }
+        });
+    }
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::Exposure),
+        &mut grade.exposure,
+        -2.0..=2.0,
+        " EV",
+        "Adjust Exposure",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut g = c.grade.clone().unwrap_or_default();
+                g.exposure = v;
+                c.grade = (!g.is_identity()).then_some(g);
+            }
+        },
+    );
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::Contrast),
+        &mut grade.contrast,
+        0.5..=1.5,
+        "",
+        "Adjust Contrast",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut g = c.grade.clone().unwrap_or_default();
+                g.contrast = v;
+                c.grade = (!g.is_identity()).then_some(g);
+            }
+        },
+    );
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::Saturation),
+        &mut grade.saturation,
+        0.0..=2.0,
+        "",
+        "Adjust Saturation",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut g = c.grade.clone().unwrap_or_default();
+                g.saturation = v;
+                c.grade = (!g.is_identity()).then_some(g);
+            }
+        },
+    );
+}
+
+fn render_solid_color_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    color: Rgba,
+) {
+    let mut rgba = color.to_array();
+    ui.horizontal(|ui| {
+        let resp = ui.color_edit_button_rgba_unmultiplied(&mut rgba);
+        let cid = clip_id.clone();
+        coalesce_color_picker(ui, state, "solid_color_picker", &resp, "Change Solid Color", move |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.color = Rgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
+            }
+        });
+        for &(name, preset) in &TEXT_COLOR_PRESETS {
+            if color_swatch_button(ui, preset, name).clicked() {
+                let cid = clip_id.clone();
+                state.commit_edit("Change Solid Color", |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        c.color = preset;
+                    }
+                });
+            }
+        }
+    });
+}
+
+fn render_fade_transition_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    clip: &project_model::Clip,
+    lang: Lang,
+) {
+    let max_fade_s = ((clip.duration_us as f32) / (MICROS_PER_SEC as f32)).clamp(0.1, 10.0);
+
+    let mut fade_in_s = (clip.fade_in_us as f32) / (MICROS_PER_SEC as f32);
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::FadeIn),
+        &mut fade_in_s,
+        0.0..=max_fade_s,
+        "s",
+        "Adjust Fade In",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.fade_in_us = ((v as f64) * (MICROS_PER_SEC as f64)).round() as i64;
+                c.clamp_fades();
+            }
+        },
+    );
+
+    let mut fade_out_s = (clip.fade_out_us as f32) / (MICROS_PER_SEC as f32);
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::FadeOut),
+        &mut fade_out_s,
+        0.0..=max_fade_s,
+        "s",
+        "Adjust Fade Out",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.fade_out_us = ((v as f64) * (MICROS_PER_SEC as f64)).round() as i64;
+                c.clamp_fades();
+            }
+        },
+    );
+
+    let current_curve = clip.fade_in_curve;
+    let mut chosen_curve: Option<FadeCurve> = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::FadeCurveLabel))
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt("inspector_fade_curve")
+                .selected_text(fade_curve_label(lang, current_curve))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for curve in FadeCurve::ALL {
+                        if ui
+                            .selectable_label(current_curve == curve, fade_curve_label(lang, curve))
+                            .clicked()
+                        {
+                            chosen_curve = Some(curve);
+                        }
+                    }
+                });
+        });
+    });
+    if let Some(curve) = chosen_curve {
+        let cid = clip_id.clone();
+        state.commit_edit("Change Fade Curve", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.fade_in_curve = curve;
+                c.fade_out_curve = curve;
+            }
+        });
+    }
+
+    if clip.kind.is_transformable() {
+        let mut dissolve_s = clip
+            .transition_in
+            .map(|t| (t.duration_us as f32) / (MICROS_PER_SEC as f32))
+            .unwrap_or(0.0);
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::CrossDissolveIn),
+            &mut dissolve_s,
+            0.0..=3.0,
+            "s",
+            "Adjust Cross-Dissolve",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    if v <= 0.005 {
+                        c.transition_in = None;
+                    } else {
+                        let dur_us = ((v as f64) * (MICROS_PER_SEC as f64)).round() as i64;
+                        c.transition_in = Some(Transition {
+                            kind: TransitionKind::CrossDissolve,
+                            duration_us: dur_us.max(1),
+                        });
+                    }
+                }
+            },
+        );
+    }
+}
+
+fn render_text_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    text_style: &project_model::TextStyle,
+    lang: Lang,
+) {
+    ui.label(
+        RichText::new(tr(lang, TextKey::TextContent))
+            .size(11.5)
+            .color(theme::TEXT_MUTED),
+    );
+    let mut text_buf = text_style.text.clone();
+    let text_resp = ui.add(
+        egui::TextEdit::multiline(&mut text_buf)
+            .desired_rows(3)
+            .desired_width(f32::INFINITY),
+    );
+    if text_resp.gained_focus() {
+        state.begin_drag_edit();
+    }
+    if text_resp.changed() {
+        let cid = clip_id.clone();
+        let next_text = text_buf.clone();
+        state.update_drag_edit(|p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.text = next_text;
+            }
+        });
+    }
+    if text_resp.lost_focus() {
+        state.finish_drag_edit("Edit Text");
+    }
+
+    let mut font_size = text_style.size;
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::FontSize),
+        &mut font_size,
+        24.0..=240.0,
+        " px",
+        "Adjust Font Size",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.size = v;
+            }
+        },
+    );
+
+    let mut bold = text_style.bold;
+    if ui.checkbox(&mut bold, tr(lang, TextKey::Bold)).changed() {
+        let cid = clip_id.clone();
+        state.commit_edit("Toggle Bold", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.bold = bold;
+            }
+        });
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::TextColor))
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        let mut rgba = text_style.color.to_array();
+        let color_resp = ui.color_edit_button_rgba_unmultiplied(&mut rgba);
+        let cid = clip_id.clone();
+        coalesce_color_picker(ui, state, "text_color_picker", &color_resp, "Change Text Color", move |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.color = Rgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
+            }
+        });
+        for &(name, preset) in &TEXT_COLOR_PRESETS {
+            if color_swatch_button(ui, preset, name).clicked() {
+                let cid = clip_id.clone();
+                state.commit_edit("Change Text Color", |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        c.text.color = preset;
+                    }
+                });
+            }
+        }
+    });
+
+    let mut pos_x = text_style.x;
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::PositionX),
+        &mut pos_x,
+        0.0..=1.0,
+        "",
+        "Adjust Text X",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.x = v;
+            }
+        },
+    );
+
+    let mut pos_y = text_style.y;
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::PositionY),
+        &mut pos_y,
+        0.0..=1.0,
+        "",
+        "Adjust Text Y",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.y = v;
+            }
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspector_slider(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    suffix: &str,
+    undo_label: &str,
+    apply: impl FnOnce(&mut Project, f32),
+) {
+    inspector_slider_impl(ui, state, label, value, range, suffix, undo_label, false, apply);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspector_slider_from_baseline(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    suffix: &str,
+    undo_label: &str,
+    apply: impl FnOnce(&mut Project, f32),
+) {
+    inspector_slider_impl(ui, state, label, value, range, suffix, undo_label, true, apply);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspector_slider_impl(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    suffix: &str,
+    undo_label: &str,
+    from_baseline: bool,
+    apply: impl FnOnce(&mut Project, f32),
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.5).color(theme::TEXT_MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut slider = egui::Slider::new(value, range)
+                .clamping(SliderClamping::Edits)
+                .max_decimals(2);
+            if !suffix.is_empty() {
+                slider = slider.suffix(suffix);
+            }
+            let resp = ui.add(slider);
+            let event = CoalescedEvent::from_response(&resp);
+            let next_val = *value;
+            apply_coalesced_edit_mode(state, event, undo_label, from_baseline, |p| {
+                apply(p, next_val);
+            });
+        });
+    });
+}
+
+fn coalesce_color_picker(
+    ui: &egui::Ui,
+    state: &mut EditorState,
+    id_salt: &str,
+    resp: &egui::Response,
+    undo_label: &str,
+    apply: impl FnOnce(&mut Project),
+) {
+    let active_id = ui.make_persistent_id(id_salt);
+    let was_active = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(active_id))
+        .unwrap_or(false);
+    let pointer_down = ui.input(|i| i.pointer.any_down());
+
+    if resp.changed() {
+        if pointer_down || was_active {
+            state.update_drag_edit(apply);
+            ui.ctx().data_mut(|d| d.insert_temp(active_id, true));
+        } else {
+            state.commit_edit(undo_label, apply);
+        }
+    } else if was_active && !pointer_down {
+        state.finish_drag_edit(undo_label);
+        ui.ctx().data_mut(|d| d.insert_temp(active_id, false));
+    }
+}
+
+fn color_swatch_button(ui: &mut egui::Ui, rgba: Rgba, tooltip: &str) -> egui::Response {
+    let color = Color32::from_rgba_unmultiplied(
+        (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        255,
+    );
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(3), color);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    resp.on_hover_text(tooltip)
+}
+
+fn look_display_label(lang: Lang, look: LookId) -> &'static str {
+    match look {
+        LookId::None => tr(lang, TextKey::LookNone),
+        other => other.display_name(),
+    }
+}
+
+fn fade_curve_label(lang: Lang, curve: FadeCurve) -> &'static str {
+    match curve {
+        FadeCurve::Linear => tr(lang, TextKey::FadeCurveLinear),
+        FadeCurve::EaseIn => tr(lang, TextKey::FadeCurveEaseIn),
+        FadeCurve::EaseOut => tr(lang, TextKey::FadeCurveEaseOut),
+        FadeCurve::Smooth => tr(lang, TextKey::FadeCurveSmooth),
+    }
+}

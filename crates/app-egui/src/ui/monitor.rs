@@ -1,0 +1,725 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2};
+use gpu_compositor::{GpuCompositor, wgpu};
+use media_engine::{PreviewScale, RgbaFrame};
+use project_model::time::{FrameRate, Micros};
+use project_model::{AssetId, MediaAsset, MediaKind, Project};
+use timeline_engine::{PlaybackTelemetry, ResolvedFrame, render_resolved_to_texture};
+use tracing::error;
+
+use crate::i18n::{Lang, TextKey, tr};
+use crate::state::{AssetRuntimeCache, EditorState, ScaleMode};
+use crate::theme;
+use crate::ui::UiActions;
+
+const MAX_CARD_THUMB_WIDTH: u32 = 320;
+const TRANSPORT_HEIGHT: f32 = 46.0;
+
+struct PreviewTexture {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    id: egui::TextureId,
+    width: u32,
+    height: u32,
+}
+
+/// Owns the shared `wgpu` `GpuCompositor`, `PreviewTexture` registered in `egui-wgpu`,
+/// and lazy Media Bin thumbnail textures.
+pub struct MonitorRenderer {
+    render_state: egui_wgpu::RenderState,
+    compositor: GpuCompositor,
+    preview_target: Option<PreviewTexture>,
+    asset_thumbnails: HashMap<AssetId, egui::TextureHandle>,
+    last_rendered_frame: Option<Arc<ResolvedFrame>>,
+    rendered_empty: bool,
+    last_render_size: (u32, u32),
+    last_effective_scale: PreviewScale,
+    fps_ema: f64,
+    last_frame_instant: Option<Instant>,
+    last_presented_pts: Option<Micros>,
+}
+
+impl MonitorRenderer {
+    pub fn new(render_state: egui_wgpu::RenderState) -> anyhow::Result<Self> {
+        let compositor = GpuCompositor::new_with_device(
+            Arc::new(render_state.device.clone()),
+            Arc::new(render_state.queue.clone()),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        )?;
+        Ok(Self {
+            render_state,
+            compositor,
+            preview_target: None,
+            asset_thumbnails: HashMap::new(),
+            last_rendered_frame: None,
+            rendered_empty: false,
+            last_render_size: (0, 0),
+            last_effective_scale: PreviewScale::Full,
+            fps_ema: 0.0,
+            last_frame_instant: None,
+            last_presented_pts: None,
+        })
+    }
+
+    pub fn preview_texture_id(&self) -> Option<egui::TextureId> {
+        self.preview_target.as_ref().map(|t| t.id)
+    }
+
+    pub fn fps_ema(&self) -> f64 {
+        self.fps_ema
+    }
+
+    pub fn last_render_size(&self) -> (u32, u32) {
+        self.last_render_size
+    }
+
+    pub fn last_effective_scale(&self) -> PreviewScale {
+        self.last_effective_scale
+    }
+
+    pub fn clear_thumbnails(&mut self) {
+        self.asset_thumbnails.clear();
+    }
+
+    pub fn invalidate_preview(&mut self) {
+        self.last_rendered_frame = None;
+        self.rendered_empty = false;
+    }
+
+    fn ensure_preview_texture(&mut self, width: u32, height: u32) {
+        let needs_recreate = self
+            .preview_target
+            .as_ref()
+            .is_none_or(|t| t.width != width || t.height != height);
+
+        if !needs_recreate {
+            return;
+        }
+
+        let texture = self
+            .render_state
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("colliecut-preview-texture"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = self.render_state.renderer.write();
+        let id = match self.preview_target.take() {
+            Some(old) => {
+                renderer.update_egui_texture_from_wgpu_texture(
+                    &self.render_state.device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                    old.id,
+                );
+                old.id
+            }
+            None => renderer.register_native_texture(
+                &self.render_state.device,
+                &view,
+                wgpu::FilterMode::Linear,
+            ),
+        };
+        self.preview_target = Some(PreviewTexture {
+            _texture: texture,
+            view,
+            id,
+            width,
+            height,
+        });
+        self.last_rendered_frame = None;
+        self.rendered_empty = false;
+    }
+
+    /// Uploads and composites `frame` into the `wgpu` preview texture only when the resolved frame
+    /// or target dimensions actually changed, avoiding redundant GPU submits while paused.
+    pub fn update_preview(
+        &mut self,
+        frame: Option<Arc<ResolvedFrame>>,
+        width: u32,
+        height: u32,
+        scale: PreviewScale,
+    ) {
+        let target_w = width.max(2);
+        let target_h = height.max(2);
+        self.last_effective_scale = scale;
+
+        self.ensure_preview_texture(target_w, target_h);
+
+        let same_size = self.last_render_size == (target_w, target_h);
+        match frame {
+            Some(resolved) => {
+                if same_size
+                    && self
+                        .last_rendered_frame
+                        .as_ref()
+                        .is_some_and(|prev| Arc::ptr_eq(prev, &resolved))
+                {
+                    return;
+                }
+                if let Some(ref target) = self.preview_target
+                    && let Err(err) = render_resolved_to_texture(
+                        &mut self.compositor,
+                        &target.view,
+                        target_w,
+                        target_h,
+                        &resolved,
+                    )
+                {
+                    error!(error = %err, "monitor preview render_resolved_to_texture failed");
+                    return;
+                }
+                let pts = resolved.timeline_pts_us;
+                self.last_rendered_frame = Some(resolved);
+                self.rendered_empty = false;
+                self.last_render_size = (target_w, target_h);
+
+                let now = Instant::now();
+                if self.last_presented_pts != Some(pts) {
+                    if let Some(prev) = self.last_frame_instant {
+                        let dt = now.duration_since(prev).as_secs_f64();
+                        if dt > 0.0005 && dt < 1.0 {
+                            let inst_fps = 1.0 / dt;
+                            self.fps_ema = if self.fps_ema <= 0.0 {
+                                inst_fps
+                            } else {
+                                0.85 * self.fps_ema + 0.15 * inst_fps
+                            };
+                        }
+                    }
+                    self.last_frame_instant = Some(now);
+                    self.last_presented_pts = Some(pts);
+                }
+            }
+            None => {
+                if same_size && self.rendered_empty {
+                    return;
+                }
+                let empty = ResolvedFrame {
+                    timeline_pts_us: 0,
+                    layers: Vec::new(),
+                    primary_backend: None,
+                };
+                if let Some(ref target) = self.preview_target
+                    && let Err(err) = render_resolved_to_texture(
+                        &mut self.compositor,
+                        &target.view,
+                        target_w,
+                        target_h,
+                        &empty,
+                    )
+                {
+                    error!(error = %err, "monitor empty canvas render failed");
+                    return;
+                }
+                self.last_rendered_frame = None;
+                self.rendered_empty = true;
+                self.last_render_size = (target_w, target_h);
+            }
+        }
+    }
+
+    /// Lazily uploads a Media Bin card thumbnail texture from `AssetRuntimeCache` and returns its
+    /// `egui::TextureId`.
+    pub fn asset_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        asset: &MediaAsset,
+        cache: &AssetRuntimeCache,
+    ) -> Option<egui::TextureId> {
+        if let Some(handle) = self.asset_thumbnails.get(&asset.id) {
+            return Some(handle.id());
+        }
+
+        let image = match asset.kind {
+            MediaKind::Video => {
+                let thumb = cache.scrub_caches.get(&asset.id)?.nearest(0)?;
+                if thumb.width == 0
+                    || thumb.height == 0
+                    || thumb.rgba.len() != (thumb.width as usize) * (thumb.height as usize) * 4
+                {
+                    return None;
+                }
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [thumb.width as usize, thumb.height as usize],
+                    &thumb.rgba,
+                )
+            }
+            MediaKind::Image => {
+                let frame = cache.still_thumbs.get(&asset.id)?;
+                rgba_frame_to_thumb_image(frame, MAX_CARD_THUMB_WIDTH)?
+            }
+            MediaKind::Audio => return None,
+        };
+
+        let handle = ctx.load_texture(
+            format!("media-thumb-{}", asset.id),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        self.asset_thumbnails.insert(asset.id.clone(), handle);
+        Some(id)
+    }
+}
+
+fn rgba_frame_to_thumb_image(frame: &RgbaFrame, max_width: u32) -> Option<egui::ColorImage> {
+    if frame.width == 0
+        || frame.height == 0
+        || frame.rgba.len() != (frame.width as usize) * (frame.height as usize) * 4
+    {
+        return None;
+    }
+    if frame.width <= max_width {
+        return Some(egui::ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.rgba,
+        ));
+    }
+
+    let dst_w = max_width.max(1) as usize;
+    let dst_h = ((frame.height as u64 * dst_w as u64 + frame.width as u64 / 2)
+        / frame.width as u64)
+        .max(1) as usize;
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let mut downscaled = vec![0u8; dst_w * dst_h * 4];
+    for dy in 0..dst_h {
+        let sy = ((dy * src_h) / dst_h).min(src_h - 1);
+        for dx in 0..dst_w {
+            let sx = ((dx * src_w) / dst_w).min(src_w - 1);
+            let src_i = (sy * src_w + sx) * 4;
+            let dst_i = (dy * dst_w + dx) * 4;
+            downscaled[dst_i..dst_i + 4].copy_from_slice(&frame.rgba[src_i..src_i + 4]);
+        }
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [dst_w, dst_h],
+        &downscaled,
+    ))
+}
+
+/// Computes target preview render dimensions from project canvas size and [`PreviewScale`].
+/// Caps long edge to 1920px in `Half` mode while preserving aspect ratio (supports 16:9, 9:16, 1:1, 4:5).
+pub fn compute_preview_render_size(
+    project_w: u32,
+    project_h: u32,
+    scale: PreviewScale,
+) -> (u32, u32) {
+    let (w, h) = scale.target_size(project_w.max(2), project_h.max(2));
+    (w.max(2), h.max(2))
+}
+
+/// Fits a `(canvas_w, canvas_h)` viewport centered inside `available`, preserving exact aspect ratio.
+pub fn fit_aspect_rect(available: Rect, canvas_w: u32, canvas_h: u32) -> Rect {
+    let avail_w = available.width().max(1.0);
+    let avail_h = available.height().max(1.0);
+    let aspect = (canvas_w.max(1) as f32) / (canvas_h.max(1) as f32);
+
+    let (w, h) = if avail_w / avail_h > aspect {
+        (avail_h * aspect, avail_h)
+    } else {
+        (avail_w, avail_w / aspect)
+    };
+    Rect::from_center_size(available.center(), Vec2::new(w, h))
+}
+
+/// Returns the previous edit point (clip edge, marker, or `0`) strictly before `playhead_us`.
+pub fn prev_edit_point(project: &Project, playhead_us: Micros) -> Micros {
+    let tol = (project.fps.frame_duration_us() / 4).max(1);
+    let threshold = playhead_us.saturating_sub(tol);
+    project
+        .edit_points()
+        .into_iter()
+        .rev()
+        .find(|&pt| pt < threshold)
+        .unwrap_or(0)
+}
+
+/// Returns the next edit point (clip edge or marker) strictly after `playhead_us`.
+pub fn next_edit_point(project: &Project, playhead_us: Micros) -> Micros {
+    let tol = (project.fps.frame_duration_us() / 4).max(1);
+    let threshold = playhead_us.saturating_add(tol);
+    let duration = project.duration_us().max(0);
+    project
+        .edit_points()
+        .into_iter()
+        .find(|&pt| pt > threshold)
+        .unwrap_or(duration)
+}
+
+/// Steps `playhead_us` by `delta_frames` frames, snapped to project frame boundaries and clamped
+/// to `[0, duration_us]`.
+pub fn step_playhead_frames(
+    playhead_us: Micros,
+    delta_frames: i64,
+    fps: FrameRate,
+    duration_us: Micros,
+) -> Micros {
+    let frame_dur = fps.frame_duration_us().max(1);
+    let raw = playhead_us.saturating_add(frame_dur.saturating_mul(delta_frames));
+    let snapped = project_model::time::snap_to_frame(raw.max(0), fps);
+    snapped.clamp(0, duration_us.max(0))
+}
+
+/// Renders the center video monitor viewport + Editroom-style bottom transport bar.
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    renderer: &MonitorRenderer,
+    telemetry: PlaybackTelemetry,
+    actions: &mut UiActions,
+) {
+    let lang = state.lang;
+    let project = state.active_project();
+    let canvas_w = project.width.max(2);
+    let canvas_h = project.height.max(2);
+    let fps = project.fps;
+    let duration_us = project.duration_us();
+    let is_empty = project.clips.is_empty();
+    let has_in = project.in_point_us.is_some();
+    let has_out = project.out_point_us.is_some();
+
+    let total_rect = ui.available_rect_before_wrap();
+    let viewport_h = (total_rect.height() - TRANSPORT_HEIGHT).max(60.0);
+
+    // Top area: Matte dark viewport canvas
+    let (viewport_rect, _) =
+        ui.allocate_exact_size(Vec2::new(total_rect.width(), viewport_h), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(viewport_rect, CornerRadius::ZERO, theme::BG_APP);
+
+    let padded = viewport_rect.shrink(12.0);
+    if padded.width() > 8.0 && padded.height() > 8.0 {
+        let fitted = fit_aspect_rect(padded, canvas_w, canvas_h);
+        painter.rect_filled(fitted, CornerRadius::ZERO, Color32::BLACK);
+
+        if let Some(tex_id) = renderer.preview_texture_id() {
+            painter.image(
+                tex_id,
+                fitted,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        if is_empty {
+            painter.text(
+                fitted.center(),
+                egui::Align2::CENTER_CENTER,
+                tr(lang, TextKey::EmptyPreviewHint),
+                egui::FontId::proportional(13.0),
+                theme::TEXT_MUTED,
+            );
+        }
+
+        painter.rect_stroke(
+            fitted,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Outside,
+        );
+    }
+
+    // Optional top-left telemetry HUD
+    if state.show_telemetry_hud {
+        paint_telemetry_hud(ui, viewport_rect, renderer, telemetry, lang);
+    }
+
+    // Bottom area: Editroom-style transport strip
+    let transport_rect = Rect::from_min_size(
+        pos2(viewport_rect.min.x, viewport_rect.max.y),
+        Vec2::new(viewport_rect.width(), TRANSPORT_HEIGHT),
+    );
+    painter.rect_filled(transport_rect, CornerRadius::ZERO, theme::BG_PANEL);
+    painter.line_segment(
+        [
+            transport_rect.left_top(),
+            transport_rect.right_top(),
+        ],
+        Stroke::new(1.0, theme::BORDER),
+    );
+
+    let inner = transport_rect.shrink2(Vec2::new(12.0, 0.0));
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    render_transport_bar(
+        &mut child_ui,
+        state,
+        fps,
+        duration_us,
+        has_in,
+        has_out,
+        actions,
+    );
+}
+
+fn paint_telemetry_hud(
+    ui: &egui::Ui,
+    viewport_rect: Rect,
+    renderer: &MonitorRenderer,
+    telemetry: PlaybackTelemetry,
+    lang: Lang,
+) {
+    let backend_str = telemetry
+        .backend
+        .map(|b| format!("{b:?}"))
+        .unwrap_or_else(|| "Auto".to_string());
+    let (rw, rh) = renderer.last_render_size();
+    let scale_tag = match renderer.last_effective_scale() {
+        PreviewScale::Half => tr(lang, TextKey::ScaleHalf),
+        PreviewScale::Full => tr(lang, TextKey::ScaleFull),
+    };
+    let lines = [
+        format!("{}: {backend_str}", tr(lang, TextKey::BackendLabel)),
+        format!("{}: {rw}×{rh} ({scale_tag})", tr(lang, TextKey::ScaleModeLabel)),
+        format!("FPS: {:.1}", renderer.fps_ema()),
+        format!("{}: {}", tr(lang, TextKey::DroppedFrames), telemetry.dropped_frames),
+        format!(
+            "{}: {:.1} ms",
+            tr(lang, TextKey::ScrubLatency),
+            telemetry.last_scrub_ms
+        ),
+        format!(
+            "{}: {:+.1} ms",
+            tr(lang, TextKey::AvDrift),
+            telemetry.av_drift_ms
+        ),
+    ];
+
+    let hud_pos = viewport_rect.min + Vec2::new(12.0, 12.0);
+    let hud_rect = Rect::from_min_size(hud_pos, Vec2::new(205.0, 108.0));
+    let painter = ui.painter();
+    painter.rect_filled(
+        hud_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(17, 17, 19, 210),
+    );
+    painter.rect_stroke(
+        hud_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    for (idx, line) in lines.iter().enumerate() {
+        painter.text(
+            hud_pos + Vec2::new(8.0, 8.0 + (idx as f32) * 16.0),
+            egui::Align2::LEFT_TOP,
+            line,
+            egui::FontId::monospace(11.0),
+            theme::TEXT_PRIMARY,
+        );
+    }
+}
+
+fn render_transport_bar(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    fps: FrameRate,
+    duration_us: Micros,
+    has_in: bool,
+    has_out: bool,
+    actions: &mut UiActions,
+) {
+    let lang = state.lang;
+    let total_rect = ui.max_rect();
+
+    // Left: Monospace SMPTE timecode HH:MM:SS:FF / HH:MM:SS:FF
+    let cur_tc = EditorState::format_timecode(state.playhead_us, fps);
+    let dur_tc = EditorState::format_timecode(duration_us, fps);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.label(
+            RichText::new(cur_tc)
+                .monospace()
+                .size(12.5)
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(format!(" / {dur_tc}"))
+                .monospace()
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+        );
+    });
+
+    // Center: Transport buttons centered horizontally across the bar
+    let center_w = 188.0;
+    let center_rect = Rect::from_center_size(
+        total_rect.center(),
+        Vec2::new(center_w, total_rect.height()),
+    );
+    let mut center_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(center_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    center_ui.spacing_mut().item_spacing.x = 6.0;
+
+    if transport_icon_btn(&mut center_ui, "|<", tr(lang, TextKey::PrevEdit)).clicked() {
+        actions.jump_prev_edit = true;
+    }
+    if transport_icon_btn(&mut center_ui, "<", tr(lang, TextKey::StepBack)).clicked() {
+        actions.step_frames -= 1;
+    }
+    if circular_play_button(&mut center_ui, state.playing, lang).clicked() {
+        actions.toggle_play = true;
+    }
+    if transport_icon_btn(&mut center_ui, ">", tr(lang, TextKey::StepForward)).clicked() {
+        actions.step_frames += 1;
+    }
+    if transport_icon_btn(&mut center_ui, ">|", tr(lang, TextKey::NextEdit)).clicked() {
+        actions.jump_next_edit = true;
+    }
+
+    // Right: In/Out, Clear I/O, Marker, ScaleMode selector
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
+        let scale_label = scale_mode_label(lang, state.scale_mode);
+        egui::ComboBox::from_id_salt("monitor_scale_mode")
+            .selected_text(RichText::new(scale_label).size(11.5))
+            .width(72.0)
+            .show_ui(ui, |ui| {
+                for mode in ScaleMode::ALL {
+                    if ui
+                        .selectable_label(state.scale_mode == mode, scale_mode_label(lang, mode))
+                        .clicked()
+                    {
+                        state.scale_mode = mode;
+                    }
+                }
+            });
+
+        if compact_mark_btn(ui, "M", false, tr(lang, TextKey::AddMarker)).clicked() {
+            actions.add_marker = true;
+        }
+
+        let clear_resp = ui
+            .add_enabled(
+                has_in || has_out,
+                egui::Button::new(RichText::new("×").size(12.0))
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .min_size(Vec2::new(24.0, 24.0)),
+            )
+            .on_hover_text(tr(lang, TextKey::ClearInOut));
+        if clear_resp.clicked() {
+            actions.clear_in_out = true;
+        }
+
+        if compact_mark_btn(ui, "]", has_out, tr(lang, TextKey::SetOutPoint)).clicked() {
+            actions.set_out_point = true;
+        }
+        if compact_mark_btn(ui, "[", has_in, tr(lang, TextKey::SetInPoint)).clicked() {
+            actions.set_in_point = true;
+        }
+    });
+}
+
+fn scale_mode_label(lang: Lang, mode: ScaleMode) -> &'static str {
+    match mode {
+        ScaleMode::Auto => tr(lang, TextKey::ScaleAuto),
+        ScaleMode::Half => tr(lang, TextKey::ScaleHalf),
+        ScaleMode::Full => tr(lang, TextKey::ScaleFull),
+    }
+}
+
+fn transport_icon_btn(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(glyph).monospace().size(12.0))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(Vec2::new(28.0, 28.0)),
+    )
+    .on_hover_text(tip)
+}
+
+fn compact_mark_btn(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .monospace()
+                .size(11.5)
+                .color(if active {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_PRIMARY
+                }),
+        )
+        .fill(if active {
+            theme::BG_ELEVATED
+        } else {
+            theme::BG_SURFACE
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if active { theme::ACCENT } else { theme::BORDER },
+        ))
+        .min_size(Vec2::new(24.0, 24.0)),
+    )
+    .on_hover_text(tip)
+}
+
+fn circular_play_button(ui: &mut egui::Ui, playing: bool, lang: Lang) -> egui::Response {
+    let diameter = 30.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+    let fill = if resp.hovered() {
+        Color32::from_rgb(0xF5, 0xF5, 0xF2)
+    } else {
+        Color32::WHITE
+    };
+    let painter = ui.painter();
+    let c = rect.center();
+    painter.circle_filled(c, diameter * 0.5, fill);
+
+    if playing {
+        // Two crisp pause bars
+        let bar_w = 3.0;
+        let bar_h = 10.0;
+        let gap = 2.5;
+        painter.rect_filled(
+            Rect::from_center_size(Pos2::new(c.x - gap - bar_w * 0.5, c.y), Vec2::new(bar_w, bar_h)),
+            CornerRadius::same(1),
+            theme::BG_APP,
+        );
+        painter.rect_filled(
+            Rect::from_center_size(Pos2::new(c.x + gap + bar_w * 0.5, c.y), Vec2::new(bar_w, bar_h)),
+            CornerRadius::same(1),
+            theme::BG_APP,
+        );
+    } else {
+        // Right-pointing play triangle optically centered
+        let pts = vec![
+            Pos2::new(c.x - 3.5, c.y - 5.5),
+            Pos2::new(c.x - 3.5, c.y + 5.5),
+            Pos2::new(c.x + 6.0, c.y),
+        ];
+        painter.add(egui::Shape::convex_polygon(pts, theme::BG_APP, Stroke::NONE));
+    }
+
+    resp.on_hover_text(if playing {
+        tr(lang, TextKey::Pause)
+    } else {
+        tr(lang, TextKey::Play)
+    })
+}
