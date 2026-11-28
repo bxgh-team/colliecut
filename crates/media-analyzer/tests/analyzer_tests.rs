@@ -290,8 +290,20 @@ fn music_detects_96_bpm_shifted_bar_phase_and_downsample() {
         &analysis.beats_us[..analysis.beats_us.len().min(10)]
     );
 
-    // Too-short audio (< 6s) returns None.
+    // Too-short audio (< 6s), silent audio (>= 6s), and non-finite PCM all return None.
     assert!(analyze_music_pcm(&vec![0.0; 22_050 * 3], sr).is_none());
+    assert!(
+        analyze_music_pcm(&vec![0.0_f32; 22_050 * 10], sr).is_none(),
+        "silent PCM must return None instead of fabricating a beat grid"
+    );
+    assert!(
+        analyze_music_pcm(&vec![f32::NAN; 22_050 * 8], sr).is_none(),
+        "NaN PCM must return None"
+    );
+    assert!(
+        analyze_music_pcm(&vec![f32::INFINITY; 22_050 * 8], sr).is_none(),
+        "infinite PCM must return None"
+    );
 
     // Downsample 48 kHz stereo -> 22,050 Hz mono preserves beat tempo.
     let mono_48k = synthesize_beat_track(12.0, 48_000.0, 120.0, 0.5, 0);

@@ -93,6 +93,7 @@ pub fn analyze_music_pcm(mono: &[f32], sample_rate: f64) -> Option<MusicAnalysis
         || !sample_rate.is_finite()
         || mono.len() <= FFT_SIZE * 8
         || (mono.len() as f64) <= sample_rate * 6.0
+        || !mono.iter().all(|s| s.is_finite())
     {
         return None;
     }
@@ -145,9 +146,19 @@ pub fn analyze_music_pcm(mono: &[f32], sample_rate: f64) -> Option<MusicAnalysis
         low[f] = bass;
     }
 
+    if rms.iter().copied().fold(0.0_f32, f32::max) <= 1e-6 {
+        return None;
+    }
+
     let fps = sample_rate / (HOP_SIZE as f64);
     let env = detrend_envelope(&flux, fps);
     let bass_env = detrend_envelope(&low, fps);
+
+    let env_raw_max = env.iter().copied().fold(0.0_f32, f32::max);
+    let bass_raw_max = bass_env.iter().copied().fold(0.0_f32, f32::max);
+    if env_raw_max <= 1e-6 && bass_raw_max <= 1e-6 {
+        return None;
+    }
 
     // Light 3-tap triangular smoothing for tempo autocorrelation avoids integer-lag bias
     // when sharp percussive onsets span a single analysis frame (e.g. 120 BPM -> lag 21.53).
@@ -181,8 +192,8 @@ pub fn analyze_music_pcm(mono: &[f32], sample_rate: f64) -> Option<MusicAnalysis
     let period = 60.0 / best_bpm * fps;
 
     // Beat-grid phase search combining full-band onset strength and low-bass kick strength.
-    let env_top = env.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
-    let bass_top = bass_env.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
+    let env_top = env_raw_max.max(1e-6);
+    let bass_top = bass_raw_max.max(1e-6);
     let pulse: Vec<f32> = env
         .iter()
         .zip(bass_env.iter())
@@ -354,6 +365,14 @@ pub fn analyze_music_pcm(mono: &[f32], sample_rate: f64) -> Option<MusicAnalysis
         .map(|&b| ((b / fps + offset_secs) * (MICROS_PER_SEC as f64)).round() as Micros)
         .collect();
     let duration_us = ((mono.len() as f64) / sample_rate * (MICROS_PER_SEC as f64)).round() as Micros;
+
+    if !bpm.is_finite()
+        || bpm <= 0.0
+        || !energy.iter().all(|e| e.is_finite())
+        || !beats_us.windows(2).all(|w| w[1] > w[0])
+    {
+        return None;
+    }
 
     Some(MusicAnalysis {
         duration_us,
