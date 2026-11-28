@@ -725,17 +725,10 @@ impl Project {
         false
     }
 
-    fn split_clips_internal(
-        &mut self,
-        ids: &HashSet<ClipId>,
-        t_us: Micros,
-        ignore_locks: bool,
-    ) -> Vec<ClipId> {
-        let targets = if ignore_locks {
-            ids.clone()
-        } else {
-            self.unlocked_clip_ids(ids)
-        };
+    /// Splits unlocked clips in `ids` at `t_us`, preserving `source_start_us` and `speed`,
+    /// and assigning a fresh shared [`LinkId`] to right-hand halves of linked pairs.
+    pub fn split_clips_at(&mut self, ids: &HashSet<ClipId>, t_us: Micros) -> Vec<ClipId> {
+        let targets = self.unlocked_clip_ids(ids);
         if targets.is_empty() {
             return Vec::new();
         }
@@ -773,12 +766,6 @@ impl Project {
 
         self.clips.extend(new_clips);
         created_ids
-    }
-
-    /// Splits unlocked clips in `ids` at `t_us`, preserving `source_start_us` and `speed`,
-    /// and assigning a fresh shared [`LinkId`] to right-hand halves of linked pairs.
-    pub fn split_clips_at(&mut self, ids: &HashSet<ClipId>, t_us: Micros) -> Vec<ClipId> {
-        self.split_clips_internal(ids, t_us, false)
     }
 
     /// Removes unlocked clips in `ids` without shifting remaining clips.
@@ -1124,16 +1111,28 @@ impl Project {
         let hi = end_us.max(lo);
         let mut p = self.clone();
 
-        let all_before_lo: HashSet<ClipId> = p.clips.iter().map(|c| c.id.clone()).collect();
-        p.split_clips_internal(&all_before_lo, lo, true);
-        let all_before_hi: HashSet<ClipId> = p.clips.iter().map(|c| c.id.clone()).collect();
-        p.split_clips_internal(&all_before_hi, hi, true);
-
-        p.clips.retain(|c| c.end_us() > lo && c.start_us < hi);
-        for c in &mut p.clips {
-            c.start_us = c.start_us.saturating_sub(lo).max(0);
-            c.clamp_fades();
+        if hi <= lo {
+            p.clips.clear();
+        } else {
+            p.clips.retain_mut(|c| {
+                if c.end_us() <= lo || c.start_us >= hi {
+                    return false;
+                }
+                if c.start_us < lo {
+                    c.fade_in_us = 0;
+                    c.transition_in = None;
+                    c.trim_head_unchecked(lo);
+                }
+                if c.end_us() > hi {
+                    c.fade_out_us = 0;
+                    c.trim_tail_unchecked(hi);
+                }
+                c.start_us = c.start_us.saturating_sub(lo).max(0);
+                c.clamp_fades();
+                c.duration_us > 0
+            });
         }
+
         p.markers.retain(|m| m.time_us >= lo && m.time_us <= hi);
         for m in &mut p.markers {
             m.time_us = m.time_us.saturating_sub(lo).max(0);

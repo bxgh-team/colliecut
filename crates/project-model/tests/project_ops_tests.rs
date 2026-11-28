@@ -925,3 +925,159 @@ fn move_clips_validates_track_compatibility_and_source_time_lookup() {
     assert_eq!(c.start_us, MICROS_PER_SEC);
     assert_eq!(c.track_id, v2);
 }
+
+#[test]
+fn cropped_to_range_handles_sub_half_frame_edge_boundaries() {
+    let mut p = Project::default(); // 30 fps -> half frame ~16_666 us
+    let v1 = p.video_tracks[0].id.clone();
+    let asset = sample_video_asset("edge.mp4", 10 * MICROS_PER_SEC, false);
+    let asset_id = p.add_asset(asset);
+
+    // Clip A: [0, 2s) with fade_in/fade_out; lo = 10_000 us (< half frame from A.start)
+    let ca = p.insert_asset_at(&asset_id, Some(&v1), 0)[0].clone();
+    p.trim_clip_tail(&ca, 2 * MICROS_PER_SEC);
+    {
+        let c = p.clip_mut(&ca).unwrap();
+        c.fade_in_us = 200_000;
+        c.fade_out_us = 200_000;
+    }
+
+    // Clip B: [2s, 4s); hi = 2_010_000 us (< half frame past B.start)
+    let cb = p.insert_asset_at(&asset_id, Some(&v1), 2 * MICROS_PER_SEC)[0].clone();
+    p.trim_clip_tail(&cb, 4 * MICROS_PER_SEC);
+    {
+        let c = p.clip_mut(&cb).unwrap();
+        c.fade_out_us = 300_000;
+    }
+
+    let lo = 10_000;
+    let hi = 2_010_000;
+    let cropped = p.cropped_to_range(lo, hi);
+
+    assert_eq!(cropped.duration_us(), hi - lo);
+    let mut clips = cropped.clips.clone();
+    clips.sort_by_key(|c| c.start_us);
+    assert_eq!(clips.len(), 2);
+
+    // Clip A was head-trimmed at lo = 10_000: shifted to 0, source_start advanced by 10_000, fade_in cleared
+    assert_eq!(clips[0].start_us, 0);
+    assert_eq!(clips[0].end_us(), 2 * MICROS_PER_SEC - lo);
+    assert_eq!(clips[0].source_start_us, lo);
+    assert_eq!(clips[0].fade_in_us, 0);
+
+    // Clip B was tail-trimmed at hi = 2_010_000: duration exactly 10_000, no leak past hi - lo, fade_out cleared
+    assert_eq!(clips[1].start_us, 2 * MICROS_PER_SEC - lo);
+    assert_eq!(clips[1].duration_us, 10_000);
+    assert_eq!(clips[1].end_us(), hi - lo);
+    assert_eq!(clips[1].fade_out_us, 0);
+}
+
+#[test]
+fn history_dirty_stays_true_after_save_undo_then_branch_commit() {
+    let mut hist = ProjectHistory::new(Project::new("p0"));
+    let mut p1 = (**hist.current()).clone();
+    p1.name = "p1".to_string();
+    hist.commit(p1, "to p1");
+
+    let mut p2 = (**hist.current()).clone();
+    p2.name = "p2".to_string();
+    hist.commit(p2, "to p2");
+    hist.mark_saved();
+    assert!(!hist.is_dirty());
+
+    hist.undo().expect("undo to p1");
+    assert!(hist.is_dirty());
+
+    let mut p3 = (**hist.current()).clone();
+    p3.name = "p3".to_string();
+    hist.commit(p3, "to p3");
+    assert!(hist.is_dirty(), "divergent commit after undo must remain dirty");
+}
+
+#[test]
+fn locked_track_rejects_all_clip_mutations() {
+    let mut p = Project::default();
+    let v1 = p.video_tracks[0].id.clone();
+    let asset = sample_video_asset("locked.mp4", 4 * MICROS_PER_SEC, false);
+    let asset_id = p.add_asset(asset);
+
+    let c1 = p.insert_asset_at(&asset_id, Some(&v1), 0)[0].clone();
+    let c2 = p.insert_asset_at(&asset_id, Some(&v1), 6 * MICROS_PER_SEC)[0].clone();
+    p.video_tracks[0].locked = true;
+
+    let set1 = HashSet::from([c1.clone()]);
+    assert!(!p.move_clips(&set1, MICROS_PER_SEC, &HashMap::new()));
+    assert!(p.split_clips_at(&set1, 2 * MICROS_PER_SEC).is_empty());
+    assert_eq!(p.delete_clips(&set1), 0);
+    assert_eq!(p.ripple_delete_clips(&set1), 0);
+    assert!(!p.close_gaps(&v1));
+    assert!(!p.set_clip_speed(&c1, 2.0));
+
+    // Verify clips remained completely intact
+    assert_eq!(p.clips.len(), 2);
+    assert_eq!(p.clip(&c1).unwrap().start_us, 0);
+    assert_eq!(p.clip(&c1).unwrap().duration_us, 4 * MICROS_PER_SEC);
+    assert!((p.clip(&c1).unwrap().speed - 1.0).abs() < 1e-9);
+    assert_eq!(p.clip(&c2).unwrap().start_us, 6 * MICROS_PER_SEC);
+}
+
+#[test]
+fn io_recovers_parent_relative_paths_and_rejects_malformed_json() {
+    let root_a = make_temp_dir("io_parent_a");
+    let root_b = make_temp_dir("io_parent_b");
+
+    let shared_a = root_a.join("shared_media");
+    let proj_dir_a = root_a.join("projects");
+    fs::create_dir_all(&shared_a).unwrap();
+    fs::create_dir_all(&proj_dir_a).unwrap();
+    let media_a = shared_a.join("clip.mp4");
+    fs::write(&media_a, b"parent relative media").unwrap();
+
+    let mut project = Project::new("ParentRel");
+    let asset = MediaAsset {
+        id: AssetId::new(),
+        path: media_a.to_string_lossy().into_owned(),
+        relative_path: None,
+        name: "clip.mp4".to_string(),
+        kind: MediaKind::Video,
+        duration_us: 2 * MICROS_PER_SEC,
+        width: 1920,
+        height: 1080,
+        fps: FrameRate { num: 30, den: 1 },
+        has_audio: false,
+    };
+    let asset_id = project.add_asset(asset);
+
+    let proj_file_a = proj_dir_a.join("edit.ccut.json");
+    save_project(&project, &proj_file_a).expect("save project");
+
+    let raw = fs::read_to_string(&proj_file_a).unwrap();
+    let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        val["assets"][0]["relative_path"].as_str(),
+        Some("../shared_media/clip.mp4")
+    );
+
+    // Move whole root_a -> root_b and remove root_a
+    let shared_b = root_b.join("shared_media");
+    let proj_dir_b = root_b.join("projects");
+    fs::create_dir_all(&shared_b).unwrap();
+    fs::create_dir_all(&proj_dir_b).unwrap();
+    fs::copy(&media_a, shared_b.join("clip.mp4")).unwrap();
+    let proj_file_b = proj_dir_b.join("edit.ccut.json");
+    fs::copy(&proj_file_a, &proj_file_b).unwrap();
+    fs::remove_dir_all(&root_a).unwrap();
+
+    let loaded = load_project(&proj_file_b).expect("load with ../ relative recovery");
+    assert_eq!(loaded.relocated_assets, vec![asset_id]);
+    assert!(loaded.missing_assets.is_empty());
+    assert!(Path::new(&loaded.project.assets[0].path).exists());
+
+    // Malformed JSON returns ProjectIoError::Json
+    let bad_json = root_b.join("corrupt.ccut.json");
+    fs::write(&bad_json, "{ not valid json").unwrap();
+    let err = load_project(&bad_json).expect_err("malformed json must fail");
+    assert!(matches!(err, ProjectIoError::Json { .. }));
+
+    let _ = fs::remove_dir_all(&root_b);
+}

@@ -61,6 +61,18 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 fn absolute_normalized(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -69,15 +81,16 @@ fn absolute_normalized(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    if let Ok(canon) = fs::canonicalize(&abs) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+    let resolved = if let Ok(canon) = fs::canonicalize(&abs) {
+        canon
+    } else if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
         && let Ok(canon_parent) = fs::canonicalize(parent)
     {
-        return canon_parent.join(name);
-    }
-    lexical_normalize(&abs)
+        canon_parent.join(name)
+    } else {
+        lexical_normalize(&abs)
+    };
+    strip_windows_verbatim_prefix(resolved)
 }
 
 /// Computes a `/` normalized relative path from `base_dir` to `target_path`.
@@ -248,4 +261,26 @@ pub fn load_project(path: &Path) -> Result<LoadResult, ProjectIoError> {
         relocated_assets,
         missing_assets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_windows_verbatim_prefix;
+    use std::path::PathBuf;
+
+    #[test]
+    fn strips_windows_verbatim_disk_and_unc_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\edit\clip.mp4")),
+            PathBuf::from(r"C:\Users\edit\clip.mp4")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\nas\media\clip.mp4")),
+            PathBuf::from(r"\\nas\media\clip.mp4")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/tmp/clip.mp4")),
+            PathBuf::from("/tmp/clip.mp4")
+        );
+    }
 }
