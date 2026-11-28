@@ -2,6 +2,7 @@ pub mod export_modal;
 pub mod help_modal;
 pub mod inspector;
 pub mod magic_panel;
+pub mod magic_show;
 pub mod media_bin;
 pub mod monitor;
 pub mod settings_modal;
@@ -43,6 +44,8 @@ pub struct UiActions {
     pub browse_export_path: bool,
     pub start_magic: bool,
     pub stop_magic: bool,
+    pub skip_magic_show: bool,
+    pub dismiss_magic_toast: bool,
     pub open_settings_modal: bool,
     pub save_settings: bool,
     pub test_magic_connection: bool,

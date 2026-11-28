@@ -19,6 +19,7 @@ use crate::state::{
 use crate::theme;
 use crate::ui::UiActions;
 use crate::ui::inspector::{CoalescedEvent, apply_coalesced_edit_for};
+use crate::ui::magic_show::{MagicShowVisualMask, UiLayoutAnchors, paint_dashed_rect};
 
 pub const HEADER_WIDTH: f32 = 132.0;
 pub const TOOLBAR_HEIGHT: f32 = 32.0;
@@ -638,6 +639,8 @@ pub fn show(
     state: &mut EditorState,
     interaction: &mut TimelineInteraction,
     actions: &mut UiActions,
+    anchors: &mut UiLayoutAnchors,
+    magic_preview: Option<(&Project, &MagicShowVisualMask)>,
 ) {
     let total_rect = ui.available_rect_before_wrap();
     let lane_viewport_w = (total_rect.width() - HEADER_WIDTH).max(120.0);
@@ -650,7 +653,9 @@ pub fn show(
 
     // Snapshot key project metadata needed for ruler & lane layout
     let (fps, duration_us, in_point_us, out_point_us, markers, video_tracks, audio_tracks) = {
-        let p = state.active_project();
+        let p = magic_preview
+            .map(|(proj, _)| proj)
+            .unwrap_or_else(|| state.active_project());
         (
             p.fps,
             p.duration_us(),
@@ -766,6 +771,7 @@ pub fn show(
                 area_rect.max,
             );
             lanes_outer_rect = lanes_rect;
+            anchors.timeline_lanes_rect = Some(lanes_rect);
 
             // Paint lane backgrounds & horizontal grid dividers
             {
@@ -844,6 +850,8 @@ pub fn show(
                 state,
                 interaction,
                 actions,
+                anchors,
+                magic_preview,
             );
         });
 
@@ -1509,6 +1517,7 @@ fn header_tiny_btn(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -> e
     .on_hover_text(tip)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_and_interact_lanes(
     ui: &mut egui::Ui,
     area_top_y: f32,
@@ -1517,6 +1526,8 @@ fn render_and_interact_lanes(
     state: &mut EditorState,
     interaction: &mut TimelineInteraction,
     actions: &mut UiActions,
+    anchors: &mut UiLayoutAnchors,
+    magic_preview: Option<(&Project, &MagicShowVisualMask)>,
 ) {
     let lane_left_x = lanes_rect.min.x;
     let zoom = state.zoom_px_per_sec;
@@ -1540,6 +1551,90 @@ fn render_and_interact_lanes(
         track_meta_by_id.insert(row.track.id.clone(), row);
     }
 
+    // MagicShow playback path: zero per-frame Project cloning, renders ghosts/pop-ins/highlights,
+    // registers every clip Rect for incoming cursors, and temporarily disables direct editing.
+    if let Some((preview_project, visual_mask)) = magic_preview {
+        let painter = ui.painter().with_clip_rect(lanes_rect);
+        for clip in &preview_project.clips {
+            let Some(&row_rect) = track_rects.get(&clip.track_id) else {
+                continue;
+            };
+            let x0 = us_to_x(clip.start_us, lane_left_x, scroll_x, zoom);
+            let x1 = us_to_x(clip.end_us(), lane_left_x, scroll_x, zoom).max(x0 + 3.0);
+            let clip_rect = Rect::from_min_max(
+                pos2(x0, row_rect.min.y + 3.0),
+                pos2(x1, row_rect.max.y - 3.0),
+            );
+            anchors.clip_rects.insert(clip.id.clone(), clip_rect);
+
+            if x1 < lanes_rect.min.x || x0 > lanes_rect.max.x {
+                continue;
+            }
+
+            if visual_mask.ghost_clips.contains(&clip.id) {
+                let name = preview_project.clip_name(clip);
+                paint_magic_ghost_clip(&painter, lanes_rect, clip_rect, &name);
+                continue;
+            }
+
+            let is_locked = track_meta_by_id
+                .get(&clip.track_id)
+                .is_some_and(|m| m.track.locked);
+
+            let (draw_rect, pop_glow) = if let Some(&pop_t) = visual_mask.popping_clips.get(&clip.id) {
+                let inset = (1.0 - pop_t).clamp(0.0, 1.0) * 2.5;
+                (clip_rect.shrink(inset), Some(pop_t))
+            } else {
+                (clip_rect, None)
+            };
+
+            paint_clip(
+                ui.ctx(),
+                &painter,
+                lanes_rect,
+                draw_rect,
+                clip,
+                preview_project,
+                &state.asset_cache,
+                interaction,
+                lane_left_x,
+                scroll_x,
+                zoom,
+                false,
+                false,
+                is_locked,
+            );
+
+            if let Some(pop_t) = pop_glow {
+                let glow_a = ((1.0 - pop_t).clamp(0.0, 1.0) * 220.0).round() as u8;
+                painter.rect_stroke(
+                    draw_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(
+                        2.0,
+                        Color32::from_rgba_unmultiplied(0x9B, 0x5D, 0xF7, glow_a),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            if let Some(&glow_color) = visual_mask.highlight_clips.get(&clip.id) {
+                painter.rect_filled(
+                    draw_rect,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(glow_color.r(), glow_color.g(), glow_color.b(), 36),
+                );
+                painter.rect_stroke(
+                    draw_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(2.0, glow_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        return;
+    }
+
     // Collect render snapshot of clips & assets so we can paint cleanly without borrow conflicts
     let project_snapshot = state.active_project().clone();
     let selected_links: HashSet<_> = project_snapshot
@@ -1549,6 +1644,12 @@ fn render_and_interact_lanes(
         .filter_map(|c| c.link_id.as_ref())
         .cloned()
         .collect();
+
+    // While AI/AutoPlanner is thinking on an empty timeline, paint subtle pulsing dashed placeholders.
+    if state.magic_running && project_snapshot.clips.is_empty() {
+        let time_sec = ui.ctx().input(|i| i.time) as f32;
+        paint_thinking_placeholders(&ui.painter().with_clip_rect(lanes_rect), lanes_rect, area_top_y, rows, time_sec);
+    }
 
     // Build visible clip rects for painting & hit testing
     let mut visible_clips: Vec<(ClipId, Rect, TrackId)> = Vec::new();
@@ -1560,13 +1661,14 @@ fn render_and_interact_lanes(
             };
             let x0 = us_to_x(clip.start_us, lane_left_x, scroll_x, zoom);
             let x1 = us_to_x(clip.end_us(), lane_left_x, scroll_x, zoom).max(x0 + 3.0);
-            if x1 < lanes_rect.min.x || x0 > lanes_rect.max.x {
-                continue;
-            }
             let clip_rect = Rect::from_min_max(
                 pos2(x0, row_rect.min.y + 3.0),
                 pos2(x1, row_rect.max.y - 3.0),
             );
+            anchors.clip_rects.insert(clip.id.clone(), clip_rect);
+            if x1 < lanes_rect.min.x || x0 > lanes_rect.max.x {
+                continue;
+            }
             let is_selected = state.selected_clips.contains(&clip.id);
             let is_linked_highlight = !is_selected
                 && clip
@@ -2789,6 +2891,113 @@ fn render_horizontal_scrollbar(
         theme::BG_ELEVATED
     };
     painter.rect_filled(thumb_rect, CornerRadius::same(3), thumb_color);
+}
+
+fn paint_magic_ghost_clip(
+    painter: &egui::Painter,
+    lanes_rect: Rect,
+    clip_rect: Rect,
+    label: &str,
+) {
+    let vis = clip_rect.intersect(lanes_rect);
+    if vis.width() <= 0.5 || vis.height() <= 0.5 {
+        return;
+    }
+    let clip_painter = painter.with_clip_rect(vis);
+    clip_painter.rect_filled(
+        clip_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(0x9B, 0x5D, 0xF7, 18),
+    );
+    paint_dashed_rect(
+        &clip_painter,
+        clip_rect,
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(0xC4, 0xA2, 0xFF, 115)),
+        6.0,
+        4.0,
+    );
+    if clip_rect.width() > 32.0 {
+        clip_painter.text(
+            pos2(clip_rect.min.x + 6.0, clip_rect.min.y + 8.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(10.0),
+            Color32::from_rgba_unmultiplied(237, 237, 234, 72),
+        );
+    }
+}
+
+fn paint_thinking_placeholders(
+    painter: &egui::Painter,
+    lanes_rect: Rect,
+    area_top_y: f32,
+    rows: &[LaneRowMeta],
+    time_sec: f32,
+) {
+    let v1 = rows
+        .iter()
+        .find(|r| r.track.kind == TrackKind::Video && r.track_index == 0);
+    let a1 = rows
+        .iter()
+        .find(|r| r.track.kind == TrackKind::Audio && r.track_index == 0);
+
+    let usable_w = (lanes_rect.width() - 24.0).max(160.0);
+    let base_x = lanes_rect.min.x + 10.0;
+
+    if let Some(row) = v1 {
+        let blocks = [0.16_f32, 0.20, 0.14, 0.22, 0.18];
+        let mut cursor_x = base_x;
+        for (i, frac) in blocks.iter().enumerate() {
+            let w = (usable_w * frac - 6.0).max(36.0);
+            let r = Rect::from_min_max(
+                pos2(cursor_x, area_top_y + row.y_min + 4.0),
+                pos2((cursor_x + w).min(lanes_rect.max.x - 10.0), area_top_y + row.y_max - 4.0),
+            );
+            if r.width() > 16.0 {
+                let wave = 0.5 + 0.5 * (time_sec * 3.2 - (i as f32) * 0.65).sin();
+                let fill_a = (10.0 + wave * 18.0).round() as u8;
+                let stroke_a = (55.0 + wave * 75.0).round() as u8;
+                painter.rect_filled(
+                    r,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(0x9B, 0x5D, 0xF7, fill_a),
+                );
+                paint_dashed_rect(
+                    painter,
+                    r,
+                    Stroke::new(1.1, Color32::from_rgba_unmultiplied(0xC4, 0xA2, 0xFF, stroke_a)),
+                    6.0,
+                    4.0,
+                );
+            }
+            cursor_x += w + 6.0;
+        }
+    }
+
+    if let Some(row) = a1 {
+        let w = (usable_w * 0.88).max(80.0);
+        let r = Rect::from_min_max(
+            pos2(base_x, area_top_y + row.y_min + 4.0),
+            pos2((base_x + w).min(lanes_rect.max.x - 10.0), area_top_y + row.y_max - 4.0),
+        );
+        if r.width() > 24.0 {
+            let wave = 0.5 + 0.5 * (time_sec * 2.6 - 1.2).sin();
+            let fill_a = (8.0 + wave * 14.0).round() as u8;
+            let stroke_a = (45.0 + wave * 65.0).round() as u8;
+            painter.rect_filled(
+                r,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, fill_a),
+            );
+            paint_dashed_rect(
+                painter,
+                r,
+                Stroke::new(1.1, Color32::from_rgba_unmultiplied(0x6C, 0xC0, 0x8B, stroke_a)),
+                6.0,
+                4.0,
+            );
+        }
+    }
 }
 
 fn marker_tint_color(tint: MarkerTint) -> Color32 {

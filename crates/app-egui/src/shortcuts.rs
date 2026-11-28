@@ -271,6 +271,8 @@ pub fn apply_shortcut(
         ShortcutEvent::Escape => {
             if timeline.is_dragging() || state.is_dragging_edit() {
                 timeline.cancel_drag(state);
+            } else if state.magic_show_active {
+                actions.skip_magic_show = true;
             } else if state.help_modal_open {
                 state.help_modal_open = false;
             } else if state.settings_modal_open {
@@ -279,6 +281,8 @@ pub fn apply_shortcut(
                 if !matches!(state.export_state, ExportUiState::Running { .. }) {
                     state.export_modal_open = false;
                 }
+            } else if state.magic_completion_toast_visible {
+                actions.dismiss_magic_toast = true;
             } else if state.magic_panel_open && !state.magic_running {
                 state.magic_panel_open = false;
             } else {
@@ -297,7 +301,7 @@ pub fn handle_shortcuts(
     actions: &mut UiActions,
 ) {
     let wants_keyboard_input = ctx.wants_keyboard_input();
-    let has_active_drag = timeline.is_dragging() || state.is_dragging_edit();
+    let has_active_drag = timeline.is_dragging() || state.is_dragging_edit() || state.magic_show_active;
 
     let pressed_keys: Vec<(Key, ShortcutModifiers, bool)> = ctx.input(|i| {
         i.events

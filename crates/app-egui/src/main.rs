@@ -19,6 +19,7 @@ use app_egui::ui::export_modal::{
     ExportJob, codec_extension, update_export_path_extension,
 };
 use app_egui::ui::magic_panel::MagicJob;
+use app_egui::ui::magic_show::{MagicCompletionToast, MagicShow, UiLayoutAnchors};
 use app_egui::ui::monitor::{
     MonitorRenderer, compute_preview_render_size, next_edit_point, prev_edit_point,
     step_playhead_frames,
@@ -28,7 +29,7 @@ use app_egui::ui::timeline::TimelineInteraction;
 use app_egui::ui::{self, UiActions};
 use clap::Parser;
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
-use magic_agent::{MagicMode, MagicProgressEvent};
+use magic_agent::{MagicMode, MagicOutcome, MagicProgressEvent};
 use mcp_server::{McpHttpServer, MediaNotesStore, SharedProjectHost};
 use media_engine::{ExportCodec, ExportError};
 use project_model::time::Micros;
@@ -110,6 +111,11 @@ struct CollieCutApp {
     timeline_interaction: TimelineInteraction,
     export_job: Option<ExportJob>,
     magic_job: Option<MagicJob>,
+    magic_started_at: Option<Instant>,
+    magic_show: Option<MagicShow>,
+    magic_completion_toast: Option<MagicCompletionToast>,
+    ui_anchors: UiLayoutAnchors,
+    playback_showing_magic_preview: bool,
     probe_job: Option<ProbeJob>,
     mcp_host: Option<SharedProjectHost>,
     mcp_server: Option<McpHttpServer>,
@@ -169,6 +175,11 @@ impl CollieCutApp {
             timeline_interaction: TimelineInteraction::new(),
             export_job: None,
             magic_job: None,
+            magic_started_at: None,
+            magic_show: None,
+            magic_completion_toast: None,
+            ui_anchors: UiLayoutAnchors::default(),
+            playback_showing_magic_preview: false,
             probe_job: None,
             mcp_host: None,
             mcp_server: None,
@@ -277,6 +288,7 @@ impl CollieCutApp {
         }
 
         if let Some((next_history, host_rev)) = pulled_history {
+            self.cancel_magic_show();
             self.pause_playback();
             self.timeline_interaction.cancel_drag(&mut self.state);
             self.state.sync_from_external_history(next_history);
@@ -293,10 +305,12 @@ impl CollieCutApp {
     }
 
     fn start_magic(&mut self) {
-        if self.magic_job.is_some() {
+        if self.magic_job.is_some() || self.magic_show.is_some() {
             return;
         }
         self.pause_playback();
+        self.magic_completion_toast = None;
+        self.state.magic_completion_toast_visible = false;
         if self.state.is_dragging_edit() {
             self.state.finish_drag_edit("Edit");
         }
@@ -319,6 +333,7 @@ impl CollieCutApp {
         match MagicJob::spawn(project, pointers, request, mode, config, backend, lang_is_zh) {
             Ok(job) => {
                 self.magic_job = Some(job);
+                self.magic_started_at = Some(Instant::now());
                 self.state.magic_running = true;
                 self.state.magic_status =
                     Some(tr(self.state.lang, TextKey::MagicRunning).to_string());
@@ -345,7 +360,68 @@ impl CollieCutApp {
         }
     }
 
-    fn poll_magic_job(&mut self) {
+    fn cancel_magic_show(&mut self) {
+        if self.magic_show.take().is_some() {
+            self.state.magic_show_active = false;
+            if self.playback_showing_magic_preview {
+                self.playback_showing_magic_preview = false;
+                self.last_synced_live_rev = self.state.live_revision().wrapping_sub(1);
+                self.sync_project_to_playback();
+            }
+        }
+        self.magic_completion_toast = None;
+        self.state.magic_completion_toast_visible = false;
+    }
+
+    fn commit_magic_outcome_and_celebrate(
+        &mut self,
+        outcome: MagicOutcome,
+        run_elapsed_sec: f32,
+        actions: &mut UiActions,
+    ) {
+        let summary = outcome.summary.clone();
+        let committed = self.state.apply_magic_outcome(outcome);
+        if self.playback_showing_magic_preview {
+            self.playback_showing_magic_preview = false;
+            self.last_synced_live_rev = self.state.live_revision().wrapping_sub(1);
+        }
+        if committed {
+            self.renderer.invalidate_preview();
+            self.mark_thumbs_pending();
+            self.mark_preview_pending();
+
+            let dur = self.state.active_project().duration_us();
+            let fit = ui::timeline::compute_zoom_fit_px_per_sec(
+                dur,
+                self.state.last_timeline_lane_width,
+            );
+            self.state.set_zoom(fit);
+            self.state.scroll_x_px = 0.0;
+            self.state.magic_panel_open = false;
+
+            self.magic_completion_toast = Some(MagicCompletionToast {
+                elapsed_sec: run_elapsed_sec.max(0.1),
+                summary,
+                can_undo: self.state.history.can_undo(),
+            });
+            self.state.magic_completion_toast_visible = true;
+
+            if dur > 0 {
+                self.state.playhead_us = 0;
+                actions.start_playback = true;
+            }
+        }
+    }
+
+    fn complete_magic_show(&mut self, actions: &mut UiActions) {
+        let Some(show) = self.magic_show.take() else {
+            return;
+        };
+        self.state.magic_show_active = false;
+        self.commit_magic_outcome_and_celebrate(show.pending_outcome, show.run_elapsed_sec, actions);
+    }
+
+    fn poll_magic_job(&mut self, actions: &mut UiActions) {
         let Some(ref mut job) = self.magic_job else {
             return;
         };
@@ -365,15 +441,64 @@ impl CollieCutApp {
                 }
                 MagicProgressEvent::Finished(outcome) => {
                     saw_terminal = true;
-                    let committed = self.state.apply_magic_outcome(outcome);
-                    if committed {
-                        self.renderer.invalidate_preview();
-                        self.mark_thumbs_pending();
-                        self.mark_preview_pending();
+                    let run_elapsed_sec = self
+                        .magic_started_at
+                        .take()
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(0.1);
+
+                    if self.state.magic_show_enabled {
+                        match MagicShow::try_from_outcome(
+                            self.state.active_project(),
+                            outcome,
+                            run_elapsed_sec,
+                        ) {
+                            Ok(show) => {
+                                self.state.magic_running = false;
+                                self.state.magic_status = None;
+                                self.state.magic_last_error = None;
+                                self.state.magic_panel_open = false;
+
+                                // Frame the full choreography cleanly on the timeline
+                                let dur = show.pending_project.duration_us();
+                                let fit = ui::timeline::compute_zoom_fit_px_per_sec(
+                                    dur,
+                                    self.state.last_timeline_lane_width,
+                                );
+                                self.state.set_zoom(fit);
+                                self.state.scroll_x_px = 0.0;
+
+                                for asset in &show.pending_project.assets {
+                                    self.state.asset_cache.load_asset_extras(asset);
+                                }
+
+                                // Push pending_project into playback (paused) for smooth landed-clip
+                                // frame previews without mutating EditorState history yet.
+                                self.pause_playback();
+                                self.playback.set_project(
+                                    Arc::new(show.pending_project.clone()),
+                                    self.state.asset_cache.audio_pcm.clone(),
+                                );
+                                self.playback_showing_magic_preview = true;
+                                self.magic_show = Some(show);
+                                self.state.magic_show_active = true;
+                                self.mark_thumbs_pending();
+                            }
+                            Err(outcome) => {
+                                self.commit_magic_outcome_and_celebrate(
+                                    outcome,
+                                    run_elapsed_sec,
+                                    actions,
+                                );
+                            }
+                        }
+                    } else {
+                        self.commit_magic_outcome_and_celebrate(outcome, run_elapsed_sec, actions);
                     }
                 }
                 MagicProgressEvent::Failed(err) => {
                     saw_terminal = true;
+                    self.magic_started_at = None;
                     self.state.magic_running = false;
                     self.state.magic_status = None;
                     self.state.magic_last_error = Some(err);
@@ -384,6 +509,7 @@ impl CollieCutApp {
         if finished {
             self.magic_job = None;
             if !saw_terminal && self.state.magic_running {
+                self.magic_started_at = None;
                 self.state.magic_running = false;
                 self.state.magic_status = None;
             }
@@ -441,6 +567,9 @@ impl CollieCutApp {
     }
 
     fn sync_project_to_playback(&mut self) {
+        if self.magic_show.is_some() && self.playback_showing_magic_preview {
+            return;
+        }
         let rev = self.state.live_revision();
         if rev != self.last_synced_live_rev {
             let snapshot = Arc::new(self.state.active_project().clone());
@@ -591,6 +720,7 @@ impl CollieCutApp {
 
         match result {
             PendingDialogResult::OpenProject(Some(path)) => {
+                self.cancel_magic_show();
                 self.pause_playback();
                 self.timeline_interaction.cancel_drag(&mut self.state);
                 match self.state.open_project(&path) {
@@ -636,6 +766,7 @@ impl CollieCutApp {
     }
 
     fn execute_new_project(&mut self) {
+        self.cancel_magic_show();
         self.pause_playback();
         self.timeline_interaction.cancel_drag(&mut self.state);
         self.state.new_project();
@@ -696,7 +827,15 @@ impl CollieCutApp {
         }
     }
 
-    fn apply_actions(&mut self, actions: UiActions) {
+    fn apply_actions(&mut self, mut actions: UiActions) {
+        if actions.skip_magic_show {
+            self.complete_magic_show(&mut actions);
+        }
+        if actions.dismiss_magic_toast {
+            self.magic_completion_toast = None;
+            self.state.magic_completion_toast_visible = false;
+        }
+
         if actions.new_project {
             let has_unsaved_or_content = self.state.history.is_dirty()
                 || !self.state.active_project().clips.is_empty()
@@ -753,6 +892,8 @@ impl CollieCutApp {
         }
 
         if actions.undo {
+            self.magic_completion_toast = None;
+            self.state.magic_completion_toast_visible = false;
             self.timeline_interaction.cancel_drag(&mut self.state);
             self.state.undo();
         }
@@ -938,6 +1079,7 @@ impl CollieCutApp {
 
 impl eframe::App for CollieCutApp {
     fn on_exit(&mut self) {
+        self.cancel_magic_show();
         self.pause_playback();
         if let Some(mut job) = self.magic_job.take() {
             job.cancel_and_detach();
@@ -953,12 +1095,34 @@ impl eframe::App for CollieCutApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut actions = UiActions::default();
+
         self.handle_dropped_files(ctx);
         self.poll_file_dialog(ctx);
         self.poll_export_job();
-        self.poll_magic_job();
+        self.poll_magic_job(&mut actions);
         self.poll_probe_job();
         self.sync_mcp_host();
+
+        // Advance active MagicShow choreography & flash newly landed video frames on Monitor
+        let mut show_finished = false;
+        if let Some(ref mut show) = self.magic_show {
+            let elapsed = show.elapsed_sec();
+            if show.is_finished_at(elapsed) {
+                show_finished = true;
+            } else if let Some(preview_us) = show.next_video_preview_target(elapsed) {
+                let dur = show.pending_project.duration_us().max(0);
+                let clamped = preview_us.clamp(0, dur);
+                self.state.playhead_us = clamped;
+                self.playback.seek(clamped);
+                self.mark_preview_pending();
+            }
+        }
+        if show_finished {
+            self.complete_magic_show(&mut actions);
+        }
+        self.state.magic_show_active = self.magic_show.is_some();
+        self.state.magic_completion_toast_visible = self.magic_completion_toast.is_some();
 
         if self.state.playing {
             if !self.playback.is_playing() {
@@ -978,7 +1142,9 @@ impl eframe::App for CollieCutApp {
             .state
             .scale_mode
             .resolve(self.state.playing, self.state.is_scrubbing);
-        let (proj_w, proj_h) = {
+        let (proj_w, proj_h) = if let Some(ref show) = self.magic_show {
+            (show.pending_project.width, show.pending_project.height)
+        } else {
             let p = self.state.active_project();
             (p.width, p.height)
         };
@@ -1006,6 +1172,8 @@ impl eframe::App for CollieCutApp {
             && (self.state.is_scrubbing
                 || self.export_job.is_some()
                 || self.magic_job.is_some()
+                || self.magic_show.is_some()
+                || self.state.magic_running
                 || self.probe_job.is_some()
                 || waiting_for_frame
                 || pending_preview
@@ -1016,7 +1184,7 @@ impl eframe::App for CollieCutApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        let mut actions = UiActions::default();
+        self.ui_anchors.clear();
 
         // 1. Top Bar (~40px)
         let top_resp = egui::TopBottomPanel::top("top_bar")
@@ -1028,7 +1196,7 @@ impl eframe::App for CollieCutApp {
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
-                ui::top_bar::show(ui, &mut self.state, &mut actions);
+                ui::top_bar::show(ui, &mut self.state, &mut actions, &mut self.ui_anchors);
             });
         theme::paint_top_specular_hairline(
             &ctx.layer_painter(top_resp.response.layer_id),
@@ -1036,6 +1204,10 @@ impl eframe::App for CollieCutApp {
         );
 
         // 2. Bottom Magnetic Multi-Track Timeline Panel
+        let magic_visual_mask = self
+            .magic_show
+            .as_ref()
+            .map(|show| show.visual_mask_at(show.elapsed_sec()));
         let timeline_resp = egui::TopBottomPanel::bottom("timeline_panel")
             .resizable(true)
             .default_height(280.0)
@@ -1048,11 +1220,18 @@ impl eframe::App for CollieCutApp {
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
+                let magic_preview = self
+                    .magic_show
+                    .as_ref()
+                    .zip(magic_visual_mask.as_ref())
+                    .map(|(show, mask)| (&show.pending_project, mask));
                 ui::timeline::show(
                     ui,
                     &mut self.state,
                     &mut self.timeline_interaction,
                     &mut actions,
+                    &mut self.ui_anchors,
+                    magic_preview,
                 );
             });
         theme::paint_top_specular_hairline(
@@ -1073,8 +1252,15 @@ impl eframe::App for CollieCutApp {
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
-                ui::media_bin::show(ui, &mut self.state, &mut self.renderer, &mut actions);
+                ui::media_bin::show(
+                    ui,
+                    &mut self.state,
+                    &mut self.renderer,
+                    &mut actions,
+                    &mut self.ui_anchors,
+                );
             });
+        self.ui_anchors.media_bin_rect = Some(media_resp.response.rect);
         theme::paint_top_specular_hairline(
             &ctx.layer_painter(media_resp.response.layer_id),
             media_resp.response.rect,
@@ -1096,6 +1282,7 @@ impl eframe::App for CollieCutApp {
                 .show(ctx, |ui| {
                     ui::inspector::show(ui, &mut self.state);
                 });
+            self.ui_anchors.inspector_rect = Some(inspector_resp.response.rect);
             theme::paint_top_specular_hairline(
                 &ctx.layer_painter(inspector_resp.response.layer_id),
                 inspector_resp.response.rect,
@@ -1115,6 +1302,24 @@ impl eframe::App for CollieCutApp {
         ui::help_modal::show(ctx, &mut self.state);
         ui::export_modal::show(ctx, &mut self.state, &mut actions);
         self.show_confirm_new_project_modal(ctx);
+
+        // 6b. MagicShow 60fps Multi-Cursor Overlay & Floating Completion Toast
+        if let Some(ref show) = self.magic_show {
+            ui::magic_show::paint_overlay(ctx, show, &self.ui_anchors, self.state.lang);
+        }
+        if let Some(ref toast) = self.magic_completion_toast {
+            let keep = ui::magic_show::paint_completion_toast(
+                ctx,
+                toast,
+                &self.ui_anchors,
+                self.state.lang,
+                &mut actions,
+            );
+            if !keep {
+                self.magic_completion_toast = None;
+                self.state.magic_completion_toast_visible = false;
+            }
+        }
 
         // 7. OS Drag-and-Drop hover overlay
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
@@ -1171,6 +1376,8 @@ impl eframe::App for CollieCutApp {
             && (self.state.is_scrubbing
                 || self.export_job.is_some()
                 || self.magic_job.is_some()
+                || self.magic_show.is_some()
+                || self.state.magic_running
                 || self.probe_job.is_some()
                 || self.has_pending_preview()
                 || self.has_pending_thumbnails())

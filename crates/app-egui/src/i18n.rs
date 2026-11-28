@@ -283,6 +283,20 @@ pub enum TextKey {
     HelpToggleMagic,
     HelpOpenSettings,
     HelpToggleHelp,
+
+    // MagicShow Multi-Cursor Choreography & Completion Toast
+    MagicButtonThinking,
+    MagicButtonEditing,
+    MagicShowSkipHint,
+    MagicToastDone,
+    ChoreoPlace,
+    ChoreoTrim,
+    ChoreoTitle,
+    ChoreoGrade,
+    ChoreoDissolve,
+    ChoreoFade,
+    ChoreoSpeed,
+    ChoreoAudio,
 }
 
 impl TextKey {
@@ -491,6 +505,18 @@ impl TextKey {
         TextKey::HelpToggleMagic,
         TextKey::HelpOpenSettings,
         TextKey::HelpToggleHelp,
+        TextKey::MagicButtonThinking,
+        TextKey::MagicButtonEditing,
+        TextKey::MagicShowSkipHint,
+        TextKey::MagicToastDone,
+        TextKey::ChoreoPlace,
+        TextKey::ChoreoTrim,
+        TextKey::ChoreoTitle,
+        TextKey::ChoreoGrade,
+        TextKey::ChoreoDissolve,
+        TextKey::ChoreoFade,
+        TextKey::ChoreoSpeed,
+        TextKey::ChoreoAudio,
     ];
 }
 
@@ -938,6 +964,32 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::HelpOpenSettings) => "Open Settings",
         (Lang::ZhCn, TextKey::HelpToggleHelp) => "显示 / 隐藏快捷键",
         (Lang::En, TextKey::HelpToggleHelp) => "Toggle Shortcuts Help",
+
+        // MagicShow Multi-Cursor Choreography & Completion Toast
+        (Lang::ZhCn, TextKey::MagicButtonThinking) => "✦ 思考中…",
+        (Lang::En, TextKey::MagicButtonThinking) => "✦ Thinking…",
+        (Lang::ZhCn, TextKey::MagicButtonEditing) => "✦ 剪辑中…",
+        (Lang::En, TextKey::MagicButtonEditing) => "✦ Editing…",
+        (Lang::ZhCn, TextKey::MagicShowSkipHint) => "✦ Magic 正在剪辑… 按 Esc 跳过动画",
+        (Lang::En, TextKey::MagicShowSkipHint) => "✦ Magic editing… Press Esc to skip",
+        (Lang::ZhCn, TextKey::MagicToastDone) => "完成",
+        (Lang::En, TextKey::MagicToastDone) => "Done",
+        (Lang::ZhCn, TextKey::ChoreoPlace) => "放置",
+        (Lang::En, TextKey::ChoreoPlace) => "Place",
+        (Lang::ZhCn, TextKey::ChoreoTrim) => "裁剪",
+        (Lang::En, TextKey::ChoreoTrim) => "Trim",
+        (Lang::ZhCn, TextKey::ChoreoTitle) => "标题",
+        (Lang::En, TextKey::ChoreoTitle) => "Title",
+        (Lang::ZhCn, TextKey::ChoreoGrade) => "调色",
+        (Lang::En, TextKey::ChoreoGrade) => "Grade",
+        (Lang::ZhCn, TextKey::ChoreoDissolve) => "叠化",
+        (Lang::En, TextKey::ChoreoDissolve) => "Dissolve",
+        (Lang::ZhCn, TextKey::ChoreoFade) => "淡入淡出",
+        (Lang::En, TextKey::ChoreoFade) => "Fade",
+        (Lang::ZhCn, TextKey::ChoreoSpeed) => "变速",
+        (Lang::En, TextKey::ChoreoSpeed) => "Speed",
+        (Lang::ZhCn, TextKey::ChoreoAudio) => "音频",
+        (Lang::En, TextKey::ChoreoAudio) => "Audio",
     }
 }
 

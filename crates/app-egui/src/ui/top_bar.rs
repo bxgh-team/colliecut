@@ -5,6 +5,7 @@ use crate::i18n::{Lang, TextKey, tr};
 use crate::state::EditorState;
 use crate::theme;
 use crate::ui::UiActions;
+use crate::ui::magic_show::UiLayoutAnchors;
 
 const SAVED_DOT_COLOR: Color32 = Color32::from_rgb(0x6C, 0xC0, 0x8B);
 
@@ -41,7 +42,12 @@ pub fn apply_aspect_preset(state: &mut EditorState, preset: AspectPreset) -> boo
 }
 
 /// Renders the compact 40px minimalist top bar.
-pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions) {
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    actions: &mut UiActions,
+    anchors: &mut UiLayoutAnchors,
+) {
     let lang = state.lang;
 
     ui.horizontal_centered(|ui| {
@@ -256,9 +262,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                 state.help_modal_open = !state.help_modal_open;
             }
 
-            let magic_active = state.magic_panel_open || state.magic_running;
+            let magic_active =
+                state.magic_panel_open || state.magic_running || state.magic_show_active;
+            let magic_label = if state.magic_show_active {
+                tr(lang, TextKey::MagicButtonEditing)
+            } else if state.magic_running {
+                tr(lang, TextKey::MagicButtonThinking)
+            } else {
+                tr(lang, TextKey::MagicButton)
+            };
             let magic_btn = egui::Button::new(
-                RichText::new(tr(lang, TextKey::MagicButton))
+                RichText::new(magic_label)
                     .size(12.0)
                     .strong()
                     .color(if magic_active {
@@ -282,11 +296,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
             ))
             .corner_radius(CornerRadius::same(14))
             .min_size(Vec2::new(74.0, 26.0));
-            if ui
+            let magic_resp = ui
                 .add(magic_btn)
-                .on_hover_text(tr(lang, TextKey::MagicTitle))
-                .clicked()
-            {
+                .on_hover_text(tr(lang, TextKey::MagicTitle));
+            anchors.magic_button_rect = Some(magic_resp.rect);
+            if magic_resp.clicked() && !state.magic_show_active {
                 state.magic_panel_open = !state.magic_panel_open;
             }
 

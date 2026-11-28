@@ -332,6 +332,31 @@ fn escape_shortcut_closes_settings_modal_and_idle_magic_panel() {
 }
 
 #[test]
+fn escape_shortcut_skips_active_magic_show_and_dismisses_completion_toast() {
+    use app_egui::shortcuts::{ShortcutEvent, apply_shortcut};
+    use app_egui::ui::UiActions;
+    use app_egui::ui::timeline::TimelineInteraction;
+
+    let mut state = EditorState::new();
+    let mut timeline = TimelineInteraction::new();
+    let mut actions = UiActions::default();
+
+    // Active MagicShow takes priority for Escape -> skips animation
+    state.magic_show_active = true;
+    state.magic_completion_toast_visible = true;
+    apply_shortcut(ShortcutEvent::Escape, &mut state, &mut timeline, &mut actions);
+    assert!(actions.skip_magic_show);
+    assert!(!actions.dismiss_magic_toast);
+
+    // Once MagicShow finishes, Escape dismisses the floating completion toast
+    state.magic_show_active = false;
+    let mut actions2 = UiActions::default();
+    apply_shortcut(ShortcutEvent::Escape, &mut state, &mut timeline, &mut actions2);
+    assert!(!actions2.skip_magic_show);
+    assert!(actions2.dismiss_magic_toast);
+}
+
+#[test]
 fn open_settings_modal_remasks_api_key_and_clears_stale_probe_state() {
     let mut state = EditorState::new();
     state.settings_show_api_key = true;

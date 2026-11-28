@@ -9,6 +9,7 @@ use crate::i18n::{Lang, TextKey, tr};
 use crate::state::EditorState;
 use crate::theme;
 use crate::ui::UiActions;
+use crate::ui::magic_show::UiLayoutAnchors;
 use crate::ui::monitor::MonitorRenderer;
 
 const THUMB_W: f32 = 64.0;
@@ -102,6 +103,7 @@ pub fn show(
     state: &mut EditorState,
     renderer: &mut MonitorRenderer,
     actions: &mut UiActions,
+    anchors: &mut UiLayoutAnchors,
 ) {
     let lang = state.lang;
 
@@ -378,6 +380,10 @@ pub fn show(
                         });
                     });
                 });
+
+                anchors
+                    .asset_card_rects
+                    .insert(asset.id.clone(), frame_resp.response.rect);
 
                 let interact_rect = card_body_interact_rect(frame_resp.response.rect, append_btn_rect);
                 let mut interact = ui.interact(
