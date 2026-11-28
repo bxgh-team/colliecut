@@ -11,11 +11,15 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 audio-engine = { path = "../audio-engine" }
+auto-planner = { path = "../auto-planner" }
 clap.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 gpu-compositor = { path = "../gpu-compositor" }
+magic-agent = { path = "../magic-agent" }
+mcp-server = { path = "../mcp-server" }
+media-analyzer = { path = "../media-analyzer" }
 media-engine = { path = "../media-engine" }
 project-model = { path = "../project-model" }
 serde.workspace = true

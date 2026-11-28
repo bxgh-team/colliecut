@@ -218,6 +218,40 @@ pub enum TextKey {
     StatusDuplicated,
     StatusMissingAssetsWarning,
     StatusRelocatedAssets,
+
+    // Magic drawer (Phase 2)
+    MagicButton,
+    MagicTitle,
+    MagicTabAi,
+    MagicTabBeatCut,
+    MagicPromptHint,
+    MagicRun,
+    MagicStop,
+    MagicRunning,
+    MagicUndoLast,
+    MagicNoApiKeyHint,
+    MagicOpenSettings,
+
+    // Settings modal & MCP (Phase 2)
+    SettingsTitle,
+    SettingsProvider,
+    SettingsBaseUrl,
+    SettingsModel,
+    SettingsApiKey,
+    SettingsImageMode,
+    SettingsTestConnection,
+    SettingsTesting,
+    SettingsSave,
+    SettingsMcpSection,
+    SettingsMcpEnable,
+    SettingsMcpPort,
+    SettingsMcpRunning,
+    SettingsMcpCopyUrl,
+    SettingsMcpCopyCli,
+    SettingsCopied,
+
+    // Media Bin visual notes (Phase 2)
+    MediaNoteLabel,
 }
 
 impl TextKey {
@@ -369,6 +403,34 @@ impl TextKey {
         TextKey::StatusDuplicated,
         TextKey::StatusMissingAssetsWarning,
         TextKey::StatusRelocatedAssets,
+        TextKey::MagicButton,
+        TextKey::MagicTitle,
+        TextKey::MagicTabAi,
+        TextKey::MagicTabBeatCut,
+        TextKey::MagicPromptHint,
+        TextKey::MagicRun,
+        TextKey::MagicStop,
+        TextKey::MagicRunning,
+        TextKey::MagicUndoLast,
+        TextKey::MagicNoApiKeyHint,
+        TextKey::MagicOpenSettings,
+        TextKey::SettingsTitle,
+        TextKey::SettingsProvider,
+        TextKey::SettingsBaseUrl,
+        TextKey::SettingsModel,
+        TextKey::SettingsApiKey,
+        TextKey::SettingsImageMode,
+        TextKey::SettingsTestConnection,
+        TextKey::SettingsTesting,
+        TextKey::SettingsSave,
+        TextKey::SettingsMcpSection,
+        TextKey::SettingsMcpEnable,
+        TextKey::SettingsMcpPort,
+        TextKey::SettingsMcpRunning,
+        TextKey::SettingsMcpCopyUrl,
+        TextKey::SettingsMcpCopyCli,
+        TextKey::SettingsCopied,
+        TextKey::MediaNoteLabel,
     ];
 }
 
@@ -682,6 +744,76 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::StatusMissingAssetsWarning) => "Some media files are missing",
         (Lang::ZhCn, TextKey::StatusRelocatedAssets) => "已自动重定位相对路径素材",
         (Lang::En, TextKey::StatusRelocatedAssets) => "Relocated moved media via relative path",
+
+        // Magic drawer (Phase 2)
+        (Lang::ZhCn, TextKey::MagicButton) => "✦ Magic",
+        (Lang::En, TextKey::MagicButton) => "✦ Magic",
+        (Lang::ZhCn, TextKey::MagicTitle) => "✦ Magic 智能剪辑",
+        (Lang::En, TextKey::MagicTitle) => "✦ Magic Editor",
+        (Lang::ZhCn, TextKey::MagicTabAi) => "AI 剪辑师",
+        (Lang::En, TextKey::MagicTabAi) => "AI Editor",
+        (Lang::ZhCn, TextKey::MagicTabBeatCut) => "快速踩点",
+        (Lang::En, TextKey::MagicTabBeatCut) => "Fast Beat Cut",
+        (Lang::ZhCn, TextKey::MagicPromptHint) => {
+            "描述你的剪辑想法（支持 @playhead、@selected、@in-out、@素材名）..."
+        }
+        (Lang::En, TextKey::MagicPromptHint) => {
+            "Describe your edit (supports @playhead, @selected, @in-out, @asset)..."
+        }
+        (Lang::ZhCn, TextKey::MagicRun) => "✦ 运行",
+        (Lang::En, TextKey::MagicRun) => "✦ Run",
+        (Lang::ZhCn, TextKey::MagicStop) => "停止",
+        (Lang::En, TextKey::MagicStop) => "Stop",
+        (Lang::ZhCn, TextKey::MagicRunning) => "正在剪辑...",
+        (Lang::En, TextKey::MagicRunning) => "Running...",
+        (Lang::ZhCn, TextKey::MagicUndoLast) => "撤销本次剪辑",
+        (Lang::En, TextKey::MagicUndoLast) => "Undo Magic Edit",
+        (Lang::ZhCn, TextKey::MagicNoApiKeyHint) => {
+            "尚未配置 API Key，请先在设置中填写或切换至离线“快速踩点”。"
+        }
+        (Lang::En, TextKey::MagicNoApiKeyHint) => {
+            "No API key configured. Open Settings to add one or switch to offline Fast Beat Cut."
+        }
+        (Lang::ZhCn, TextKey::MagicOpenSettings) => "打开设置",
+        (Lang::En, TextKey::MagicOpenSettings) => "Open Settings",
+
+        // Settings modal & MCP (Phase 2)
+        (Lang::ZhCn, TextKey::SettingsTitle) => "设置",
+        (Lang::En, TextKey::SettingsTitle) => "Settings",
+        (Lang::ZhCn, TextKey::SettingsProvider) => "模型服务商",
+        (Lang::En, TextKey::SettingsProvider) => "Provider",
+        (Lang::ZhCn, TextKey::SettingsBaseUrl) => "API 地址 (Base URL)",
+        (Lang::En, TextKey::SettingsBaseUrl) => "Base URL",
+        (Lang::ZhCn, TextKey::SettingsModel) => "模型名称",
+        (Lang::En, TextKey::SettingsModel) => "Model",
+        (Lang::ZhCn, TextKey::SettingsApiKey) => "API Key",
+        (Lang::En, TextKey::SettingsApiKey) => "API Key",
+        (Lang::ZhCn, TextKey::SettingsImageMode) => "视觉看图模式",
+        (Lang::En, TextKey::SettingsImageMode) => "Tool Image Mode",
+        (Lang::ZhCn, TextKey::SettingsTestConnection) => "测试连接",
+        (Lang::En, TextKey::SettingsTestConnection) => "Test Connection",
+        (Lang::ZhCn, TextKey::SettingsTesting) => "正在测试...",
+        (Lang::En, TextKey::SettingsTesting) => "Testing...",
+        (Lang::ZhCn, TextKey::SettingsSave) => "保存",
+        (Lang::En, TextKey::SettingsSave) => "Save",
+        (Lang::ZhCn, TextKey::SettingsMcpSection) => "本地 MCP 服务",
+        (Lang::En, TextKey::SettingsMcpSection) => "Local MCP Server",
+        (Lang::ZhCn, TextKey::SettingsMcpEnable) => "启用本地 MCP 服务 (127.0.0.1)",
+        (Lang::En, TextKey::SettingsMcpEnable) => "Enable Local MCP Server (127.0.0.1)",
+        (Lang::ZhCn, TextKey::SettingsMcpPort) => "端口",
+        (Lang::En, TextKey::SettingsMcpPort) => "Port",
+        (Lang::ZhCn, TextKey::SettingsMcpRunning) => "运行中",
+        (Lang::En, TextKey::SettingsMcpRunning) => "Running",
+        (Lang::ZhCn, TextKey::SettingsMcpCopyUrl) => "复制 HTTP 地址",
+        (Lang::En, TextKey::SettingsMcpCopyUrl) => "Copy HTTP URL",
+        (Lang::ZhCn, TextKey::SettingsMcpCopyCli) => "复制 --mcp 命令",
+        (Lang::En, TextKey::SettingsMcpCopyCli) => "Copy --mcp Command",
+        (Lang::ZhCn, TextKey::SettingsCopied) => "已复制",
+        (Lang::En, TextKey::SettingsCopied) => "Copied",
+
+        // Media Bin visual notes (Phase 2)
+        (Lang::ZhCn, TextKey::MediaNoteLabel) => "AI 画面笔记",
+        (Lang::En, TextKey::MediaNoteLabel) => "AI Visual Note",
     }
 }
 

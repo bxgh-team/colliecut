@@ -13,14 +13,18 @@ use app_egui::theme;
 use app_egui::ui::export_modal::{
     ExportJob, codec_extension, update_export_path_extension,
 };
+use app_egui::ui::magic_panel::MagicJob;
 use app_egui::ui::monitor::{
     MonitorRenderer, compute_preview_render_size, next_edit_point, prev_edit_point,
     step_playhead_frames,
 };
+use app_egui::ui::settings_modal::{ProbeJob, validate_magic_config};
 use app_egui::ui::timeline::TimelineInteraction;
 use app_egui::ui::{self, UiActions};
 use clap::Parser;
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
+use magic_agent::{MagicMode, MagicProgressEvent};
+use mcp_server::{McpHttpServer, MediaNotesStore, SharedProjectHost};
 use media_engine::{ExportCodec, ExportError};
 use project_model::time::Micros;
 use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
@@ -84,6 +88,14 @@ struct Cli {
     /// Optional path to a `.ccut.json` project file to open on startup.
     #[arg(long, value_name = "PATH")]
     project: Option<PathBuf>,
+
+    /// Run CollieCut as a stdio MCP server (bridges to running app or opens `--project` standalone).
+    #[arg(long)]
+    mcp: bool,
+
+    /// Optional Streamable HTTP MCP endpoint URL override for `--mcp` bridge mode.
+    #[arg(long, value_name = "URL")]
+    mcp_endpoint: Option<String>,
 }
 
 struct CollieCutApp {
@@ -92,6 +104,14 @@ struct CollieCutApp {
     playback: TimelinePlaybackController,
     timeline_interaction: TimelineInteraction,
     export_job: Option<ExportJob>,
+    magic_job: Option<MagicJob>,
+    probe_job: Option<ProbeJob>,
+    mcp_host: Option<SharedProjectHost>,
+    mcp_server: Option<McpHttpServer>,
+    mcp_port_running: Option<u16>,
+    mcp_last_host_rev: u64,
+    mcp_last_ui_live_rev: u64,
+    last_notes_poll: Instant,
     pending_dialog: Option<PendingFileDialog>,
     confirm_new_project_open: bool,
     last_synced_live_rev: u64,
@@ -113,6 +133,7 @@ impl CollieCutApp {
             .ok_or_else(|| anyhow::anyhow!("eframe must be configured with the wgpu renderer"))?;
 
         let mut state = EditorState::new();
+        state.load_persisted_config();
         let mut opened_any = false;
         if let Some(path) = initial_project {
             match state.open_project(&path) {
@@ -126,6 +147,7 @@ impl CollieCutApp {
                 }
             }
         }
+        state.refresh_asset_notes_from_default();
 
         let renderer = MonitorRenderer::new(render_state)?;
         let playback = TimelinePlaybackController::new(
@@ -135,12 +157,20 @@ impl CollieCutApp {
         );
         let last_synced_live_rev = state.live_revision();
 
-        Ok(Self {
+        let mut app = Self {
             state,
             renderer,
             playback,
             timeline_interaction: TimelineInteraction::new(),
             export_job: None,
+            magic_job: None,
+            probe_job: None,
+            mcp_host: None,
+            mcp_server: None,
+            mcp_port_running: None,
+            mcp_last_host_rev: 0,
+            mcp_last_ui_live_rev: last_synced_live_rev,
+            last_notes_poll: Instant::now(),
             pending_dialog: None,
             confirm_new_project_open: false,
             last_synced_live_rev,
@@ -148,7 +178,253 @@ impl CollieCutApp {
             pending_preview_until: Some(Instant::now() + PREVIEW_SETTLE_TIMEOUT),
             thumbs_poll_until: opened_any.then(|| Instant::now() + THUMB_POLL_TIMEOUT),
             was_scrubbing: false,
-        })
+        };
+        app.reconcile_mcp_server();
+        Ok(app)
+    }
+
+    fn reconcile_mcp_server(&mut self) {
+        if !self.state.magic_config.mcp_enabled {
+            if let Some(mut srv) = self.mcp_server.take() {
+                srv.stop();
+            }
+            self.mcp_host = None;
+            self.mcp_port_running = None;
+            self.state.mcp_status_url = None;
+            self.state.mcp_error = None;
+            return;
+        }
+
+        let desired_port = self.state.magic_config.mcp_port;
+        if self.mcp_server.is_some() && self.mcp_port_running == Some(desired_port) {
+            return;
+        }
+
+        if let Some(mut srv) = self.mcp_server.take() {
+            srv.stop();
+        }
+        self.mcp_host = None;
+        self.mcp_port_running = None;
+
+        let notes = match MediaNotesStore::open_default() {
+            Ok(store) => store,
+            Err(err) => {
+                warn!(error = %err, "failed to open default MediaNotesStore; using in-memory store");
+                match MediaNotesStore::open_in_memory() {
+                    Ok(store) => store,
+                    Err(mem_err) => {
+                        self.state.mcp_status_url = None;
+                        self.state.mcp_error = Some(mem_err.to_string());
+                        return;
+                    }
+                }
+            }
+        };
+
+        let host = SharedProjectHost::with_history(self.state.history.clone(), notes);
+        host.set_playhead_us(self.state.playhead_us);
+        host.set_decode_backend(self.state.decode_backend);
+        let host_rev = host.state().history.current_revision();
+
+        match McpHttpServer::start(host.clone(), desired_port) {
+            Ok(server) => {
+                let url = server.endpoint_url();
+                let bound_port = server.addr().port();
+                self.mcp_host = Some(host);
+                self.mcp_server = Some(server);
+                self.mcp_port_running = Some(bound_port);
+                self.mcp_last_host_rev = host_rev;
+                self.mcp_last_ui_live_rev = self.state.live_revision();
+                self.state.mcp_status_url = Some(url);
+                self.state.mcp_error = None;
+            }
+            Err(err) => {
+                warn!(port = desired_port, error = %err, "failed to start local MCP HTTP server");
+                self.state.mcp_status_url = None;
+                self.state.mcp_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn sync_mcp_host(&mut self) {
+        let Some(host) = self.mcp_host.clone() else {
+            return;
+        };
+
+        let ui_live_rev = self.state.live_revision();
+        let mut pulled_history = None;
+
+        {
+            let mut guard = host.state();
+            let host_rev = guard.history.current_revision();
+            if host_rev != self.mcp_last_host_rev {
+                pulled_history = Some((guard.history.clone(), host_rev));
+            } else if !self.state.is_dragging_edit() && ui_live_rev != self.mcp_last_ui_live_rev {
+                guard.history = self.state.history.clone();
+                guard.playhead_us = self.state.playhead_us;
+                guard.decode_backend = self.state.decode_backend;
+                self.mcp_last_host_rev = guard.history.current_revision();
+                self.mcp_last_ui_live_rev = ui_live_rev;
+            } else {
+                guard.playhead_us = self.state.playhead_us;
+                guard.decode_backend = self.state.decode_backend;
+            }
+        }
+
+        if let Some((next_history, host_rev)) = pulled_history {
+            self.pause_playback();
+            self.timeline_interaction.cancel_drag(&mut self.state);
+            self.state.sync_from_external_history(next_history);
+            self.state.refresh_asset_notes_from_default();
+            self.mcp_last_host_rev = host_rev;
+            self.mcp_last_ui_live_rev = self.state.live_revision();
+            self.renderer.invalidate_preview();
+            self.mark_thumbs_pending();
+            self.mark_preview_pending();
+        } else if self.last_notes_poll.elapsed() >= Duration::from_secs(2) {
+            self.last_notes_poll = Instant::now();
+            self.state.refresh_asset_notes_from_default();
+        }
+    }
+
+    fn start_magic(&mut self) {
+        if self.magic_job.is_some() {
+            return;
+        }
+        self.pause_playback();
+        if self.state.is_dragging_edit() {
+            self.state.finish_drag_edit("Edit");
+        }
+
+        if self.state.magic_mode == MagicMode::AiAgent
+            && let Err(err) = validate_magic_config(&self.state.magic_config)
+        {
+            self.state.magic_last_error = Some(err);
+            return;
+        }
+
+        let project = self.state.active_project().clone();
+        let pointers = self.state.magic_pointers();
+        let request = self.state.magic_prompt.clone();
+        let mode = self.state.magic_mode;
+        let config = self.state.magic_config.clone();
+        let backend = self.state.decode_backend;
+        let lang_is_zh = self.state.lang == Lang::ZhCn;
+
+        match MagicJob::spawn(project, pointers, request, mode, config, backend, lang_is_zh) {
+            Ok(job) => {
+                self.magic_job = Some(job);
+                self.state.magic_running = true;
+                self.state.magic_status =
+                    Some(tr(self.state.lang, TextKey::MagicRunning).to_string());
+                self.state.magic_steps.clear();
+                self.state.magic_last_error = None;
+                self.state.magic_last_summary = None;
+                self.state.magic_last_changed = false;
+            }
+            Err(err) => {
+                self.state.magic_running = false;
+                self.state.magic_last_error = Some(err);
+            }
+        }
+    }
+
+    fn stop_magic(&mut self) {
+        if let Some(ref job) = self.magic_job {
+            job.cancel();
+            self.state.magic_status = Some(if self.state.lang == Lang::ZhCn {
+                "正在停止...".to_string()
+            } else {
+                "Stopping...".to_string()
+            });
+        }
+    }
+
+    fn poll_magic_job(&mut self) {
+        let Some(ref mut job) = self.magic_job else {
+            return;
+        };
+        let events = job.poll_events();
+        let finished = job.is_finished();
+        let mut saw_terminal = false;
+
+        for event in events {
+            match event {
+                MagicProgressEvent::Status(msg) => {
+                    self.state.magic_status = Some(msg);
+                }
+                MagicProgressEvent::ToolCall { step, name } => {
+                    let line = format!("Step {step}: {name}");
+                    self.state.magic_status = Some(line.clone());
+                    self.state.magic_steps.push(line);
+                }
+                MagicProgressEvent::Finished(outcome) => {
+                    saw_terminal = true;
+                    let committed = self.state.apply_magic_outcome(outcome);
+                    if committed {
+                        self.renderer.invalidate_preview();
+                        self.mark_thumbs_pending();
+                        self.mark_preview_pending();
+                    }
+                }
+                MagicProgressEvent::Failed(err) => {
+                    saw_terminal = true;
+                    self.state.magic_running = false;
+                    self.state.magic_status = None;
+                    self.state.magic_last_error = Some(err);
+                }
+            }
+        }
+
+        if finished {
+            self.magic_job = None;
+            if !saw_terminal && self.state.magic_running {
+                self.state.magic_running = false;
+                self.state.magic_status = None;
+            }
+        }
+    }
+
+    fn start_probe(&mut self) {
+        if self.probe_job.is_some() {
+            return;
+        }
+        self.state.settings_probe_report = None;
+        self.state.settings_probe_error = None;
+        if let Err(err) = validate_magic_config(&self.state.settings_draft) {
+            self.state.settings_probe_error = Some(err);
+            return;
+        }
+        match ProbeJob::spawn(self.state.settings_draft.clone()) {
+            Ok(job) => {
+                self.probe_job = Some(job);
+                self.state.settings_probe_running = true;
+            }
+            Err(err) => {
+                self.state.settings_probe_running = false;
+                self.state.settings_probe_error = Some(err);
+            }
+        }
+    }
+
+    fn poll_probe_job(&mut self) {
+        let Some(ref mut job) = self.probe_job else {
+            return;
+        };
+        if let Some(result) = job.try_finish() {
+            self.probe_job = None;
+            self.state.settings_probe_running = false;
+            match result {
+                Ok(report) => {
+                    self.state.settings_probe_report = Some(report);
+                    self.state.settings_probe_error = None;
+                }
+                Err(err) => {
+                    self.state.settings_probe_report = None;
+                    self.state.settings_probe_error = Some(err);
+                }
+            }
+        }
     }
 
     fn mark_preview_pending(&mut self) {
@@ -578,6 +854,36 @@ impl CollieCutApp {
         } else if actions.start_export {
             self.start_export();
         }
+
+        if actions.start_magic {
+            self.start_magic();
+        }
+        if actions.stop_magic {
+            self.stop_magic();
+        }
+        if actions.open_settings_modal {
+            self.state.open_settings_modal();
+        }
+        if actions.test_magic_connection {
+            self.start_probe();
+        }
+        if actions.save_settings {
+            let mut next_cfg = self.state.settings_draft.clone();
+            next_cfg.normalize();
+            match magic_agent::save_config(&next_cfg, None) {
+                Ok(()) => {
+                    self.state.magic_config = next_cfg.clone();
+                    self.state.settings_draft = next_cfg;
+                    self.reconcile_mcp_server();
+                    if self.state.mcp_error.is_none() {
+                        self.state.settings_modal_open = false;
+                    }
+                }
+                Err(err) => {
+                    self.state.settings_probe_error = Some(err.to_string());
+                }
+            }
+        }
     }
 
     fn has_pending_thumbnails(&mut self) -> bool {
@@ -615,6 +921,14 @@ impl CollieCutApp {
 impl eframe::App for CollieCutApp {
     fn on_exit(&mut self) {
         self.pause_playback();
+        if let Some(mut job) = self.magic_job.take() {
+            job.stop_and_join();
+        }
+        let _ = self.probe_job.take();
+        if let Some(mut srv) = self.mcp_server.take() {
+            srv.stop();
+        }
+        self.mcp_host = None;
         let _ = self.export_job.take();
         self.timeline_interaction.clear_textures();
         self.renderer.destroy();
@@ -624,6 +938,9 @@ impl eframe::App for CollieCutApp {
         self.handle_dropped_files(ctx);
         self.poll_file_dialog(ctx);
         self.poll_export_job();
+        self.poll_magic_job();
+        self.poll_probe_job();
+        self.sync_mcp_host();
 
         if self.state.playing {
             if !self.playback.is_playing() {
@@ -670,11 +987,15 @@ impl eframe::App for CollieCutApp {
         if !self.state.playing
             && (self.state.is_scrubbing
                 || self.export_job.is_some()
+                || self.magic_job.is_some()
+                || self.probe_job.is_some()
                 || waiting_for_frame
                 || pending_preview
                 || pending_thumbs)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if !self.state.playing && self.mcp_server.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         let mut actions = UiActions::default();
@@ -754,7 +1075,9 @@ impl eframe::App for CollieCutApp {
                 ui::monitor::show(ui, &mut self.state, &self.renderer, telemetry, &mut actions);
             });
 
-        // 6. Export Modal & New Project confirmation modal
+        // 6. Floating Magic drawer, Settings modal, Export Modal & New Project confirmation modal
+        ui::magic_panel::show(ctx, &mut self.state, &mut actions);
+        ui::settings_modal::show(ctx, &mut self.state, &mut actions);
         ui::export_modal::show(ctx, &mut self.state, &mut actions);
         self.show_confirm_new_project_modal(ctx);
 
@@ -805,6 +1128,7 @@ impl eframe::App for CollieCutApp {
         self.was_scrubbing = self.state.is_scrubbing;
 
         self.apply_actions(actions);
+        self.sync_mcp_host();
         self.sync_project_to_playback();
         if scrub_transitioned {
             ctx.request_repaint();
@@ -826,6 +1150,16 @@ fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+
+    if cli.mcp {
+        if let Err(err) =
+            mcp_server::run_stdio_cli(cli.project.as_deref(), cli.mcp_endpoint.as_deref())
+        {
+            eprintln!("CollieCut MCP error: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

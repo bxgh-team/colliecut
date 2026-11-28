@@ -1,0 +1,506 @@
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke, Vec2};
+use magic_agent::{
+    DEFAULT_MCP_PORT, MagicConfig, ProbeReport, ProviderPreset, ToolImageMode,
+    probe_provider_contract,
+};
+
+use crate::i18n::{Lang, TextKey, tr};
+use crate::state::EditorState;
+use crate::theme;
+use crate::ui::UiActions;
+
+const STATUS_OK_GREEN: Color32 = Color32::from_rgb(0x6C, 0xC0, 0x8B);
+const STATUS_WARN_AMBER: Color32 = Color32::from_rgb(0xE8, 0xB3, 0x4B);
+
+/// Background worker running [`probe_provider_contract`] so testing network connectivity never
+/// blocks the `eframe` UI thread.
+pub struct ProbeJob {
+    rx: mpsc::Receiver<Result<ProbeReport, String>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ProbeJob {
+    /// Spawns a background probe thread with a bounded 15-second timeout for snappy UI feedback.
+    pub fn spawn(mut config: MagicConfig) -> Result<Self, String> {
+        config.normalize();
+        config.timeout_secs = config.effective_timeout_secs().min(15);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new()
+            .name("colliecut-probe-worker".to_string())
+            .spawn(move || {
+                let res = probe_provider_contract(&config).map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            rx,
+            handle: Some(handle),
+        })
+    }
+
+    /// Non-blocking poll for completion. Joins the worker thread once a result arrives.
+    pub fn try_finish(&mut self) -> Option<Result<ProbeReport, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => {
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                Some(result)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                Some(Err("connection probe terminated unexpectedly".to_string()))
+            }
+        }
+    }
+}
+
+impl Drop for ProbeJob {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Switches `config` to `preset`, populating built-in default `base_url` and `model` cleanly
+/// while preserving any user-entered `api_key`.
+pub fn apply_provider_preset(config: &mut MagicConfig, preset: ProviderPreset) {
+    config.apply_preset(preset);
+}
+
+/// Validates AI provider & MCP settings before running a connection test or AI agent session.
+pub fn validate_magic_config(config: &MagicConfig) -> Result<(), String> {
+    let base_url = config.normalized_base_url();
+    if base_url.is_empty() {
+        return Err("Base URL cannot be empty.".to_string());
+    }
+    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        return Err("Base URL must start with http:// or https://.".to_string());
+    }
+    if config.model.trim().is_empty() {
+        return Err("Model name cannot be empty.".to_string());
+    }
+    if config.preset.requires_api_key() && config.api_key.trim().is_empty() {
+        return Err(format!(
+            "API key is required for {}.",
+            config.preset.display_name()
+        ));
+    }
+    if config.mcp_enabled && config.mcp_port == 0 {
+        return Err("MCP port must be greater than 0.".to_string());
+    }
+    Ok(())
+}
+
+/// Formats the local loopback Streamable HTTP MCP URL for `port`.
+pub fn mcp_http_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+/// Formats the CLI stdio MCP command for external MCP clients (Claude Desktop, Cursor, etc.).
+pub fn mcp_cli_command(port: u16) -> String {
+    if port == DEFAULT_MCP_PORT {
+        "colliecut --mcp".to_string()
+    } else {
+        format!("colliecut --mcp --mcp-endpoint http://127.0.0.1:{port}/mcp")
+    }
+}
+
+fn preset_dropdown_label(preset: ProviderPreset) -> &'static str {
+    match preset {
+        ProviderPreset::DeepSeekV41 => "DeepSeek V4.1 (deepseek-flash)",
+        ProviderPreset::OpenAI => "OpenAI (gpt-4o)",
+        ProviderPreset::QwenVl => "Qwen-VL (qwen-vl-max)",
+        ProviderPreset::GeminiOpenAi => "Gemini (OpenAI-compat)",
+        ProviderPreset::Ollama => "Ollama (Local)",
+        ProviderPreset::Custom => "Custom",
+    }
+}
+
+fn image_mode_label(lang: Lang, mode: ToolImageMode) -> &'static str {
+    match (lang, mode) {
+        (Lang::ZhCn, ToolImageMode::FollowUpUserMessage) => "跟进用户图消息（推荐）",
+        (Lang::En, ToolImageMode::FollowUpUserMessage) => "Follow-up User Image (Recommended)",
+        (Lang::ZhCn, ToolImageMode::InlineToolContent) => "工具内联图片",
+        (Lang::En, ToolImageMode::InlineToolContent) => "Inline Tool Image",
+        (Lang::ZhCn, ToolImageMode::TextOnly) => "仅文本模式（无视觉）",
+        (Lang::En, ToolImageMode::TextOnly) => "Text Only",
+    }
+}
+
+/// Renders the centered Settings modal for Magic AI & Local MCP Server configuration.
+pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiActions) {
+    if !state.settings_modal_open {
+        return;
+    }
+
+    let lang = state.lang;
+    let is_zh = lang == Lang::ZhCn;
+    let is_testing = state.settings_probe_running;
+
+    let mut open = state.settings_modal_open;
+    let mut close_clicked = false;
+
+    egui::Window::new(tr(lang, TextKey::SettingsTitle))
+        .id(egui::Id::new("settings_modal_window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(470.0, 0.0))
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // ---- AI Model Section ----
+            ui.label(
+                RichText::new(if is_zh { "AI 剪辑模型" } else { "AI Model" })
+                    .size(12.0)
+                    .strong()
+                    .color(theme::TEXT_MUTED),
+            );
+
+            // Provider Preset selector
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, TextKey::SettingsProvider))
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let prev = state.settings_draft.preset;
+                    let mut selected = prev;
+                    egui::ComboBox::from_id_salt("settings_provider_preset")
+                        .selected_text(preset_dropdown_label(selected))
+                        .width(270.0)
+                        .show_ui(ui, |ui| {
+                            for preset in ProviderPreset::ALL {
+                                ui.selectable_value(
+                                    &mut selected,
+                                    preset,
+                                    preset_dropdown_label(preset),
+                                );
+                            }
+                        });
+                    if selected != prev {
+                        apply_provider_preset(&mut state.settings_draft, selected);
+                        state.settings_probe_report = None;
+                        state.settings_probe_error = None;
+                    }
+                });
+            });
+
+            // Base URL
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, TextKey::SettingsBaseUrl))
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.settings_draft.base_url)
+                            .desired_width(270.0)
+                            .hint_text("https://api.deepseek.com/v1"),
+                    );
+                });
+            });
+
+            // Model
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, TextKey::SettingsModel))
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.settings_draft.model)
+                            .desired_width(270.0)
+                            .hint_text("deepseek-flash"),
+                    );
+                });
+            });
+
+            // API Key (masked with show/hide toggle)
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, TextKey::SettingsApiKey))
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let eye_label = if state.settings_show_api_key {
+                        if is_zh { "隐藏" } else { "Hide" }
+                    } else if is_zh {
+                        "显示"
+                    } else {
+                        "Show"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(eye_label).size(11.0))
+                                .min_size(Vec2::new(42.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        state.settings_show_api_key = !state.settings_show_api_key;
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.settings_draft.api_key)
+                            .password(!state.settings_show_api_key)
+                            .desired_width(222.0)
+                            .hint_text(if state.settings_draft.preset == ProviderPreset::Ollama {
+                                "(optional for Ollama)"
+                            } else {
+                                "sk-..."
+                            }),
+                    );
+                });
+            });
+
+            // ToolImageMode selector
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, TextKey::SettingsImageMode))
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("settings_tool_image_mode")
+                        .selected_text(image_mode_label(
+                            lang,
+                            state.settings_draft.tool_image_mode,
+                        ))
+                        .width(270.0)
+                        .show_ui(ui, |ui| {
+                            for mode in ToolImageMode::ALL {
+                                ui.selectable_value(
+                                    &mut state.settings_draft.tool_image_mode,
+                                    mode,
+                                    image_mode_label(lang, mode),
+                                );
+                            }
+                        });
+                });
+            });
+
+            // Test Connection row
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !is_testing,
+                        egui::Button::new(
+                            RichText::new(if is_testing {
+                                tr(lang, TextKey::SettingsTesting)
+                            } else {
+                                tr(lang, TextKey::SettingsTestConnection)
+                            })
+                            .size(11.5)
+                            .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                    )
+                    .clicked()
+                {
+                    actions.test_magic_connection = true;
+                }
+                if is_testing {
+                    ui.spinner();
+                }
+            });
+
+            // Live ProbeReport / error feedback
+            if let Some(report) = state.settings_probe_report.clone() {
+                let suggest_text_only = report.ok
+                    && !report.supports_vision
+                    && report.suggested_image_mode == ToolImageMode::TextOnly
+                    && state.settings_draft.tool_image_mode != ToolImageMode::TextOnly;
+                let border_color = if !report.ok {
+                    theme::ACCENT
+                } else if suggest_text_only {
+                    STATUS_WARN_AMBER
+                } else {
+                    STATUS_OK_GREEN
+                };
+
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0, border_color))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{} · {}", report.model_replied, report.detail))
+                                .size(11.5)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        if suggest_text_only {
+                            ui.add_space(4.0);
+                            let switch_label = if is_zh {
+                                "一键切换为仅文本模式"
+                            } else {
+                                "Switch to Text Only"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(switch_label)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme::BG_APP),
+                                    )
+                                    .fill(STATUS_WARN_AMBER),
+                                )
+                                .clicked()
+                            {
+                                state.settings_draft.tool_image_mode = ToolImageMode::TextOnly;
+                            }
+                        }
+                    });
+            } else if let Some(ref err) = state.settings_probe_error {
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0, theme::ACCENT))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(err)
+                                .size(11.5)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    });
+            }
+
+            ui.separator();
+
+            // ---- Local MCP Server Section ----
+            ui.label(
+                RichText::new(tr(lang, TextKey::SettingsMcpSection))
+                    .size(12.0)
+                    .strong()
+                    .color(theme::TEXT_MUTED),
+            );
+
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut state.settings_draft.mcp_enabled,
+                    tr(lang, TextKey::SettingsMcpEnable),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut state.settings_draft.mcp_port)
+                            .range(1024..=65535)
+                            .speed(1),
+                    );
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::SettingsMcpPort))
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+            });
+
+            // Live MCP status / error
+            if let Some(ref url) = state.mcp_status_url {
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.5, STATUS_OK_GREEN);
+                    ui.label(
+                        RichText::new(format!("{}: {url}", tr(lang, TextKey::SettingsMcpRunning)))
+                            .monospace()
+                            .size(11.0)
+                            .color(STATUS_OK_GREEN),
+                    );
+                });
+            } else if let Some(ref err) = state.mcp_error {
+                ui.label(RichText::new(err).size(11.0).color(theme::ACCENT));
+            }
+
+            // Copy HTTP URL / Copy --mcp Command buttons
+            let port = state.settings_draft.mcp_port;
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::SettingsMcpCopyUrl)).size(11.0),
+                        )
+                        .fill(theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(mcp_http_url(port));
+                    state.settings_copied_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::SettingsMcpCopyCli)).size(11.0),
+                        )
+                        .fill(theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(mcp_cli_command(port));
+                    state.settings_copied_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+
+                if let Some(until) = state.settings_copied_until {
+                    if Instant::now() < until {
+                        ui.label(
+                            RichText::new(format!("✓ {}", tr(lang, TextKey::SettingsCopied)))
+                                .size(11.0)
+                                .color(STATUS_OK_GREEN),
+                        );
+                    } else {
+                        state.settings_copied_until = None;
+                    }
+                }
+            });
+
+            ui.separator();
+
+            // Footer Save / Close buttons
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new(tr(lang, TextKey::SettingsSave))
+                            .color(theme::BG_APP)
+                            .strong(),
+                    )
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::new(82.0, 28.0));
+                    if ui.add(save_btn).clicked() {
+                        actions.save_settings = true;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(tr(lang, TextKey::Close))
+                                .min_size(Vec2::new(68.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
+            });
+        });
+
+    state.settings_modal_open = open && !close_clicked;
+}

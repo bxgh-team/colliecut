@@ -181,10 +181,14 @@ pub fn apply_shortcut(
         ShortcutEvent::Escape => {
             if timeline.is_dragging() || state.is_dragging_edit() {
                 timeline.cancel_drag(state);
+            } else if state.settings_modal_open {
+                state.settings_modal_open = false;
             } else if state.export_modal_open {
                 if !matches!(state.export_state, ExportUiState::Running { .. }) {
                     state.export_modal_open = false;
                 }
+            } else if state.magic_panel_open && !state.magic_running {
+                state.magic_panel_open = false;
             } else {
                 state.tool = EditTool::Select;
                 state.clear_selection();
@@ -227,8 +231,9 @@ pub fn handle_shortcuts(
         if repeat && !event.allows_repeat() {
             continue;
         }
-        // When the Export modal is open, suppress background timeline editing shortcuts.
-        if state.export_modal_open && event != ShortcutEvent::Escape {
+        // When Export or Settings modal is open, suppress background timeline editing shortcuts.
+        if (state.export_modal_open || state.settings_modal_open) && event != ShortcutEvent::Escape
+        {
             continue;
         }
         apply_shortcut(event, state, timeline, actions);

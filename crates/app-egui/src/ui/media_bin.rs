@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use egui::{Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, Vec2, pos2};
 use project_model::time::{MICROS_PER_SEC, Micros};
 use project_model::{AssetId, MediaAsset, MediaKind};
@@ -21,6 +23,40 @@ pub fn filter_assets<'a>(assets: &'a [MediaAsset], query: &str) -> Vec<&'a Media
     assets
         .iter()
         .filter(|asset| asset.name.to_lowercase().contains(&q))
+        .collect()
+}
+
+/// Filters `assets` by matching every whitespace-separated term in `query` (case-insensitively)
+/// against either the asset's filename or its saved SQLite FTS5 visual note, preserving order.
+pub fn filter_assets_with_notes<'a>(
+    assets: &'a [MediaAsset],
+    query: &str,
+    notes_map: &HashMap<AssetId, String>,
+) -> Vec<&'a MediaAsset> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return assets.iter().collect();
+    }
+    let terms: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|part| part.to_lowercase())
+        .collect();
+    if terms.is_empty() {
+        return assets.iter().collect();
+    }
+
+    assets
+        .iter()
+        .filter(|asset| {
+            let name_lower = asset.name.to_lowercase();
+            let note_lower = notes_map
+                .get(&asset.id)
+                .map(|n| n.to_lowercase())
+                .unwrap_or_default();
+            terms
+                .iter()
+                .all(|term| name_lower.contains(term) || note_lower.contains(term))
+        })
         .collect()
 }
 
@@ -216,7 +252,11 @@ pub fn show(
     // Clone filtered assets to avoid borrowing `state` while mutating `state.selected_asset`.
     let assets_snapshot: Vec<MediaAsset> = state.active_project().assets.clone();
     let total_assets = assets_snapshot.len();
-    let filtered: Vec<&MediaAsset> = filter_assets(&assets_snapshot, &state.media_search);
+    let filtered: Vec<&MediaAsset> = filter_assets_with_notes(
+        &assets_snapshot,
+        &state.media_search,
+        &state.asset_notes_cache,
+    );
 
     if total_assets == 0 {
         ui.add_space(24.0);
@@ -307,6 +347,17 @@ pub fn show(
                                         .size(10.5)
                                         .color(theme::TEXT_MUTED),
                                 );
+                                if let Some(note) = state.asset_notes_cache.get(&asset.id) {
+                                    ui.label(
+                                        RichText::new("✦")
+                                            .size(10.5)
+                                            .color(theme::ACCENT),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\n{note}",
+                                        tr(lang, TextKey::MediaNoteLabel)
+                                    ));
+                                }
                             });
                         });
 
@@ -329,11 +380,17 @@ pub fn show(
                 });
 
                 let interact_rect = card_body_interact_rect(frame_resp.response.rect, append_btn_rect);
-                let interact = ui.interact(
+                let mut interact = ui.interact(
                     interact_rect,
                     ui.make_persistent_id(("media_card", &asset.id)),
                     Sense::click_and_drag(),
                 );
+                if let Some(note) = state.asset_notes_cache.get(&asset.id) {
+                    interact = interact.on_hover_text(format!(
+                        "{}\n{note}",
+                        tr(lang, TextKey::MediaNoteLabel)
+                    ));
+                }
 
                 if interact.clicked() {
                     newly_selected = Some(asset.id.clone());

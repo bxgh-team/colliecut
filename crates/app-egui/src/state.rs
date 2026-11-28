@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use audio_engine::decode_audio_48k_stereo;
+use magic_agent::{MagicConfig, MagicMode, MagicOutcome, MagicPointers, ProbeReport};
+use mcp_server::MediaNotesStore;
 use media_engine::{
     DecodeBackend, ExportCodec, ExportQuality, ExportReport, PreviewScale, RgbaFrame, ScrubCache,
     extract_waveform_peaks, load_image_rgba, probe_media,
@@ -164,6 +166,29 @@ pub struct EditorState {
     pub export_use_in_out: bool,
     pub export_state: ExportUiState,
     pub status_message: Option<String>,
+
+    // Phase 2: Magic AI, Settings & MCP
+    pub magic_config: MagicConfig,
+    pub magic_panel_open: bool,
+    pub magic_mode: MagicMode,
+    pub magic_prompt: String,
+    pub magic_running: bool,
+    pub magic_status: Option<String>,
+    pub magic_steps: Vec<String>,
+    pub magic_last_summary: Option<String>,
+    pub magic_last_tool_calls: usize,
+    pub magic_last_changed: bool,
+    pub magic_last_error: Option<String>,
+    pub settings_modal_open: bool,
+    pub settings_draft: MagicConfig,
+    pub settings_show_api_key: bool,
+    pub settings_probe_running: bool,
+    pub settings_probe_report: Option<ProbeReport>,
+    pub settings_probe_error: Option<String>,
+    pub settings_copied_until: Option<Instant>,
+    pub mcp_status_url: Option<String>,
+    pub mcp_error: Option<String>,
+    pub asset_notes_cache: HashMap<AssetId, String>,
 }
 
 impl Default for EditorState {
@@ -207,7 +232,139 @@ impl EditorState {
             export_use_in_out: false,
             export_state: ExportUiState::Idle,
             status_message: None,
+            magic_config: MagicConfig::default(),
+            magic_panel_open: false,
+            magic_mode: MagicMode::AiAgent,
+            magic_prompt: String::new(),
+            magic_running: false,
+            magic_status: None,
+            magic_steps: Vec::new(),
+            magic_last_summary: None,
+            magic_last_tool_calls: 0,
+            magic_last_changed: false,
+            magic_last_error: None,
+            settings_modal_open: false,
+            settings_draft: MagicConfig::default(),
+            settings_show_api_key: false,
+            settings_probe_running: false,
+            settings_probe_report: None,
+            settings_probe_error: None,
+            settings_copied_until: None,
+            mcp_status_url: None,
+            mcp_error: None,
+            asset_notes_cache: HashMap::new(),
         }
+    }
+
+    /// Loads persisted Magic AI & MCP settings from the user config directory.
+    pub fn load_persisted_config(&mut self) {
+        let cfg = magic_agent::load_config(None);
+        self.magic_config = cfg.clone();
+        self.settings_draft = cfg;
+    }
+
+    /// Opens the Settings modal populated with the current persisted `magic_config`.
+    pub fn open_settings_modal(&mut self) {
+        self.settings_draft = self.magic_config.clone();
+        self.settings_probe_report = None;
+        self.settings_probe_error = None;
+        self.settings_modal_open = true;
+    }
+
+    /// Captures current playhead, selection, and In/Out pointers for a Magic AI run.
+    pub fn magic_pointers(&self) -> MagicPointers {
+        MagicPointers {
+            playhead_us: self.playhead_us,
+            selected_clips: self.selected_clips.iter().cloned().collect(),
+            in_out: self.active_project().play_range_us(),
+        }
+    }
+
+    /// Commits an isolated Magic draft project into `self.history` as **1 atomic Undo step**,
+    /// refreshing asset runtime extras and pruning stale selections.
+    pub fn commit_magic_project(
+        &mut self,
+        updated_project: Project,
+        label: impl Into<String>,
+    ) -> bool {
+        self.cancel_drag_edit();
+        if &updated_project == self.history.current().as_ref() {
+            return false;
+        }
+        self.history.commit(updated_project, label);
+        let assets = self.history.current().assets.clone();
+        for asset in &assets {
+            self.asset_cache.load_asset_extras(asset);
+        }
+        self.prune_selection();
+        let dur = self.active_project().duration_us().max(0);
+        self.playhead_us = self.playhead_us.clamp(0, dur);
+        self.bump_live_revision();
+        true
+    }
+
+    /// Applies a finished [`MagicOutcome`] to editor state, committing any project mutation as
+    /// 1 single Undo step and refreshing cached SQLite visual notes.
+    pub fn apply_magic_outcome(&mut self, outcome: MagicOutcome) -> bool {
+        self.magic_running = false;
+        self.magic_status = None;
+        self.magic_last_error = None;
+        self.magic_last_summary = Some(outcome.summary);
+        self.magic_last_tool_calls = outcome.tool_calls_used;
+
+        let label = match outcome.mode {
+            MagicMode::AiAgent => "Magic AI Edit",
+            MagicMode::FastBeatCut => "Magic Beat Cut",
+        };
+
+        let committed = match outcome.updated_project {
+            Some(updated) => self.commit_magic_project(updated, label),
+            None => false,
+        };
+        self.magic_last_changed = committed;
+        self.refresh_asset_notes_from_default();
+        committed
+    }
+
+    /// Populates `asset_notes_cache` from an explicit [`MediaNotesStore`].
+    pub fn refresh_asset_notes_from_store(&mut self, store: &MediaNotesStore) {
+        let assets = self.active_project().assets.clone();
+        let mut next = HashMap::new();
+        for asset in &assets {
+            if let Ok(Some(note)) = store.get_note(&asset.path) {
+                let trimmed = note.trim();
+                if !trimmed.is_empty() {
+                    next.insert(asset.id.clone(), trimmed.to_string());
+                }
+            }
+        }
+        self.asset_notes_cache = next;
+    }
+
+    /// Refreshes `asset_notes_cache` from the default OS SQLite notes database if available.
+    pub fn refresh_asset_notes_from_default(&mut self) {
+        if self.active_project().assets.is_empty() {
+            self.asset_notes_cache.clear();
+            return;
+        }
+        if let Ok(store) = MediaNotesStore::open_default() {
+            self.refresh_asset_notes_from_store(&store);
+        }
+    }
+
+    /// Replaces `history` with a newer snapshot mutated externally by a live MCP client,
+    /// reloading asset extras, clamping playhead, and bumping the live revision.
+    pub fn sync_from_external_history(&mut self, next_history: ProjectHistory) {
+        self.cancel_drag_edit();
+        self.history = next_history;
+        let assets = self.history.current().assets.clone();
+        for asset in &assets {
+            self.asset_cache.load_asset_extras(asset);
+        }
+        self.prune_selection();
+        let dur = self.active_project().duration_us().max(0);
+        self.playhead_us = self.playhead_us.clamp(0, dur);
+        self.bump_live_revision();
     }
 
     /// Active project snapshot, returning the live drag preview while a drag edit is in progress.
@@ -371,6 +528,10 @@ impl EditorState {
         self.show_inspector = false;
         self.selected_asset = None;
         self.asset_cache.clear();
+        self.asset_notes_cache.clear();
+        self.magic_last_summary = None;
+        self.magic_last_changed = false;
+        self.magic_last_error = None;
         self.project_revision_synced = u64::MAX;
         self.bump_live_revision();
         self.status_message = Some(tr(self.lang, TextKey::StatusProjectCreated).to_string());
@@ -394,6 +555,7 @@ impl EditorState {
         for asset in &assets {
             self.asset_cache.load_asset_extras(asset);
         }
+        self.refresh_asset_notes_from_default();
         self.project_revision_synced = u64::MAX;
         self.bump_live_revision();
 
@@ -485,6 +647,7 @@ impl EditorState {
                     p.add_asset(asset);
                 }
             });
+            self.refresh_asset_notes_from_default();
             self.status_message = Some(format!(
                 "{} ({count})",
                 tr(self.lang, TextKey::StatusImportedCount)

@@ -1,7 +1,9 @@
 pub mod export_modal;
 pub mod inspector;
+pub mod magic_panel;
 pub mod media_bin;
 pub mod monitor;
+pub mod settings_modal;
 pub mod timeline;
 pub mod top_bar;
 
@@ -36,4 +38,9 @@ pub struct UiActions {
     pub start_export: bool,
     pub switch_export_to_h264_and_retry: bool,
     pub browse_export_path: bool,
+    pub start_magic: bool,
+    pub stop_magic: bool,
+    pub open_settings_modal: bool,
+    pub save_settings: bool,
+    pub test_magic_connection: bool,
 }

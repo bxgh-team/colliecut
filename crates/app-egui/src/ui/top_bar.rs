@@ -165,7 +165,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
             apply_aspect_preset(state, preset);
         }
 
-        // Right: Export pill, HUD toggle, Language toggle (right-to-left order)
+        // Right: Export pill, Settings, Magic, HUD toggle, Language toggle (right-to-left order)
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let export_btn = egui::Button::new(
                 RichText::new(tr(lang, TextKey::ExportButton))
@@ -179,6 +179,73 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
             .min_size(Vec2::new(72.0, 26.0));
             if ui.add(export_btn).clicked() {
                 actions.open_export_modal = true;
+            }
+
+            let settings_active = state.settings_modal_open;
+            let settings_btn = egui::Button::new(
+                RichText::new("⚙")
+                    .size(13.5)
+                    .color(if settings_active {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+            )
+            .fill(if settings_active {
+                theme::BG_ELEVATED
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if settings_active {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(13))
+            .min_size(Vec2::new(28.0, 26.0));
+            if ui
+                .add(settings_btn)
+                .on_hover_text(tr(lang, TextKey::SettingsTitle))
+                .clicked()
+            {
+                actions.open_settings_modal = true;
+            }
+
+            let magic_active = state.magic_panel_open || state.magic_running;
+            let magic_btn = egui::Button::new(
+                RichText::new(tr(lang, TextKey::MagicButton))
+                    .size(12.0)
+                    .strong()
+                    .color(if magic_active {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+            )
+            .fill(if magic_active {
+                theme::ACCENT
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if magic_active {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(14))
+            .min_size(Vec2::new(74.0, 26.0));
+            if ui
+                .add(magic_btn)
+                .on_hover_text(tr(lang, TextKey::MagicTitle))
+                .clicked()
+            {
+                state.magic_panel_open = !state.magic_panel_open;
             }
 
             let hud_active = state.show_telemetry_hud;
