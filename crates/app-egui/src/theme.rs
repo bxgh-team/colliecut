@@ -1,0 +1,167 @@
+use std::sync::Arc;
+
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Style, Visuals};
+use gpu_compositor::find_system_cjk_font_bytes;
+
+pub const BG_APP: Color32 = Color32::from_rgb(0x11, 0x11, 0x13);
+pub const BG_PANEL: Color32 = Color32::from_rgb(0x16, 0x16, 0x19);
+pub const BG_SURFACE: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x23);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x26, 0x26, 0x2C);
+pub const BORDER: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x30);
+pub const ACCENT: Color32 = Color32::from_rgb(0xF2, 0x5C, 0x3B);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xED, 0xED, 0xEA);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x93);
+
+pub const CLIP_VIDEO: Color32 = Color32::from_rgb(0x2A, 0x34, 0x42);
+pub const CLIP_AUDIO: Color32 = Color32::from_rgb(0x23, 0x3B, 0x34);
+pub const CLIP_TEXT: Color32 = Color32::from_rgb(0x3D, 0x2D, 0x48);
+pub const CLIP_SOLID: Color32 = Color32::from_rgb(0x38, 0x32, 0x2A);
+
+pub const CORNER_RADIUS: f32 = 4.0;
+
+/// Builds `egui::FontDefinitions` with an optional runtime-discovered OS CJK font registered
+/// under `"system_cjk"` and appended to both Proportional and Monospace fallback chains.
+pub fn build_font_definitions(cjk_font: Option<(Vec<u8>, u32)>) -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    if let Some((bytes, index)) = cjk_font {
+        let mut data = FontData::from_owned(bytes);
+        data.index = index;
+        fonts
+            .font_data
+            .insert("system_cjk".to_owned(), Arc::new(data));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("system_cjk".to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("system_cjk".to_owned());
+    }
+    fonts
+}
+
+/// Builds the Editroom-inspired dark minimalist `egui::Visuals`.
+pub fn build_dark_visuals() -> Visuals {
+    let mut visuals = Visuals::dark();
+    let rounding = CornerRadius::same(CORNER_RADIUS as u8);
+    let hairline = Stroke::new(1.0, BORDER);
+
+    visuals.dark_mode = true;
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.panel_fill = BG_PANEL;
+    visuals.window_fill = BG_SURFACE;
+    visuals.faint_bg_color = BG_APP;
+    visuals.extreme_bg_color = BG_APP;
+    visuals.code_bg_color = BG_SURFACE;
+    visuals.window_corner_radius = rounding;
+    visuals.window_stroke = hairline;
+    visuals.menu_corner_radius = rounding;
+
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = Stroke::new(1.0, TEXT_PRIMARY);
+
+    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
+    visuals.widgets.noninteractive.weak_bg_fill = BG_APP;
+    visuals.widgets.noninteractive.bg_stroke = hairline;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MUTED);
+    visuals.widgets.noninteractive.corner_radius = rounding;
+
+    visuals.widgets.inactive.bg_fill = BG_SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = BG_SURFACE;
+    visuals.widgets.inactive.bg_stroke = hairline;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = rounding;
+
+    visuals.widgets.hovered.bg_fill = BG_ELEVATED;
+    visuals.widgets.hovered.weak_bg_fill = BG_ELEVATED;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT_MUTED);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.hovered.corner_radius = rounding;
+
+    visuals.widgets.active.bg_fill = BG_ELEVATED;
+    visuals.widgets.active.weak_bg_fill = BG_ELEVATED;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.active.corner_radius = rounding;
+
+    visuals.widgets.open.bg_fill = BG_ELEVATED;
+    visuals.widgets.open.weak_bg_fill = BG_ELEVATED;
+    visuals.widgets.open.bg_stroke = hairline;
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.open.corner_radius = rounding;
+
+    visuals.slider_trailing_fill = true;
+    visuals
+}
+
+/// Installs runtime OS CJK fonts and Editroom dark minimalist styling onto `ctx`.
+pub fn configure_fonts_and_style(ctx: &egui::Context) {
+    let fonts = build_font_definitions(find_system_cjk_font_bytes());
+    ctx.set_fonts(fonts);
+
+    let mut style = Style {
+        visuals: build_dark_visuals(),
+        ..Style::default()
+    };
+    style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    style.spacing.window_margin = egui::Margin::same(10);
+    style.spacing.interact_size = egui::vec2(36.0, 22.0);
+    ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_visuals_use_editroom_palette_and_rounding() {
+        let visuals = build_dark_visuals();
+        assert!(visuals.dark_mode);
+        assert_eq!(visuals.panel_fill, BG_PANEL);
+        assert_eq!(visuals.window_fill, BG_SURFACE);
+        assert_eq!(visuals.selection.bg_fill, ACCENT);
+        assert_eq!(visuals.widgets.noninteractive.bg_fill, BG_PANEL);
+        assert_eq!(visuals.widgets.inactive.bg_fill, BG_SURFACE);
+        assert_eq!(visuals.widgets.hovered.bg_fill, BG_ELEVATED);
+        assert_eq!(
+            visuals.widgets.noninteractive.corner_radius,
+            egui::CornerRadius::same(4)
+        );
+    }
+
+    #[test]
+    fn font_definitions_register_system_cjk_with_ttc_index() {
+        let defs = build_font_definitions(Some((vec![1, 2, 3, 4], 2)));
+        let data = defs
+            .font_data
+            .get("system_cjk")
+            .expect("system_cjk font should be registered");
+        assert_eq!(data.index, 2);
+
+        let prop = defs
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .expect("Proportional family");
+        assert!(prop.iter().any(|name| name == "system_cjk"));
+
+        let mono = defs
+            .families
+            .get(&egui::FontFamily::Monospace)
+            .expect("Monospace family");
+        assert!(mono.iter().any(|name| name == "system_cjk"));
+    }
+
+    #[test]
+    fn configure_fonts_and_style_applies_cleanly_to_context() {
+        let ctx = egui::Context::default();
+        configure_fonts_and_style(&ctx);
+        let style = ctx.style();
+        assert!(style.visuals.dark_mode);
+        assert_eq!(style.visuals.panel_fill, BG_PANEL);
+        assert_eq!(style.visuals.selection.bg_fill, ACCENT);
+    }
+}

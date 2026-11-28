@@ -1,0 +1,403 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn unescape_posix_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn percent_decode_utf8(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Normalizes a user-pasted file path from Finder, Terminal, PowerShell, or `file://` URLs.
+///
+/// Preserves existing verbatim paths, strips matching outer quotes, decodes `file://` URLs,
+/// unescapes POSIX shell backslashes (e.g. `\ `), and expands leading `~/`.
+pub fn parse_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
+    if Path::new(trimmed).exists() {
+        return PathBuf::from(trimmed);
+    }
+
+    let (unquoted, was_single_quoted) =
+        if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+            (&trimmed[1..trimmed.len() - 1], true)
+        } else if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+            (&trimmed[1..trimmed.len() - 1], false)
+        } else {
+            (trimmed, false)
+        };
+
+    let normalized = if let Some(rest) = unquoted.strip_prefix("file://") {
+        let stripped = rest.strip_prefix("localhost").unwrap_or(rest);
+        percent_decode_utf8(stripped)
+    } else if !was_single_quoted
+        && (cfg!(unix) || unquoted.starts_with('/') || unquoted.starts_with("~/"))
+    {
+        unescape_posix_path(unquoted)
+    } else {
+        unquoted.to_string()
+    };
+
+    if let Some(rest) = normalized.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+
+    PathBuf::from(normalized)
+}
+
+fn run_dialog_command(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn ensure_extension(mut path: PathBuf, ext: &str) -> PathBuf {
+    let clean_ext = ext.trim_start_matches('.');
+    if !clean_ext.is_empty() && path.extension().is_none() {
+        path.set_extension(clean_ext);
+    }
+    path
+}
+
+fn default_file_name_with_ext(default_name: &str, ext: &str) -> String {
+    let clean_ext = ext.trim_start_matches('.');
+    let trimmed = default_name.trim();
+    let base = if trimmed.is_empty() {
+        "untitled"
+    } else {
+        trimmed
+    };
+    if clean_ext.is_empty() {
+        return base.to_string();
+    }
+    let suffix = format!(".{clean_ext}");
+    if base.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+        base.to_string()
+    } else {
+        format!("{base}{suffix}")
+    }
+}
+
+/// Opens a native multi-file picker for importing video, audio, or image media.
+pub fn pick_media_files() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set picked to choose file with prompt "Import Media" with multiple selections allowed
+set out to ""
+repeat with f in picked
+    set out to out & POSIX path of f & linefeed
+end repeat
+return out
+"#;
+        run_dialog_command("osascript", &["-e", script])
+            .map(|stdout| {
+                stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Import Media'
+$d.Multiselect = $true
+$d.Filter = 'Media Files|*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg;*.png;*.jpg;*.jpeg|All Files|*.*'
+if ($d.ShowDialog() -eq 'OK') { $d.FileNames -join "`n" }
+"#;
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", ps])
+            .map(|stdout| {
+                stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--multiple",
+                "--separator=\n",
+                "--title=Import Media",
+            ],
+        ) {
+            return stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+        if let Some(stdout) = run_dialog_command(
+            "kdialog",
+            &["--getopenfilename", ".", "--multiple", "--separate-output"],
+        ) {
+            return stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+        Vec::new()
+    }
+}
+
+/// Opens a native file picker to open an existing `.ccut.json` project.
+pub fn pick_open_project() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"return POSIX path of (choose file with prompt "Open CollieCut Project")"#;
+        run_dialog_command("osascript", &["-e", script]).map(PathBuf::from)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Open CollieCut Project'
+$d.Filter = 'CollieCut Project (*.ccut.json;*.json)|*.ccut.json;*.json|All Files|*.*'
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#;
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", ps]).map(PathBuf::from)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--title=Open CollieCut Project",
+                "--file-filter=CollieCut Project | *.ccut.json *.json",
+            ],
+        ) {
+            return Some(PathBuf::from(stdout));
+        }
+        run_dialog_command("kdialog", &["--getopenfilename", ".", "*.ccut.json *.json"])
+            .map(PathBuf::from)
+    }
+}
+
+/// Opens a native save-file dialog for saving a `.ccut.json` project.
+pub fn pick_save_project(default_name: &str) -> Option<PathBuf> {
+    let suggested = default_file_name_with_ext(default_name, "ccut.json");
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+on run argv
+    set p to choose file name with prompt "Save CollieCut Project" default name (item 1 of argv)
+    return POSIX path of p
+end run
+"#;
+        run_dialog_command("osascript", &["-e", script, "--", &suggested])
+            .map(|p| ensure_extension(PathBuf::from(p), "ccut.json"))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let safe_name = suggested.replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.SaveFileDialog; \
+             $d.Title = 'Save CollieCut Project'; \
+             $d.FileName = '{safe_name}'; \
+             $d.Filter = 'CollieCut Project (*.ccut.json)|*.ccut.json|JSON (*.json)|*.json'; \
+             if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
+        );
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps])
+            .map(|p| ensure_extension(PathBuf::from(p), "ccut.json"))
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Save CollieCut Project",
+                "--filename",
+                &suggested,
+            ],
+        ) {
+            return Some(ensure_extension(PathBuf::from(stdout), "ccut.json"));
+        }
+        run_dialog_command(
+            "kdialog",
+            &["--getsavefilename", &suggested, "*.ccut.json *.json"],
+        )
+        .map(|p| ensure_extension(PathBuf::from(p), "ccut.json"))
+    }
+}
+
+/// Opens a native save-file dialog for choosing an export destination with extension `ext`.
+pub fn pick_export_path(default_name: &str, ext: &str) -> Option<PathBuf> {
+    let clean_ext = ext.trim_start_matches('.');
+    let suggested = default_file_name_with_ext(default_name, clean_ext);
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+on run argv
+    set p to choose file name with prompt "Export" default name (item 1 of argv)
+    return POSIX path of p
+end run
+"#;
+        run_dialog_command("osascript", &["-e", script, "--", &suggested])
+            .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let safe_name = suggested.replace('\'', "''");
+        let safe_ext = clean_ext.replace('\'', "");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.SaveFileDialog; \
+             $d.Title = 'Export'; \
+             $d.FileName = '{safe_name}'; \
+             $d.Filter = 'Output (*.{safe_ext})|*.{safe_ext}|All Files|*.*'; \
+             if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
+        );
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps])
+            .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let filter = format!("*.{clean_ext}");
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Export",
+                "--filename",
+                &suggested,
+            ],
+        ) {
+            return Some(ensure_extension(PathBuf::from(stdout), clean_ext));
+        }
+        run_dialog_command("kdialog", &["--getsavefilename", &suggested, &filter])
+            .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_user_path_handles_quotes_escapes_file_urls_and_home() {
+        assert_eq!(parse_user_path(""), PathBuf::new());
+        assert_eq!(parse_user_path("   "), PathBuf::new());
+        assert_eq!(
+            parse_user_path("'/tmp/my clip.mp4'"),
+            PathBuf::from("/tmp/my clip.mp4")
+        );
+        assert_eq!(
+            parse_user_path("\"/tmp/my clip.mp4\""),
+            PathBuf::from("/tmp/my clip.mp4")
+        );
+        assert_eq!(
+            parse_user_path(r"/tmp/my\ clip\ \(1\).mp4"),
+            PathBuf::from("/tmp/my clip (1).mp4")
+        );
+        assert_eq!(
+            parse_user_path("file:///tmp/my%20clip%20%E4%B8%AD%E6%96%87.mp4"),
+            PathBuf::from("/tmp/my clip 中文.mp4")
+        );
+        assert_eq!(
+            parse_user_path("file://localhost/tmp/video%20test.mov"),
+            PathBuf::from("/tmp/video test.mov")
+        );
+
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(
+                parse_user_path("~/Movies/test.mp4"),
+                PathBuf::from(home).join("Movies/test.mp4")
+            );
+        }
+    }
+
+    #[test]
+    fn parse_user_path_preserves_verbatim_existing_path_with_backslash() {
+        let dir = std::env::temp_dir().join(format!("colliecut_fd_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(r"clip\verbatim.txt");
+        std::fs::write(&file, b"ok").unwrap();
+
+        assert_eq!(parse_user_path(file.to_str().unwrap()), file);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

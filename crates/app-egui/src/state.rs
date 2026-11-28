@@ -1,0 +1,864 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use audio_engine::decode_audio_48k_stereo;
+use media_engine::{
+    DecodeBackend, ExportCodec, ExportQuality, ExportReport, PreviewScale, RgbaFrame, ScrubCache,
+    extract_waveform_peaks, load_image_rgba, probe_media,
+};
+use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
+use project_model::{
+    AssetId, ClipId, MarkerId, MarkerTint, MediaAsset, MediaKind, Project, ProjectHistory,
+    ProjectIoError, Rgba, TrackId,
+};
+use tracing::warn;
+
+use crate::i18n::{Lang, TextKey, tr};
+
+const DEFAULT_OVERLAY_DURATION_US: Micros = 3_000_000;
+const DEFAULT_SCRUB_THUMBS: usize = 16;
+const DEFAULT_WAVEFORM_BUCKETS: usize = 256;
+pub const MIN_ZOOM_PX_PER_SEC: f32 = 10.0;
+pub const MAX_ZOOM_PX_PER_SEC: f32 = 600.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditTool {
+    Select,
+    Blade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleMode {
+    Auto,
+    Half,
+    Full,
+}
+
+impl ScaleMode {
+    pub const ALL: [ScaleMode; 3] = [ScaleMode::Auto, ScaleMode::Half, ScaleMode::Full];
+
+    pub fn resolve(self, playing: bool, scrubbing: bool) -> PreviewScale {
+        match self {
+            ScaleMode::Auto => {
+                if playing || scrubbing {
+                    PreviewScale::Half
+                } else {
+                    PreviewScale::Full
+                }
+            }
+            ScaleMode::Half => PreviewScale::Half,
+            ScaleMode::Full => PreviewScale::Full,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AssetRuntimeCache {
+    pub audio_pcm: HashMap<AssetId, Arc<Vec<f32>>>,
+    pub waveforms: HashMap<AssetId, Arc<Vec<f32>>>,
+    pub scrub_caches: HashMap<AssetId, ScrubCache>,
+    pub still_thumbs: HashMap<AssetId, Arc<RgbaFrame>>,
+}
+
+impl AssetRuntimeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.audio_pcm.clear();
+        self.waveforms.clear();
+        self.scrub_caches.clear();
+        self.still_thumbs.clear();
+    }
+
+    /// Populates cached thumbnails, scrub strip, audio PCM, and waveform peaks for `asset`.
+    pub fn load_asset_extras(&mut self, asset: &MediaAsset) {
+        let path = Path::new(&asset.path);
+        if !path.exists() {
+            return;
+        }
+
+        match asset.kind {
+            MediaKind::Image => {
+                if !self.still_thumbs.contains_key(&asset.id) {
+                    match load_image_rgba(path) {
+                        Ok(frame) => {
+                            self.still_thumbs.insert(asset.id.clone(), Arc::new(frame));
+                        }
+                        Err(err) => {
+                            warn!(path = %asset.path, error = %err, "failed to load still thumbnail");
+                        }
+                    }
+                }
+            }
+            MediaKind::Video => {
+                if !self.scrub_caches.contains_key(&asset.id) {
+                    self.scrub_caches.insert(
+                        asset.id.clone(),
+                        ScrubCache::spawn(path.to_path_buf(), DEFAULT_SCRUB_THUMBS),
+                    );
+                }
+            }
+            MediaKind::Audio => {}
+        }
+
+        if (asset.has_audio || asset.kind == MediaKind::Audio)
+            && !self.audio_pcm.contains_key(&asset.id)
+        {
+            match decode_audio_48k_stereo(path) {
+                Ok(pcm) => {
+                    let peaks = extract_waveform_peaks(&pcm, DEFAULT_WAVEFORM_BUCKETS);
+                    self.audio_pcm.insert(asset.id.clone(), Arc::new(pcm));
+                    self.waveforms.insert(asset.id.clone(), Arc::new(peaks));
+                }
+                Err(err) => {
+                    warn!(path = %asset.path, error = %err, "failed to decode asset audio extras");
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ExportUiState {
+    Idle,
+    Running { started: Instant, progress: f32 },
+    Done(ExportReport),
+    HevcUnavailable(String),
+    Failed(String),
+}
+
+pub struct EditorState {
+    pub history: ProjectHistory,
+    pub project_path: Option<PathBuf>,
+    pub selected_clips: HashSet<ClipId>,
+    pub tool: EditTool,
+    pub snap_enabled: bool,
+    pub playhead_us: Micros,
+    pub playing: bool,
+    pub is_scrubbing: bool,
+    pub zoom_px_per_sec: f32,
+    pub scroll_x_px: f32,
+    pub lang: Lang,
+    pub scale_mode: ScaleMode,
+    pub decode_backend: DecodeBackend,
+    pub show_inspector: bool,
+    pub show_telemetry_hud: bool,
+    pub media_search: String,
+    pub manual_import_path: String,
+    pub asset_cache: AssetRuntimeCache,
+    pub project_revision_synced: u64,
+    drag_baseline: Option<Arc<Project>>,
+    drag_preview: Option<Project>,
+    pub export_modal_open: bool,
+    pub export_path: PathBuf,
+    pub export_codec: ExportCodec,
+    pub export_quality: ExportQuality,
+    pub export_use_in_out: bool,
+    pub export_state: ExportUiState,
+    pub status_message: Option<String>,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorState {
+    pub fn new() -> Self {
+        Self {
+            history: ProjectHistory::new(Project::default()),
+            project_path: None,
+            selected_clips: HashSet::new(),
+            tool: EditTool::Select,
+            snap_enabled: true,
+            playhead_us: 0,
+            playing: false,
+            is_scrubbing: false,
+            zoom_px_per_sec: 80.0,
+            scroll_x_px: 0.0,
+            lang: Lang::detect_system(),
+            scale_mode: ScaleMode::Auto,
+            decode_backend: DecodeBackend::Auto,
+            show_inspector: false,
+            show_telemetry_hud: false,
+            media_search: String::new(),
+            manual_import_path: String::new(),
+            asset_cache: AssetRuntimeCache::new(),
+            project_revision_synced: 0,
+            drag_baseline: None,
+            drag_preview: None,
+            export_modal_open: false,
+            export_path: PathBuf::from("export.mp4"),
+            export_codec: ExportCodec::H264,
+            export_quality: ExportQuality::High,
+            export_use_in_out: false,
+            export_state: ExportUiState::Idle,
+            status_message: None,
+        }
+    }
+
+    /// Active project snapshot, returning the live drag preview while a drag edit is in progress.
+    pub fn active_project(&self) -> &Project {
+        self.drag_preview
+            .as_ref()
+            .unwrap_or_else(|| self.history.current().as_ref())
+    }
+
+    pub fn is_dragging_edit(&self) -> bool {
+        self.drag_preview.is_some()
+    }
+
+    /// Starts a coalesced drag-edit session from the current committed project snapshot.
+    pub fn begin_drag_edit(&mut self) {
+        if self.drag_preview.is_none() {
+            let baseline = Arc::clone(self.history.current());
+            self.drag_preview = Some((*baseline).clone());
+            self.drag_baseline = Some(baseline);
+        }
+    }
+
+    /// Mutates the provisional drag-preview project without pushing to the undo stack.
+    pub fn update_drag_edit(&mut self, f: impl FnOnce(&mut Project)) {
+        if self.drag_preview.is_none() {
+            self.begin_drag_edit();
+        }
+        if let Some(preview) = self.drag_preview.as_mut() {
+            f(preview);
+        }
+    }
+
+    /// Commits a coalesced drag-edit session as a single Undo step if the project changed.
+    pub fn finish_drag_edit(&mut self, label: impl Into<String>) -> bool {
+        let baseline = self.drag_baseline.take();
+        let preview = self.drag_preview.take();
+        if let (Some(base), Some(next)) = (baseline, preview)
+            && next != *base
+        {
+            self.history.commit(next, label);
+            return true;
+        }
+        false
+    }
+
+    /// Discards any in-progress drag preview and restores the committed project state.
+    pub fn cancel_drag_edit(&mut self) {
+        self.drag_baseline = None;
+        self.drag_preview = None;
+    }
+
+    pub fn set_zoom(&mut self, px_per_sec: f32) {
+        if px_per_sec.is_finite() {
+            self.zoom_px_per_sec = px_per_sec.clamp(MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC);
+        }
+    }
+
+    pub fn new_project(&mut self) {
+        self.cancel_drag_edit();
+        self.history = ProjectHistory::new(Project::default());
+        self.project_path = None;
+        self.selected_clips.clear();
+        self.playhead_us = 0;
+        self.playing = false;
+        self.is_scrubbing = false;
+        self.scroll_x_px = 0.0;
+        self.show_inspector = false;
+        self.asset_cache.clear();
+        self.project_revision_synced = u64::MAX;
+        self.status_message = Some(tr(self.lang, TextKey::StatusProjectCreated).to_string());
+    }
+
+    pub fn open_project(&mut self, path: &Path) -> Result<(), ProjectIoError> {
+        let loaded = project_model::load_project(path)?;
+        self.cancel_drag_edit();
+        self.history = ProjectHistory::new(loaded.project);
+        self.project_path = Some(path.to_path_buf());
+        self.selected_clips.clear();
+        self.playhead_us = 0;
+        self.playing = false;
+        self.is_scrubbing = false;
+        self.scroll_x_px = 0.0;
+        self.show_inspector = false;
+        self.asset_cache.clear();
+
+        let assets = self.history.current().assets.clone();
+        for asset in &assets {
+            self.asset_cache.load_asset_extras(asset);
+        }
+        self.project_revision_synced = u64::MAX;
+
+        self.status_message = Some(if !loaded.missing_assets.is_empty() {
+            format!(
+                "{} ({})",
+                tr(self.lang, TextKey::StatusMissingAssetsWarning),
+                loaded.missing_assets.len()
+            )
+        } else if !loaded.relocated_assets.is_empty() {
+            format!(
+                "{} ({})",
+                tr(self.lang, TextKey::StatusRelocatedAssets),
+                loaded.relocated_assets.len()
+            )
+        } else {
+            tr(self.lang, TextKey::StatusProjectOpened).to_string()
+        });
+        Ok(())
+    }
+
+    /// Saves to `self.project_path` if already set; returns `Ok(false)` when a Save As path is needed.
+    pub fn save_project(&mut self) -> Result<bool, ProjectIoError> {
+        let Some(path) = self.project_path.clone() else {
+            return Ok(false);
+        };
+        self.save_project_as(&path)?;
+        Ok(true)
+    }
+
+    pub fn save_project_as(&mut self, path: &Path) -> Result<(), ProjectIoError> {
+        project_model::save_project(self.history.current(), path)?;
+        self.history.mark_saved();
+        self.project_path = Some(path.to_path_buf());
+        self.status_message = Some(tr(self.lang, TextKey::StatusProjectSaved).to_string());
+        Ok(())
+    }
+
+    pub fn import_media_paths(&mut self, paths: &[PathBuf]) -> usize {
+        if paths.is_empty() {
+            return 0;
+        }
+        let mut new_assets = Vec::new();
+        for path in paths {
+            match probe_media(path) {
+                Ok(info) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    let asset = MediaAsset {
+                        id: AssetId::new(),
+                        path: path.to_string_lossy().into_owned(),
+                        relative_path: None,
+                        name,
+                        kind: info.kind,
+                        duration_us: info.duration_us,
+                        width: info.width,
+                        height: info.height,
+                        fps: info.fps,
+                        has_audio: info.has_audio,
+                    };
+                    self.asset_cache.load_asset_extras(&asset);
+                    new_assets.push(asset);
+                }
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to probe media file");
+                }
+            }
+        }
+
+        let count = new_assets.len();
+        if count > 0 {
+            self.commit_edit("Import Media", |p| {
+                for asset in new_assets {
+                    p.add_asset(asset);
+                }
+            });
+            self.status_message = Some(format!(
+                "{} ({count})",
+                tr(self.lang, TextKey::StatusImportedCount)
+            ));
+        } else {
+            self.status_message = Some(tr(self.lang, TextKey::StatusImportFailed).to_string());
+        }
+        count
+    }
+
+    pub fn append_asset_to_timeline(&mut self, asset_id: &AssetId) -> Vec<ClipId> {
+        let asset_id = asset_id.clone();
+        let inserted = self.commit_project_edit("Append Clip", |p| p.append_asset(&asset_id));
+        if !inserted.is_empty() {
+            self.selected_clips = inserted.iter().cloned().collect();
+            self.show_inspector = true;
+        }
+        inserted
+    }
+
+    pub fn insert_asset_on_track(
+        &mut self,
+        asset_id: &AssetId,
+        track_id: Option<&TrackId>,
+        start_us: Micros,
+    ) -> Vec<ClipId> {
+        let asset_id = asset_id.clone();
+        let track_id = track_id.cloned();
+        let inserted = self.commit_project_edit("Insert Clip", |p| {
+            p.insert_asset_at(&asset_id, track_id.as_ref(), start_us)
+        });
+        if !inserted.is_empty() {
+            self.selected_clips = inserted.iter().cloned().collect();
+            self.show_inspector = true;
+        }
+        inserted
+    }
+
+    pub fn add_text_at_playhead(&mut self) -> Option<ClipId> {
+        let t_us = self.playhead_us.max(0);
+        let default_text = match self.lang {
+            Lang::ZhCn => "标题文字",
+            Lang::En => "Title",
+        };
+        let created = self.commit_project_edit("Add Text", |p| {
+            p.insert_text_clip(default_text, None, t_us, DEFAULT_OVERLAY_DURATION_US)
+        });
+        if let Some(ref cid) = created {
+            self.selected_clips.clear();
+            self.selected_clips.insert(cid.clone());
+            self.show_inspector = true;
+        }
+        created
+    }
+
+    pub fn add_solid_at_playhead(&mut self) -> Option<ClipId> {
+        let t_us = self.playhead_us.max(0);
+        let created = self.commit_project_edit("Add Solid", |p| {
+            p.insert_solid_clip(Rgba::DEFAULT_SOLID, None, t_us, DEFAULT_OVERLAY_DURATION_US)
+        });
+        if let Some(ref cid) = created {
+            self.selected_clips.clear();
+            self.selected_clips.insert(cid.clone());
+            self.show_inspector = true;
+        }
+        created
+    }
+
+    fn commit_project_edit<R>(
+        &mut self,
+        label: impl Into<String>,
+        f: impl FnOnce(&mut Project) -> R,
+    ) -> R {
+        self.cancel_drag_edit();
+        let mut next = (**self.history.current()).clone();
+        let result = f(&mut next);
+        if &next != self.history.current().as_ref() {
+            self.history.commit(next, label);
+        }
+        result
+    }
+
+    pub fn commit_edit(&mut self, label: impl Into<String>, f: impl FnOnce(&mut Project)) {
+        self.commit_project_edit(label, f);
+    }
+
+    fn prune_selection(&mut self) {
+        let current = self.history.current();
+        self.selected_clips.retain(|cid| current.clip(cid).is_some());
+        if self.selected_clips.is_empty() {
+            self.show_inspector = false;
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.cancel_drag_edit();
+        if self.history.undo().is_some() {
+            self.prune_selection();
+            self.status_message = Some(tr(self.lang, TextKey::StatusUndone).to_string());
+            true
+        } else {
+            self.status_message = Some(tr(self.lang, TextKey::StatusNothingToUndo).to_string());
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.cancel_drag_edit();
+        if self.history.redo().is_some() {
+            self.prune_selection();
+            self.status_message = Some(tr(self.lang, TextKey::StatusRedone).to_string());
+            true
+        } else {
+            self.status_message = Some(tr(self.lang, TextKey::StatusNothingToRedo).to_string());
+            false
+        }
+    }
+
+    pub fn select_clip(&mut self, id: &ClipId, additive: bool, include_linked: bool) {
+        let target_set = {
+            let project = self.active_project();
+            let base = HashSet::from([id.clone()]);
+            if include_linked {
+                project.linked_clip_ids(&base)
+            } else {
+                base
+            }
+        };
+
+        if !additive {
+            self.selected_clips = target_set;
+        } else if self.selected_clips.contains(id) {
+            for cid in &target_set {
+                self.selected_clips.remove(cid);
+            }
+        } else {
+            self.selected_clips.extend(target_set);
+        }
+        self.show_inspector = !self.selected_clips.is_empty();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_clips.clear();
+        self.show_inspector = false;
+    }
+
+    pub fn split_at_playhead(&mut self) -> Vec<ClipId> {
+        let t_us = self.playhead_us;
+        let targets: HashSet<ClipId> = {
+            let project = self.active_project();
+            let selected_spanning: HashSet<ClipId> = if self.selected_clips.is_empty() {
+                HashSet::new()
+            } else {
+                let expanded = project.linked_clip_ids(&self.selected_clips);
+                project
+                    .clips
+                    .iter()
+                    .filter(|c| expanded.contains(&c.id) && c.start_us < t_us && c.end_us() > t_us)
+                    .map(|c| c.id.clone())
+                    .collect()
+            };
+
+            if !selected_spanning.is_empty() {
+                selected_spanning
+            } else {
+                project
+                    .clips
+                    .iter()
+                    .filter(|c| c.start_us < t_us && c.end_us() > t_us)
+                    .map(|c| c.id.clone())
+                    .collect()
+            }
+        };
+
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let created = self.commit_project_edit("Split", |p| p.split_clips_at(&targets, t_us));
+        if !created.is_empty() {
+            self.selected_clips = created.iter().cloned().collect();
+            self.show_inspector = true;
+            self.status_message = Some(tr(self.lang, TextKey::StatusSplitDone).to_string());
+        }
+        created
+    }
+
+    pub fn delete_selected(&mut self, ripple: bool) -> usize {
+        if self.selected_clips.is_empty() {
+            return 0;
+        }
+        let ids = self.selected_clips.clone();
+        let label = if ripple { "Ripple Delete" } else { "Delete" };
+        let deleted = self.commit_project_edit(label, |p| {
+            if ripple {
+                p.ripple_delete_clips(&ids)
+            } else {
+                p.delete_clips(&ids)
+            }
+        });
+        if deleted > 0 {
+            self.prune_selection();
+            self.status_message = Some(format!(
+                "{} ({deleted})",
+                tr(self.lang, TextKey::StatusDeletedClips)
+            ));
+        }
+        deleted
+    }
+
+    pub fn close_gaps_for_selected_or_all(&mut self) -> bool {
+        let track_ids: Vec<TrackId> = {
+            let project = self.active_project();
+            if self.selected_clips.is_empty() {
+                project
+                    .video_tracks
+                    .iter()
+                    .chain(project.audio_tracks.iter())
+                    .map(|t| t.id.clone())
+                    .collect()
+            } else {
+                let mut seen = HashSet::new();
+                let mut out = Vec::new();
+                for cid in &self.selected_clips {
+                    if let Some(clip) = project.clip(cid)
+                        && seen.insert(clip.track_id.clone())
+                    {
+                        out.push(clip.track_id.clone());
+                    }
+                }
+                out
+            }
+        };
+
+        self.commit_project_edit("Close Gaps", |p| {
+            let mut changed = false;
+            for tid in &track_ids {
+                if p.close_gaps(tid) {
+                    changed = true;
+                }
+            }
+            changed
+        })
+    }
+
+    pub fn detach_audio_for_selected(&mut self) -> Vec<ClipId> {
+        if self.selected_clips.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<ClipId> = self.selected_clips.iter().cloned().collect();
+        let detached = self.commit_project_edit("Detach Audio", |p| {
+            let mut out = Vec::new();
+            for cid in &ids {
+                if let Some(audio_id) = p.detach_audio(cid) {
+                    out.push(audio_id);
+                }
+            }
+            out
+        });
+        if !detached.is_empty() {
+            self.status_message = Some(tr(self.lang, TextKey::StatusAudioDetached).to_string());
+        }
+        detached
+    }
+
+    pub fn duplicate_selected(&mut self) -> Vec<ClipId> {
+        if self.selected_clips.is_empty() {
+            return Vec::new();
+        }
+        let ids = self.selected_clips.clone();
+        let dupes = self.commit_project_edit("Duplicate", |p| p.duplicate_clips(&ids));
+        if !dupes.is_empty() {
+            self.selected_clips = dupes.iter().cloned().collect();
+            self.show_inspector = true;
+            self.status_message = Some(tr(self.lang, TextKey::StatusDuplicated).to_string());
+        }
+        dupes
+    }
+
+    pub fn set_in_point(&mut self) {
+        let t = self.playhead_us.max(0);
+        self.commit_edit("Set In Point", |p| {
+            p.in_point_us = Some(t);
+        });
+    }
+
+    pub fn set_out_point(&mut self) {
+        let t = self.playhead_us.max(0);
+        self.commit_edit("Set Out Point", |p| {
+            p.out_point_us = Some(t);
+        });
+    }
+
+    pub fn clear_in_out(&mut self) {
+        self.commit_edit("Clear In/Out", |p| {
+            p.in_point_us = None;
+            p.out_point_us = None;
+        });
+    }
+
+    pub fn add_marker_at_playhead(&mut self) -> MarkerId {
+        let t = self.playhead_us.max(0);
+        let default_name = tr(self.lang, TextKey::MarkerDefaultName).to_string();
+        self.commit_project_edit("Add Marker", |p| {
+            p.add_marker(t, default_name, MarkerTint::Yellow)
+        })
+    }
+
+    /// Formats `us` as SMPTE-style `HH:MM:SS:FF` for `fps`.
+    pub fn format_timecode(us: Micros, fps: FrameRate) -> String {
+        let clamped_us = us.max(0) as i128;
+        let fps_num = fps.num.max(1) as i128;
+        let fps_den = fps.den.max(1) as i128;
+        let nominal_fps = ((fps_num as f64) / (fps_den as f64)).round().max(1.0) as u64;
+        let denom = (MICROS_PER_SEC as i128) * fps_den;
+        let total_frames = ((clamped_us * fps_num + denom / 2) / denom).max(0) as u64;
+
+        let ff = total_frames % nominal_fps;
+        let total_secs = total_frames / nominal_fps;
+        let ss = total_secs % 60;
+        let mm = (total_secs / 60) % 60;
+        let hh = total_secs / 3600;
+        format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_model::{ClipKind, Rgba};
+
+    /// Minimal valid 1x1 white RGBA PNG (70 bytes).
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn scale_mode_resolves_preview_scale() {
+        assert_eq!(ScaleMode::Auto.resolve(false, false), PreviewScale::Full);
+        assert_eq!(ScaleMode::Auto.resolve(true, false), PreviewScale::Half);
+        assert_eq!(ScaleMode::Auto.resolve(false, true), PreviewScale::Half);
+        assert_eq!(ScaleMode::Half.resolve(false, false), PreviewScale::Half);
+        assert_eq!(ScaleMode::Full.resolve(true, true), PreviewScale::Full);
+    }
+
+    #[test]
+    fn format_timecode_renders_hh_mm_ss_ff() {
+        let fps30 = FrameRate { num: 30, den: 1 };
+        assert_eq!(EditorState::format_timecode(0, fps30), "00:00:00:00");
+        assert_eq!(EditorState::format_timecode(-500, fps30), "00:00:00:00");
+        assert_eq!(EditorState::format_timecode(500_000, fps30), "00:00:00:15");
+        assert_eq!(EditorState::format_timecode(1_000_000, fps30), "00:00:01:00");
+        assert_eq!(
+            EditorState::format_timecode(3_661_000_000 + 100_000, fps30),
+            "01:01:01:03"
+        );
+    }
+
+    #[test]
+    fn drag_coalescing_produces_single_undo_step_and_cancel_reverts() {
+        let mut state = EditorState::new();
+        let solid_id = state.add_solid_at_playhead().expect("solid clip added");
+        assert_eq!(state.history.undo_len(), 1);
+
+        state.begin_drag_edit();
+        for alpha in [0.8_f32, 0.6, 0.4, 0.25] {
+            state.update_drag_edit(|p| {
+                if let Some(c) = p.clip_mut(&solid_id) {
+                    c.color.a = alpha;
+                }
+            });
+        }
+        assert!((state.active_project().clip(&solid_id).unwrap().color.a - 0.25).abs() < 1e-6);
+        assert_eq!(state.history.undo_len(), 1);
+
+        assert!(state.finish_drag_edit("Change Solid Alpha"));
+        assert_eq!(state.history.undo_len(), 2);
+        assert!((state.active_project().clip(&solid_id).unwrap().color.a - 0.25).abs() < 1e-6);
+
+        // Undo reverts all coalesced drag updates in a single step.
+        assert!(state.undo());
+        assert!((state.active_project().clip(&solid_id).unwrap().color.a - 1.0).abs() < 1e-6);
+
+        // Redo restores final drag value.
+        assert!(state.redo());
+        assert!((state.active_project().clip(&solid_id).unwrap().color.a - 0.25).abs() < 1e-6);
+
+        // Cancel drag edit leaves history untouched.
+        state.begin_drag_edit();
+        state.update_drag_edit(|p| {
+            if let Some(c) = p.clip_mut(&solid_id) {
+                c.color = Rgba::BLACK;
+            }
+        });
+        state.cancel_drag_edit();
+        assert!((state.active_project().clip(&solid_id).unwrap().color.a - 0.25).abs() < 1e-6);
+        assert_eq!(state.history.undo_len(), 2);
+    }
+
+    #[test]
+    fn import_append_text_solid_and_editing_actions_work_with_undo_redo() {
+        let dir = std::env::temp_dir().join(format!("colliecut_state_import_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("still.png");
+        std::fs::write(&img_path, TINY_PNG).unwrap();
+
+        let mut state = EditorState::new();
+        let imported = state.import_media_paths(&[img_path.clone(), dir.join("missing.png")]);
+        assert_eq!(imported, 1);
+        assert_eq!(state.active_project().assets.len(), 1);
+        let asset_id = state.active_project().assets[0].id.clone();
+        assert!(state.asset_cache.still_thumbs.contains_key(&asset_id));
+
+        let appended = state.append_asset_to_timeline(&asset_id);
+        assert_eq!(appended.len(), 1);
+        assert_eq!(state.active_project().clips.len(), 1);
+        assert!(state.selected_clips.contains(&appended[0]));
+        assert!(state.show_inspector);
+
+        state.playhead_us = 1_000_000;
+        let text_id = state.add_text_at_playhead().expect("text clip added");
+        state.playhead_us = 6_000_000;
+        let solid_id = state.add_solid_at_playhead().expect("solid clip added");
+        assert_eq!(state.active_project().clips.len(), 3);
+        assert_eq!(state.active_project().clip(&text_id).unwrap().kind, ClipKind::Text);
+        assert_eq!(state.active_project().clip(&solid_id).unwrap().kind, ClipKind::Solid);
+
+        // Split the appended 5s image clip at 2s.
+        state.select_clip(&appended[0], false, true);
+        state.playhead_us = 2_000_000;
+        let created = state.split_at_playhead();
+        assert_eq!(created.len(), 1);
+        assert_eq!(state.active_project().clips.len(), 4);
+
+        // Duplicate, delete, markers, and I/O points.
+        state.select_clip(&text_id, false, true);
+        let dupes = state.duplicate_selected();
+        assert_eq!(dupes.len(), 1);
+        assert_eq!(state.delete_selected(false), 1);
+
+        state.set_in_point();
+        state.playhead_us = 3_000_000;
+        state.set_out_point();
+        assert_eq!(
+            state.active_project().play_range_us(),
+            Some((2_000_000, 3_000_000))
+        );
+        state.clear_in_out();
+        assert_eq!(state.active_project().play_range_us(), None);
+
+        let _marker_id = state.add_marker_at_playhead();
+        assert_eq!(state.active_project().markers.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_load_project_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("colliecut_state_io_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("frame.png");
+        std::fs::write(&img_path, TINY_PNG).unwrap();
+        let proj_path = dir.join("demo.ccut.json");
+
+        let mut state = EditorState::new();
+        assert!(!state.save_project().unwrap());
+        assert_eq!(state.import_media_paths(&[img_path]), 1);
+        let asset_id = state.active_project().assets[0].id.clone();
+        state.append_asset_to_timeline(&asset_id);
+        state.commit_edit("Rename", |p| p.name = "测试项目".to_string());
+        assert!(state.history.is_dirty());
+
+        state.save_project_as(&proj_path).unwrap();
+        assert!(!state.history.is_dirty());
+        assert_eq!(state.project_path.as_deref(), Some(proj_path.as_path()));
+
+        let mut reloaded = EditorState::new();
+        reloaded.open_project(&proj_path).unwrap();
+        assert_eq!(reloaded.active_project().name, "测试项目");
+        assert_eq!(reloaded.active_project().assets.len(), 1);
+        assert_eq!(reloaded.active_project().clips.len(), 1);
+        assert!(!reloaded.history.is_dirty());
+        assert!(
+            reloaded
+                .asset_cache
+                .still_thumbs
+                .contains_key(&reloaded.active_project().assets[0].id)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
