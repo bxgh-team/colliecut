@@ -418,6 +418,14 @@ impl CollieCutApp {
             return;
         };
         self.state.magic_show_active = false;
+        if self.state.live_revision() != show.base_live_rev {
+            if self.playback_showing_magic_preview {
+                self.playback_showing_magic_preview = false;
+                self.last_synced_live_rev = self.state.live_revision().wrapping_sub(1);
+                self.sync_project_to_playback();
+            }
+            return;
+        }
         self.commit_magic_outcome_and_celebrate(show.pending_outcome, show.run_elapsed_sec, actions);
     }
 
@@ -480,7 +488,8 @@ impl CollieCutApp {
                                     self.state.asset_cache.audio_pcm.clone(),
                                 );
                                 self.playback_showing_magic_preview = true;
-                                self.magic_show = Some(show);
+                                self.magic_show =
+                                    Some(show.with_base_live_rev(self.state.live_revision()));
                                 self.state.magic_show_active = true;
                                 self.mark_thumbs_pending();
                             }
@@ -592,6 +601,7 @@ impl CollieCutApp {
             .filter_map(|f| f.path)
             .collect();
         if !paths.is_empty() && self.state.import_media_paths(&paths) > 0 {
+            self.cancel_magic_show();
             self.mark_thumbs_pending();
         }
     }
@@ -753,8 +763,11 @@ impl CollieCutApp {
             }
             PendingDialogResult::SaveProject(None) => {}
             PendingDialogResult::ImportMedia(paths) => {
-                if !paths.is_empty() && self.state.import_media_paths(&paths) > 0 {
-                    self.mark_thumbs_pending();
+                if !paths.is_empty() {
+                    self.cancel_magic_show();
+                    if self.state.import_media_paths(&paths) > 0 {
+                        self.mark_thumbs_pending();
+                    }
                 }
             }
             PendingDialogResult::BrowseExport(Some(chosen)) => {
@@ -828,6 +841,27 @@ impl CollieCutApp {
     }
 
     fn apply_actions(&mut self, mut actions: UiActions) {
+        if let Some(ref show) = self.magic_show {
+            let state_mutated = self.state.live_revision() != show.base_live_rev;
+            let conflicting_action = actions.undo
+                || actions.redo
+                || actions.toggle_play
+                || actions.start_playback
+                || actions.pause_playback
+                || actions.seek_to_us.is_some()
+                || actions.step_frames != 0
+                || actions.jump_prev_edit
+                || actions.jump_next_edit
+                || actions.add_text_at_playhead
+                || actions.add_solid_at_playhead
+                || actions.append_asset.is_some()
+                || !actions.import_paths.is_empty();
+            if state_mutated || conflicting_action {
+                self.cancel_magic_show();
+                actions.skip_magic_show = false;
+            }
+        }
+
         if actions.skip_magic_show {
             self.complete_magic_show(&mut actions);
         }
@@ -1105,6 +1139,13 @@ impl eframe::App for CollieCutApp {
         self.sync_mcp_host();
 
         // Advance active MagicShow choreography & flash newly landed video frames on Monitor
+        if self
+            .magic_show
+            .as_ref()
+            .is_some_and(|show| self.state.live_revision() != show.base_live_rev)
+        {
+            self.cancel_magic_show();
+        }
         let mut show_finished = false;
         if let Some(ref mut show) = self.magic_show {
             let elapsed = show.elapsed_sec();

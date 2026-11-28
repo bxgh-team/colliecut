@@ -183,10 +183,15 @@ pub fn resolve_shortcut_key(
 
 /// Returns whether `event` is permitted to fire given currently open modal overlays.
 ///
+/// - When `MagicShow` choreography is active, suppresses all shortcuts except `Escape`
+///   (which skips the animation and commits cleanly).
 /// - When Help modal is open, suppresses all background timeline/project shortcuts while still
 ///   allowing `Escape` and `ToggleHelpModal` (`F1`, `?`, `Cmd/Ctrl+/`) to dismiss it.
 /// - When Export or Settings modal is open, suppresses all shortcuts except `Escape`.
 pub fn is_shortcut_allowed_with_modals(event: ShortcutEvent, state: &EditorState) -> bool {
+    if state.magic_show_active {
+        return event == ShortcutEvent::Escape;
+    }
     if state.help_modal_open {
         return matches!(event, ShortcutEvent::Escape | ShortcutEvent::ToggleHelpModal);
     }

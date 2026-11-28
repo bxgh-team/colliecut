@@ -138,6 +138,7 @@ pub struct MagicShow {
     pub started_at: Instant,
     pub run_elapsed_sec: f32,
     pub last_previewed_clip_idx: Option<usize>,
+    pub base_live_rev: u64,
     placement_end_by_clip: HashMap<ClipId, f32>,
 }
 
@@ -540,8 +541,14 @@ impl MagicShow {
             started_at: Instant::now(),
             run_elapsed_sec: run_elapsed_sec.max(0.1),
             last_previewed_clip_idx: None,
+            base_live_rev: 0,
             placement_end_by_clip,
         })
+    }
+
+    pub fn with_base_live_rev(mut self, base_live_rev: u64) -> Self {
+        self.base_live_rev = base_live_rev;
+        self
     }
 
     pub fn elapsed_sec(&self) -> f32 {
@@ -610,6 +617,24 @@ fn with_alpha(color: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
+fn clamp_ordered(v: f32, lo: f32, hi: f32) -> f32 {
+    if !v.is_finite() || !lo.is_finite() || !hi.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    if lo <= hi {
+        v.clamp(lo, hi)
+    } else {
+        0.5 * (lo + hi)
+    }
+}
+
+fn safe_rect(min: Pos2, max: Pos2) -> Rect {
+    Rect::from_min_max(
+        pos2(min.x.min(max.x), min.y.min(max.y)),
+        pos2(min.x.max(max.x), min.y.max(max.y)),
+    )
+}
+
 fn resolve_cursor_endpoints(
     action: &ChoreoAction,
     anchors: &UiLayoutAnchors,
@@ -617,16 +642,18 @@ fn resolve_cursor_endpoints(
 ) -> (Pos2, Pos2, Pos2) {
     let slot_f = action.cursor_slot as f32;
     let lanes = anchors.timeline_lanes_rect.unwrap_or_else(|| {
-        Rect::from_min_max(
-            pos2(screen.min.x + 150.0, screen.max.y - 240.0),
-            pos2(screen.max.x - 20.0, screen.max.y - 24.0),
-        )
+        let min_x = clamp_ordered(screen.min.x + 150.0, screen.min.x, screen.max.x);
+        let max_x = clamp_ordered(screen.max.x - 20.0, min_x, screen.max.x);
+        let min_y = clamp_ordered(screen.max.y - 240.0, screen.min.y, screen.max.y);
+        let max_y = clamp_ordered(screen.max.y - 24.0, min_y, screen.max.y);
+        safe_rect(pos2(min_x, min_y), pos2(max_x, max_y))
     });
     let media_bin = anchors.media_bin_rect.unwrap_or_else(|| {
-        Rect::from_min_max(
-            pos2(screen.min.x + 12.0, screen.min.y + 60.0),
-            pos2(screen.min.x + 240.0, lanes.min.y - 12.0),
-        )
+        let min_x = clamp_ordered(screen.min.x + 12.0, screen.min.x, screen.max.x);
+        let max_x = clamp_ordered(screen.min.x + 240.0, min_x, screen.max.x);
+        let min_y = clamp_ordered(screen.min.y + 60.0, screen.min.y, screen.max.y);
+        let max_y = clamp_ordered(lanes.min.y - 12.0, min_y, screen.max.y);
+        safe_rect(pos2(min_x, min_y), pos2(max_x, max_y))
     });
     let inspector_pt = anchors
         .inspector_rect
@@ -636,8 +663,8 @@ fn resolve_cursor_endpoints(
         })
         .unwrap_or_else(|| {
             pos2(
-                (screen.max.x - 110.0).max(screen.center().x),
-                screen.min.y + 150.0 + slot_f * 36.0,
+                clamp_ordered(screen.max.x - 110.0, screen.center().x, screen.max.x),
+                clamp_ordered(screen.min.y + 150.0 + slot_f * 36.0, screen.min.y, screen.max.y),
             )
         });
 
@@ -647,19 +674,19 @@ fn resolve_cursor_endpoints(
         .and_then(|cid| anchors.clip_rects.get(cid).copied());
 
     let target = if let Some(rect) = clip_rect {
-        let clamped_x = rect.center().x.clamp(lanes.min.x + 12.0, lanes.max.x - 12.0);
-        let clamped_y = rect.center().y.clamp(lanes.min.y + 8.0, lanes.max.y - 8.0);
+        let clamped_x = clamp_ordered(rect.center().x, lanes.min.x + 12.0, lanes.max.x - 12.0);
+        let clamped_y = clamp_ordered(rect.center().y, lanes.min.y + 8.0, lanes.max.y - 8.0);
         match action.verb {
             ChoreoVerb::Dissolve => pos2(
-                (rect.min.x + 6.0).clamp(lanes.min.x + 6.0, lanes.max.x - 6.0),
+                clamp_ordered(rect.min.x + 6.0, lanes.min.x + 6.0, lanes.max.x - 6.0),
                 clamped_y,
             ),
             ChoreoVerb::Fade => pos2(
-                (rect.max.x - 8.0).clamp(lanes.min.x + 6.0, lanes.max.x - 6.0),
-                rect.min.y + 8.0,
+                clamp_ordered(rect.max.x - 8.0, lanes.min.x + 6.0, lanes.max.x - 6.0),
+                clamp_ordered(rect.min.y + 8.0, lanes.min.y, lanes.max.y),
             ),
             ChoreoVerb::Trim => pos2(
-                (rect.max.x - 4.0).clamp(lanes.min.x + 6.0, lanes.max.x - 6.0),
+                clamp_ordered(rect.max.x - 4.0, lanes.min.x + 6.0, lanes.max.x - 6.0),
                 clamped_y,
             ),
             _ => pos2(clamped_x, clamped_y),
@@ -686,20 +713,33 @@ fn resolve_cursor_endpoints(
             .and_then(|aid| anchors.asset_card_rects.get(aid).copied())
             .map(|r| r.center())
             .unwrap_or_else(|| {
-                let y = media_bin.min.y + 90.0 + ((slot_f * 46.0) % (media_bin.height() - 120.0).max(40.0));
-                pos2(media_bin.center().x, y.clamp(media_bin.min.y + 24.0, media_bin.max.y - 24.0))
+                let y = media_bin.min.y
+                    + 90.0
+                    + ((slot_f * 46.0) % (media_bin.height() - 120.0).max(40.0));
+                pos2(
+                    media_bin.center().x,
+                    clamp_ordered(y, media_bin.min.y + 24.0, media_bin.max.y - 24.0),
+                )
             }),
-        ChoreoVerb::Title => pos2(media_bin.min.x + media_bin.width() * 0.35, media_bin.min.y + 52.0),
+        ChoreoVerb::Title => pos2(
+            media_bin.min.x + media_bin.width() * 0.35,
+            clamp_ordered(media_bin.min.y + 52.0, media_bin.min.y, media_bin.max.y),
+        ),
         ChoreoVerb::Grade | ChoreoVerb::Speed => {
             // Start near clip (or inspector) so it swoops naturally between clip and inspector
-            pos2(target.x - 28.0, (target.y - 44.0).max(screen.min.y + 48.0))
-        }
-        ChoreoVerb::Dissolve | ChoreoVerb::Fade | ChoreoVerb::Trim => {
             pos2(
-                (target.x - 56.0 + slot_f * 12.0).clamp(screen.min.x + 20.0, screen.max.x - 20.0),
-                (target.y - 68.0).max(screen.min.y + 52.0),
+                clamp_ordered(target.x - 28.0, screen.min.x, screen.max.x),
+                clamp_ordered(target.y - 44.0, screen.min.y + 48.0, screen.max.y),
             )
         }
+        ChoreoVerb::Dissolve | ChoreoVerb::Fade | ChoreoVerb::Trim => pos2(
+            clamp_ordered(
+                target.x - 56.0 + slot_f * 12.0,
+                screen.min.x + 20.0,
+                screen.max.x - 20.0,
+            ),
+            clamp_ordered(target.y - 68.0, screen.min.y + 52.0, screen.max.y),
+        ),
     };
 
     (start, target, inspector_pt)
@@ -945,14 +985,20 @@ pub fn paint_completion_toast(
     actions: &mut UiActions,
 ) -> bool {
     let screen = ctx.screen_rect();
-    let toast_w = 304.0_f32.min((screen.width() - 24.0).max(200.0));
+    let toast_w = (screen.width() - 24.0).clamp(1.0, 304.0);
+    let x_lo = screen.min.x + 12.0;
+    let x_hi = screen.max.x - toast_w - 12.0;
+    let y_lo = screen.min.y + 44.0;
+    let y_hi = screen.max.y - 120.0;
     let pos = if let Some(btn_rect) = anchors.magic_button_rect {
         let desired_x = btn_rect.max.x - toast_w;
-        let x = desired_x.clamp(screen.min.x + 12.0, (screen.max.x - toast_w - 12.0).max(screen.min.x + 12.0));
-        let y = (btn_rect.max.y + 8.0).clamp(screen.min.y + 44.0, (screen.max.y - 120.0).max(screen.min.y + 44.0));
+        let x = clamp_ordered(desired_x, x_lo, x_hi);
+        let y = clamp_ordered(btn_rect.max.y + 8.0, y_lo, y_hi);
         pos2(x, y)
     } else {
-        pos2((screen.max.x - toast_w - 16.0).max(screen.min.x + 12.0), screen.min.y + 48.0)
+        let x = clamp_ordered(screen.max.x - toast_w - 16.0, x_lo, x_hi);
+        let y = clamp_ordered(screen.min.y + 48.0, screen.min.y, screen.max.y);
+        pos2(x, y)
     };
 
     let mut keep_open = true;
@@ -977,7 +1023,7 @@ pub fn paint_completion_toast(
                 });
 
             frame.show(ui, |ui| {
-                ui.set_width(toast_w - 24.0);
+                ui.set_width((toast_w - 24.0).max(1.0));
                 ui.spacing_mut().item_spacing.y = 8.0;
 
                 // Header: purple dot + "Magic · {sec:.1}s"
@@ -1410,6 +1456,57 @@ mod tests {
             paint_overlay(ctx, &show, &empty_anchors, Lang::ZhCn);
             paint_overlay(ctx, &show, &empty_anchors, Lang::En);
             let keep = paint_completion_toast(ctx, &toast, &empty_anchors, Lang::ZhCn, &mut actions);
+            assert!(keep);
+        });
+    }
+
+    #[test]
+    fn overlay_and_completion_toast_do_not_panic_on_tiny_20x20_viewport() {
+        let (before, after) = build_beat_cut_montage();
+        let outcome = MagicOutcome {
+            updated_project: Some(after),
+            summary: "Tiny viewport test".to_string(),
+            tool_calls_used: 2,
+            changed: true,
+            mode: MagicMode::FastBeatCut,
+        };
+        let mut show = MagicShow::try_from_outcome(&before, outcome, 1.5).expect("show");
+        // Shift started_at back slightly so Wave 1 & Wave 2 cursors are actively evaluated
+        show.started_at = Instant::now() - std::time::Duration::from_millis(500);
+        let toast = MagicCompletionToast {
+            elapsed_sec: 1.5,
+            summary: "Tiny viewport test".to_string(),
+            can_undo: true,
+        };
+
+        let ctx = egui::Context::default();
+        let tiny_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(20.0, 20.0))),
+            ..Default::default()
+        };
+        let empty_anchors = UiLayoutAnchors::default();
+        let mut actions = UiActions::default();
+        let _ = ctx.run(tiny_input.clone(), |ctx| {
+            paint_overlay(ctx, &show, &empty_anchors, Lang::ZhCn);
+            paint_overlay(ctx, &show, &empty_anchors, Lang::En);
+            let keep =
+                paint_completion_toast(ctx, &toast, &empty_anchors, Lang::En, &mut actions);
+            assert!(keep);
+        });
+
+        // Also test with populated clip_rects & magic_button_rect on a tiny 20x20 viewport
+        let mut anchored = UiLayoutAnchors {
+            magic_button_rect: Some(Rect::from_min_size(pos2(2.0, 2.0), vec2(12.0, 10.0))),
+            ..Default::default()
+        };
+        if let Some(first_clip) = show.pending_project.clips.first() {
+            anchored
+                .clip_rects
+                .insert(first_clip.id.clone(), Rect::from_min_size(pos2(2.0, 10.0), vec2(10.0, 8.0)));
+        }
+        let _ = ctx.run(tiny_input, |ctx| {
+            paint_overlay(ctx, &show, &anchored, Lang::ZhCn);
+            let keep = paint_completion_toast(ctx, &toast, &anchored, Lang::ZhCn, &mut actions);
             assert!(keep);
         });
     }

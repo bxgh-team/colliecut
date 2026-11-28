@@ -357,6 +357,30 @@ fn escape_shortcut_skips_active_magic_show_and_dismisses_completion_toast() {
 }
 
 #[test]
+fn magic_show_active_gates_background_shortcuts_except_escape() {
+    use app_egui::shortcuts::{ShortcutEvent, is_shortcut_allowed_with_modals};
+
+    let mut state = EditorState::new();
+    state.magic_show_active = true;
+
+    assert!(is_shortcut_allowed_with_modals(ShortcutEvent::Escape, &state));
+    for blocked in [
+        ShortcutEvent::TogglePlay,
+        ShortcutEvent::Undo,
+        ShortcutEvent::Redo,
+        ShortcutEvent::DeleteSelected { ripple: false },
+        ShortcutEvent::SetToolBlade,
+        ShortcutEvent::ShuttleForward,
+        ShortcutEvent::SplitAtPlayhead,
+    ] {
+        assert!(
+            !is_shortcut_allowed_with_modals(blocked, &state),
+            "{blocked:?} should be blocked while MagicShow is active"
+        );
+    }
+}
+
+#[test]
 fn open_settings_modal_remasks_api_key_and_clears_stale_probe_state() {
     let mut state = EditorState::new();
     state.settings_show_api_key = true;
