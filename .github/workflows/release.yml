@@ -1,0 +1,281 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0); defaults to tag or 0.1.0"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  FFMPEG_LGPL_VERSION: "8.0"
+
+jobs:
+  release-windows:
+    name: Package Windows (x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release version
+        run: |
+          $ver = "${{ inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($ver) -and "${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          }
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            $ver = "0.1.0"
+          }
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup strict-LGPL FFmpeg (win64-lgpl-shared)
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows-ffmpeg-lgpl.ps1
+
+      - name: Configure FFmpeg & Clang environment
+        run: |
+          $ffmpegDir = Join-Path $env:GITHUB_WORKSPACE "vendor\ffmpeg-win64-lgpl"
+          $ffmpegBin = Join-Path $ffmpegDir "bin"
+          "FFMPEG_DIR=$ffmpegDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $ffmpegBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Install Inno Setup 6 (if missing)
+        run: |
+          if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build release binary (colliecut.exe)
+        run: cargo build --release -p app-egui --bin colliecut
+
+      - name: Package Windows portable ZIP and Inno Setup installer
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -SkipBuild -BuildInstaller -Version $env:RELEASE_VERSION
+
+      - name: Verify strict-LGPL compliance
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-lgpl.ps1 -FfmpegExe vendor\ffmpeg-win64-lgpl\bin\ffmpeg.exe -DistDir target\dist\CollieCut-win64-portable
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            target/dist/CollieCut-win64-portable.zip
+            target/dist/CollieCut-Setup-*.exe
+          if-no-files-found: error
+
+  release-macos:
+    name: Package macOS (arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install OpenH264 and build tools via Homebrew
+        run: brew install openh264 pkg-config nasm
+
+      - name: Cache strict-LGPL FFmpeg build
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-lgpl-install
+          key: ffmpeg-lgpl-macos-arm64-${{ env.FFMPEG_LGPL_VERSION }}-openh264
+
+      - name: Build strict-LGPL FFmpeg from source (if not cached)
+        run: |
+          set -euo pipefail
+          PREFIX="$HOME/ffmpeg-lgpl-install"
+          OPENH264_PREFIX="$(brew --prefix openh264)"
+          if [[ ! -x "$PREFIX/bin/ffmpeg" ]]; then
+            WORK="$(mktemp -d)"
+            trap 'rm -rf "$WORK"' EXIT
+            curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_LGPL_VERSION}.tar.xz" -o "$WORK/ffmpeg.tar.xz"
+            tar -xf "$WORK/ffmpeg.tar.xz" -C "$WORK"
+            cd "$WORK/ffmpeg-${FFMPEG_LGPL_VERSION}"
+            export PKG_CONFIG_PATH="${OPENH264_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+            ./configure \
+              --prefix="$PREFIX" \
+              --disable-gpl \
+              --disable-nonfree \
+              --disable-doc \
+              --enable-shared \
+              --disable-static \
+              --enable-videotoolbox \
+              --enable-audiotoolbox \
+              --enable-libopenh264
+            make -j"$(sysctl -n hw.ncpu)"
+            make install
+          fi
+          echo "FFMPEG_DIR=$PREFIX" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig:${OPENH264_PREFIX}/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+
+      - name: Verify strict-LGPL FFmpeg buildconf
+        run: ./scripts/verify-lgpl.sh --ffmpeg "$FFMPEG_DIR/bin/ffmpeg"
+
+      - name: Build release binary (colliecut)
+        run: cargo build --release -p app-egui --bin colliecut
+
+      - name: Package self-contained macOS .app and .dmg (strict LGPL)
+        run: ./scripts/package-macos.sh --skip-build --strict-lgpl
+
+      - name: Verify bundled .app LGPL compliance
+        run: ./scripts/verify-lgpl.sh --binary target/dist/CollieCut.app
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: target/dist/CollieCut-macos-arm64.dmg
+          if-no-files-found: error
+
+  release-linux:
+    name: Package Linux (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install build tools, audio, windowing, and OpenH264 libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            xz-utils \
+            nasm \
+            yasm \
+            pkg-config \
+            libclang-dev \
+            libasound2-dev \
+            libopenh264-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev
+
+      - name: Cache strict-LGPL FFmpeg build
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-lgpl-install
+          key: ffmpeg-lgpl-linux-x64-${{ env.FFMPEG_LGPL_VERSION }}-openh264
+
+      - name: Build strict-LGPL FFmpeg from source (if not cached)
+        run: |
+          set -euo pipefail
+          PREFIX="$HOME/ffmpeg-lgpl-install"
+          if [[ ! -x "$PREFIX/bin/ffmpeg" ]]; then
+            WORK="$(mktemp -d)"
+            trap 'rm -rf "$WORK"' EXIT
+            curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_LGPL_VERSION}.tar.xz" -o "$WORK/ffmpeg.tar.xz"
+            tar -xf "$WORK/ffmpeg.tar.xz" -C "$WORK"
+            cd "$WORK/ffmpeg-${FFMPEG_LGPL_VERSION}"
+            ./configure \
+              --prefix="$PREFIX" \
+              --disable-gpl \
+              --disable-nonfree \
+              --disable-doc \
+              --enable-shared \
+              --disable-static \
+              --enable-libopenh264
+            make -j"$(nproc)"
+            make install
+          fi
+          echo "FFMPEG_DIR=$PREFIX" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PREFIX/lib" >> "$GITHUB_ENV"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+
+      - name: Verify strict-LGPL FFmpeg buildconf
+        run: ./scripts/verify-lgpl.sh --ffmpeg "$FFMPEG_DIR/bin/ffmpeg"
+
+      - name: Build release binary and package Linux tarball (strict LGPL)
+        run: ./scripts/package-linux.sh --strict-lgpl
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: target/dist/CollieCut-linux-x64.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - release-windows
+      - release-macos
+      - release-linux
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## CollieCut Release
+
+            ### Downloads
+            - **Windows (x64)**: `CollieCut-Setup-x64.exe` (installer) or `CollieCut-win64-portable.zip` (portable)
+            - **macOS (Apple Silicon / arm64)**: `CollieCut-macos-arm64.dmg`
+            - **Linux (x64)**: `CollieCut-linux-x64.tar.gz`
+            - **Checksums**: `SHA256SUMS.txt`
+
+            ### Licensing & LGPL-2.1+ FFmpeg Compliance
+            - CollieCut itself is licensed under the **MIT License** (`LICENSE`).
+            - All release binaries dynamically link against **strict-LGPL-2.1+ FFmpeg** shared libraries (`--disable-gpl --disable-nonfree`) with BSD-licensed OpenH264 and platform hardware encoders (VideoToolbox / MediaFoundation / NVENC / QSV / AMF) and **zero** GPL `libx264` or `libx265` dependencies.
+            - Every release artifact is automatically audited by `scripts/verify-lgpl.sh` / `scripts/verify-lgpl.ps1`. See `THIRD_PARTY_LICENSES.md` for full third-party license notices and LGPL relinking details.
+          files: |
+            release-assets/*

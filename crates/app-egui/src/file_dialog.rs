@@ -46,6 +46,29 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn strip_leading_slash_for_windows_drive(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
+/// PowerShell preamble forcing UTF-8 console I/O so CJK and Unicode paths on Windows 10/11
+/// are written verbatim instead of being corrupted into replacement characters (U+FFFD).
+pub const WINDOWS_PS_UTF8_PREAMBLE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8;";
+
+/// Wraps a Windows PowerShell dialog snippet with [`WINDOWS_PS_UTF8_PREAMBLE`].
+pub fn wrap_windows_ps_utf8(script: &str) -> String {
+    format!("{WINDOWS_PS_UTF8_PREAMBLE}\n{}", script.trim())
+}
+
 /// Normalizes a user-pasted file path from Finder, Terminal, PowerShell, or `file://` URLs.
 ///
 /// Preserves existing verbatim paths, strips matching outer quotes, decodes `file://` URLs,
@@ -70,7 +93,8 @@ pub fn parse_user_path(raw: &str) -> PathBuf {
 
     let normalized = if let Some(rest) = unquoted.strip_prefix("file://") {
         let stripped = rest.strip_prefix("localhost").unwrap_or(rest);
-        percent_decode_utf8(stripped)
+        let decoded = percent_decode_utf8(stripped);
+        strip_leading_slash_for_windows_drive(&decoded).to_string()
     } else if !was_single_quoted
         && (cfg!(unix) || unquoted.starts_with('/') || unquoted.starts_with("~/"))
     {
@@ -97,6 +121,12 @@ fn run_dialog_command_with_env(
     cmd.args(args);
     for &(k, v) in envs {
         cmd.env(k, v);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let output = cmd.output().ok()?;
     if !output.status.success() {
@@ -181,15 +211,17 @@ return out
 
     #[cfg(target_os = "windows")]
     {
-        let ps = r#"
+        let ps = wrap_windows_ps_utf8(
+            r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
 $d.Title = 'Import Media'
 $d.Multiselect = $true
 $d.Filter = 'Media Files|*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg;*.png;*.jpg;*.jpeg|All Files|*.*'
 if ($d.ShowDialog() -eq 'OK') { $d.FileNames -join "`n" }
-"#;
-        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", ps])
+"#,
+        );
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps])
             .map(|stdout| {
                 stdout
                     .lines()
@@ -244,14 +276,17 @@ pub fn pick_open_project() -> Option<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        let ps = r#"
+        let ps = wrap_windows_ps_utf8(
+            r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
 $d.Title = 'Open CollieCut Project'
 $d.Filter = 'CollieCut Project (*.ccut.json;*.json)|*.ccut.json;*.json|All Files|*.*'
 if ($d.ShowDialog() -eq 'OK') { $d.FileName }
-"#;
-        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", ps]).map(PathBuf::from)
+"#,
+        );
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps])
+            .map(PathBuf::from)
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -289,17 +324,19 @@ end run
 
     #[cfg(target_os = "windows")]
     {
-        let ps = r#"
+        let ps = wrap_windows_ps_utf8(
+            r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.SaveFileDialog
 $d.Title = 'Save CollieCut Project'
 $d.FileName = $env:COLLIECUT_DIALOG_NAME
 $d.Filter = 'CollieCut Project (*.ccut.json)|*.ccut.json|JSON (*.json)|*.json'
 if ($d.ShowDialog() -eq 'OK') { $d.FileName }
-"#;
+"#,
+        );
         run_dialog_command_with_env(
             "powershell",
-            &["-NoProfile", "-STA", "-Command", ps],
+            &["-NoProfile", "-STA", "-Command", &ps],
             &[("COLLIECUT_DIALOG_NAME", &suggested)],
         )
         .map(|p| ensure_extension(PathBuf::from(p), "ccut.json"))
@@ -312,7 +349,6 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
             &[
                 "--file-selection",
                 "--save",
-                "--confirm-overwrite",
                 "--title=Save CollieCut Project",
                 "--filename",
                 &suggested,
@@ -348,7 +384,8 @@ end run
     #[cfg(target_os = "windows")]
     {
         let safe_ext = sanitize_ascii_alnum_ext(clean_ext, "mp4");
-        let ps = r#"
+        let ps = wrap_windows_ps_utf8(
+            r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.SaveFileDialog
 $d.Title = 'Export'
@@ -356,10 +393,11 @@ $d.FileName = $env:COLLIECUT_DIALOG_NAME
 $ext = $env:COLLIECUT_DIALOG_EXT
 $d.Filter = "Output (*.$ext)|*.$ext|All Files|*.*"
 if ($d.ShowDialog() -eq 'OK') { $d.FileName }
-"#;
+"#,
+        );
         run_dialog_command_with_env(
             "powershell",
-            &["-NoProfile", "-STA", "-Command", ps],
+            &["-NoProfile", "-STA", "-Command", &ps],
             &[
                 ("COLLIECUT_DIALOG_NAME", &suggested),
                 ("COLLIECUT_DIALOG_EXT", &safe_ext),
@@ -376,7 +414,6 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
             &[
                 "--file-selection",
                 "--save",
-                "--confirm-overwrite",
                 "--title=Export",
                 "--filename",
                 &suggested,
@@ -426,6 +463,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn parse_user_path_preserves_verbatim_existing_path_with_backslash() {
         let dir = std::env::temp_dir().join(format!("colliecut_fd_test_{}", std::process::id()));
@@ -436,6 +474,40 @@ mod tests {
         assert_eq!(parse_user_path(file.to_str().unwrap()), file);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_user_path_strips_leading_slash_from_windows_drive_file_uri() {
+        assert_eq!(
+            parse_user_path("file:///C:/Users/weiwu/clip.mp4"),
+            PathBuf::from("C:/Users/weiwu/clip.mp4")
+        );
+        assert_eq!(
+            parse_user_path("file://localhost/D:/Videos/%E4%B8%AD%E6%96%87%20clip.mp4"),
+            PathBuf::from("D:/Videos/中文 clip.mp4")
+        );
+        assert_eq!(
+            parse_user_path("file:///c%3A/Work/project.ccut.json"),
+            PathBuf::from("c:/Work/project.ccut.json")
+        );
+        // Unix paths must remain untouched.
+        assert_eq!(
+            parse_user_path("file:///Users/weiwu/clip.mp4"),
+            PathBuf::from("/Users/weiwu/clip.mp4")
+        );
+        assert_eq!(
+            parse_user_path("file:///a:b/clip.mp4"),
+            PathBuf::from("/a:b/clip.mp4")
+        );
+    }
+
+    #[test]
+    fn wrap_windows_ps_utf8_prepends_utf8_console_encoding() {
+        let wrapped = wrap_windows_ps_utf8("\nWrite-Output '测试'\n");
+        assert!(wrapped.starts_with(WINDOWS_PS_UTF8_PREAMBLE));
+        assert!(wrapped.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(wrapped.contains("[Console]::InputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(wrapped.ends_with("Write-Output '测试'"));
     }
 
     #[test]

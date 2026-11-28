@@ -37,53 +37,112 @@ fn try_read_font(path: &Path, index: u32) -> Option<(Vec<u8>, u32)> {
     Some((bytes, index))
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_font_dirs_from(windir: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let fallback = PathBuf::from(r"C:\Windows\Fonts");
+    if let Some(win_dir) = windir
+        && !win_dir.is_empty()
+    {
+        let candidate = PathBuf::from(win_dir).join("Fonts");
+        if !candidate
+            .to_string_lossy()
+            .eq_ignore_ascii_case(r"C:\Windows\Fonts")
+        {
+            dirs.push(candidate);
+        }
+    }
+    dirs.push(fallback);
+    dirs
+}
+
 /// Discovers a runtime OS font with CJK + Latin coverage, returning `(file_bytes, ttc_face_index)`.
 ///
 /// Searches platform system font paths without bundling any font binaries.
 pub fn find_system_cjk_font_bytes() -> Option<(Vec<u8>, u32)> {
     #[cfg(target_os = "macos")]
-    const CANDIDATES: &[(&str, u32)] = &[
-        ("/System/Library/Fonts/PingFang.ttc", 0),
-        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
-        ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
-        ("/System/Library/Fonts/STHeiti Light.ttc", 0),
-        ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
-        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
-        ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
-        ("/System/Library/Fonts/Helvetica.ttc", 0),
-    ];
+    {
+        const CANDIDATES: &[(&str, u32)] = &[
+            ("/System/Library/Fonts/PingFang.ttc", 0),
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+            ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+            ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+            ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
+            ("/System/Library/Fonts/Helvetica.ttc", 0),
+        ];
+
+        for &(path_str, index) in CANDIDATES {
+            let path = Path::new(path_str);
+            if path.is_file()
+                && let Some(found) = try_read_font(path, index)
+            {
+                debug!(path = path_str, index, "loaded system CJK/UI font");
+                return Some(found);
+            }
+        }
+        None
+    }
 
     #[cfg(target_os = "windows")]
-    const CANDIDATES: &[(&str, u32)] = &[
-        (r"C:\Windows\Fonts\msyh.ttc", 0),
-        (r"C:\Windows\Fonts\msyhbd.ttc", 0),
-        (r"C:\Windows\Fonts\simhei.ttf", 0),
-        (r"C:\Windows\Fonts\simsun.ttc", 0),
-        (r"C:\Windows\Fonts\segoeui.ttf", 0),
-        (r"C:\Windows\Fonts\arial.ttf", 0),
-    ];
+    {
+        const WINDOWS_FONT_FILES: &[(&str, u32)] = &[
+            ("msyh.ttc", 0),
+            ("msyhbd.ttc", 0),
+            ("simhei.ttf", 0),
+            ("simsun.ttc", 0),
+            ("segoeui.ttf", 0),
+            ("arial.ttf", 0),
+        ];
+
+        for dir in windows_font_dirs_from(std::env::var_os("WINDIR")) {
+            for &(file_name, index) in WINDOWS_FONT_FILES {
+                let path = dir.join(file_name);
+                if path.is_file()
+                    && let Some(found) = try_read_font(&path, index)
+                {
+                    debug!(path = %path.display(), index, "loaded system CJK/UI font");
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    const CANDIDATES: &[(&str, u32)] = &[
-        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
-        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
-        ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
-        ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
-        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
-        ("/usr/share/fonts/TTF/DejaVuSans.ttf", 0),
-    ];
+    {
+        const CANDIDATES: &[(&str, u32)] = &[
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+            (
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                0,
+            ),
+            (
+                "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+                0,
+            ),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+            ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+            ("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", 0),
+            ("/usr/share/fonts/TTF/DejaVuSans.ttf", 0),
+        ];
 
-    for &(path_str, index) in CANDIDATES {
-        let path = Path::new(path_str);
-        if path.is_file()
-            && let Some(found) = try_read_font(path, index)
-        {
-            debug!(path = path_str, index, "loaded system CJK/UI font");
-            return Some(found);
+        for &(path_str, index) in CANDIDATES {
+            let path = Path::new(path_str);
+            if path.is_file()
+                && let Some(found) = try_read_font(path, index)
+            {
+                debug!(path = path_str, index, "loaded system CJK/UI font");
+                return Some(found);
+            }
         }
+        None
     }
-    None
 }
 
 fn system_font_dirs() -> Vec<PathBuf> {
@@ -99,7 +158,7 @@ fn system_font_dirs() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        dirs.extend(windows_font_dirs_from(std::env::var_os("WINDIR")));
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             dirs.push(PathBuf::from(local_app).join(r"Microsoft\Windows\Fonts"));
         }
@@ -655,5 +714,23 @@ mod tests {
         // Entry 0 was evicted, so re-rasterizing produces a fresh Arc allocation.
         let reloaded = r.rasterize(&first_style, 160, 90);
         assert!(!Arc::ptr_eq(&first, &reloaded));
+    }
+
+    #[test]
+    fn windows_font_dirs_prefer_windir_before_default_fallback() {
+        let custom = windows_font_dirs_from(Some(std::ffi::OsString::from(r"D:\Windows")));
+        assert_eq!(
+            custom,
+            vec![
+                PathBuf::from(r"D:\Windows").join("Fonts"),
+                PathBuf::from(r"C:\Windows\Fonts"),
+            ]
+        );
+
+        let default_only = windows_font_dirs_from(None);
+        assert_eq!(default_only, vec![PathBuf::from(r"C:\Windows\Fonts")]);
+
+        let empty_env = windows_font_dirs_from(Some(std::ffi::OsString::new()));
+        assert_eq!(empty_env, vec![PathBuf::from(r"C:\Windows\Fonts")]);
     }
 }

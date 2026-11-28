@@ -276,6 +276,20 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn strip_leading_slash_for_windows_drive(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
 /// Normalizes a user-pasted file path from Finder, Terminal, PowerShell, or `file://` URLs.
 ///
 /// Preserves existing verbatim paths, strips matching outer quotes, decodes `file://` URLs,
@@ -300,7 +314,8 @@ fn parse_user_path(raw: &str) -> PathBuf {
 
     let normalized = if let Some(rest) = unquoted.strip_prefix("file://") {
         let stripped = rest.strip_prefix("localhost").unwrap_or(rest);
-        percent_decode_utf8(stripped)
+        let decoded = percent_decode_utf8(stripped);
+        strip_leading_slash_for_windows_drive(&decoded).to_string()
     } else if !was_single_quoted
         && (cfg!(unix) || unquoted.starts_with('/') || unquoted.starts_with("~/"))
     {
@@ -310,7 +325,7 @@ fn parse_user_path(raw: &str) -> PathBuf {
     };
 
     if let Some(rest) = normalized.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+        && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
     {
         return PathBuf::from(home).join(rest);
     }
@@ -1835,6 +1850,14 @@ mod tests {
         assert_eq!(
             parse_user_path("file:///Users/weiwu/Downloads/Test%20Jellyfin%204K%20%E6%B5%8B%E8%AF%95.mp4"),
             PathBuf::from("/Users/weiwu/Downloads/Test Jellyfin 4K 测试.mp4")
+        );
+        assert_eq!(
+            parse_user_path("file:///C:/Users/weiwu/clip%20%E4%B8%AD%E6%96%87.mp4"),
+            PathBuf::from("C:/Users/weiwu/clip 中文.mp4")
+        );
+        assert_eq!(
+            parse_user_path("file://localhost/D:/Videos/test.mov"),
+            PathBuf::from("D:/Videos/test.mov")
         );
     }
 }
