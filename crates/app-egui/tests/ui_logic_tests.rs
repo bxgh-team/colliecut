@@ -15,7 +15,7 @@ use app_egui::ui::media_bin::{
 };
 use app_egui::ui::monitor::{
     compute_preview_render_size, fit_aspect_rect, next_edit_point, prev_edit_point,
-    step_playhead_frames,
+    should_show_empty_canvas_hero, step_playhead_frames,
 };
 use app_egui::ui::top_bar::{apply_aspect_preset, aspect_preset_label, current_canvas_label};
 use media_engine::{ExportCodec, ExportReport, PreviewScale};
@@ -518,4 +518,25 @@ fn commit_edit_flushes_pending_inspector_edit_instead_of_discarding() {
         "未失焦的字幕修改"
     );
     assert_eq!(state.active_project().markers.len(), 1);
+}
+
+#[test]
+fn empty_canvas_hero_shows_only_when_no_assets_and_no_clips_exist() {
+    let empty = Project::default();
+    assert!(should_show_empty_canvas_hero(&empty));
+
+    // Importing an asset (even before placing clips on the timeline) dismisses the hero.
+    let mut with_asset = Project::default();
+    with_asset.add_asset(sample_asset("intro.mp4", MediaKind::Video, 3_000_000, 1920, 1080));
+    assert!(!should_show_empty_canvas_hero(&with_asset));
+
+    // Adding a generator text clip without any imported assets also dismisses the hero.
+    let mut with_text = Project::default();
+    with_text.insert_text_clip("Title", None, 0, 2 * MICROS_PER_SEC);
+    assert!(!should_show_empty_canvas_hero(&with_text));
+
+    // Adding a solid color clip without any imported assets also dismisses the hero.
+    let mut with_solid = Project::default();
+    with_solid.insert_solid_clip(project_model::Rgba::BLACK, None, 0, 2 * MICROS_PER_SEC);
+    assert!(!should_show_empty_canvas_hero(&with_solid));
 }

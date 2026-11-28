@@ -1001,7 +1001,7 @@ impl eframe::App for CollieCutApp {
         let mut actions = UiActions::default();
 
         // 1. Top Bar (~40px)
-        egui::TopBottomPanel::top("top_bar")
+        let top_resp = egui::TopBottomPanel::top("top_bar")
             .exact_height(40.0)
             .frame(
                 egui::Frame::new()
@@ -1012,9 +1012,13 @@ impl eframe::App for CollieCutApp {
             .show(ctx, |ui| {
                 ui::top_bar::show(ui, &mut self.state, &mut actions);
             });
+        theme::paint_top_specular_hairline(
+            &ctx.layer_painter(top_resp.response.layer_id),
+            top_resp.response.rect,
+        );
 
         // 2. Bottom Magnetic Multi-Track Timeline Panel
-        egui::TopBottomPanel::bottom("timeline_panel")
+        let timeline_resp = egui::TopBottomPanel::bottom("timeline_panel")
             .resizable(true)
             .default_height(280.0)
             .min_height(180.0)
@@ -1033,9 +1037,13 @@ impl eframe::App for CollieCutApp {
                     &mut actions,
                 );
             });
+        theme::paint_top_specular_hairline(
+            &ctx.layer_painter(timeline_resp.response.layer_id),
+            timeline_resp.response.rect,
+        );
 
         // 3. Left Media Library (~245px)
-        egui::SidePanel::left("media_bin")
+        let media_resp = egui::SidePanel::left("media_bin")
             .resizable(true)
             .default_width(245.0)
             .min_width(200.0)
@@ -1049,10 +1057,14 @@ impl eframe::App for CollieCutApp {
             .show(ctx, |ui| {
                 ui::media_bin::show(ui, &mut self.state, &mut self.renderer, &mut actions);
             });
+        theme::paint_top_specular_hairline(
+            &ctx.layer_painter(media_resp.response.layer_id),
+            media_resp.response.rect,
+        );
 
         // 4. Right Collapsible Inspector (~265px, shown ONLY when open AND a clip is inspected)
         if self.state.show_inspector && ui::inspector::inspected_clip_id(&self.state).is_some() {
-            egui::SidePanel::right("inspector")
+            let inspector_resp = egui::SidePanel::right("inspector")
                 .resizable(true)
                 .default_width(265.0)
                 .min_width(240.0)
@@ -1066,6 +1078,10 @@ impl eframe::App for CollieCutApp {
                 .show(ctx, |ui| {
                     ui::inspector::show(ui, &mut self.state);
                 });
+            theme::paint_top_specular_hairline(
+                &ctx.layer_painter(inspector_resp.response.layer_id),
+                inspector_resp.response.rect,
+            );
         }
 
         // 5. Center Monitor + Transport

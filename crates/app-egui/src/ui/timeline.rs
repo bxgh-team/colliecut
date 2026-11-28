@@ -32,9 +32,13 @@ pub const TIMELINE_DRAG_OWNER: &str = "timeline_drag";
 pub const MAX_FILMSTRIP_TEXTURES: usize = 256;
 pub const MAX_STILL_TEXTURES: usize = 64;
 const FILMSTRIP_BUCKETS: usize = 16;
-const WAVEFORM_COLOR: Color32 = Color32::from_rgb(0x6C, 0xC0, 0x8B);
-const SNAP_GUIDE_COLOR: Color32 = Color32::from_rgb(0xF2, 0xB3, 0x3D);
+const WAVEFORM_STROKE_COLOR: Color32 = Color32::from_rgb(0x88, 0xD8, 0xA5);
+const SNAP_GUIDE_COLOR: Color32 = Color32::from_rgba_premultiplied(217, 217, 217, 217);
 const LINKED_BORDER_COLOR: Color32 = Color32::from_rgb(0xA8, 0xC5, 0xE6);
+const RULER_LABEL_COLOR: Color32 = Color32::from_rgb(0x6D, 0x6D, 0x74);
+const RULER_MAJOR_TICK_COLOR: Color32 = Color32::from_rgb(0x4E, 0x4E, 0x56);
+const RULER_MINOR_TICK_COLOR: Color32 = Color32::from_rgb(0x28, 0x28, 0x2F);
+const FILMSTRIP_SEPARATOR_COLOR: Color32 = Color32::from_rgba_premultiplied(8, 8, 11, 210);
 
 /// Hit-test region inside a timeline clip rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +526,31 @@ pub fn compute_ruler_scrub_seek(
     }
 }
 
+/// Computes the screen rectangle for the live coral-orange scrub timecode pill beside the
+/// playhead flag on the timeline ruler. Places the pill to the right of `playhead_x` when room
+/// allows, and flips cleanly to the left of `playhead_x` near the right edge of `ruler_rect`
+/// so the badge never clips outside `ruler_rect`.
+pub fn scrub_readout_pill_rect(playhead_x: f32, ruler_rect: Rect, pill_width: f32) -> Rect {
+    let gap = 7.0_f32;
+    let pad_x = 3.0_f32;
+    let max_w = (ruler_rect.width() - pad_x * 2.0).max(1.0);
+    let w = pill_width.clamp(1.0, max_w);
+    let h = (ruler_rect.height() - 6.0).clamp(12.0, 18.0);
+    let min_y = ruler_rect.min.y + ((ruler_rect.height() - h) * 0.5).max(1.0);
+
+    let min_x_bound = ruler_rect.min.x + pad_x;
+    let max_x_bound = (ruler_rect.max.x - pad_x - w).max(min_x_bound);
+    let right_x = playhead_x + gap;
+    let x = if right_x + w <= ruler_rect.max.x - pad_x {
+        right_x.clamp(min_x_bound, max_x_bound)
+    } else {
+        let left_x = playhead_x - gap - w;
+        left_x.clamp(min_x_bound, max_x_bound)
+    };
+
+    Rect::from_min_size(pos2(x, min_y), vec2(w, h))
+}
+
 /// Resolves the target track for dropping a Media Bin asset of `needed_kind`.
 /// - If hovering over a locked track, rejects the drop cleanly (`None`) instead of redirecting.
 /// - If hovering over an unlocked track of `needed_kind`, selects it.
@@ -852,6 +881,7 @@ pub fn show(
         pos2(lane_left_x, ruler_rect.min.y),
         pos2(ruler_rect.max.x, (ruler_rect.max.y + scroll_avail_h).min(lanes_outer_rect.max.y.max(ruler_rect.max.y + scroll_avail_h))),
     );
+    let display_playhead_us = actions.seek_to_us.unwrap_or(state.playhead_us);
     paint_playhead_and_snap_overlay(
         ui,
         overlay_rect,
@@ -859,7 +889,9 @@ pub fn show(
         lane_left_x,
         state.scroll_x_px,
         state.zoom_px_per_sec,
-        state.playhead_us,
+        display_playhead_us,
+        state.is_scrubbing,
+        fps,
         interaction.active_snap_guide_us,
     );
 
@@ -1145,11 +1177,11 @@ fn render_ruler(
         let x = us_to_x(t, lane_left_x, scroll_x, zoom);
         if x >= ruler_rect.min.x - 1.0 && x <= ruler_rect.max.x + 1.0 {
             let is_major = (t % tick_spec.major_us) == 0;
-            let tick_h = if is_major { 9.0 } else { 4.5 };
+            let tick_h = if is_major { 8.5 } else { 4.0 };
             let tick_color = if is_major {
-                theme::TEXT_MUTED
+                RULER_MAJOR_TICK_COLOR
             } else {
-                theme::BORDER
+                RULER_MINOR_TICK_COLOR
             };
             painter.line_segment(
                 [
@@ -1165,7 +1197,7 @@ fn render_ruler(
                     Align2::LEFT_TOP,
                     lbl,
                     FontId::monospace(10.0),
-                    theme::TEXT_MUTED,
+                    RULER_LABEL_COLOR,
                 );
             }
         }
@@ -2203,8 +2235,14 @@ fn paint_clip(
                             tex_id,
                             tile_rect,
                             Rect::from_min_max(pos2(0.0, 0.0), pos2(u_max, 1.0)),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 222),
                         );
+                        if idx > 0 && tx0 > clip_rect.min.x + 0.5 {
+                            clip_painter.line_segment(
+                                [pos2(tx0, clip_rect.min.y), pos2(tx0, clip_rect.max.y)],
+                                Stroke::new(1.0, FILMSTRIP_SEPARATOR_COLOR),
+                            );
+                        }
                     }
                 }
             }
@@ -2231,8 +2269,14 @@ fn paint_clip(
                         tex_id,
                         tile_rect,
                         Rect::from_min_max(pos2(0.0, 0.0), pos2(u_max, 1.0)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 215),
                     );
+                    if idx > 0 && tx0 > clip_rect.min.x + 0.5 {
+                        clip_painter.line_segment(
+                            [pos2(tx0, clip_rect.min.y), pos2(tx0, clip_rect.max.y)],
+                            Stroke::new(1.0, FILMSTRIP_SEPARATOR_COLOR),
+                        );
+                    }
                 }
             }
         }
@@ -2254,27 +2298,79 @@ fn paint_clip(
                 );
                 let slice = &peaks[slice_range];
                 if !slice.is_empty() {
-                    let bar_step = 2.5_f32;
+                    let sample_step = 2.0_f32;
                     let total_w = clip_rect.width().max(1.0);
                     let body_top = clip_rect.min.y + 15.0;
                     let body_bot = clip_rect.max.y - 3.0;
                     let mid_y = (body_top + body_bot) * 0.5;
-                    let half_h = ((body_bot - body_top) * 0.48).max(2.0);
+                    let half_h = ((body_bot - body_top) * 0.46).max(2.0);
 
                     let start_px = (clip_vis.min.x - clip_rect.min.x).max(0.0);
                     let end_px = (clip_vis.max.x - clip_rect.min.x).min(total_w);
-                    let mut px = (start_px / bar_step).floor() * bar_step;
-                    while px < end_px {
-                        let frac = (px / total_w).clamp(0.0, 0.9999);
-                        let idx = (frac * slice.len() as f32) as usize;
-                        let amp = slice[idx.min(slice.len() - 1)].clamp(0.05, 1.0);
-                        let x = clip_rect.min.x + px + 1.0;
-                        let h = (amp * half_h).max(1.0);
-                        clip_painter.line_segment(
-                            [pos2(x, mid_y - h), pos2(x, mid_y + h)],
-                            Stroke::new(1.5, WAVEFORM_COLOR),
-                        );
-                        px += bar_step;
+
+                    // Subtle 1px center axis line
+                    let axis_color = Color32::from_rgba_unmultiplied(0x88, 0xD8, 0xA5, 48);
+                    let fill_color = Color32::from_rgba_unmultiplied(0x6C, 0xC0, 0x8B, 118);
+                    clip_painter.line_segment(
+                        [
+                            pos2(clip_rect.min.x + start_px, mid_y),
+                            pos2(clip_rect.min.x + end_px, mid_y),
+                        ],
+                        Stroke::new(1.0, axis_color),
+                    );
+
+                    // Build smoothed mirrored silhouette points
+                    let mut upper = Vec::new();
+                    let mut lower = Vec::new();
+                    let mut px = (start_px / sample_step).floor() * sample_step;
+                    let n_peaks = slice.len();
+                    while px <= end_px + sample_step {
+                        let clamped_px = px.clamp(0.0, total_w);
+                        let frac = (clamped_px / total_w).clamp(0.0, 0.9999);
+                        let center_idx = (frac * n_peaks as f32) as usize;
+                        let i0 = center_idx.saturating_sub(1).min(n_peaks - 1);
+                        let i1 = center_idx.min(n_peaks - 1);
+                        let i2 = (center_idx + 1).min(n_peaks - 1);
+                        let smoothed =
+                            (0.25 * slice[i0] + 0.5 * slice[i1] + 0.25 * slice[i2]).clamp(0.04, 1.0);
+                        let x = clip_rect.min.x + clamped_px;
+                        let h = (smoothed * half_h).max(1.0);
+                        upper.push(pos2(x, mid_y - h));
+                        lower.push(pos2(x, mid_y + h));
+                        if clamped_px >= end_px {
+                            break;
+                        }
+                        px += sample_step;
+                    }
+
+                    if upper.len() >= 2 {
+                        let mut mesh = egui::Mesh::default();
+                        let white_uv = egui::epaint::WHITE_UV;
+                        for i in 0..upper.len() {
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: upper[i],
+                                uv: white_uv,
+                                color: fill_color,
+                            });
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: lower[i],
+                                uv: white_uv,
+                                color: fill_color,
+                            });
+                        }
+                        for i in 0..(upper.len() - 1) {
+                            let a = (i * 2) as u32;
+                            let b = a + 1;
+                            let c = a + 2;
+                            let d = a + 3;
+                            mesh.add_triangle(a, b, c);
+                            mesh.add_triangle(b, d, c);
+                        }
+                        clip_painter.add(Shape::mesh(mesh));
+                        clip_painter.add(Shape::line(upper, Stroke::new(1.0, WAVEFORM_STROKE_COLOR)));
+                        clip_painter.add(Shape::line(lower, Stroke::new(1.0, WAVEFORM_STROKE_COLOR)));
+                    } else if let (Some(&u), Some(&l)) = (upper.first(), lower.first()) {
+                        clip_painter.line_segment([u, l], Stroke::new(1.5, WAVEFORM_STROKE_COLOR));
                     }
                 }
             }
@@ -2479,39 +2575,61 @@ fn paint_playhead_and_snap_overlay(
     scroll_x: f32,
     zoom: f32,
     playhead_us: Micros,
+    is_scrubbing: bool,
+    fps: FrameRate,
     snap_guide_us: Option<Micros>,
 ) {
     let painter = ui.painter().with_clip_rect(overlay_rect);
 
-    // Magnetic snap guide vertical line
+    // Crisp luminous white magnetic snap guide with 3.0px circular end dots
     if let Some(guide_us) = snap_guide_us {
         let gx = us_to_x(guide_us, lane_left_x, scroll_x, zoom);
         if gx >= overlay_rect.min.x && gx <= overlay_rect.max.x {
+            let dot_r = 3.0_f32;
+            let top_y = (ruler_rect.max.y + dot_r + 1.0).min(overlay_rect.max.y);
+            let bot_y = (overlay_rect.max.y - dot_r - 1.0).max(top_y);
             painter.line_segment(
-                [pos2(gx, ruler_rect.max.y), pos2(gx, overlay_rect.max.y)],
+                [pos2(gx, top_y), pos2(gx, bot_y)],
                 Stroke::new(1.0, SNAP_GUIDE_COLOR),
             );
+            painter.circle_filled(pos2(gx, top_y), dot_r, SNAP_GUIDE_COLOR);
+            painter.circle_filled(pos2(gx, bot_y), dot_r, SNAP_GUIDE_COLOR);
         }
     }
 
-    // Full-height #F25C3B playhead needle + ruler cap
+    // Full-height #F25C3B playhead needle + crisp coral-orange ruler flag
     let px = us_to_x(playhead_us, lane_left_x, scroll_x, zoom);
     if px >= overlay_rect.min.x - 8.0 && px <= overlay_rect.max.x + 8.0 {
         painter.line_segment(
             [pos2(px, ruler_rect.min.y + 6.0), pos2(px, overlay_rect.max.y)],
             Stroke::new(1.5, theme::ACCENT),
         );
-        let cap_top = ruler_rect.min.y + 1.0;
-        let cap_mid = ruler_rect.min.y + 8.0;
-        let cap_tip = ruler_rect.min.y + 13.0;
-        let cap = vec![
-            pos2(px - 5.5, cap_top),
-            pos2(px + 5.5, cap_top),
-            pos2(px + 5.5, cap_mid),
-            pos2(px, cap_tip),
-            pos2(px - 5.5, cap_mid),
+        let flag_top = ruler_rect.min.y + 1.0;
+        let flag_mid = ruler_rect.min.y + 9.0;
+        let flag_tip = ruler_rect.min.y + 14.5;
+        let flag = vec![
+            pos2(px - 5.5, flag_top),
+            pos2(px + 5.5, flag_top),
+            pos2(px + 5.5, flag_mid),
+            pos2(px, flag_tip),
+            pos2(px - 5.5, flag_mid),
         ];
-        painter.add(Shape::convex_polygon(cap, theme::ACCENT, Stroke::NONE));
+        painter.add(Shape::convex_polygon(flag, theme::ACCENT, Stroke::NONE));
+
+        // Live scrub timecode pill badge beside the playhead flag
+        if is_scrubbing {
+            let tc = EditorState::format_timecode(playhead_us, fps);
+            let font = FontId::monospace(10.0);
+            let galley = painter.layout_no_wrap(tc, font, Color32::WHITE);
+            let pill_w = (galley.size().x + 12.0).max(66.0);
+            let pill_rect = scrub_readout_pill_rect(px, ruler_rect, pill_w);
+            painter.rect_filled(pill_rect, CornerRadius::same(4), theme::ACCENT);
+            let text_pos = pos2(
+                pill_rect.center().x - galley.size().x * 0.5,
+                pill_rect.center().y - galley.size().y * 0.5,
+            );
+            painter.galley(text_pos, galley, Color32::WHITE);
+        }
     }
 }
 

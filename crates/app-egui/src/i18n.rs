@@ -117,6 +117,8 @@ pub enum TextKey {
     AvDrift,
     ScrubLatency,
     EmptyPreviewHint,
+    EmptyHeroTitle,
+    EmptyHeroSubtitle,
 
     // Inspector
     InspectorTitle,
@@ -310,6 +312,8 @@ impl TextKey {
         TextKey::AvDrift,
         TextKey::ScrubLatency,
         TextKey::EmptyPreviewHint,
+        TextKey::EmptyHeroTitle,
+        TextKey::EmptyHeroSubtitle,
         TextKey::InspectorTitle,
         TextKey::NoSelectionHint,
         TextKey::MultiSelectionHint,
@@ -550,6 +554,14 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::ScrubLatency) => "Scrub",
         (Lang::ZhCn, TextKey::EmptyPreviewHint) => "导入素材并拖入时间线即可开始剪辑",
         (Lang::En, TextKey::EmptyPreviewHint) => "Import media and add clips to the timeline to preview",
+        (Lang::ZhCn, TextKey::EmptyHeroTitle) => "拖入视频、音频或图片到任意位置",
+        (Lang::En, TextKey::EmptyHeroTitle) => "Drop video, audio or images anywhere",
+        (Lang::ZhCn, TextKey::EmptyHeroSubtitle) => {
+            "或按 ⌘I / Ctrl+I 导入 · MP4, MOV, MKV, WebM, WAV, MP3, JPG, PNG"
+        }
+        (Lang::En, TextKey::EmptyHeroSubtitle) => {
+            "or press Cmd/Ctrl+I to import · MP4, MOV, MKV, WebM, WAV, MP3, JPG, PNG"
+        }
 
         // Inspector
         (Lang::ZhCn, TextKey::InspectorTitle) => "属性检查器",

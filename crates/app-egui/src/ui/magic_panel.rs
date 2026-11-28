@@ -188,7 +188,11 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
     let screen = ctx.screen_rect();
     let default_pos = egui::pos2((screen.max.x - 420.0).max(20.0), 52.0);
 
-    egui::Window::new(tr(lang, TextKey::MagicTitle))
+    egui::Window::new(
+        RichText::new(tr(lang, TextKey::MagicTitle))
+            .color(theme::MAGIC_ACCENT)
+            .strong(),
+    )
         .id(egui::Id::new("magic_drawer_window"))
         .open(&mut open)
         .collapsible(false)
@@ -199,6 +203,18 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
         .max_width(520.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
+
+            // Subtle purple header highlight accent bar
+            let header_line_rect = egui::Rect::from_min_size(
+                ui.cursor().min,
+                Vec2::new(ui.available_width(), 2.0),
+            );
+            ui.painter().rect_filled(
+                header_line_rect,
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(0x9B, 0x5D, 0xF7, 150),
+            );
+            ui.add_space(4.0);
 
             // 2-tab mode switch: AI Editor vs Fast Beat Cut (offline)
             ui.horizontal(|ui| {
@@ -307,7 +323,10 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
             if needs_api_key {
                 egui::Frame::new()
                     .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0, theme::ACCENT))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(0x9B, 0x5D, 0xF7, 180),
+                    ))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
@@ -326,7 +345,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                         .color(theme::TEXT_PRIMARY),
                                 )
                                 .fill(theme::BG_ELEVATED)
-                                .stroke(Stroke::new(1.0, theme::ACCENT)),
+                                .stroke(Stroke::new(1.0, theme::MAGIC_ACCENT)),
                             )
                             .clicked()
                         {
@@ -380,7 +399,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                 .strong()
                                 .size(12.0),
                         )
-                        .fill(theme::ACCENT)
+                        .fill(theme::MAGIC_ACCENT)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(14))
                         .min_size(Vec2::new(82.0, 26.0));

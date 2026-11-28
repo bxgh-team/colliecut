@@ -47,6 +47,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
 
+        // Far-left: Cached 22x22 CollieCut Border Collie brand icon
+        if let Some(brand_tex) = theme::ensure_brand_icon_texture(ui.ctx()) {
+            let icon = egui::Image::new((brand_tex.id(), Vec2::splat(22.0)))
+                .corner_radius(CornerRadius::same(4));
+            ui.add(icon).on_hover_text(tr(lang, TextKey::AppTitle));
+            ui.add_space(2.0);
+        }
+
         // Left: File & History actions
         if subtle_button(ui, tr(lang, TextKey::NewProject)).clicked() {
             actions.new_project = true;
@@ -226,16 +234,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                     }),
             )
             .fill(if magic_active {
-                theme::ACCENT
+                theme::MAGIC_ACCENT
             } else {
                 theme::BG_SURFACE
             })
             .stroke(Stroke::new(
                 1.0,
                 if magic_active {
-                    theme::ACCENT
+                    theme::MAGIC_ACCENT
                 } else {
-                    theme::BORDER
+                    Color32::from_rgba_unmultiplied(0x9B, 0x5D, 0xF7, 115)
                 },
             ))
             .corner_radius(CornerRadius::same(14))

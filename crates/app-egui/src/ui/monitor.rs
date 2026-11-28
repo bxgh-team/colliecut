@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2};
+use egui::{
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Pos2, Rect, RichText, Sense,
+    Stroke, Vec2, pos2, vec2,
+};
 use gpu_compositor::{GpuCompositor, wgpu};
 use media_engine::{PreviewScale, RgbaFrame};
 use project_model::time::{FrameRate, Micros};
@@ -394,6 +397,12 @@ pub fn step_playhead_frames(
     snapped.clamp(0, duration_us.max(0))
 }
 
+/// Returns `true` when the project has no media assets and zero clips on any track,
+/// indicating that the Editroom-style first-launch empty canvas drop hero should be shown.
+pub fn should_show_empty_canvas_hero(project: &Project) -> bool {
+    project.assets.is_empty() && project.clips.is_empty()
+}
+
 /// Renders the center video monitor viewport + Editroom-style bottom transport bar.
 pub fn show(
     ui: &mut egui::Ui,
@@ -409,6 +418,7 @@ pub fn show(
     let fps = project.fps;
     let duration_us = project.duration_us();
     let is_empty = project.clips.is_empty();
+    let show_hero = should_show_empty_canvas_hero(project);
     let has_in = project.in_point_us.is_some();
     let has_out = project.out_point_us.is_some();
 
@@ -418,39 +428,51 @@ pub fn show(
     // Top area: Matte dark viewport canvas
     let (viewport_rect, _) =
         ui.allocate_exact_size(Vec2::new(total_rect.width(), viewport_h), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(viewport_rect, CornerRadius::ZERO, theme::BG_APP);
+    {
+        let painter = ui.painter();
+        painter.rect_filled(viewport_rect, CornerRadius::ZERO, theme::BG_APP);
+        theme::paint_top_specular_hairline(painter, viewport_rect);
+    }
 
     let padded = viewport_rect.shrink(12.0);
     if padded.width() > 8.0 && padded.height() > 8.0 {
         let fitted = fit_aspect_rect(padded, canvas_w, canvas_h);
-        painter.rect_filled(fitted, CornerRadius::ZERO, Color32::BLACK);
+        {
+            let painter = ui.painter();
+            painter.rect_filled(fitted, CornerRadius::ZERO, Color32::BLACK);
 
-        if let Some(tex_id) = renderer.preview_texture_id() {
-            painter.image(
-                tex_id,
-                fitted,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            if !show_hero
+                && let Some(tex_id) = renderer.preview_texture_id()
+            {
+                painter.image(
+                    tex_id,
+                    fitted,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
         }
 
-        if is_empty {
-            painter.text(
+        if show_hero {
+            paint_empty_canvas_hero(ui, fitted, lang, actions);
+        } else if is_empty {
+            ui.painter().text(
                 fitted.center(),
-                egui::Align2::CENTER_CENTER,
+                Align2::CENTER_CENTER,
                 tr(lang, TextKey::EmptyPreviewHint),
-                egui::FontId::proportional(13.0),
+                FontId::proportional(13.0),
                 theme::TEXT_MUTED,
             );
         }
 
+        let painter = ui.painter();
         painter.rect_stroke(
             fitted,
             CornerRadius::ZERO,
             Stroke::new(1.0, theme::BORDER),
             egui::StrokeKind::Outside,
         );
+        theme::paint_top_specular_hairline(painter, fitted);
     }
 
     // Optional top-left telemetry HUD
@@ -463,14 +485,15 @@ pub fn show(
         pos2(viewport_rect.min.x, viewport_rect.max.y),
         Vec2::new(viewport_rect.width(), TRANSPORT_HEIGHT),
     );
-    painter.rect_filled(transport_rect, CornerRadius::ZERO, theme::BG_PANEL);
-    painter.line_segment(
-        [
-            transport_rect.left_top(),
-            transport_rect.right_top(),
-        ],
-        Stroke::new(1.0, theme::BORDER),
-    );
+    {
+        let painter = ui.painter();
+        painter.rect_filled(transport_rect, CornerRadius::ZERO, theme::BG_PANEL);
+        painter.line_segment(
+            [transport_rect.left_top(), transport_rect.right_top()],
+            Stroke::new(1.0, theme::BORDER),
+        );
+        theme::paint_top_specular_hairline(painter, transport_rect);
+    }
 
     let inner = transport_rect.shrink2(Vec2::new(12.0, 0.0));
     let mut child_ui = ui.new_child(
@@ -739,4 +762,185 @@ fn circular_play_button(ui: &mut egui::Ui, playing: bool, lang: Lang) -> egui::R
     } else {
         tr(lang, TextKey::Play)
     })
+}
+
+fn paint_empty_canvas_hero(
+    ui: &mut egui::Ui,
+    canvas_rect: Rect,
+    lang: Lang,
+    actions: &mut UiActions,
+) {
+    let max_w = (canvas_rect.width() - 24.0).max(80.0);
+    let max_h = (canvas_rect.height() - 24.0).max(80.0);
+    let box_w = (canvas_rect.width() * 0.62).clamp(220.0, 520.0).min(max_w);
+    let box_h = (canvas_rect.height() * 0.60).clamp(140.0, 260.0).min(max_h);
+    let drop_rect = Rect::from_center_size(canvas_rect.center(), vec2(box_w, box_h));
+
+    let resp = ui.interact(
+        drop_rect,
+        ui.make_persistent_id("empty_canvas_drop_hero"),
+        Sense::click(),
+    );
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        actions.import_media_dialog = true;
+    }
+
+    let painter = ui.painter().with_clip_rect(canvas_rect);
+
+    // Subtle interior lift on hover
+    let fill = if hovered {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 3)
+    };
+    painter.rect_filled(drop_rect, CornerRadius::same(12), fill);
+
+    // Editroom-style dashed rounded border
+    let border_color = if hovered {
+        Color32::from_rgba_unmultiplied(237, 237, 234, 130)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 50)
+    };
+    paint_dashed_rounded_rect(&painter, drop_rect, 12.0, 5.0, 4.0, Stroke::new(1.25, border_color));
+
+    // Centered filmstrip + down-arrow vector icon
+    let center = drop_rect.center();
+    let icon_color = if hovered {
+        theme::TEXT_PRIMARY
+    } else {
+        Color32::from_rgb(0x9C, 0x9C, 0xA4)
+    };
+    paint_filmstrip_import_icon(&painter, pos2(center.x, center.y - 30.0), icon_color);
+
+    // Bilingual primary prompt
+    let title_y = center.y + 12.0;
+    painter.text(
+        pos2(center.x, title_y),
+        Align2::CENTER_CENTER,
+        tr(lang, TextKey::EmptyHeroTitle),
+        FontId::proportional(14.5),
+        theme::TEXT_PRIMARY,
+    );
+
+    // Bilingual subtitle wrapped cleanly inside drop well
+    let wrap_w = (drop_rect.width() - 32.0).max(80.0);
+    let sub_galley = painter.layout(
+        tr(lang, TextKey::EmptyHeroSubtitle).to_string(),
+        FontId::proportional(11.0),
+        theme::TEXT_MUTED,
+        wrap_w,
+    );
+    let sub_pos = pos2(center.x - sub_galley.size().x * 0.5, title_y + 16.0);
+    painter.galley(sub_pos, sub_galley, theme::TEXT_MUTED);
+}
+
+fn paint_filmstrip_import_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let body = Rect::from_center_size(center, vec2(44.0, 30.0));
+    painter.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
+
+    // Top and bottom sprocket rails
+    let rail_h = 6.5;
+    let top_rail_y = body.min.y + rail_h;
+    let bot_rail_y = body.max.y - rail_h;
+    painter.line_segment([pos2(body.min.x, top_rail_y), pos2(body.max.x, top_rail_y)], stroke);
+    painter.line_segment([pos2(body.min.x, bot_rail_y), pos2(body.max.x, bot_rail_y)], stroke);
+
+    // Sprocket hole vertical dividers (5 holes top & bottom)
+    let segments = 5usize;
+    let step = body.width() / (segments as f32);
+    for i in 1..segments {
+        let sx = body.min.x + (i as f32) * step;
+        painter.line_segment([pos2(sx, body.min.y), pos2(sx, top_rail_y)], stroke);
+        painter.line_segment([pos2(sx, bot_rail_y), pos2(sx, body.max.y)], stroke);
+    }
+
+    // Crisp down-arrow anchored cleanly at the top-right corner
+    let arrow_x = body.max.x + 2.5;
+    let arrow_top = body.min.y - 6.0;
+    let arrow_tip = body.min.y + 8.5;
+    let cutout = Rect::from_min_max(
+        pos2(arrow_x - 6.5, arrow_top - 1.0),
+        pos2(arrow_x + 6.5, arrow_tip + 2.5),
+    );
+    painter.rect_filled(cutout, CornerRadius::same(2), Color32::BLACK);
+
+    painter.line_segment([pos2(arrow_x, arrow_top), pos2(arrow_x, arrow_tip)], stroke);
+    painter.line_segment(
+        [pos2(arrow_x - 4.5, arrow_tip - 4.5), pos2(arrow_x, arrow_tip)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(arrow_x + 4.5, arrow_tip - 4.5), pos2(arrow_x, arrow_tip)],
+        stroke,
+    );
+}
+
+fn paint_dashed_rounded_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    dash_len: f32,
+    gap_len: f32,
+    stroke: Stroke,
+) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let mut pts = Vec::with_capacity(40);
+    let corner_steps = 6usize;
+
+    // Sample rounded rectangle perimeter clockwise starting at top-left arc end
+    let corners = [
+        (pos2(rect.max.x - r, rect.min.y + r), -std::f32::consts::FRAC_PI_2, 0.0_f32),
+        (pos2(rect.max.x - r, rect.max.y - r), 0.0_f32, std::f32::consts::FRAC_PI_2),
+        (pos2(rect.min.x + r, rect.max.y - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (
+            pos2(rect.min.x + r, rect.min.y + r),
+            std::f32::consts::PI,
+            std::f32::consts::PI * 1.5,
+        ),
+    ];
+
+    for (center, start_a, end_a) in corners {
+        for s in 0..=corner_steps {
+            let t = (s as f32) / (corner_steps as f32);
+            let a = start_a + (end_a - start_a) * t;
+            pts.push(pos2(center.x + r * a.cos(), center.y + r * a.sin()));
+        }
+    }
+    if let Some(&first) = pts.first() {
+        pts.push(first);
+    }
+
+    let pattern = (dash_len + gap_len).max(1.0);
+    let mut dist = 0.0_f32;
+    for pair in pts.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        let seg = p1 - p0;
+        let seg_len = seg.length();
+        if seg_len <= 1e-4 {
+            continue;
+        }
+        let dir = seg / seg_len;
+        let mut cursor = 0.0_f32;
+        while cursor < seg_len {
+            let phase = (dist + cursor) % pattern;
+            if phase < dash_len {
+                let remain_dash = dash_len - phase;
+                let step = remain_dash.min(seg_len - cursor);
+                let a = p0 + dir * cursor;
+                let b = p0 + dir * (cursor + step);
+                painter.line_segment([a, b], stroke);
+                cursor += step;
+            } else {
+                let remain_gap = pattern - phase;
+                cursor += remain_gap.min(seg_len - cursor);
+            }
+        }
+        dist += seg_len;
+    }
 }

@@ -8,8 +8,9 @@ use app_egui::ui::UiActions;
 use app_egui::ui::timeline::{
     ClipHitZone, SNAP_THRESHOLD_PX, TIMELINE_DRAG_OWNER, TimelineInteraction,
     classify_clip_hit_zone, compute_ruler_scrub_seek, fit_zoom_for_duration, format_ruler_label,
-    resolve_media_drop_track, resolve_vertical_move_tracks, select_ruler_tick_interval,
-    snap_clip_span_us, snap_time_us, us_to_x, waveform_slice_range, x_to_us, zoom_around_x,
+    resolve_media_drop_track, resolve_vertical_move_tracks, scrub_readout_pill_rect,
+    select_ruler_tick_interval, snap_clip_span_us, snap_time_us, us_to_x, waveform_slice_range,
+    x_to_us, zoom_around_x,
 };
 use egui::{Key, Rect, pos2, vec2};
 use project_model::time::{FrameRate, MICROS_PER_SEC};
@@ -517,5 +518,35 @@ fn ruler_scrub_deduplicates_stationary_pointer_seeks() {
         compute_ruler_scrub_seek(2_000_000, 2_000_000, true),
         Some(2_000_000)
     );
+}
+
+#[test]
+fn scrub_readout_pill_places_right_by_default_and_flips_left_near_right_edge() {
+    let ruler = Rect::from_min_max(pos2(132.0, 40.0), pos2(932.0, 64.0));
+    let pill_w = 76.0;
+
+    // Normal mid-ruler playhead: pill appears to the right of playhead_x inside ruler.
+    let normal = scrub_readout_pill_rect(400.0, ruler, pill_w);
+    assert!(normal.min.x > 400.0);
+    assert!(normal.max.x <= ruler.max.x);
+    assert!(normal.min.y >= ruler.min.y && normal.max.y <= ruler.max.y);
+    assert!((normal.width() - pill_w).abs() < 0.5);
+
+    // Near right edge of ruler: pill flips cleanly to the left of playhead_x without overflowing.
+    let near_right = scrub_readout_pill_rect(910.0, ruler, pill_w);
+    assert!(near_right.max.x < 910.0);
+    assert!(near_right.min.x >= ruler.min.x);
+    assert!(near_right.max.x <= ruler.max.x);
+
+    // Near left edge of ruler: stays inside ruler bounds.
+    let near_left = scrub_readout_pill_rect(132.0, ruler, pill_w);
+    assert!(near_left.min.x >= ruler.min.x);
+    assert!(near_left.max.x <= ruler.max.x);
+
+    // Very narrow ruler never overflows either side.
+    let narrow = Rect::from_min_max(pos2(100.0, 40.0), pos2(150.0, 64.0));
+    let clamped = scrub_readout_pill_rect(140.0, narrow, pill_w);
+    assert!(clamped.min.x >= narrow.min.x);
+    assert!(clamped.max.x <= narrow.max.x);
 }
 

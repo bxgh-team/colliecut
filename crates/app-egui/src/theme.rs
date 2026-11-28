@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Style, Visuals};
 use gpu_compositor::find_system_cjk_font_bytes;
@@ -9,6 +9,8 @@ pub const BG_SURFACE: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x23);
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x26, 0x26, 0x2C);
 pub const BORDER: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x30);
 pub const ACCENT: Color32 = Color32::from_rgb(0xF2, 0x5C, 0x3B);
+pub const MAGIC_ACCENT: Color32 = Color32::from_rgb(0x9B, 0x5D, 0xF7);
+pub const SPECULAR_TOP: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xED, 0xED, 0xEA);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x93);
 
@@ -99,6 +101,7 @@ pub fn build_dark_visuals() -> Visuals {
 
 /// Embedded 128x128 PNG bytes for CollieCut's Border Collie app icon.
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/colliecut-icon-128.png");
+const BRAND_ICON_CACHE_ID: &str = "colliecut_brand_icon_texture";
 
 /// Decodes the embedded CollieCut application icon for native window / Dock / taskbar display.
 pub fn load_app_icon() -> Option<egui::IconData> {
@@ -109,6 +112,51 @@ pub fn load_app_icon() -> Option<egui::IconData> {
         width,
         height,
     })
+}
+
+fn decoded_brand_icon_image() -> Option<&'static egui::ColorImage> {
+    static DECODED: OnceLock<Option<egui::ColorImage>> = OnceLock::new();
+    DECODED
+        .get_or_init(|| {
+            let decoded = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+            let (width, height) = decoded.dimensions();
+            Some(egui::ColorImage::from_rgba_unmultiplied(
+                [width as usize, height as usize],
+                decoded.as_raw(),
+            ))
+        })
+        .as_ref()
+}
+
+/// Lazily decodes `APP_ICON_PNG` once and caches the uploaded `egui::TextureHandle` on `ctx`
+/// so UI panels never re-decode PNG bytes or re-upload GPU textures per frame.
+pub fn ensure_brand_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let cache_id = egui::Id::new(BRAND_ICON_CACHE_ID);
+    if let Some(existing) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(cache_id)) {
+        return Some(existing);
+    }
+
+    let color_image = decoded_brand_icon_image()?.clone();
+    let handle = ctx.load_texture(
+        BRAND_ICON_CACHE_ID,
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+    Some(handle)
+}
+
+/// Paints a subtle 1px top specular hairline across the top inner edge of `rect` for quiet
+/// Editroom-style panel depth.
+pub fn paint_top_specular_hairline(painter: &egui::Painter, rect: egui::Rect) {
+    if rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let y = rect.min.y + 1.0;
+    painter.line_segment(
+        [egui::pos2(rect.min.x + 1.0, y), egui::pos2(rect.max.x - 1.0, y)],
+        Stroke::new(1.0, SPECULAR_TOP),
+    );
 }
 
 /// Installs runtime OS CJK fonts and Editroom dark minimalist styling onto `ctx`.
@@ -186,5 +234,21 @@ mod tests {
         assert_eq!(icon.height, 128);
         assert_eq!(icon.rgba.len(), 128 * 128 * 4);
         assert!(icon.rgba.chunks_exact(4).any(|px| px[3] > 200));
+    }
+
+    #[test]
+    fn magic_accent_matches_brand_purple_and_brand_icon_texture_is_cached() {
+        assert_eq!(MAGIC_ACCENT, Color32::from_rgb(0x9B, 0x5D, 0xF7));
+        assert_ne!(MAGIC_ACCENT, ACCENT);
+
+        let ctx = egui::Context::default();
+        let first = ensure_brand_icon_texture(&ctx)
+            .expect("brand icon texture should decode and upload cleanly");
+        assert_eq!(first.size(), [128, 128]);
+
+        let second = ensure_brand_icon_texture(&ctx)
+            .expect("cached brand icon texture should be returned on subsequent frames");
+        assert_eq!(first.id(), second.id());
+        assert_eq!(second.size(), [128, 128]);
     }
 }

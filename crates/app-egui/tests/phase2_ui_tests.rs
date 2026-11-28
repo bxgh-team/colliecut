@@ -344,3 +344,22 @@ fn open_settings_modal_remasks_api_key_and_clears_stale_probe_state() {
     assert!(state.settings_probe_error.is_none());
     assert!(state.settings_probe_report.is_none());
 }
+
+#[test]
+fn bilingual_i18n_keys_for_phase3_polish_are_complete_and_non_empty() {
+    let polish_keys = [TextKey::EmptyHeroTitle, TextKey::EmptyHeroSubtitle];
+    for key in polish_keys {
+        assert!(
+            TextKey::ALL.contains(&key),
+            "TextKey::ALL missing {key:?}"
+        );
+        assert!(
+            !tr(Lang::ZhCn, key).trim().is_empty(),
+            "ZhCn translation empty for {key:?}"
+        );
+        assert!(
+            !tr(Lang::En, key).trim().is_empty(),
+            "En translation empty for {key:?}"
+        );
+    }
+}
