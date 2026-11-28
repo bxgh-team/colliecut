@@ -93,7 +93,7 @@ impl AutoPlanner {
         let effective_music = if recipe.music == MusicPref::Off {
             None
         } else {
-            music.filter(|(_, m)| !m.beats_us.is_empty() && m.bpm.is_finite() && m.bpm > 0.0)
+            music.filter(|(_, m)| m.beats_us.len() >= 2 && m.bpm.is_finite() && m.bpm > 0.0)
         };
 
         // Build percentile-normalized quality scorer across all considered samples.
@@ -459,7 +459,9 @@ impl AutoPlanner {
             title_at_end: recipe.title_at_end,
             look,
             frame: recipe.frame,
-            speed: recipe.speed,
+            speed: recipe
+                .speed
+                .map(|s| s.clamp(Clip::MIN_SPEED, Clip::MAX_SPEED)),
             bpm: None,
         };
 
@@ -474,7 +476,10 @@ impl AutoPlanner {
                 for i in 0..m.beats_us.len() {
                     g.push(m.beats_us[i]);
                     if i + 1 < m.beats_us.len() {
-                        g.push(m.beats_us[i] + (m.beats_us[i + 1] - m.beats_us[i]) / 2);
+                        g.push(
+                            m.beats_us[i]
+                                .saturating_add(m.beats_us[i + 1].saturating_sub(m.beats_us[i]) / 2),
+                        );
                     }
                 }
                 let e = m.energy.iter().flat_map(|&v| [v, v]).collect();
@@ -591,7 +596,7 @@ impl AutoPlanner {
             let mut at = b0;
             for (i, shot) in planned_shots.iter_mut().enumerate() {
                 let next = (at + shot_beats[i]).min(grid_us.len() - 1);
-                shot.duration_us = (grid_us[next] - grid_us[at]).max(1);
+                shot.duration_us = grid_us[next].saturating_sub(grid_us[at]).max(1);
                 shot.dissolve = sub == 1 && i > 0 && (at - b0).is_multiple_of(16);
                 if shot.asset.has_audio {
                     shot.gain_db = -16.0;
@@ -599,13 +604,13 @@ impl AutoPlanner {
                 at = next;
             }
 
-            let cut_length_us = (grid_us[at] - grid_us[b0]).max(0);
-            let tail_us = (m.duration_us - grid_us[at]).clamp(0, 1_200_000);
+            let cut_length_us = grid_us[at].saturating_sub(grid_us[b0]).max(0);
+            let tail_us = m.duration_us.saturating_sub(grid_us[at]).clamp(0, 1_200_000);
             decision.music = Some(PlannedMusic {
                 asset: music_asset.clone(),
                 source_start_us: grid_us[b0],
-                duration_us: cut_length_us + tail_us,
-                fade_out_us: tail_us + 600_000,
+                duration_us: cut_length_us.saturating_add(tail_us),
+                fade_out_us: tail_us.saturating_add(600_000),
             });
             decision.shots = planned_shots;
         } else {
@@ -628,13 +633,16 @@ impl AutoPlanner {
                     .unwrap_or(shot.asset.duration_us);
                 let needed_src_us = ((shot.duration_us as f64) * speed).round() as Micros;
                 const MARGIN_US: Micros = 20_000;
-                if needed_src_us + MARGIN_US >= asset_dur_us {
+                if needed_src_us.saturating_add(MARGIN_US) >= asset_dur_us {
                     shot.source_start_us = 0;
                     if needed_src_us > asset_dur_us && asset_dur_us > 0 {
                         shot.duration_us = ((asset_dur_us as f64) / speed).floor().max(1.0) as Micros;
                     }
                 } else {
-                    let max_start = (asset_dur_us - needed_src_us - MARGIN_US).max(0);
+                    let max_start = asset_dur_us
+                        .saturating_sub(needed_src_us)
+                        .saturating_sub(MARGIN_US)
+                        .max(0);
                     shot.source_start_us = shot.source_start_us.clamp(0, max_start);
                 }
             } else {

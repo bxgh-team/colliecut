@@ -59,7 +59,8 @@ pub fn apply_decision_to_project(project: &mut Project, decision: &EditDecision)
     let has_title = decision
         .title
         .as_ref()
-        .is_some_and(|t| !t.trim().is_empty());
+        .is_some_and(|t| !t.trim().is_empty())
+        && !decision.shots.is_empty();
     if has_title {
         while project.video_tracks.len() < 2 {
             project.add_track(TrackKind::Video);
@@ -89,8 +90,9 @@ pub fn apply_decision_to_project(project: &mut Project, decision: &EditDecision)
 
     // 5. Place shots back-to-back on V1 (and linked audio on A1).
     let mut cursor_us: Micros = 0;
+    let mut prev_duration_us: Option<Micros> = None;
     for shot in &decision.shots {
-        let duration_us = shot.duration_us.max(min_dur);
+        let mut duration_us = shot.duration_us.max(min_dur);
         let clip_kind = match shot.asset.kind {
             MediaKind::Image => ClipKind::Image,
             _ => ClipKind::Video,
@@ -110,6 +112,16 @@ pub fn apply_decision_to_project(project: &mut Project, decision: &EditDecision)
                 .asset(&shot.asset.id)
                 .map(|a| a.duration_us)
                 .unwrap_or(shot.asset.duration_us);
+            if asset_dur > 0 && video_clip.source_span_us() > asset_dur {
+                let max_timeline = ((asset_dur as f64) / video_clip.clamped_speed())
+                    .floor()
+                    .max(1.0) as Micros;
+                video_clip.duration_us = max_timeline.min(duration_us).max(1);
+                while video_clip.duration_us > 1 && video_clip.source_span_us() > asset_dur {
+                    video_clip.duration_us -= 1;
+                }
+                duration_us = video_clip.duration_us;
+            }
             let max_source = asset_dur.saturating_sub(video_clip.source_span_us()).max(0);
             video_clip.source_start_us = shot.source_start_us.clamp(0, max_source);
         }
@@ -123,7 +135,11 @@ pub fn apply_decision_to_project(project: &mut Project, decision: &EditDecision)
         }
 
         if shot.dissolve && cursor_us > 0 {
-            let tr_dur = PHRASE_DISSOLVE_US.min(duration_us / 2).max(1);
+            let prev_half = prev_duration_us.unwrap_or(duration_us) / 2;
+            let tr_dur = PHRASE_DISSOLVE_US
+                .min(duration_us / 2)
+                .min(prev_half)
+                .max(1);
             video_clip.transition_in = Some(Transition {
                 kind: TransitionKind::CrossDissolve,
                 duration_us: tr_dur,
@@ -152,6 +168,7 @@ pub fn apply_decision_to_project(project: &mut Project, decision: &EditDecision)
             project.clips.push(video_clip);
         }
 
+        prev_duration_us = Some(duration_us);
         cursor_us = cursor_us.saturating_add(duration_us);
     }
 
@@ -175,11 +192,15 @@ pub fn apply_decision_to_project(project: &mut Project, decision: &EditDecision)
     }
 
     // 7. Place title on V2 for the first 3s (or last 3s if `title_at_end`), clamped to timeline duration.
-    if has_title && let Some(title_text) = &decision.title {
+    let mut placed_title = false;
+    if has_title
+        && timeline_duration_us > 0
+        && let Some(title_text) = &decision.title
+    {
         let v2_id = project.video_tracks[1].id.clone();
         let title_dur = DEFAULT_TITLE_DURATION_US
             .min(timeline_duration_us)
-            .max(min_dur);
+            .max(min_dur.min(timeline_duration_us));
         let title_start = if decision.title_at_end {
             timeline_duration_us.saturating_sub(title_dur)
         } else {
@@ -191,13 +212,14 @@ pub fn apply_decision_to_project(project: &mut Project, decision: &EditDecision)
         title_clip.fade_out_us = 400_000;
         title_clip.clamp_fades();
         project.clips.push(title_clip);
+        placed_title = true;
     }
 
     ApplySummary {
         shot_count: decision.shots.len(),
         timeline_duration_us,
         has_music: decision.music.is_some(),
-        has_title,
+        has_title: placed_title,
         look_applied: decision.look.clone(),
         aspect_applied,
     }

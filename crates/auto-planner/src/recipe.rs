@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use project_model::time::{MICROS_PER_SEC, Micros};
-use project_model::{AspectPreset, AssetId, MediaAsset, Project};
+use project_model::{AspectPreset, AssetId, Clip, MediaAsset, Project};
 use serde::{Deserialize, Serialize};
 
 /// All 8 built-in CollieCut/Editroom film looks in canonical display-name order.
@@ -259,6 +259,9 @@ fn has_any(haystack: &str, needles: &[&str]) -> bool {
 }
 
 fn has_word(haystack: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
     let mut offset = 0;
     while let Some(pos) = haystack[offset..].find(word) {
         let abs_start = offset + pos;
@@ -682,23 +685,23 @@ fn parse_speed(lower: &str) -> Option<f64> {
             if let Some(after) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('×'))
                 && after.chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
             {
-                return Some(val.clamp(0.05, 100.0));
+                return Some(val.clamp(Clip::MIN_SPEED, Clip::MAX_SPEED));
             }
 
             // `2倍速` / `0.5倍`
             if rest.starts_with("倍速") || rest.starts_with('倍') {
-                return Some(val.clamp(0.05, 100.0));
+                return Some(val.clamp(Clip::MIN_SPEED, Clip::MAX_SPEED));
             }
 
             // `200%` or `2 times` (when speed context is present)
             if has_speed_context {
                 if rest.starts_with('%') {
-                    return Some((val / 100.0).clamp(0.05, 100.0));
+                    return Some((val / 100.0).clamp(Clip::MIN_SPEED, Clip::MAX_SPEED));
                 }
                 if let Some(after) = rest.strip_prefix("times")
                     && after.chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
                 {
-                    return Some(val.clamp(0.05, 100.0));
+                    return Some(val.clamp(Clip::MIN_SPEED, Clip::MAX_SPEED));
                 }
             }
         } else {
@@ -931,23 +934,24 @@ fn parse_shots(lower: &str) -> Option<usize> {
         }
     }
 
-    // 2. English number words ("ten shots", "twelve cuts").
+    // 2. English number words ("ten shots", "twenty-four shots", "twelve cuts").
+    //    Compound hyphenated forms come before single words so "twenty-four" beats "four".
     const EN_NUMS: [(&str, usize); 15] = [
-        ("two", 2),
-        ("three", 3),
-        ("four", 4),
-        ("five", 5),
-        ("six", 6),
-        ("seven", 7),
-        ("eight", 8),
-        ("nine", 9),
-        ("ten", 10),
-        ("eleven", 11),
-        ("twelve", 12),
-        ("fifteen", 15),
+        ("twenty-four", 24),
         ("twenty", 20),
         ("thirty", 30),
-        ("twenty-four", 24),
+        ("fifteen", 15),
+        ("twelve", 12),
+        ("eleven", 11),
+        ("three", 3),
+        ("seven", 7),
+        ("eight", 8),
+        ("four", 4),
+        ("five", 5),
+        ("nine", 9),
+        ("two", 2),
+        ("six", 6),
+        ("ten", 10),
     ];
     for (word, n) in EN_NUMS {
         let mut off = 0;
@@ -957,7 +961,7 @@ fn parse_shots(lower: &str) -> Option<usize> {
             let left_ok = lower[..abs]
                 .chars()
                 .next_back()
-                .is_none_or(|c| !c.is_ascii_alphanumeric());
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-');
             if left_ok && matches_shot_suffix(&lower[end..]) {
                 return Some(n);
             }
@@ -1078,59 +1082,130 @@ fn apply_named_assets(recipe: &mut LocalRecipe, lower: &str, assets: &[MediaAsse
         return;
     }
 
-    let matched: Vec<&MediaAsset> = assets
-        .iter()
-        .filter(|asset| asset_mentioned(lower, asset))
-        .collect();
-    if matched.is_empty() {
-        return;
-    }
-
-    let only = has_any(
-        lower,
-        &[
-            "only",
-            "just ",
-            "nothing else",
-            "nothing but",
-            "solely",
-            "keep ",
-            "use the ",
-            "using the ",
-            "只用",
-            "仅用",
-            "只要",
-            "只保留",
-        ],
-    );
-    let remove = has_any(
-        lower,
-        &[
-            "remove",
-            "take out",
-            "without",
-            "delete",
-            "drop",
-            "get rid",
-            "cut out",
-            "exclude",
-            "去掉",
-            "删除",
-            "不要",
-            "排除",
-            "剔除",
-        ],
-    );
-
-    if remove && !only {
-        for a in matched {
-            recipe.take_out.insert(a.id.clone());
-        }
-    } else if only && !remove {
-        for a in matched {
-            recipe.keep_only.insert(a.id.clone());
+    // Mask non-asset music/title/look phrases so words like "不要音乐", "without music",
+    // "without title", or "use the warm look" do not pollute asset keep/remove detection.
+    const NON_ASSET_PHRASES: [&str; 38] = [
+        "without music",
+        "no music",
+        "remove music",
+        "mute music",
+        "drop music",
+        "music off",
+        "no soundtrack",
+        "no song",
+        "不要音乐",
+        "无音乐",
+        "不加音乐",
+        "不要配乐",
+        "无配乐",
+        "去掉音乐",
+        "关闭音乐",
+        "without a title",
+        "without title",
+        "remove the title",
+        "take out the title",
+        "without text",
+        "不要标题",
+        "不加标题",
+        "去掉标题",
+        "不要文字",
+        "without look",
+        "remove look",
+        "不要滤镜",
+        "去掉滤镜",
+        "use the warm",
+        "using the warm",
+        "use the golden",
+        "using the golden",
+        "use the film",
+        "using the film",
+        "use the teal",
+        "using the teal",
+        "use the mono",
+        "using the mono",
+    ];
+    let mut masked = lower.to_string();
+    for phrase in NON_ASSET_PHRASES {
+        if masked.contains(phrase) {
+            masked = masked.replace(phrase, " ");
         }
     }
+
+    // Split into independent clauses so "不要音乐，只用 1607" and "only use clip1, remove clip2"
+    // evaluate keep/remove intent locally around each mentioned asset.
+    let clauses = split_clauses(&masked);
+
+    const ONLY_WORDS: [&str; 12] = [
+        "only",
+        "just ",
+        "nothing else",
+        "nothing but",
+        "solely",
+        "keep ",
+        "use the ",
+        "using the ",
+        "只用",
+        "仅用",
+        "只要",
+        "只保留",
+    ];
+    const REMOVE_WORDS: [&str; 13] = [
+        "remove",
+        "take out",
+        "without",
+        "delete",
+        "drop",
+        "get rid",
+        "cut out",
+        "exclude",
+        "去掉",
+        "删除",
+        "不要",
+        "排除",
+        "剔除",
+    ];
+
+    for clause in clauses {
+        let matched: Vec<&MediaAsset> = assets
+            .iter()
+            .filter(|asset| asset_mentioned(&clause, asset))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        let only = has_any(&clause, &ONLY_WORDS);
+        let remove = has_any(&clause, &REMOVE_WORDS);
+        if remove && !only {
+            for a in matched {
+                recipe.take_out.insert(a.id.clone());
+            }
+        } else if only && !remove {
+            for a in matched {
+                recipe.keep_only.insert(a.id.clone());
+            }
+        }
+    }
+
+    // If the same asset was matched by both keep and remove clauses, `take_out` wins.
+    if !recipe.take_out.is_empty() {
+        recipe
+            .keep_only
+            .retain(|id| !recipe.take_out.contains(id));
+    }
+}
+
+fn split_clauses(text: &str) -> Vec<String> {
+    let normalized = text
+        .replace(['，', ';', '；'], ",")
+        .replace("但是", ",")
+        .replace('但', ",")
+        .replace(" and ", ",")
+        .replace(" but ", ",");
+    normalized
+        .split(',')
+        .map(str::to_string)
+        .filter(|c| !c.trim().is_empty())
+        .collect()
 }
 
 fn asset_mentioned(lower: &str, asset: &MediaAsset) -> bool {

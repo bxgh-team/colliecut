@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use auto_planner::{
-    AutoPlanner, EditDecision, FramePref, LocalRecipe, MusicPref, Pace, apply_decision_to_project,
-    parse_recipe,
+    AutoPlanner, EditDecision, FramePref, LocalRecipe, MusicPref, Pace, PlannedShot,
+    apply_decision_to_project, parse_recipe,
 };
 use media_analyzer::{ClipAnalysis, FrameSample, MusicAnalysis};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
@@ -678,4 +678,229 @@ fn planner_respects_wanted_moments_every_clip_half_beat_and_music_off() {
             );
         }
     }
+}
+
+// =========================================================================
+// 5. Reviewer regression tests
+// =========================================================================
+
+#[test]
+fn parse_recipe_clamps_extreme_speeds_and_parses_compound_shot_counts() {
+    let project = Project::new("ClampAndShots");
+
+    let fast = parse_recipe("10x speed", &project);
+    assert_eq!(fast.speed, Some(project_model::Clip::MAX_SPEED));
+
+    let slow = parse_recipe("0.1x speed", &project);
+    assert_eq!(slow.speed, Some(project_model::Clip::MIN_SPEED));
+
+    let twenty_four = parse_recipe("twenty-four shots", &project);
+    assert_eq!(twenty_four.shots, Some(24));
+
+    // Also verify planner clamps manually constructed out-of-range recipe speeds.
+    let mut p = Project::new("PlannerSpeedClamp");
+    let a = make_video_asset("clip.mp4", 10.0, true);
+    p.add_asset(a.clone());
+    let analyzed = vec![(
+        a,
+        make_clip_analysis(10.0, Some(10), |_| (0.45, 500.0, 0.02, 0.7)),
+    )];
+    let recipe_high = LocalRecipe {
+        speed: Some(12.0),
+        ..LocalRecipe::default()
+    };
+    let d_high = AutoPlanner::decide(&p, &analyzed, None, &recipe_high).unwrap();
+    assert_eq!(d_high.speed, Some(project_model::Clip::MAX_SPEED));
+
+    let recipe_low = LocalRecipe {
+        speed: Some(0.05),
+        ..LocalRecipe::default()
+    };
+    let d_low = AutoPlanner::decide(&p, &analyzed, None, &recipe_low).unwrap();
+    assert_eq!(d_low.speed, Some(project_model::Clip::MIN_SPEED));
+}
+
+#[test]
+fn parse_recipe_scopes_keep_only_and_take_out_per_clause_without_music_collision() {
+    let mut project = Project::new("Clauses");
+    let a1607 = make_video_asset("IMG_1607.mov", 10.0, true);
+    let a_clip1 = make_video_asset("clip1.mp4", 10.0, true);
+    let a_clip2 = make_video_asset("clip2.mp4", 10.0, true);
+    project.add_asset(a1607.clone());
+    project.add_asset(a_clip1.clone());
+    project.add_asset(a_clip2.clone());
+
+    // "不要音乐，只用 1607" must NOT cancel out keep_only due to "不要" in "不要音乐".
+    let r1 = parse_recipe("不要音乐，只用 1607", &project);
+    assert_eq!(r1.music, MusicPref::Off);
+    assert!(r1.keep_only.contains(&a1607.id));
+    assert!(r1.take_out.is_empty());
+
+    // "without music, clip1" must NOT put clip1 into take_out.
+    let r2 = parse_recipe("without music, clip1", &project);
+    assert_eq!(r2.music, MusicPref::Off);
+    assert!(r2.keep_only.is_empty());
+    assert!(r2.take_out.is_empty());
+
+    // Mixed keep and remove in separate clauses.
+    let r3 = parse_recipe("only use clip1, remove clip2", &project);
+    assert!(r3.keep_only.contains(&a_clip1.id));
+    assert!(!r3.keep_only.contains(&a_clip2.id));
+    assert!(r3.take_out.contains(&a_clip2.id));
+    assert!(!r3.take_out.contains(&a_clip1.id));
+
+    // Same asset in both keep and remove -> take_out wins.
+    let r4 = parse_recipe("only use clip1, but remove clip1", &project);
+    assert!(!r4.keep_only.contains(&a_clip1.id));
+    assert!(r4.take_out.contains(&a_clip1.id));
+}
+
+#[test]
+fn planner_handles_degenerate_music_and_empty_clips_gracefully() {
+    let mut project = Project::new("Degenerate");
+    let v = make_video_asset("clip.mp4", 12.0, true);
+    let song = make_audio_asset("weird.wav", 20.0);
+    project.add_asset(v.clone());
+    project.add_asset(song.clone());
+
+    let analyzed = vec![(
+        v.clone(),
+        make_clip_analysis(12.0, Some(10), |_| (0.45, 500.0, 0.02, 0.7)),
+    )];
+
+    // Empty clips -> None.
+    assert!(AutoPlanner::decide(&project, &[], None, &LocalRecipe::default()).is_none());
+
+    // `beats_us.len() == 1` -> ignored as beat grid (falls back to non-music cut without panicking).
+    let single_beat = MusicAnalysis {
+        duration_us: 20 * MICROS_PER_SEC,
+        bpm: 120.0,
+        beats_us: vec![500_000],
+        bar_phase: 0,
+        energy: vec![0.8],
+    };
+    let d_single = AutoPlanner::decide(
+        &project,
+        &analyzed,
+        Some(&(song.clone(), single_beat)),
+        &LocalRecipe::default(),
+    )
+    .expect("should still plan without beat grid");
+    assert!(d_single.music.is_none());
+    assert!(d_single.bpm.is_none());
+
+    // `bpm <= 0` -> ignored safely.
+    let bad_bpm = MusicAnalysis {
+        duration_us: 20 * MICROS_PER_SEC,
+        bpm: 0.0,
+        beats_us: vec![0, 500_000, 1_000_000],
+        bar_phase: 0,
+        energy: vec![0.5, 0.5, 0.5],
+    };
+    let d_bad_bpm = AutoPlanner::decide(
+        &project,
+        &analyzed,
+        Some(&(song.clone(), bad_bpm)),
+        &LocalRecipe::default(),
+    )
+    .expect("should plan without invalid bpm");
+    assert!(d_bad_bpm.music.is_none());
+
+    // `bar_phase >= 4` -> normalized via `% 4` without panicking.
+    let high_phase = make_120bpm_music(40, 7, 1);
+    let d_phase = AutoPlanner::decide(
+        &project,
+        &analyzed,
+        Some(&(song, high_phase)),
+        &LocalRecipe {
+            target_duration_us: Some(6 * MICROS_PER_SEC),
+            ..LocalRecipe::default()
+        },
+    )
+    .expect("bar_phase >= 4 should work safely");
+    assert!(d_phase.music.is_some());
+}
+
+#[test]
+fn apply_decision_clamps_short_clip_dissolve_source_span_and_skips_title_on_empty_shots() {
+    let mut project = Project::new("ApplyEdges");
+    let short_asset = make_video_asset("short.mp4", 0.30, true); // 300_000us
+    let long_asset = make_video_asset("long.mp4", 4.0, true);
+    project.add_asset(short_asset.clone());
+    project.add_asset(long_asset.clone());
+
+    // Shot 0 is short (300ms); Shot 1 requests dissolve (400ms default) and speed 2x over a short asset.
+    let decision = EditDecision {
+        shots: vec![
+            PlannedShot {
+                asset: short_asset.clone(),
+                source_start_us: 0,
+                duration_us: 300_000,
+                exposure: 0.0,
+                gain_db: 0.0,
+                dissolve: false,
+                score: 0.8,
+            },
+            PlannedShot {
+                asset: long_asset,
+                source_start_us: 0,
+                duration_us: 2_000_000,
+                exposure: 0.0,
+                gain_db: 0.0,
+                dissolve: true,
+                score: 0.8,
+            },
+        ],
+        music: None,
+        title: None,
+        title_at_end: false,
+        look: None,
+        frame: FramePref::Unchanged,
+        speed: Some(2.0),
+        bpm: None,
+    };
+
+    let summary = apply_decision_to_project(&mut project, &decision);
+    let v1_id = project.video_tracks[0].id.clone();
+    let mut v1_clips: Vec<_> = project
+        .clips
+        .iter()
+        .filter(|c| c.track_id == v1_id)
+        .collect();
+    v1_clips.sort_by_key(|c| c.start_us);
+    assert_eq!(v1_clips.len(), 2);
+
+    // At 2x speed, 300_000us asset can play at most 150_000us on the timeline.
+    assert_eq!(v1_clips[0].duration_us, 150_000);
+    assert!(v1_clips[0].source_start_us + v1_clips[0].source_span_us() <= short_asset.duration_us);
+    // Linked audio on A1 must match the clamped duration too.
+    let a1_id = project.audio_tracks[0].id.clone();
+    let linked_a0 = project
+        .clips
+        .iter()
+        .find(|c| c.track_id == a1_id && c.link_id == v1_clips[0].link_id)
+        .expect("linked audio for shot 0");
+    assert_eq!(linked_a0.duration_us, 150_000);
+
+    // Shot 1 starts right after clamped shot 0 (gap-free), and its dissolve is clamped to prev_duration / 2 = 75_000us.
+    assert_eq!(v1_clips[1].start_us, 150_000);
+    let tr = v1_clips[1].transition_in.expect("dissolve expected");
+    assert_eq!(tr.duration_us, 75_000);
+    assert_eq!(summary.timeline_duration_us, 2_150_000);
+
+    // Empty shots + title -> skips placing a title clip and reports `has_title == false`.
+    let empty_with_title = EditDecision {
+        shots: Vec::new(),
+        music: None,
+        title: Some("Ghost Title".to_string()),
+        title_at_end: false,
+        look: None,
+        frame: FramePref::Unchanged,
+        speed: None,
+        bpm: None,
+    };
+    let empty_summary = apply_decision_to_project(&mut project, &empty_with_title);
+    assert_eq!(empty_summary.timeline_duration_us, 0);
+    assert!(!empty_summary.has_title);
+    assert!(project.clips.is_empty());
 }
