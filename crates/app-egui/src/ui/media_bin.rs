@@ -69,48 +69,22 @@ pub fn show(
 ) {
     let lang = state.lang;
 
-    // Header row: MEDIA + Import / Text / Solid actions
+    // Header row: MEDIA + Import action
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(tr(lang, TextKey::MediaBinTitle))
-                .size(11.5)
+                .size(12.0)
                 .strong()
                 .color(theme::TEXT_MUTED),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("■").size(12.0))
-                        .fill(theme::BG_SURFACE)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .min_size(Vec2::new(26.0, 24.0)),
-                )
-                .on_hover_text(tr(lang, TextKey::AddSolidClip))
-                .clicked()
-            {
-                actions.add_solid_at_playhead = true;
-            }
-
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Aa").size(11.5).strong())
-                        .fill(theme::BG_SURFACE)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .min_size(Vec2::new(28.0, 24.0)),
-                )
-                .on_hover_text(tr(lang, TextKey::AddTextClip))
-                .clicked()
-            {
-                actions.add_text_at_playhead = true;
-            }
-
             if ui
                 .add(
                     egui::Button::new(
                         RichText::new(format!("+ {}", tr(lang, TextKey::ImportMedia)))
                             .size(11.5)
-                            .strong(),
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
                     )
                     .fill(theme::BG_ELEVATED)
                     .stroke(Stroke::new(1.0, theme::BORDER))
@@ -121,6 +95,49 @@ pub fn show(
                 actions.import_media_dialog = true;
             }
         });
+    });
+
+    ui.add_space(6.0);
+
+    // Dedicated full-width quick-create row so "Aa 文字" and "■ 纯色" are always visible and unmistakable.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let btn_w = ((ui.available_width() - 6.0) * 0.5).max(70.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("Aa  {}", tr(lang, TextKey::AddTextClip)))
+                        .size(11.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::CLIP_TEXT)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .min_size(Vec2::new(btn_w, 26.0)),
+            )
+            .on_hover_text(tr(lang, TextKey::AddTextClip))
+            .clicked()
+        {
+            actions.add_text_at_playhead = true;
+        }
+
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("■  {}", tr(lang, TextKey::AddSolidClip)))
+                        .size(11.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::CLIP_SOLID)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .min_size(Vec2::new(btn_w, 26.0)),
+            )
+            .on_hover_text(tr(lang, TextKey::AddSolidClip))
+            .clicked()
+        {
+            actions.add_solid_at_playhead = true;
+        }
     });
 
     ui.add_space(6.0);

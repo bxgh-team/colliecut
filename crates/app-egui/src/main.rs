@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use app_egui::file_dialog;
-use app_egui::i18n::{TextKey, tr};
+use app_egui::i18n::{Lang, TextKey, tr};
 use app_egui::shortcuts;
 use app_egui::state::{EditorState, ExportUiState};
 use app_egui::theme;
@@ -28,6 +30,54 @@ use tracing_subscriber::EnvFilter;
 const PREVIEW_SETTLE_TIMEOUT: Duration = Duration::from_millis(350);
 const THUMB_POLL_TIMEOUT: Duration = Duration::from_secs(6);
 
+enum PendingDialogResult {
+    OpenProject(Option<PathBuf>),
+    SaveProject(Option<PathBuf>),
+    ImportMedia(Vec<PathBuf>),
+    BrowseExport(Option<PathBuf>),
+}
+
+/// Runs native OS file dialogs off the GUI thread so macOS Cocoa / `eframe` never blocks
+/// `App::update()`, loses window events, or corrupts state when the user clicks Cancel.
+struct PendingFileDialog {
+    rx: mpsc::Receiver<PendingDialogResult>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PendingFileDialog {
+    fn spawn(f: impl FnOnce() -> PendingDialogResult + Send + 'static) -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new()
+            .name("colliecut-file-dialog".to_string())
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+            .ok()?;
+        Some(Self {
+            rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn try_finish(&mut self) -> Option<PendingDialogResult> {
+        match self.rx.try_recv() {
+            Ok(res) => {
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                Some(res)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                Some(PendingDialogResult::OpenProject(None))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "colliecut", about = "CollieCut Minimalist Video Editor")]
 struct Cli {
@@ -42,6 +92,8 @@ struct CollieCutApp {
     playback: TimelinePlaybackController,
     timeline_interaction: TimelineInteraction,
     export_job: Option<ExportJob>,
+    pending_dialog: Option<PendingFileDialog>,
+    confirm_new_project_open: bool,
     last_synced_live_rev: u64,
     last_seen_frame: Option<Arc<ResolvedFrame>>,
     pending_preview_until: Option<Instant>,
@@ -89,6 +141,8 @@ impl CollieCutApp {
             playback,
             timeline_interaction: TimelineInteraction::new(),
             export_job: None,
+            pending_dialog: None,
+            confirm_new_project_open: false,
             last_synced_live_rev,
             last_seen_frame: None,
             pending_preview_until: Some(Instant::now() + PREVIEW_SETTLE_TIMEOUT),
@@ -223,40 +277,147 @@ impl CollieCutApp {
         }
     }
 
-    fn apply_actions(&mut self, actions: UiActions) {
-        if actions.new_project {
-            self.pause_playback();
-            self.timeline_interaction.cancel_drag(&mut self.state);
-            self.state.new_project();
-            self.renderer.clear_thumbnails();
-            self.timeline_interaction.clear_textures();
-            self.renderer.invalidate_preview();
-            self.thumbs_poll_until = None;
-            self.playback.seek(0);
-            self.mark_preview_pending();
-        }
+    fn poll_file_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ref mut dialog) = self.pending_dialog else {
+            return;
+        };
+        let Some(result) = dialog.try_finish() else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        };
+        self.pending_dialog = None;
 
-        if actions.open_project_dialog
-            && let Some(path) = file_dialog::pick_open_project()
-        {
-            self.pause_playback();
-            self.timeline_interaction.cancel_drag(&mut self.state);
-            match self.state.open_project(&path) {
-                Ok(()) => {
-                    self.renderer.clear_thumbnails();
-                    self.timeline_interaction.clear_textures();
-                    self.renderer.invalidate_preview();
-                    self.mark_thumbs_pending();
-                    self.playback.seek(0);
-                    self.mark_preview_pending();
+        // Always re-present preview after an OS modal dialog closes so macOS focus/surface
+        // transitions never leave a stale or blank monitor, even when the user clicked Cancel.
+        self.renderer.invalidate_preview();
+        self.mark_preview_pending();
+
+        match result {
+            PendingDialogResult::OpenProject(Some(path)) => {
+                self.pause_playback();
+                self.timeline_interaction.cancel_drag(&mut self.state);
+                match self.state.open_project(&path) {
+                    Ok(()) => {
+                        self.renderer.clear_thumbnails();
+                        self.timeline_interaction.clear_textures();
+                        self.renderer.invalidate_preview();
+                        self.mark_thumbs_pending();
+                        self.playback.seek(0);
+                        self.mark_preview_pending();
+                    }
+                    Err(err) => {
+                        self.state.status_message = Some(format!(
+                            "{}: {err}",
+                            tr(self.state.lang, TextKey::StatusProjectOpenFailed)
+                        ));
+                    }
                 }
-                Err(err) => {
+            }
+            PendingDialogResult::OpenProject(None) => {
+                // User canceled Open dialog: preserve current project and edits completely untouched.
+            }
+            PendingDialogResult::SaveProject(Some(path)) => {
+                if let Err(err) = self.state.save_project_as(&path) {
                     self.state.status_message = Some(format!(
                         "{}: {err}",
-                        tr(self.state.lang, TextKey::StatusProjectOpenFailed)
+                        tr(self.state.lang, TextKey::StatusProjectSaveFailed)
                     ));
                 }
             }
+            PendingDialogResult::SaveProject(None) => {}
+            PendingDialogResult::ImportMedia(paths) => {
+                if !paths.is_empty() && self.state.import_media_paths(&paths) > 0 {
+                    self.mark_thumbs_pending();
+                }
+            }
+            PendingDialogResult::BrowseExport(Some(chosen)) => {
+                self.state.export_path = chosen;
+            }
+            PendingDialogResult::BrowseExport(None) => {}
+        }
+        ctx.request_repaint();
+    }
+
+    fn execute_new_project(&mut self) {
+        self.pause_playback();
+        self.timeline_interaction.cancel_drag(&mut self.state);
+        self.state.new_project();
+        self.renderer.clear_thumbnails();
+        self.timeline_interaction.clear_textures();
+        self.renderer.invalidate_preview();
+        self.thumbs_poll_until = None;
+        self.playback.seek(0);
+        self.mark_preview_pending();
+    }
+
+    fn show_confirm_new_project_modal(&mut self, ctx: &egui::Context) {
+        if !self.confirm_new_project_open {
+            return;
+        }
+        let is_zh = self.state.lang == Lang::ZhCn;
+        let title = if is_zh { "确认新建项目" } else { "New Project" };
+        let body = if is_zh {
+            "当前项目有未保存的编辑内容，确定要新建空白项目吗？"
+        } else {
+            "Current project has unsaved edits. Discard and create a blank project?"
+        };
+        let cancel_label = tr(self.state.lang, TextKey::Cancel);
+        let confirm_label = if is_zh { "确定新建" } else { "Create New" };
+
+        let mut close_modal = false;
+        let mut confirmed = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.label(body);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button(cancel_label).clicked() {
+                        close_modal = true;
+                    }
+                    let confirm_btn = egui::Button::new(
+                        egui::RichText::new(confirm_label)
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(theme::ACCENT);
+                    if ui.add(confirm_btn).clicked() {
+                        confirmed = true;
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if close_modal {
+            self.confirm_new_project_open = false;
+        }
+        if confirmed {
+            self.execute_new_project();
+        }
+    }
+
+    fn apply_actions(&mut self, actions: UiActions) {
+        if actions.new_project {
+            let has_unsaved_or_content = self.state.history.is_dirty()
+                || !self.state.active_project().clips.is_empty()
+                || !self.state.active_project().assets.is_empty();
+            if has_unsaved_or_content {
+                self.confirm_new_project_open = true;
+            } else {
+                self.execute_new_project();
+            }
+        }
+
+        if actions.open_project_dialog && self.pending_dialog.is_none() {
+            if self.state.is_dragging_edit() {
+                self.state.finish_drag_edit("Edit");
+            }
+            self.pending_dialog = PendingFileDialog::spawn(|| {
+                PendingDialogResult::OpenProject(file_dialog::pick_open_project())
+            });
         }
 
         if actions.save_project {
@@ -266,14 +427,13 @@ impl CollieCutApp {
             match self.state.save_project() {
                 Ok(true) => {}
                 Ok(false) => {
-                    let default_name = self.state.active_project().name.clone();
-                    if let Some(path) = file_dialog::pick_save_project(&default_name)
-                        && let Err(err) = self.state.save_project_as(&path)
-                    {
-                        self.state.status_message = Some(format!(
-                            "{}: {err}",
-                            tr(self.state.lang, TextKey::StatusProjectSaveFailed)
-                        ));
+                    if self.pending_dialog.is_none() {
+                        let default_name = self.state.active_project().name.clone();
+                        self.pending_dialog = PendingFileDialog::spawn(move || {
+                            PendingDialogResult::SaveProject(file_dialog::pick_save_project(
+                                &default_name,
+                            ))
+                        });
                     }
                 }
                 Err(err) => {
@@ -285,19 +445,14 @@ impl CollieCutApp {
             }
         }
 
-        if actions.save_project_as {
+        if actions.save_project_as && self.pending_dialog.is_none() {
             if self.state.is_dragging_edit() {
                 self.state.finish_drag_edit("Edit");
             }
             let default_name = self.state.active_project().name.clone();
-            if let Some(path) = file_dialog::pick_save_project(&default_name)
-                && let Err(err) = self.state.save_project_as(&path)
-            {
-                self.state.status_message = Some(format!(
-                    "{}: {err}",
-                    tr(self.state.lang, TextKey::StatusProjectSaveFailed)
-                ));
-            }
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::SaveProject(file_dialog::pick_save_project(&default_name))
+            });
         }
 
         if actions.undo {
@@ -309,11 +464,10 @@ impl CollieCutApp {
             self.state.redo();
         }
 
-        if actions.import_media_dialog {
-            let paths = file_dialog::pick_media_files();
-            if !paths.is_empty() && self.state.import_media_paths(&paths) > 0 {
-                self.mark_thumbs_pending();
-            }
+        if actions.import_media_dialog && self.pending_dialog.is_none() {
+            self.pending_dialog = PendingFileDialog::spawn(|| {
+                PendingDialogResult::ImportMedia(file_dialog::pick_media_files())
+            });
         }
         if !actions.import_paths.is_empty()
             && self.state.import_media_paths(&actions.import_paths) > 0
@@ -402,7 +556,7 @@ impl CollieCutApp {
             self.state.export_modal_open = true;
         }
 
-        if actions.browse_export_path {
+        if actions.browse_export_path && self.pending_dialog.is_none() {
             let stem = self
                 .state
                 .export_path
@@ -411,10 +565,10 @@ impl CollieCutApp {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("export")
                 .to_string();
-            let ext = codec_extension(self.state.export_codec);
-            if let Some(chosen) = file_dialog::pick_export_path(&stem, ext) {
-                self.state.export_path = chosen;
-            }
+            let ext = codec_extension(self.state.export_codec).to_string();
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::BrowseExport(file_dialog::pick_export_path(&stem, &ext))
+            });
         }
 
         if actions.switch_export_to_h264_and_retry {
@@ -468,6 +622,7 @@ impl eframe::App for CollieCutApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_dropped_files(ctx);
+        self.poll_file_dialog(ctx);
         self.poll_export_job();
 
         if self.state.playing {
@@ -599,8 +754,9 @@ impl eframe::App for CollieCutApp {
                 ui::monitor::show(ui, &mut self.state, &self.renderer, telemetry, &mut actions);
             });
 
-        // 6. Export Modal
+        // 6. Export Modal & New Project confirmation modal
         ui::export_modal::show(ctx, &mut self.state, &mut actions);
+        self.show_confirm_new_project_modal(ctx);
 
         // 7. OS Drag-and-Drop hover overlay
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
@@ -631,13 +787,15 @@ impl eframe::App for CollieCutApp {
                 });
         }
 
-        // 8. Global Keyboard Shortcuts (strictly gated on !ctx.wants_keyboard_input())
-        shortcuts::handle_shortcuts(
-            ctx,
-            &mut self.state,
-            &mut self.timeline_interaction,
-            &mut actions,
-        );
+        // 8. Global Keyboard Shortcuts (disabled while an OS file dialog or confirm modal is active)
+        if self.pending_dialog.is_none() && !self.confirm_new_project_open {
+            shortcuts::handle_shortcuts(
+                ctx,
+                &mut self.state,
+                &mut self.timeline_interaction,
+                &mut actions,
+            );
+        }
 
         let scrub_transitioned = self.was_scrubbing != self.state.is_scrubbing;
         if self.was_scrubbing && !self.state.is_scrubbing && !self.state.playing {

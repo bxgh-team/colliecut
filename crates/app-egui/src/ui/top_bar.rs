@@ -228,8 +228,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
 
 fn subtle_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(12.0))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE),
+        egui::Button::new(RichText::new(label).size(12.0).color(theme::TEXT_PRIMARY))
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER)),
     )
 }

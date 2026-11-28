@@ -558,7 +558,9 @@ impl EditorState {
         label: impl Into<String>,
         f: impl FnOnce(&mut Project) -> R,
     ) -> R {
-        self.cancel_drag_edit();
+        if self.is_dragging_edit() {
+            self.finish_drag_edit("Edit");
+        }
         let mut next = (**self.history.current()).clone();
         let result = f(&mut next);
         if &next != self.history.current().as_ref() {

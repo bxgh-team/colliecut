@@ -988,6 +988,10 @@ fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_viewport_w: f
                         p.add_track(TrackKind::Video);
                     });
                 }
+                if toolbar_btn(ui, &format!("Aa {}", tr(lang, TextKey::AddTextClip)), true).clicked()
+                {
+                    state.add_text_at_playhead();
+                }
             });
         },
     );

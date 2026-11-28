@@ -496,3 +496,26 @@ fn drag_owner_handoff_prevents_previous_widget_blur_from_finishing_new_slider_dr
     assert_eq!(state.active_project().clip(&text_id).unwrap().text.text, "Hello 世界");
     assert!((state.active_project().clip(&text_id).unwrap().text.size - 180.0).abs() < 1e-6);
 }
+
+#[test]
+fn commit_edit_flushes_pending_inspector_edit_instead_of_discarding() {
+    let mut state = EditorState::new();
+    let text_id = state.add_text_at_playhead().expect("text clip created");
+
+    // Simulate editing text in the Inspector while the TextEdit still has focus (uncommitted drag preview).
+    state.begin_drag_edit_for("inspector_text_content");
+    state.update_drag_edit_for("inspector_text_content", |p| {
+        p.clip_mut(&text_id).unwrap().text.text = "未失焦的字幕修改".to_string();
+    });
+    assert!(state.is_dragging_edit());
+
+    // Triggering another committed edit (e.g., adding a marker or clicking a toolbar action) must
+    // preserve the pending edit rather than silently discarding it.
+    state.add_marker_at_playhead();
+    assert!(!state.is_dragging_edit());
+    assert_eq!(
+        state.active_project().clip(&text_id).unwrap().text.text,
+        "未失焦的字幕修改"
+    );
+    assert_eq!(state.active_project().markers.len(), 1);
+}
