@@ -222,6 +222,15 @@ fn should_repaint_on_scrub_transition(was_scrubbing: bool, is_scrubbing: bool) -
     was_scrubbing && !is_scrubbing
 }
 
+fn should_seek_from_slider(
+    changed: bool,
+    dragged: bool,
+    clicked: bool,
+    has_focus: bool,
+) -> bool {
+    changed && (dragged || clicked || has_focus)
+}
+
 fn should_use_scrub_thumb_fallback(
     playing: bool,
     is_scrubbing: bool,
@@ -250,6 +259,7 @@ fn playback_worker_loop(
     let mut frame_b_cur: Option<Arc<DecodedFrame>> = None;
     let mut last_target_b: Option<Micros> = None;
     let mut needs_seek = true;
+    let mut user_seek_pending = true;
     let mut consecutive_drops: u32 = 0;
 
     loop {
@@ -265,6 +275,7 @@ fn playback_worker_loop(
                 guard = shared.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             needs_seek = true;
+            user_seek_pending = true;
             consecutive_drops = 0;
             continue;
         }
@@ -273,12 +284,15 @@ fn playback_worker_loop(
         if cur_seek_gen != seen_seek_gen {
             seen_seek_gen = cur_seek_gen;
             needs_seek = true;
+            user_seek_pending = true;
             consecutive_drops = 0;
         }
 
         let did_seek = needs_seek;
+        let did_user_seek = needs_seek && user_seek_pending;
         let frame_a = if needs_seek {
             needs_seek = false;
+            user_seek_pending = false;
             let target = clock.position_us();
             match dec_a.seek_exact(target) {
                 Ok(Some(f)) => f,
@@ -349,31 +363,43 @@ fn playback_worker_loop(
             continue;
         }
 
-        let clock_now = clock.position_us();
-        let late_us = clock_now - frame_a.pts_us;
-        let drift_ms = (late_us.abs() as f64) / 1000.0;
+        let mut clock_now = clock.position_us();
+        let mut late_us = clock_now - frame_a.pts_us;
+        if did_user_seek && late_us > frame_dur_us {
+            // Re-sync clock to the landed frame after an initial/user seek so long-GOP seek
+            // latency does not immediately trigger a drop-and-seek catch-up loop.
+            clock.seek(frame_a.pts_us);
+            clock_now = frame_a.pts_us;
+            late_us = 0;
+        }
+        let drift_ms = ((clock_now - frame_a.pts_us).abs() as f64) / 1000.0;
 
         let mut slot = shared.latest.lock().unwrap_or_else(|e| e.into_inner());
-        match classify_late_frame(late_us, frame_dur_us, consecutive_drops) {
-            LateFrameAction::Present => {
-                consecutive_drops = 0;
-            }
-            LateFrameAction::DropAndContinue => {
-                slot.dropped_frames += 1;
-                consecutive_drops += 1;
-                continue;
-            }
-            LateFrameAction::DropAndSeekCatchUp => {
-                slot.dropped_frames += 1;
-                consecutive_drops += 1;
-                needs_seek = true;
-                continue;
-            }
-            LateFrameAction::PublishFallback { seek_catchup } => {
-                slot.dropped_frames += 1;
-                consecutive_drops = 0;
-                if seek_catchup {
+        if did_seek {
+            // Always present the frame we just sought to rather than dropping it into a seek loop.
+            consecutive_drops = 0;
+        } else {
+            match classify_late_frame(late_us, frame_dur_us, consecutive_drops) {
+                LateFrameAction::Present => {
+                    consecutive_drops = 0;
+                }
+                LateFrameAction::DropAndContinue => {
+                    slot.dropped_frames += 1;
+                    consecutive_drops += 1;
+                    continue;
+                }
+                LateFrameAction::DropAndSeekCatchUp => {
+                    slot.dropped_frames += 1;
+                    consecutive_drops += 1;
                     needs_seek = true;
+                    continue;
+                }
+                LateFrameAction::PublishFallback { seek_catchup } => {
+                    slot.dropped_frames += 1;
+                    consecutive_drops = 0;
+                    if seek_catchup {
+                        needs_seek = true;
+                    }
                 }
             }
         }
@@ -1051,17 +1077,23 @@ impl SpikeApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        for file in dropped {
-            if let Some(path) = file.path {
-                if self.loaded_a.is_none() {
-                    self.load_clip_a(&path);
-                } else if self.loaded_b.is_none() {
-                    self.load_clip_b(&path);
-                } else {
-                    self.load_clip_a(&path);
-                }
-            }
+        let paths: Vec<PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.clone())
+            .into_iter()
+            .filter_map(|file| file.path)
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() >= 2 {
+            self.load_clip_a(&paths[0]);
+            self.load_clip_b(&paths[1]);
+        } else {
+            // Dropping a single file replaces Clip A and clears any previous Clip B so
+            // switching test videos never silently cross-dissolves two 4K streams.
+            self.loaded_b = None;
+            self.clip_b_input.clear();
+            self.load_clip_a(&paths[0]);
         }
     }
 }
@@ -1200,14 +1232,19 @@ impl eframe::App for SpikeApp {
                 let slider_resp = ui.add(
                     egui::Slider::new(&mut pos_secs, 0.0..=dur_secs.max(0.01))
                         .show_value(false)
-                        .step_by(0.01),
+                        .clamping(egui::SliderClamping::Edits),
                 );
                 let was_scrubbing = self.is_scrubbing;
                 self.is_scrubbing = slider_resp.dragged();
                 if should_repaint_on_scrub_transition(was_scrubbing, self.is_scrubbing) {
                     ctx.request_repaint();
                 }
-                if slider_resp.changed() {
+                if should_seek_from_slider(
+                    slider_resp.changed(),
+                    slider_resp.dragged(),
+                    slider_resp.clicked(),
+                    slider_resp.has_focus(),
+                ) {
                     let target_us = (pos_secs * (MICROS_PER_SEC as f64)).round() as Micros;
                     self.request_seek(target_us);
                 }
@@ -1583,5 +1620,16 @@ mod tests {
             classify_late_frame(dur * 3, dur, CATCHUP_MAX_SILENT_DROPS),
             LateFrameAction::PublishFallback { seek_catchup: true }
         );
+    }
+
+    #[test]
+    fn slider_seek_ignores_programmatic_changed_without_user_interaction() {
+        // egui Slider::Always clamping/step_by can set changed()=true on programmatic playback values;
+        // we must NEVER trigger request_seek unless the user interacted with the slider.
+        assert!(!should_seek_from_slider(true, false, false, false));
+        assert!(!should_seek_from_slider(false, true, false, false));
+        assert!(should_seek_from_slider(true, true, false, false));
+        assert!(should_seek_from_slider(true, false, true, false));
+        assert!(should_seek_from_slider(true, false, false, true));
     }
 }

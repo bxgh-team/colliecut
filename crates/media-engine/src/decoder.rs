@@ -144,6 +144,13 @@ impl OwnedFrame {
             ffi::av_frame_unref(self.0);
         }
     }
+
+    fn move_ref_from(&mut self, src: &mut OwnedFrame) {
+        unsafe {
+            ffi::av_frame_unref(self.0);
+            ffi::av_frame_move_ref(self.0, src.0);
+        }
+    }
 }
 
 impl Drop for OwnedFrame {
@@ -209,6 +216,8 @@ pub struct VideoDecoder {
     pending_frame: Option<DecodedFrame>,
     last_pts_us: Option<Micros>,
     eof_sent: bool,
+    #[cfg(test)]
+    last_seek_conversions: usize,
 }
 
 impl VideoDecoder {
@@ -284,6 +293,10 @@ impl VideoDecoder {
         self.pending_frame = None;
         self.eof_sent = false;
         self.last_pts_us = None;
+        #[cfg(test)]
+        {
+            self.last_seek_conversions = 0;
+        }
 
         let seek_ts = micros_to_pts(clamped_target, self.stream_time_base);
         let seek_ret = unsafe {
@@ -325,38 +338,54 @@ impl VideoDecoder {
             ffi::avcodec_flush_buffers(self.codec_ctx.as_mut_ptr());
         }
 
-        let mut last_frame: Option<DecodedFrame> = None;
+        // Keep only the latest raw AVFrame reference across discarded preroll frames so we
+        // never run GPU->CPU transfer or heap-allocate Y/UV planes until the target frame lands.
+        let mut last_raw_frame = OwnedFrame::new()?;
+        let mut last_raw_pts_us: Option<Micros> = None;
         let mut max_pts_us: Option<Micros> = None;
         let mut non_monotonic_count: usize = 0;
 
         for decoded_count in 0..MAX_SEEK_PREROLL_FRAMES {
-            let Some(frame) = self.decode_next_frame_internal(false)? else {
-                return Ok(last_frame);
+            let Some(pts_us) = self.decode_next_raw_frame(false)? else {
+                return match last_raw_pts_us {
+                    Some(last_pts) => {
+                        let ptr = last_raw_frame.as_ptr();
+                        self.convert_frame(ptr, last_pts).map(Some)
+                    }
+                    None => Ok(None),
+                };
             };
 
-            if frame.pts_us >= clamped_target {
-                return Ok(Some(frame));
+            if pts_us >= clamped_target {
+                let raw_ptr = self.raw_frame.as_ptr();
+                let res = self.convert_frame(raw_ptr, pts_us);
+                self.raw_frame.unref();
+                return res.map(Some);
             }
 
             if let Some(prev_max) = max_pts_us {
-                if frame.pts_us <= prev_max {
+                if pts_us <= prev_max {
                     non_monotonic_count += 1;
                     if non_monotonic_count >= MAX_NON_MONOTONIC_PTS {
                         warn!(
                             target_us = clamped_target,
-                            frame_pts_us = frame.pts_us,
+                            frame_pts_us = pts_us,
                             "non-monotonic or stalled PTS during seek_exact; returning latest frame"
                         );
-                        return Ok(Some(frame));
+                        let raw_ptr = self.raw_frame.as_ptr();
+                        let res = self.convert_frame(raw_ptr, pts_us);
+                        self.raw_frame.unref();
+                        return res.map(Some);
                     }
                 } else {
-                    max_pts_us = Some(frame.pts_us);
+                    max_pts_us = Some(pts_us);
                 }
             } else {
-                max_pts_us = Some(frame.pts_us);
+                max_pts_us = Some(pts_us);
             }
 
-            last_frame = Some(frame);
+            last_raw_frame.move_ref_from(&mut self.raw_frame);
+            last_raw_pts_us = Some(pts_us);
             if decoded_count + 1 == MAX_SEEK_PREROLL_FRAMES {
                 warn!(
                     target_us = clamped_target,
@@ -366,7 +395,13 @@ impl VideoDecoder {
             }
         }
 
-        Ok(last_frame)
+        match last_raw_pts_us {
+            Some(last_pts) => {
+                let ptr = last_raw_frame.as_ptr();
+                self.convert_frame(ptr, last_pts).map(Some)
+            }
+            None => Ok(None),
+        }
     }
 
     fn try_open_with_backend(path: &Path, candidate: DecodeBackend) -> Result<Self, MediaError> {
@@ -397,6 +432,8 @@ impl VideoDecoder {
             pending_frame: None,
             last_pts_us: None,
             eof_sent: false,
+            #[cfg(test)]
+            last_seek_conversions: 0,
         };
 
         // For hardware backends, validate end-to-end decode + HW-to-CPU transfer on the first frame
@@ -423,6 +460,21 @@ impl VideoDecoder {
         &mut self,
         strict_errors: bool,
     ) -> Result<Option<DecodedFrame>, MediaError> {
+        let Some(pts_us) = self.decode_next_raw_frame(strict_errors)? else {
+            return Ok(None);
+        };
+        let raw_ptr = self.raw_frame.as_ptr();
+        let res = self.convert_frame(raw_ptr, pts_us);
+        self.raw_frame.unref();
+        res.map(Some)
+    }
+
+    /// Decodes the next raw `AVFrame` into `self.raw_frame` and returns its presentation timestamp
+    /// without transferring HW frames to CPU or packing planes.
+    fn decode_next_raw_frame(
+        &mut self,
+        strict_errors: bool,
+    ) -> Result<Option<Micros>, MediaError> {
         let eagain = ffi::AVERROR(ffi::EAGAIN);
         let mut consecutive_errors: usize = 0;
 
@@ -436,10 +488,9 @@ impl VideoDecoder {
             };
 
             if recv_ret == 0 {
-                let frame = self.convert_current_frame()?;
-                self.raw_frame.unref();
-                self.sw_frame.unref();
-                return Ok(Some(frame));
+                let pts_us = unsafe { self.extract_pts_us(self.raw_frame.as_ptr()) };
+                self.last_pts_us = Some(pts_us);
+                return Ok(Some(pts_us));
             } else if recv_ret == ffi::AVERROR_EOF {
                 return Ok(None);
             } else if recv_ret != eagain {
@@ -522,10 +573,9 @@ impl VideoDecoder {
         }
     }
 
-    fn convert_current_frame(&mut self) -> Result<DecodedFrame, MediaError> {
-        let (pts_us, color_space, is_hw_frame) = unsafe {
-            let f = self.raw_frame.as_ptr();
-            let raw_ts = if (*f).best_effort_timestamp != ffi::AV_NOPTS_VALUE {
+    unsafe fn extract_pts_us(&self, f: *const ffi::AVFrame) -> Micros {
+        let raw_ts = unsafe {
+            if (*f).best_effort_timestamp != ffi::AV_NOPTS_VALUE {
                 Some((*f).best_effort_timestamp)
             } else if (*f).pts != ffi::AV_NOPTS_VALUE {
                 Some((*f).pts)
@@ -533,16 +583,30 @@ impl VideoDecoder {
                 Some((*f).pkt_dts)
             } else {
                 None
-            };
+            }
+        };
 
-            let pts_us = raw_ts
-                .and_then(|ts| pts_to_micros(ts, self.stream_time_base))
-                .unwrap_or_else(|| {
-                    self.last_pts_us
-                        .map(|p| p.saturating_add(self.probe_info.fps.frame_duration_us()))
-                        .unwrap_or(0)
-                });
+        raw_ts
+            .and_then(|ts| pts_to_micros(ts, self.stream_time_base))
+            .unwrap_or_else(|| {
+                self.last_pts_us
+                    .map(|p| p.saturating_add(self.probe_info.fps.frame_duration_us()))
+                    .unwrap_or(0)
+            })
+    }
 
+    fn convert_frame(
+        &mut self,
+        frame_ptr: *const ffi::AVFrame,
+        pts_us: Micros,
+    ) -> Result<DecodedFrame, MediaError> {
+        #[cfg(test)]
+        {
+            self.last_seek_conversions += 1;
+        }
+
+        let (color_space, is_hw_frame) = unsafe {
+            let f = frame_ptr;
             let frame_cs = match (*f).color_trc {
                 ffi::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67 => ColorSpace::Bt2020Hlg,
                 ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084 => ColorSpace::Bt2020Pq,
@@ -556,21 +620,16 @@ impl VideoDecoder {
             let matches_hw_fmt = self.hw_pix_fmt.is_some_and(|hw| (hw as c_int) == fmt);
             let is_hw = matches_hw_fmt || !(*f).hw_frames_ctx.is_null();
 
-            (pts_us, frame_cs, is_hw)
+            (frame_cs, is_hw)
         };
-
-        self.last_pts_us = Some(pts_us);
 
         let cpu_frame_ptr = if is_hw_frame {
             self.sw_frame.unref();
             let ret = unsafe {
-                ffi::av_hwframe_transfer_data(
-                    self.sw_frame.as_mut_ptr(),
-                    self.raw_frame.as_ptr(),
-                    0,
-                )
+                ffi::av_hwframe_transfer_data(self.sw_frame.as_mut_ptr(), frame_ptr, 0)
             };
             if ret < 0 {
+                self.sw_frame.unref();
                 return Err(MediaError::DecodeFailed(format!(
                     "av_hwframe_transfer_data failed: {}",
                     ffmpeg_next::Error::from(ret)
@@ -578,10 +637,12 @@ impl VideoDecoder {
             }
             self.sw_frame.as_ptr()
         } else {
-            self.raw_frame.as_ptr()
+            frame_ptr
         };
 
-        unsafe { pack_cpu_frame(cpu_frame_ptr, pts_us, color_space) }
+        let res = unsafe { pack_cpu_frame(cpu_frame_ptr, pts_us, color_space) };
+        self.sw_frame.unref();
+        res
     }
 }
 
@@ -974,16 +1035,16 @@ unsafe fn copy_plane_2d(
         )));
     }
 
-    let mut out = vec![0u8; row_bytes * rows];
+    let total_bytes = row_bytes * rows;
+    let mut out = Vec::with_capacity(total_bytes);
     if stride > 0 && stride as usize == row_bytes {
-        let src_slice = unsafe { std::slice::from_raw_parts(src, row_bytes * rows) };
-        out.copy_from_slice(src_slice);
+        let src_slice = unsafe { std::slice::from_raw_parts(src, total_bytes) };
+        out.extend_from_slice(src_slice);
     } else {
         for row in 0..rows {
             let src_row_ptr = unsafe { src.offset(stride * row as isize) };
             let src_row = unsafe { std::slice::from_raw_parts(src_row_ptr, row_bytes) };
-            let dst_row = &mut out[row * row_bytes..(row + 1) * row_bytes];
-            dst_row.copy_from_slice(src_row);
+            out.extend_from_slice(src_row);
         }
     }
     Ok(out)
@@ -1172,5 +1233,53 @@ mod tests {
                 "expected specific named-QSV error, got generic fallback mismatch: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn seek_exact_converts_only_target_frame_not_discarded_preroll_frames() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "colliecut_seek_preroll_test_{}.mp4",
+            std::process::id()
+        ));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=2",
+                "-g",
+                "60",
+                "-bf",
+                "0",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&tmp_path)
+            .status()
+            .expect("ffmpeg must be available to generate synthetic long-GOP clip");
+        assert!(status.success(), "ffmpeg failed to generate test clip");
+
+        let mut decoder =
+            VideoDecoder::open(&tmp_path, DecodeBackend::Software).expect("open synthetic clip");
+        let frame = decoder
+            .seek_exact(1_000_000)
+            .expect("seek_exact succeeds")
+            .expect("target frame exists");
+        assert!(
+            frame.pts_us >= 1_000_000,
+            "expected pts >= 1_000_000, got {}",
+            frame.pts_us
+        );
+        assert_eq!(
+            decoder.last_seek_conversions, 1,
+            "seek_exact must only convert/pack the target frame, not discarded preroll frames"
+        );
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
