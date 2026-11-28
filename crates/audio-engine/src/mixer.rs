@@ -75,7 +75,7 @@ pub fn mix_window(
 
     for track in tracks {
         let track_frames = track.samples_48k_stereo.len() / TARGET_CHANNELS;
-        if track_frames == 0 || track.gain == 0.0 {
+        if track_frames == 0 || !track.gain.is_finite() || track.gain == 0.0 {
             continue;
         }
 
@@ -96,6 +96,7 @@ pub fn mix_window(
         } else {
             ((avail_src_frames as f64) / speed).ceil().max(0.0) as usize
         };
+        let max_dur_from_src_us = frame_to_us(max_timeline_frames_from_src);
 
         let (clip_timeline_frames, clip_dur_us) = match track.duration_us {
             Some(dur_us) => {
@@ -103,12 +104,12 @@ pub fn mix_window(
                     continue;
                 }
                 let requested_frames = us_to_48k_frames(dur_us).max(0) as usize;
-                (requested_frames.min(max_timeline_frames_from_src), dur_us)
+                (
+                    requested_frames.min(max_timeline_frames_from_src),
+                    dur_us.min(max_dur_from_src_us),
+                )
             }
-            None => (
-                max_timeline_frames_from_src,
-                frame_to_us(max_timeline_frames_from_src),
-            ),
+            None => (max_timeline_frames_from_src, max_dur_from_src_us),
         };
         if clip_timeline_frames == 0 {
             continue;

@@ -275,6 +275,7 @@ fn playback_worker_loop(
     let mut seen_seek_gen = 0u64;
     let mut seen_project_gen = 0u64;
     let mut seen_config_gen = 0u64;
+    let mut was_playing = false;
     let mut needs_seek = true;
     let mut user_seek_pending = true;
     let mut next_play_t_us: Micros = 0;
@@ -288,6 +289,7 @@ fn playback_worker_loop(
 
         let is_playing = shared.playing.load(Ordering::Acquire);
         if !is_playing {
+            was_playing = false;
             let cur_seek = shared.seek_gen.load(Ordering::Acquire);
             let cur_proj = shared.project_gen.load(Ordering::Acquire);
             let cur_cfg = shared.config_gen.load(Ordering::Acquire);
@@ -313,8 +315,10 @@ fn playback_worker_loop(
                 let target_us = clock.position_us().max(0);
                 match pool.resolve_frame_at(&project, target_us, w, h, false) {
                     Ok(frame) => {
-                        let newest_seek = shared.seek_gen.load(Ordering::Acquire);
-                        let is_stale = newest_seek != seen_seek_gen;
+                        let is_stale = shared.seek_gen.load(Ordering::Acquire) != seen_seek_gen
+                            || shared.project_gen.load(Ordering::Acquire) != seen_project_gen
+                            || shared.config_gen.load(Ordering::Acquire) != seen_config_gen
+                            || shared.playing.load(Ordering::Acquire);
                         let mut out = shared.output.lock().unwrap_or_else(|e| e.into_inner());
                         if !is_stale || out.frame.is_none() {
                             if let Some(b) = frame.primary_backend {
@@ -344,15 +348,16 @@ fn playback_worker_loop(
             {
                 guard = shared.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            if shared.playing.load(Ordering::Acquire) {
-                needs_seek = true;
-                user_seek_pending = true;
-                consecutive_drops = 0;
-            }
             continue;
         }
 
         // Playing mode
+        if !was_playing {
+            was_playing = true;
+            needs_seek = true;
+            user_seek_pending = true;
+            consecutive_drops = 0;
+        }
         let cur_seek = shared.seek_gen.load(Ordering::Acquire);
         let cur_proj = shared.project_gen.load(Ordering::Acquire);
         let cur_cfg = shared.config_gen.load(Ordering::Acquire);
@@ -390,11 +395,27 @@ fn playback_worker_loop(
             next_play_t_us
         };
 
-        if duration_us <= 0 || target_t_us >= duration_us {
-            clock.pause();
-            clock.seek(duration_us.max(0));
-            shared.playing.store(false, Ordering::Release);
-            seen_seek_gen = shared.seek_gen.load(Ordering::Acquire);
+        if duration_us <= 0 {
+            if shared.seek_gen.load(Ordering::Acquire) == seen_seek_gen {
+                clock.pause();
+                clock.seek(0);
+                shared.playing.store(false, Ordering::Release);
+            }
+            let mut out = shared.output.lock().unwrap_or_else(|e| e.into_inner());
+            out.frame = Some(Arc::new(ResolvedFrame {
+                timeline_pts_us: 0,
+                layers: Vec::new(),
+                primary_backend: None,
+            }));
+            continue;
+        }
+
+        if target_t_us >= duration_us {
+            if shared.seek_gen.load(Ordering::Acquire) == seen_seek_gen {
+                clock.pause();
+                clock.seek(duration_us);
+                shared.playing.store(false, Ordering::Release);
+            }
             continue;
         }
 

@@ -37,19 +37,41 @@ pub fn export_project<F>(
 where
     F: FnMut(f32),
 {
-    let effective: Project = if config.use_in_out
+    let (effective, duration_us) = if config.use_in_out
         && let Some((in_us, out_us)) = project.play_range_us()
     {
-        project.cropped_to_range(in_us, out_us)
+        let cropped = project.cropped_to_range(in_us, out_us);
+        (cropped, out_us.saturating_sub(in_us))
     } else {
-        project.clone()
+        let dur = project.duration_us();
+        (project.clone(), dur)
     };
 
-    let duration_us = effective.duration_us();
     if duration_us <= 0 {
         return Err(ExportError::EncodeFailed(
             "project timeline has zero duration".to_string(),
         ));
+    }
+
+    if config.codec != ExportCodec::Wav {
+        if effective.width == 0 || effective.height == 0 {
+            return Err(ExportError::EncodeFailed(format!(
+                "video dimensions must be non-zero, got {}x{}",
+                effective.width, effective.height
+            )));
+        }
+        if !effective.width.is_multiple_of(2) || !effective.height.is_multiple_of(2) {
+            return Err(ExportError::EncodeFailed(format!(
+                "video dimensions must be even for 4:2:0 encoding, got {}x{}",
+                effective.width, effective.height
+            )));
+        }
+        if effective.fps.num == 0 || effective.fps.den == 0 {
+            return Err(ExportError::EncodeFailed(format!(
+                "invalid project fps {}/{}",
+                effective.fps.num, effective.fps.den
+            )));
+        }
     }
 
     // Decode each unique referenced audio asset once into 48 kHz stereo PCM.

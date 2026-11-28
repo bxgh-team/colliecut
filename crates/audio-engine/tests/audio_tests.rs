@@ -221,6 +221,54 @@ fn mix_window_resamples_linearly_for_double_and_half_speed() {
 }
 
 #[test]
+fn mix_window_ignores_non_finite_gain_and_clamps_fade_out_to_available_pcm() {
+    // Non-finite gain must not poison mix with NaN/Inf.
+    let nan_track = AudioTrackSource {
+        samples_48k_stereo: Arc::new(vec![0.5; 4800 * 2]),
+        offset_us: 0,
+        source_start_us: 0,
+        duration_us: None,
+        speed: 1.0,
+        gain: f32::NAN,
+        fade_in_us: 0,
+        fade_out_us: 0,
+    };
+    let good_track = AudioTrackSource {
+        samples_48k_stereo: Arc::new(vec![0.4; 4800 * 2]),
+        offset_us: 0,
+        source_start_us: 0,
+        duration_us: None,
+        speed: 1.0,
+        gain: 1.0,
+        fade_in_us: 0,
+        fade_out_us: 0,
+    };
+    let mut out = vec![0.0f32; 16];
+    mix_window(&[nan_track, good_track], 0, 8, &mut out);
+    assert!((out[0] - 0.4).abs() < 1e-5);
+
+    // 100ms PCM (4800 frames), but duration_us is 200ms with 40ms fade-out:
+    // fade-out must clamp to actual PCM end (100ms), so at 80ms (frame 3840) gain is ~0.5.
+    let short_pcm = AudioTrackSource {
+        samples_48k_stereo: Arc::new(vec![0.8; 4800 * 2]),
+        offset_us: 0,
+        source_start_us: 0,
+        duration_us: Some(200_000),
+        speed: 1.0,
+        gain: 1.0,
+        fade_in_us: 0,
+        fade_out_us: 40_000,
+    };
+    let mut fade_out = vec![0.0f32; 8];
+    mix_window(&[short_pcm], 3840, 4, &mut fade_out);
+    assert!(
+        (fade_out[0] - 0.4).abs() < 0.05,
+        "expected fade-out clamped to PCM end (~0.4 at 80ms/100ms), got {}",
+        fade_out[0]
+    );
+}
+
+#[test]
 fn master_clock_advances_within_40ms_of_wall_time_and_respects_pause_seek() {
     let engine = AudioEngine::start(vec![]);
     let clock = engine.clock();

@@ -359,3 +359,190 @@ fn export_project_produces_valid_16x9_mp4_9x16_inout_mp4_and_wav() {
     let _ = std::fs::remove_file(&wav_out);
     let _ = std::fs::remove_file(&png_path);
 }
+
+#[test]
+fn set_project_empty_while_playing_clears_monitor_and_pauses() {
+    let mut project = Project::new("NonEmpty");
+    project.width = 320;
+    project.height = 180;
+    let v1 = project.video_tracks[0].id.clone();
+    project.insert_solid_clip(Rgba::new(0.8, 0.2, 0.2, 1.0), Some(&v1), 0, 5_000_000);
+
+    let controller = TimelinePlaybackController::new(
+        Arc::new(project),
+        HashMap::new(),
+        DecodeBackend::Auto,
+    );
+    controller.set_render_size(320, 180);
+
+    // Wait for initial solid frame.
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(2) {
+        if controller
+            .latest_frame()
+            .is_some_and(|f| !f.layers.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        controller
+            .latest_frame()
+            .is_some_and(|f| !f.layers.is_empty()),
+        "expected initial solid frame"
+    );
+
+    // Start playing, then swap to an empty project while playing.
+    controller.play();
+    std::thread::sleep(Duration::from_millis(40));
+    controller.set_project(Arc::new(Project::new("Empty")), HashMap::new());
+
+    let t1 = Instant::now();
+    let mut cleared = false;
+    while t1.elapsed() < Duration::from_secs(2) {
+        if let Some(frame) = controller.latest_frame()
+            && frame.layers.is_empty()
+            && !controller.is_playing()
+        {
+            cleared = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        cleared,
+        "expected monitor layers to clear to empty and playback to pause on empty project"
+    );
+}
+
+#[test]
+fn pause_scrub_play_resumes_from_scrubbed_position_without_stalling() {
+    let mut project = Project::new("PauseScrubPlay");
+    project.width = 320;
+    project.height = 180;
+    let v1 = project.video_tracks[0].id.clone();
+    project.insert_solid_clip(Rgba::new(0.2, 0.7, 0.4, 1.0), Some(&v1), 0, 5_000_000);
+
+    let controller = TimelinePlaybackController::new(
+        Arc::new(project),
+        HashMap::new(),
+        DecodeBackend::Auto,
+    );
+    controller.set_render_size(320, 180);
+
+    // Start playing from 0, advance slightly, then quickly pause -> seek(2.0s) -> play().
+    controller.play();
+    std::thread::sleep(Duration::from_millis(50));
+    controller.pause();
+    controller.seek(2_000_000);
+    controller.play();
+
+    let t0 = Instant::now();
+    let mut resumed_past_2s = false;
+    while t0.elapsed() < Duration::from_secs(2) {
+        if let Some(frame) = controller.latest_frame()
+            && frame.timeline_pts_us >= 2_000_000
+            && controller.position_us() > 2_050_000
+        {
+            resumed_past_2s = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    controller.pause();
+    assert!(
+        resumed_past_2s,
+        "expected pause -> scrub -> play to advance cleanly past 2.0s (pos={}, frame={:?})",
+        controller.position_us(),
+        controller.latest_frame().map(|f| f.timeline_pts_us)
+    );
+}
+
+#[test]
+fn same_asset_cross_dissolve_and_4x_speed_sequential_decode() {
+    let mut project = Project::new("SameAssetDissolveAnd4x");
+    project.width = 320;
+    project.height = 180;
+    let asset = asset_from_path(&fixture_path("4k_h264_30.mp4"));
+    let asset_id = project.add_asset(asset);
+    let v1 = project.video_tracks[0].id.clone();
+
+    // Insert Clip 1 [0..1.0s) and Clip 2 [1.0s..2.0s) from the SAME asset with 0.5s Cross-Dissolve.
+    let c1 = project.insert_asset_at(&asset_id, Some(&v1), 0)[0].clone();
+    assert!(project.trim_clip_tail(&c1, 1_000_000));
+
+    let c2 = project.insert_asset_at(&asset_id, Some(&v1), 1_000_000)[0].clone();
+    assert!(project.trim_clip_tail(&c2, 2_000_000));
+    if let Some(clip) = project.clip_mut(&c2) {
+        clip.source_start_us = 1_500_000;
+        clip.transition_in = Some(Transition {
+            kind: TransitionKind::CrossDissolve,
+            duration_us: 500_000,
+        });
+    }
+
+    let mut pool = TimelineDecoderPool::new(DecodeBackend::Auto);
+    let dissolve_frame = pool
+        .resolve_frame_at(&project, 1_250_000, 320, 180, false)
+        .unwrap();
+    assert_eq!(
+        dissolve_frame.layers.len(),
+        2,
+        "same-asset cross-dissolve must resolve both outgoing and incoming video layers"
+    );
+    assert_eq!(pool.open_decoder_count(), 2);
+
+    // 4.0x speed sequential playback: each 33.3ms timeline step advances source time by ~133.3ms (4 frames).
+    let mut fast_proj = Project::new("4xSeq");
+    let fast_aid = fast_proj.add_asset(asset_from_path(&fixture_path("4k_h264_30.mp4")));
+    let fv1 = fast_proj.video_tracks[0].id.clone();
+    let fc = fast_proj.insert_asset_at(&fast_aid, Some(&fv1), 0)[0].clone();
+    assert!(fast_proj.set_clip_speed(&fc, 4.0));
+
+    let mut last_pts: Option<i64> = None;
+    for step in 0..8 {
+        let t_us = step * 33_333;
+        let frame = pool
+            .resolve_frame_at(&fast_proj, t_us, 320, 180, true)
+            .unwrap();
+        let ResolvedLayerSource::Video(ref decoded) = frame.layers[0].source else {
+            panic!("expected video layer");
+        };
+        if let Some(prev) = last_pts {
+            assert!(
+                decoded.pts_us > prev,
+                "4x sequential decode did not advance at step {step}: prev={prev}, cur={}",
+                decoded.pts_us
+            );
+        }
+        last_pts = Some(decoded.pts_us);
+    }
+}
+
+#[test]
+fn export_project_preserves_trailing_in_out_gap_duration() {
+    let mut project = Project::new("TrailingGapInOut");
+    project.width = 320;
+    project.height = 180;
+    let v1 = project.video_tracks[0].id.clone();
+    // Clip covers [0..0.5s), but In/Out spans [0..1.0s) leaving a 0.5s trailing black gap.
+    project.insert_solid_clip(Rgba::new(0.9, 0.5, 0.1, 1.0), Some(&v1), 0, 500_000);
+    project.in_point_us = Some(0);
+    project.out_point_us = Some(1_000_000);
+
+    let out_mp4 = unique_temp_path("trailing_gap_inout.mp4");
+    let cfg = ProjectExportConfig {
+        output_path: out_mp4.clone(),
+        codec: ExportCodec::H264,
+        quality: ExportQuality::Web,
+        use_in_out: true,
+        backend: DecodeBackend::Auto,
+    };
+    let report = export_project(&project, &cfg, |_| {}).unwrap();
+    assert_eq!(
+        report.frames_written, 30,
+        "expected full 1.0s (30 frames) preserved for In/Out range with trailing gap"
+    );
+    let _ = std::fs::remove_file(&out_mp4);
+}

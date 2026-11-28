@@ -28,10 +28,11 @@ pub const MAX_OPEN_DECODERS: usize = 8;
 const MAX_CACHED_IMAGES: usize = 32;
 
 /// Maximum forward sequential frames stepped via `next_frame()` before falling back to `seek_exact`.
-const SEQUENTIAL_STEP_LIMIT_FRAMES: i64 = 3;
+/// Sized to cover up to 4.0x playback speed without triggering keyframe seeks.
+const SEQUENTIAL_STEP_LIMIT_FRAMES: i64 = 8;
 
 /// Maximum `next_frame()` calls allowed inside one sequential step (guards VFR streams).
-const MAX_SEQUENTIAL_NEXT_CALLS: usize = 8;
+const MAX_SEQUENTIAL_NEXT_CALLS: usize = 16;
 
 /// Resolved CPU-side pixel payload for a single visual layer at a timeline timestamp.
 #[derive(Debug, Clone)]
@@ -61,7 +62,7 @@ pub struct ResolvedFrame {
     pub primary_backend: Option<DecodeBackend>,
 }
 
-type DecoderKey = (AssetId, usize);
+type DecoderKey = (AssetId, usize, usize);
 
 struct DecoderEntry {
     path: PathBuf,
@@ -135,7 +136,8 @@ impl TimelineDecoderPool {
         }
 
         let loaded = Arc::new(load_image_rgba(path)?);
-        if self.images.len() >= MAX_CACHED_IMAGES
+        if !self.images.contains_key(asset_id)
+            && self.images.len() >= MAX_CACHED_IMAGES
             && let Some(lru_id) = self
                 .images
                 .iter()
@@ -215,10 +217,10 @@ impl TimelineDecoderPool {
             };
 
             let base = (asset_id.clone(), active.track_index);
-            let occ = key_occurrences.entry(base).or_insert(0);
-            let slot_track = active.track_index.saturating_add((*occ).saturating_mul(10_000));
-            *occ += 1;
-            let key = (asset_id.clone(), slot_track);
+            let occ_ref = key_occurrences.entry(base).or_insert(0);
+            let occurrence = *occ_ref;
+            *occ_ref += 1;
+            let key = (asset_id.clone(), active.track_index, occurrence);
             let path = PathBuf::from(&asset.path);
 
             let existing = self.decoders.remove(&key).filter(|entry| entry.path == path);
@@ -287,13 +289,26 @@ impl TimelineDecoderPool {
                     .collect()
             });
 
+            let mut first_err: Option<MediaError> = None;
             for res in results {
-                let mut item = res?;
-                item.entry.last_used = self.next_seq();
-                self.decoders.insert(item.key, item.entry);
-                if let Some(frame) = item.frame {
-                    decoded_video.insert(item.layer_idx, (frame, item.backend));
+                match res {
+                    Ok(mut item) => {
+                        item.entry.last_used = self.next_seq();
+                        self.decoders.insert(item.key, item.entry);
+                        if let Some(frame) = item.frame {
+                            decoded_video.insert(item.layer_idx, (frame, item.backend));
+                        }
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
+            }
+            self.evict_lru_decoders();
+            if let Some(err) = first_err {
+                return Err(err);
             }
         } else if let Some(job) = video_jobs.into_iter().next() {
             let mut item = decode_job(job)?;
@@ -302,9 +317,8 @@ impl TimelineDecoderPool {
             if let Some(frame) = item.frame {
                 decoded_video.insert(item.layer_idx, (frame, item.backend));
             }
+            self.evict_lru_decoders();
         }
-
-        self.evict_lru_decoders();
 
         let mut layers = Vec::with_capacity(active_layers.len());
         let mut primary_backend: Option<DecodeBackend> = None;
@@ -447,7 +461,7 @@ fn decode_entry_at(
                     }
                 }
             }
-            return Ok(entry.last_frame.clone());
+            // Exhausted sequential next_frame() budget (e.g., dense VFR burst); fall through to exact seek.
         }
     }
 

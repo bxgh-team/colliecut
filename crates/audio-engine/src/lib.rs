@@ -26,39 +26,58 @@ pub fn crate_ready() -> bool {
     true
 }
 
+struct TracksState {
+    current: Arc<Vec<AudioTrackSource>>,
+    retired: Option<Arc<Vec<AudioTrackSource>>>,
+}
+
 struct TracksSlot {
     version: AtomicU64,
-    tracks: Mutex<Arc<Vec<AudioTrackSource>>>,
+    state: Mutex<TracksState>,
 }
 
 impl TracksSlot {
     fn new(tracks: Vec<AudioTrackSource>) -> Self {
         Self {
             version: AtomicU64::new(0),
-            tracks: Mutex::new(Arc::new(tracks)),
+            state: Mutex::new(TracksState {
+                current: Arc::new(tracks),
+                retired: None,
+            }),
         }
     }
 
     fn set(&self, tracks: Vec<AudioTrackSource>) {
-        {
-            let mut guard = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Arc::new(tracks);
-        }
+        // Allocate before acquiring lock and drop old Arcs after releasing lock so neither
+        // allocation nor deallocation happens inside the lock or on the RT audio thread.
+        let new_tracks = Arc::new(tracks);
+        let (old_current, old_retired) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let old_current = std::mem::replace(&mut guard.current, new_tracks);
+            let old_retired = guard.retired.take();
+            (old_current, old_retired)
+        };
+        drop(old_current);
+        drop(old_retired);
         self.version.fetch_add(1, Ordering::AcqRel);
     }
 
     fn current(&self) -> (u64, Arc<Vec<AudioTrackSource>>) {
         let ver = self.version.load(Ordering::Acquire);
-        let guard = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
-        (ver, Arc::clone(&*guard))
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (ver, Arc::clone(&guard.current))
     }
 
     fn try_refresh(&self, current_ver: &mut u64, local: &mut Arc<Vec<AudioTrackSource>>) {
         let ver = self.version.load(Ordering::Acquire);
         if ver != *current_ver
-            && let Ok(guard) = self.tracks.try_lock()
+            && let Ok(mut guard) = self.state.try_lock()
         {
-            *local = Arc::clone(&*guard);
+            let next = Arc::clone(&guard.current);
+            let old = std::mem::replace(local, next);
+            if guard.retired.is_none() {
+                guard.retired = Some(old);
+            }
             *current_ver = ver;
         }
     }
