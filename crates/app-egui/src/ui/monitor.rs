@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -84,7 +84,24 @@ impl MonitorRenderer {
         self.asset_thumbnails.clear();
     }
 
+    /// Prunes cached thumbnail textures whose asset is no longer present in `assets`
+    /// (for example after Undo of an import or asset removal).
+    pub fn retain_thumbnails(&mut self, assets: &[MediaAsset]) {
+        let active: HashSet<&AssetId> = assets.iter().map(|a| &a.id).collect();
+        self.asset_thumbnails.retain(|id, _| active.contains(id));
+    }
+
     pub fn invalidate_preview(&mut self) {
+        self.last_rendered_frame = None;
+        self.rendered_empty = false;
+    }
+
+    /// Releases GPU-registered preview texture and cached thumbnail handles on app shutdown.
+    pub fn destroy(&mut self) {
+        self.asset_thumbnails.clear();
+        if let Some(old) = self.preview_target.take() {
+            self.render_state.renderer.write().free_texture(&old.id);
+        }
         self.last_rendered_frame = None;
         self.rendered_empty = false;
     }

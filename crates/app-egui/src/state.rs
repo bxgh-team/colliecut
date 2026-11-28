@@ -156,6 +156,7 @@ pub struct EditorState {
     live_revision: u64,
     drag_baseline: Option<Arc<Project>>,
     drag_preview: Option<Project>,
+    drag_owner: Option<String>,
     pub export_modal_open: bool,
     pub export_path: PathBuf,
     pub export_codec: ExportCodec,
@@ -198,6 +199,7 @@ impl EditorState {
             live_revision: 0,
             drag_baseline: None,
             drag_preview: None,
+            drag_owner: None,
             export_modal_open: false,
             export_path: PathBuf::from("export.mp4"),
             export_codec: ExportCodec::H264,
@@ -219,6 +221,10 @@ impl EditorState {
         self.drag_preview.is_some()
     }
 
+    pub fn drag_owner(&self) -> Option<&str> {
+        self.drag_owner.as_deref()
+    }
+
     /// Monotonic revision counter bumped on every committed edit, undo/redo, project load, or
     /// live drag-preview update so playback controllers can sync without polling deep equality.
     pub fn live_revision(&self) -> u64 {
@@ -235,6 +241,23 @@ impl EditorState {
             let baseline = Arc::clone(self.history.current());
             self.drag_preview = Some((*baseline).clone());
             self.drag_baseline = Some(baseline);
+            self.drag_owner = None;
+        }
+    }
+
+    /// Starts a coalesced drag-edit session owned by `owner`. If a different widget currently
+    /// owns an active drag session, that prior session is cleanly committed first so edits are
+    /// never merged across unrelated controls or lost on focus handoff.
+    pub fn begin_drag_edit_for(&mut self, owner: impl Into<String>) {
+        let owner = owner.into();
+        if self.drag_preview.is_some() && self.drag_owner.as_deref() != Some(owner.as_str()) {
+            self.finish_drag_edit("Edit");
+        }
+        if self.drag_preview.is_none() {
+            let baseline = Arc::clone(self.history.current());
+            self.drag_preview = Some((*baseline).clone());
+            self.drag_baseline = Some(baseline);
+            self.drag_owner = Some(owner);
         }
     }
 
@@ -242,6 +265,18 @@ impl EditorState {
     pub fn update_drag_edit(&mut self, f: impl FnOnce(&mut Project)) {
         if self.drag_preview.is_none() {
             self.begin_drag_edit();
+        }
+        if let Some(preview) = self.drag_preview.as_mut() {
+            f(preview);
+            self.bump_live_revision();
+        }
+    }
+
+    /// Mutates the provisional drag-preview project owned by `owner`.
+    pub fn update_drag_edit_for(&mut self, owner: impl Into<String>, f: impl FnOnce(&mut Project)) {
+        let owner = owner.into();
+        if self.drag_preview.is_none() || self.drag_owner.as_deref() != Some(owner.as_str()) {
+            self.begin_drag_edit_for(owner);
         }
         if let Some(preview) = self.drag_preview.as_mut() {
             f(preview);
@@ -264,10 +299,29 @@ impl EditorState {
         }
     }
 
+    /// Recomputes the provisional drag-preview project owned by `owner` from its drag baseline.
+    pub fn update_drag_edit_from_baseline_for(
+        &mut self,
+        owner: impl Into<String>,
+        f: impl FnOnce(&mut Project),
+    ) {
+        let owner = owner.into();
+        if self.drag_baseline.is_none() || self.drag_owner.as_deref() != Some(owner.as_str()) {
+            self.begin_drag_edit_for(owner);
+        }
+        if let Some(baseline) = self.drag_baseline.as_ref() {
+            let mut preview = (**baseline).clone();
+            f(&mut preview);
+            self.drag_preview = Some(preview);
+            self.bump_live_revision();
+        }
+    }
+
     /// Commits a coalesced drag-edit session as a single Undo step if the project changed.
     pub fn finish_drag_edit(&mut self, label: impl Into<String>) -> bool {
         let baseline = self.drag_baseline.take();
         let preview = self.drag_preview.take();
+        self.drag_owner = None;
         if let (Some(base), Some(next)) = (baseline, preview)
             && next != *base
         {
@@ -279,11 +333,21 @@ impl EditorState {
         false
     }
 
+    /// Commits a coalesced drag-edit session only if `owner` still owns it, preventing a
+    /// previous widget's delayed `lost_focus` from prematurely finishing a newly started drag.
+    pub fn finish_drag_edit_for(&mut self, owner: &str, label: impl Into<String>) -> bool {
+        if self.drag_owner.as_deref() != Some(owner) {
+            return false;
+        }
+        self.finish_drag_edit(label)
+    }
+
     /// Discards any in-progress drag preview and restores the committed project state.
     pub fn cancel_drag_edit(&mut self) {
         let had_preview = self.drag_preview.is_some();
         self.drag_baseline = None;
         self.drag_preview = None;
+        self.drag_owner = None;
         if had_preview {
             self.bump_live_revision();
         }

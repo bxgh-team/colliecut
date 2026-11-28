@@ -19,9 +19,12 @@ use clap::Parser;
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke};
 use media_engine::{ExportCodec, ExportError};
 use project_model::time::Micros;
-use timeline_engine::{ProjectExportConfig, TimelinePlaybackController};
+use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
+
+const PREVIEW_SETTLE_TIMEOUT: Duration = Duration::from_millis(350);
+const THUMB_POLL_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Parser)]
 #[command(name = "colliecut", about = "CollieCut Minimalist Video Editor")]
@@ -37,6 +40,9 @@ struct CollieCutApp {
     playback: TimelinePlaybackController,
     export_job: Option<ExportJob>,
     last_synced_live_rev: u64,
+    last_seen_frame: Option<Arc<ResolvedFrame>>,
+    pending_preview_until: Option<Instant>,
+    thumbs_poll_until: Option<Instant>,
 }
 
 impl CollieCutApp {
@@ -51,14 +57,18 @@ impl CollieCutApp {
             .ok_or_else(|| anyhow::anyhow!("eframe must be configured with the wgpu renderer"))?;
 
         let mut state = EditorState::new();
-        if let Some(path) = initial_project
-            && let Err(err) = state.open_project(&path)
-        {
-            warn!(path = %path.display(), error = %err, "failed to open startup project");
-            state.status_message = Some(format!(
-                "{}: {err}",
-                tr(state.lang, TextKey::StatusProjectOpenFailed)
-            ));
+        let mut opened_any = false;
+        if let Some(path) = initial_project {
+            match state.open_project(&path) {
+                Ok(()) => opened_any = true,
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to open startup project");
+                    state.status_message = Some(format!(
+                        "{}: {err}",
+                        tr(state.lang, TextKey::StatusProjectOpenFailed)
+                    ));
+                }
+            }
         }
 
         let renderer = MonitorRenderer::new(render_state)?;
@@ -75,17 +85,32 @@ impl CollieCutApp {
             playback,
             export_job: None,
             last_synced_live_rev,
+            last_seen_frame: None,
+            pending_preview_until: Some(Instant::now() + PREVIEW_SETTLE_TIMEOUT),
+            thumbs_poll_until: opened_any.then(|| Instant::now() + THUMB_POLL_TIMEOUT),
         })
+    }
+
+    fn mark_preview_pending(&mut self) {
+        self.pending_preview_until = Some(Instant::now() + PREVIEW_SETTLE_TIMEOUT);
+    }
+
+    fn mark_thumbs_pending(&mut self) {
+        self.thumbs_poll_until = Some(Instant::now() + THUMB_POLL_TIMEOUT);
     }
 
     fn sync_project_to_playback(&mut self) {
         let rev = self.state.live_revision();
         if rev != self.last_synced_live_rev {
             let snapshot = Arc::new(self.state.active_project().clone());
+            self.renderer.retain_thumbnails(&snapshot.assets);
             self.playback
                 .set_project(snapshot, self.state.asset_cache.audio_pcm.clone());
             self.last_synced_live_rev = rev;
             self.state.project_revision_synced = self.state.history.current_revision();
+            if !self.state.playing {
+                self.mark_preview_pending();
+            }
         }
     }
 
@@ -95,8 +120,8 @@ impl CollieCutApp {
             .into_iter()
             .filter_map(|f| f.path)
             .collect();
-        if !paths.is_empty() {
-            self.state.import_media_paths(&paths);
+        if !paths.is_empty() && self.state.import_media_paths(&paths) > 0 {
+            self.mark_thumbs_pending();
         }
     }
 
@@ -142,6 +167,9 @@ impl CollieCutApp {
         let clamped = target_us.clamp(0, dur);
         self.state.playhead_us = clamped;
         self.playback.seek(clamped);
+        if !self.state.playing {
+            self.mark_preview_pending();
+        }
     }
 
     fn start_export(&mut self) {
@@ -194,7 +222,9 @@ impl CollieCutApp {
             self.state.new_project();
             self.renderer.clear_thumbnails();
             self.renderer.invalidate_preview();
+            self.thumbs_poll_until = None;
             self.playback.seek(0);
+            self.mark_preview_pending();
         }
 
         if actions.open_project_dialog
@@ -205,7 +235,9 @@ impl CollieCutApp {
                 Ok(()) => {
                     self.renderer.clear_thumbnails();
                     self.renderer.invalidate_preview();
+                    self.mark_thumbs_pending();
                     self.playback.seek(0);
+                    self.mark_preview_pending();
                 }
                 Err(err) => {
                     self.state.status_message = Some(format!(
@@ -266,12 +298,14 @@ impl CollieCutApp {
 
         if actions.import_media_dialog {
             let paths = file_dialog::pick_media_files();
-            if !paths.is_empty() {
-                self.state.import_media_paths(&paths);
+            if !paths.is_empty() && self.state.import_media_paths(&paths) > 0 {
+                self.mark_thumbs_pending();
             }
         }
-        if !actions.import_paths.is_empty() {
-            self.state.import_media_paths(&actions.import_paths);
+        if !actions.import_paths.is_empty()
+            && self.state.import_media_paths(&actions.import_paths) > 0
+        {
+            self.mark_thumbs_pending();
         }
 
         if let Some(asset_id) = actions.append_asset {
@@ -379,16 +413,45 @@ impl CollieCutApp {
         }
     }
 
-    fn has_pending_thumbnails(&self) -> bool {
-        self.state
+    fn has_pending_thumbnails(&mut self) -> bool {
+        let Some(until) = self.thumbs_poll_until else {
+            return false;
+        };
+        if Instant::now() >= until {
+            self.thumbs_poll_until = None;
+            return false;
+        }
+        let any_unready = self
+            .state
             .asset_cache
             .scrub_caches
             .values()
-            .any(|cache| cache.ready_count() == 0)
+            .any(|cache| cache.ready_count() == 0);
+        if !any_unready {
+            self.thumbs_poll_until = None;
+        }
+        any_unready
+    }
+
+    fn has_pending_preview(&mut self) -> bool {
+        let Some(until) = self.pending_preview_until else {
+            return false;
+        };
+        if Instant::now() >= until {
+            self.pending_preview_until = None;
+            return false;
+        }
+        true
     }
 }
 
 impl eframe::App for CollieCutApp {
+    fn on_exit(&mut self) {
+        self.pause_playback();
+        let _ = self.export_job.take();
+        self.renderer.destroy();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_dropped_files(ctx);
         self.poll_export_job();
@@ -420,15 +483,27 @@ impl eframe::App for CollieCutApp {
 
         let latest_frame = self.playback.latest_frame();
         let telemetry = self.playback.telemetry();
+        let frame_changed = match (&self.last_seen_frame, &latest_frame) {
+            (Some(prev), Some(next)) => !Arc::ptr_eq(prev, next),
+            (None, None) => false,
+            _ => true,
+        };
+        if frame_changed {
+            self.last_seen_frame = latest_frame.clone();
+            self.pending_preview_until = None;
+        }
         let waiting_for_frame = latest_frame.is_none();
         self.renderer
             .update_preview(latest_frame, target_w, target_h, effective_scale);
 
+        let pending_preview = self.has_pending_preview();
+        let pending_thumbs = self.has_pending_thumbnails();
         if !self.state.playing
             && (self.state.is_scrubbing
                 || self.export_job.is_some()
                 || waiting_for_frame
-                || self.has_pending_thumbnails())
+                || pending_preview
+                || pending_thumbs)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -570,6 +645,9 @@ impl eframe::App for CollieCutApp {
 
         self.apply_actions(actions);
         self.sync_project_to_playback();
+        if !self.state.playing && (self.has_pending_preview() || self.has_pending_thumbnails()) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 }
 

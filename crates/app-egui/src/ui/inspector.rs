@@ -66,22 +66,36 @@ pub fn apply_coalesced_edit_mode(
     from_baseline: bool,
     apply: impl FnOnce(&mut Project),
 ) {
+    apply_coalesced_edit_for(state, undo_label, event, undo_label, from_baseline, apply);
+}
+
+/// Applies a coalesced edit isolated to `owner` so a delayed `lost_focus` from a previous widget
+/// cannot prematurely finish a newly started drag on another widget.
+pub fn apply_coalesced_edit_for(
+    state: &mut EditorState,
+    owner: &str,
+    event: CoalescedEvent,
+    undo_label: &str,
+    from_baseline: bool,
+    apply: impl FnOnce(&mut Project),
+) {
     if event.drag_started {
-        state.begin_drag_edit();
+        state.begin_drag_edit_for(owner);
     }
+    let owned_drag = state.is_dragging_edit() && state.drag_owner() == Some(owner);
     if event.changed {
-        if event.dragged || event.has_focus || state.is_dragging_edit() {
+        if event.dragged || event.has_focus || owned_drag {
             if from_baseline {
-                state.update_drag_edit_from_baseline(apply);
+                state.update_drag_edit_from_baseline_for(owner, apply);
             } else {
-                state.update_drag_edit(apply);
+                state.update_drag_edit_for(owner, apply);
             }
         } else {
             state.commit_edit(undo_label, apply);
         }
     }
-    if event.drag_stopped || (event.lost_focus && state.is_dragging_edit()) {
-        state.finish_drag_edit(undo_label);
+    if event.drag_stopped || (event.lost_focus && state.drag_owner() == Some(owner)) {
+        state.finish_drag_edit_for(owner, undo_label);
     }
 }
 
@@ -740,19 +754,19 @@ fn render_text_section(
             .desired_width(f32::INFINITY),
     );
     if text_resp.gained_focus() {
-        state.begin_drag_edit();
+        state.begin_drag_edit_for("inspector_text_content");
     }
     if text_resp.changed() {
         let cid = clip_id.clone();
         let next_text = text_buf.clone();
-        state.update_drag_edit(|p| {
+        state.update_drag_edit_for("inspector_text_content", |p| {
             if let Some(c) = p.clip_mut(&cid) {
                 c.text.text = next_text;
             }
         });
     }
     if text_resp.lost_focus() {
-        state.finish_drag_edit("Edit Text");
+        state.finish_drag_edit_for("inspector_text_content", "Edit Text");
     }
 
     let mut font_size = text_style.size;
@@ -895,7 +909,8 @@ fn inspector_slider_impl(
             let resp = ui.add(slider);
             let event = CoalescedEvent::from_response(&resp);
             let next_val = *value;
-            apply_coalesced_edit_mode(state, event, undo_label, from_baseline, |p| {
+            let owner = format!("inspector_slider:{undo_label}");
+            apply_coalesced_edit_for(state, &owner, event, undo_label, from_baseline, |p| {
                 apply(p, next_val);
             });
         });
@@ -919,13 +934,13 @@ fn coalesce_color_picker(
 
     if resp.changed() {
         if pointer_down || was_active {
-            state.update_drag_edit(apply);
+            state.update_drag_edit_for(id_salt, apply);
             ui.ctx().data_mut(|d| d.insert_temp(active_id, true));
         } else {
             state.commit_edit(undo_label, apply);
         }
     } else if was_active && !pointer_down {
-        state.finish_drag_edit(undo_label);
+        state.finish_drag_edit_for(id_salt, undo_label);
         ui.ctx().data_mut(|d| d.insert_temp(active_id, false));
     }
 }

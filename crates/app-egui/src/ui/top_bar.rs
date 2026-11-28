@@ -111,15 +111,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                 .text_color(theme::TEXT_PRIMARY),
         );
         if name_resp.gained_focus() {
-            state.begin_drag_edit();
+            state.begin_drag_edit_for("top_bar_project_name");
         }
         if name_resp.changed() {
-            state.update_drag_edit(|p| {
+            state.update_drag_edit_for("top_bar_project_name", |p| {
                 p.name = name_buf.clone();
             });
         }
         if name_resp.lost_focus() {
-            state.finish_drag_edit("Rename Project");
+            state.finish_drag_edit_for("top_bar_project_name", "Rename Project");
         }
 
         let is_dirty = state.history.is_dirty();

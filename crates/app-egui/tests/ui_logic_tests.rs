@@ -7,10 +7,12 @@ use app_egui::ui::export_modal::{
     update_export_path_extension,
 };
 use app_egui::ui::inspector::{
-    CoalescedEvent, apply_coalesced_edit, apply_coalesced_edit_mode, inspected_clip_id,
-    track_badge_label,
+    CoalescedEvent, apply_coalesced_edit, apply_coalesced_edit_for, apply_coalesced_edit_mode,
+    inspected_clip_id, track_badge_label,
 };
-use app_egui::ui::media_bin::{filter_assets, format_asset_duration, format_asset_metadata};
+use app_egui::ui::media_bin::{
+    card_body_interact_rect, filter_assets, format_asset_duration, format_asset_metadata,
+};
 use app_egui::ui::monitor::{
     compute_preview_render_size, fit_aspect_rect, next_edit_point, prev_edit_point,
     step_playhead_frames,
@@ -397,4 +399,100 @@ fn baseline_coalesced_speed_drag_avoids_drift_and_produces_one_undo_step() {
         |_| {},
     );
     assert_eq!(state.history.undo_len(), initial_undo_len);
+}
+
+#[test]
+fn media_card_body_interact_rect_excludes_append_button() {
+    let card_rect = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(230.0, 68.0));
+    let plus_btn_rect = egui::Rect::from_min_max(egui::pos2(202.0, 33.0), egui::pos2(224.0, 55.0));
+
+    let body = card_body_interact_rect(card_rect, plus_btn_rect);
+    assert!(body.contains(egui::pos2(50.0, 44.0)));
+    assert!(!body.contains(plus_btn_rect.center()));
+    assert!(body.max.x <= plus_btn_rect.min.x - 4.0 + f32::EPSILON);
+    assert_eq!(body.min, card_rect.min);
+    assert_eq!(body.max.y, card_rect.max.y);
+}
+
+#[test]
+fn drag_owner_handoff_prevents_previous_widget_blur_from_finishing_new_slider_drag() {
+    let mut state = EditorState::new();
+    let text_id = state.add_text_at_playhead().expect("text clip");
+    assert_eq!(state.history.undo_len(), 1);
+
+    // 1. User begins editing text content.
+    state.begin_drag_edit_for("inspector_text_content");
+    state.update_drag_edit_for("inspector_text_content", |p| {
+        p.clip_mut(&text_id).unwrap().text.text = "Hello 世界".to_string();
+    });
+    assert_eq!(state.drag_owner(), Some("inspector_text_content"));
+    assert_eq!(state.history.undo_len(), 1);
+
+    // 2. Before TextEdit's lost_focus fires, user starts dragging the Font Size slider.
+    //    That commits the previous owner's text edit cleanly and acquires ownership for Font Size.
+    apply_coalesced_edit_for(
+        &mut state,
+        "inspector_slider:Adjust Font Size",
+        CoalescedEvent {
+            drag_started: true,
+            changed: true,
+            dragged: true,
+            has_focus: false,
+            drag_stopped: false,
+            lost_focus: false,
+        },
+        "Adjust Font Size",
+        false,
+        |p| {
+            p.clip_mut(&text_id).unwrap().text.size = 140.0;
+        },
+    );
+    assert_eq!(state.history.undo_len(), 2);
+    assert_eq!(state.drag_owner(), Some("inspector_slider:Adjust Font Size"));
+    assert!(state.is_dragging_edit());
+
+    // 3. Delayed lost_focus from TextEdit fires — must NOT prematurely finish Font Size drag!
+    assert!(!state.finish_drag_edit_for("inspector_text_content", "Edit Text"));
+    assert!(state.is_dragging_edit());
+    assert_eq!(state.drag_owner(), Some("inspector_slider:Adjust Font Size"));
+    assert_eq!(state.history.undo_len(), 2);
+
+    // 4. Slider continues dragging and finally stops -> commits exactly 1 undo step for Font Size.
+    apply_coalesced_edit_for(
+        &mut state,
+        "inspector_slider:Adjust Font Size",
+        CoalescedEvent {
+            drag_started: false,
+            changed: true,
+            dragged: true,
+            has_focus: false,
+            drag_stopped: false,
+            lost_focus: false,
+        },
+        "Adjust Font Size",
+        false,
+        |p| {
+            p.clip_mut(&text_id).unwrap().text.size = 180.0;
+        },
+    );
+    apply_coalesced_edit_for(
+        &mut state,
+        "inspector_slider:Adjust Font Size",
+        CoalescedEvent {
+            drag_started: false,
+            changed: false,
+            dragged: false,
+            has_focus: false,
+            drag_stopped: true,
+            lost_focus: false,
+        },
+        "Adjust Font Size",
+        false,
+        |_| {},
+    );
+    assert!(!state.is_dragging_edit());
+    assert_eq!(state.drag_owner(), None);
+    assert_eq!(state.history.undo_len(), 3);
+    assert_eq!(state.active_project().clip(&text_id).unwrap().text.text, "Hello 世界");
+    assert!((state.active_project().clip(&text_id).unwrap().text.size - 180.0).abs() < 1e-6);
 }

@@ -53,6 +53,13 @@ pub fn format_asset_metadata(lang: Lang, asset: &MediaAsset) -> String {
     }
 }
 
+/// Computes the interactive body region of a media card excluding the trailing `+` append button
+/// so card click/drag hit-testing never occludes the `+` button.
+pub fn card_body_interact_rect(card_rect: Rect, append_btn_rect: Rect) -> Rect {
+    let right = (append_btn_rect.min.x - 4.0).clamp(card_rect.min.x, card_rect.max.x);
+    Rect::from_min_max(card_rect.min, pos2(right, card_rect.max.y))
+}
+
 /// Renders the left Media Library panel.
 pub fn show(
     ui: &mut egui::Ui,
@@ -248,6 +255,7 @@ pub fn show(
                     .inner_margin(egui::Margin::same(6));
 
                 let mut append_clicked = false;
+                let mut append_btn_rect = Rect::NOTHING;
                 let frame_resp = card_frame.show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(160.0));
                     ui.horizontal(|ui| {
@@ -287,24 +295,25 @@ pub fn show(
 
                         // Quick append `+` button
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
+                            let btn_resp = ui
                                 .add(
                                     egui::Button::new(RichText::new("+").strong().size(13.0))
                                         .fill(theme::BG_PANEL)
                                         .stroke(Stroke::new(1.0, theme::BORDER))
                                         .min_size(Vec2::new(22.0, 22.0)),
                                 )
-                                .on_hover_text(tr(lang, TextKey::AppendToTimeline))
-                                .clicked()
-                            {
+                                .on_hover_text(tr(lang, TextKey::AppendToTimeline));
+                            append_btn_rect = btn_resp.rect;
+                            if btn_resp.clicked() {
                                 append_clicked = true;
                             }
                         });
                     });
                 });
 
+                let interact_rect = card_body_interact_rect(frame_resp.response.rect, append_btn_rect);
                 let interact = ui.interact(
-                    frame_resp.response.rect,
+                    interact_rect,
                     ui.make_persistent_id(("media_card", &asset.id)),
                     Sense::click_and_drag(),
                 );
