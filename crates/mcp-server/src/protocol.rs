@@ -181,7 +181,14 @@ fn handle_tools_call(
         }
     };
 
-    let tool_result = execute_tool(host, draft_token, tool_name, &args);
+    let arg_draft_token = args
+        .get("draft_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_draft = draft_token.or(arg_draft_token);
+
+    let tool_result = execute_tool(host, effective_draft, tool_name, &args);
     jsonrpc_result(req_id, tool_result.to_mcp_json())
 }
 

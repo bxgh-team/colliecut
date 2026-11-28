@@ -640,3 +640,87 @@ fn stdio_bridge_forwards_over_10mib_response() {
         Some(payload_len)
     );
 }
+
+#[test]
+fn stdio_supports_draft_token_argument_isolation_and_atomic_commit() {
+    let host = make_host();
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "begin_draft", "arguments": { "token": "stdio-draft-1" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "add_title",
+                "arguments": {
+                    "draft_token": "stdio-draft-1",
+                    "text": "Draft Only Title",
+                    "start": 0.0,
+                    "duration": 2.0
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_project", "arguments": {} }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "get_project", "arguments": { "draft_token": "stdio-draft-1" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "commit_draft",
+                "arguments": { "draft_token": "stdio-draft-1", "label": "Stdio Draft Commit" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "get_project", "arguments": {} }
+        }),
+    ];
+
+    let input: String = reqs.iter().map(|r| format!("{r}\n")).collect();
+    let mut out = Vec::new();
+    run_stdio_with_host(&host, None, Cursor::new(input.as_bytes()), &mut out).expect("stdio run");
+    let rendered = String::from_utf8(out).expect("utf8");
+    let resps: Vec<Value> = rendered
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json"))
+        .collect();
+    assert_eq!(resps.len(), 6);
+
+    let parse_tool_json = |resp: &Value| -> Value {
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text");
+        serde_json::from_str(text).expect("tool json")
+    };
+
+    // Before commit: live project still has 0 clips, while draft has 1 clip!
+    let live_before = parse_tool_json(&resps[2]);
+    let draft_before = parse_tool_json(&resps[3]);
+    assert_eq!(live_before["clips"].as_array().unwrap().len(), 0);
+    assert_eq!(draft_before["clips"].as_array().unwrap().len(), 1);
+
+    // Commit reports changed=true and live now has 1 clip in 1 atomic Undo step!
+    let committed = parse_tool_json(&resps[4]);
+    assert_eq!(committed["changed"], true);
+    let live_after = parse_tool_json(&resps[5]);
+    assert_eq!(live_after["clips"].as_array().unwrap().len(), 1);
+    assert_eq!(host.state().history.undo_len(), 1);
+}
