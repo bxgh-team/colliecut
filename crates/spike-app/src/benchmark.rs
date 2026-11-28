@@ -185,6 +185,7 @@ pub fn run_benchmark(
     let mut last_target_b: Option<Micros> = None;
     let mut loop_base_us: Micros = 0;
     let mut last_raw_pts_a: Micros = 0;
+    let mut next_expected_pts_a: Micros = 0;
     let mut rendered_frames: usize = 0;
     let mut dropped_frames: usize = 0;
     let mut max_av_drift_ms: f64 = 0.0;
@@ -194,7 +195,25 @@ pub fn run_benchmark(
     let bench_start = Instant::now();
 
     for _ in 0..BENCHMARK_FRAME_COUNT {
-        let frame_a = match dec_a.next_frame()? {
+        let expected_a = next_expected_pts_a;
+        let (frame_a_res, secondary_res) = std::thread::scope(|s| {
+            let frame_b_ref = &mut frame_b_cur;
+            let last_target_b_ref = &mut last_target_b;
+            let handle_b = dec_b.as_mut().map(|db| {
+                s.spawn(move || {
+                    advance_secondary_frame(db, frame_b_ref, last_target_b_ref, expected_a)
+                })
+            });
+            let res_a = dec_a.next_frame();
+            let res_b = handle_b
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("secondary decode thread panicked"))?
+                })
+                .transpose();
+            (res_a, res_b)
+        });
+        let frame_a = match frame_a_res? {
             Some(f) => f,
             None => {
                 loop_base_us = loop_base_us.saturating_add(last_raw_pts_a + frame_dur_us);
@@ -207,9 +226,14 @@ pub fn run_benchmark(
                     .context("clip A produced no frame after wrapping to 0")?
             }
         };
+        let _ = secondary_res?;
         last_raw_pts_a = frame_a.pts_us;
+        // Advance speculative target by half a frame so integer-microsecond rounding (e.g. 60fps
+        // 16666us vs 16667us) never overshoots the actual next PTS and triggers a false wrap seek.
+        next_expected_pts_a = frame_a.pts_us.saturating_add((frame_dur_us / 2).max(1));
         let timeline_pts_us = loop_base_us.saturating_add(frame_a.pts_us);
 
+        // Reconcile secondary track if actual PTS differed from expected (e.g. VFR or loop wrap).
         if let Some(ref mut db) = dec_b {
             advance_secondary_frame(db, &mut frame_b_cur, &mut last_target_b, frame_a.pts_us)?;
         }
@@ -504,5 +528,51 @@ mod tests {
         // Subsequent small drift does not reduce the recorded maximum.
         record_av_drift_sample(&mut max_drift, 304_000, 300_000);
         assert!((max_drift - 52.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speculative_half_frame_advance_does_not_false_wrap_at_60fps() {
+        let dur_b: Micros = 29_950_000;
+        let frame_dur_us: Micros = 16_667;
+        let mut cursor_b: usize = 0;
+        let mut current_b: Option<Micros> = None;
+        let mut last_target_b: Option<Micros> = None;
+        let mut seek_calls = 0usize;
+        let mut next_calls = 0usize;
+        let mut expected_a: Micros = 0;
+
+        // Simulate 60fps truncated microsecond timestamps (0, 16666, 33333, 50000, ...)
+        for idx in 0..90usize {
+            let actual_pts_a = ((idx as i64) * 1_000_000) / 60;
+            for target in [expected_a, actual_pts_a] {
+                advance_secondary_with(
+                    &mut current_b,
+                    &mut last_target_b,
+                    |&pts| pts,
+                    target,
+                    dur_b,
+                    |op| -> Result<Option<Micros>, ()> {
+                        match op {
+                            SecondaryDecodeOp::Next => {
+                                next_calls += 1;
+                                let pts = ((cursor_b as i64) * 1_000_000) / 60;
+                                cursor_b += 1;
+                                Ok(Some(pts))
+                            }
+                            SecondaryDecodeOp::SeekZero => {
+                                seek_calls += 1;
+                                cursor_b = 1;
+                                Ok(Some(0))
+                            }
+                        }
+                    },
+                )
+                .unwrap();
+            }
+            expected_a = actual_pts_a.saturating_add((frame_dur_us / 2).max(1));
+        }
+
+        assert_eq!(seek_calls, 0, "half-frame speculative target must never trigger false SeekZero");
+        assert_eq!(next_calls, 90, "expected exactly 1 secondary decode per 60fps frame");
     }
 }

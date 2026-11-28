@@ -345,6 +345,7 @@ fn playback_worker_loop(
     let mut seen_seek_gen = shared.seek_gen.load(Ordering::Acquire);
     let mut frame_b_cur: Option<Arc<DecodedFrame>> = None;
     let mut last_target_b: Option<Micros> = None;
+    let mut next_expected_pts_a: Micros = 0;
     let mut needs_seek = true;
     let mut user_seek_pending = true;
     let mut consecutive_drops: u32 = 0;
@@ -381,7 +382,24 @@ fn playback_worker_loop(
             needs_seek = false;
             user_seek_pending = false;
             let target = clock.position_us();
-            match dec_a.seek_exact(target) {
+            let res_a = thread::scope(|s| {
+                let frame_b_ref = &mut frame_b_cur;
+                let last_target_b_ref = &mut last_target_b;
+                let handle_b = dec_b.as_mut().map(|db| {
+                    let dur_b = db.probe_info().duration_us;
+                    let target_b = wrapped_secondary_target(target, dur_b);
+                    s.spawn(move || {
+                        *frame_b_ref = db.seek_exact(target_b).ok().flatten().map(Arc::new);
+                        *last_target_b_ref = Some(target_b);
+                    })
+                });
+                let res_a = dec_a.seek_exact(target);
+                if let Some(h) = handle_b {
+                    let _ = h.join();
+                }
+                res_a
+            });
+            match res_a {
                 Ok(Some(f)) => f,
                 Ok(None) => {
                     clock.pause();
@@ -394,7 +412,38 @@ fn playback_worker_loop(
                 }
             }
         } else {
-            match dec_a.next_frame() {
+            let expected_a = next_expected_pts_a;
+            let (res_a, res_b) = thread::scope(|s| {
+                let frame_b_ref = &mut frame_b_cur;
+                let last_target_b_ref = &mut last_target_b;
+                let handle_b = dec_b.as_mut().map(|db| {
+                    let dur_b = db.probe_info().duration_us;
+                    s.spawn(move || {
+                        advance_secondary_with(
+                            frame_b_ref,
+                            last_target_b_ref,
+                            |fb| fb.pts_us,
+                            expected_a,
+                            dur_b,
+                            |op| match op {
+                                SecondaryDecodeOp::Next => {
+                                    db.next_frame().map(|opt| opt.map(Arc::new))
+                                }
+                                SecondaryDecodeOp::SeekZero => {
+                                    db.seek_exact(0).map(|opt| opt.map(Arc::new))
+                                }
+                            },
+                        )
+                    })
+                });
+                let res_a = dec_a.next_frame();
+                let res_b = handle_b.and_then(|h| h.join().ok());
+                (res_a, res_b)
+            });
+            if let Some(Err(err)) = res_b {
+                warn!(error = %err, "secondary playback decode failed");
+            }
+            match res_a {
                 Ok(Some(f)) => f,
                 Ok(None) => {
                     // Loop seamlessly back to 0 when reaching EOF.
@@ -410,24 +459,34 @@ fn playback_worker_loop(
             }
         };
 
+        // Advance speculative target by half a frame so integer-microsecond rounding (e.g. 60fps
+        // 16666us vs 16667us) never overshoots the actual next PTS and triggers a false wrap seek.
+        next_expected_pts_a = frame_a.pts_us.saturating_add((frame_dur_us / 2).max(1));
+
+        // Reconcile secondary track if actual frame_a PTS differed from the parallel target.
         if let Some(ref mut db) = dec_b {
             let dur_b = db.probe_info().duration_us;
-            if did_seek {
-                let target_b = wrapped_secondary_target(frame_a.pts_us, dur_b);
-                frame_b_cur = db.seek_exact(target_b).ok().flatten().map(Arc::new);
-                last_target_b = Some(target_b);
-            } else if let Err(err) = advance_secondary_with(
-                &mut frame_b_cur,
-                &mut last_target_b,
-                |fb| fb.pts_us,
-                frame_a.pts_us,
-                dur_b,
-                |op| match op {
-                    SecondaryDecodeOp::Next => db.next_frame().map(|opt| opt.map(Arc::new)),
-                    SecondaryDecodeOp::SeekZero => db.seek_exact(0).map(|opt| opt.map(Arc::new)),
-                },
-            ) {
-                warn!(error = %err, "secondary playback decode failed");
+            let actual_target_b = wrapped_secondary_target(frame_a.pts_us, dur_b);
+            if did_seek
+                && last_target_b
+                    .is_none_or(|prev| (actual_target_b - prev).abs() > frame_dur_us * 2)
+            {
+                frame_b_cur = db.seek_exact(actual_target_b).ok().flatten().map(Arc::new);
+                last_target_b = Some(actual_target_b);
+            } else if last_target_b != Some(actual_target_b)
+                && let Err(err) = advance_secondary_with(
+                    &mut frame_b_cur,
+                    &mut last_target_b,
+                    |fb| fb.pts_us,
+                    frame_a.pts_us,
+                    dur_b,
+                    |op| match op {
+                        SecondaryDecodeOp::Next => db.next_frame().map(|opt| opt.map(Arc::new)),
+                        SecondaryDecodeOp::SeekZero => db.seek_exact(0).map(|opt| opt.map(Arc::new)),
+                    },
+                )
+            {
+                warn!(error = %err, "secondary playback reconcile failed");
             }
         }
 
