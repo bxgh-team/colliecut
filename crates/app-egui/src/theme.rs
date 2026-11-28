@@ -21,8 +21,14 @@ pub const CLIP_SOLID: Color32 = Color32::from_rgb(0x38, 0x32, 0x2A);
 
 pub const CORNER_RADIUS: f32 = 4.0;
 
-/// Builds `egui::FontDefinitions` with an optional runtime-discovered OS CJK font registered
-/// under `"system_cjk"` and appended to both Proportional and Monospace fallback chains.
+/// Builds `egui::FontDefinitions` with an optional runtime-discovered OS CJK+Latin font registered
+/// under `"system_cjk"`.
+///
+/// `"system_cjk"` is inserted as the **primary** font for `FontFamily::Proportional` so mixed CJK
+/// and Latin labels (e.g. `"剃刀 (B)"`, `"吸附 (N)"`) share one unified baseline and vertical
+/// metric set rather than mixing mismatched `Ubuntu-Light` + CJK fallback baselines. Built-in
+/// symbol/emoji fonts remain behind it as fallbacks. For `FontFamily::Monospace`, `"Hack"` stays
+/// primary to preserve tabular fixed-width timecodes.
 pub fn build_font_definitions(cjk_font: Option<(Vec<u8>, u32)>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     if let Some((bytes, index)) = cjk_font {
@@ -35,7 +41,7 @@ pub fn build_font_definitions(cjk_font: Option<(Vec<u8>, u32)>) -> FontDefinitio
             .families
             .entry(FontFamily::Proportional)
             .or_default()
-            .push("system_cjk".to_owned());
+            .insert(0, "system_cjk".to_owned());
         fonts
             .families
             .entry(FontFamily::Monospace)
@@ -208,12 +214,13 @@ mod tests {
             .families
             .get(&egui::FontFamily::Proportional)
             .expect("Proportional family");
-        assert!(prop.iter().any(|name| name == "system_cjk"));
+        assert_eq!(prop.first().map(String::as_str), Some("system_cjk"));
 
         let mono = defs
             .families
             .get(&egui::FontFamily::Monospace)
             .expect("Monospace family");
+        assert_eq!(mono.first().map(String::as_str), Some("Hack"));
         assert!(mono.iter().any(|name| name == "system_cjk"));
     }
 
@@ -250,5 +257,46 @@ mod tests {
             .expect("cached brand icon texture should be returned on subsequent frames");
         assert_eq!(first.id(), second.id());
         assert_eq!(second.size(), [128, 128]);
+    }
+
+    #[test]
+    fn mixed_cjk_and_latin_text_align_on_same_vertical_center() {
+        let Some(cjk) = find_system_cjk_font_bytes() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions(Some(cjk)));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let galley = ctx.fonts(|fonts| {
+                fonts.layout_no_wrap(
+                    "剃刀 (B) ● 吸附 (N)".to_owned(),
+                    egui::FontId::proportional(12.0),
+                    Color32::WHITE,
+                )
+            });
+
+            let row = &galley.rows[0];
+            let mut centers: std::collections::HashMap<char, (f32, f32, f32)> =
+                std::collections::HashMap::new();
+            for g in &row.glyphs {
+                if matches!(g.chr, '剃' | 'B' | '(' | '●' | '吸' | 'N') {
+                    let top = g.pos.y + g.uv_rect.offset.y;
+                    let bottom = top + g.uv_rect.size.y;
+                    let center = 0.5 * (top + bottom);
+                    centers.insert(g.chr, (top, bottom, center));
+                }
+            }
+
+            let (_, _, c_cjk) = centers[&'剃'];
+            let (_, _, c_lat) = centers[&'B'];
+            let (_, _, c_xi) = centers[&'吸'];
+            let (_, _, c_n) = centers[&'N'];
+            let diff_b = (c_cjk - c_lat).abs();
+            let diff_n = (c_xi - c_n).abs();
+            assert!(
+                diff_b <= 0.75 && diff_n <= 0.75,
+                "CJK and Latin vertical centers misaligned! centers={centers:?}, diff_b={diff_b:.2}, diff_n={diff_n:.2}"
+            );
+        });
     }
 }

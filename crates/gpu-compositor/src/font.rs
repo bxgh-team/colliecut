@@ -56,13 +56,74 @@ fn windows_font_dirs_from(windir: Option<std::ffi::OsString>) -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(target_os = "macos")]
+fn find_macos_pingfang_sc() -> Option<(Vec<u8>, u32)> {
+    // Check classic location first, then macOS 15+ MobileAsset Font directories.
+    let direct = Path::new("/System/Library/Fonts/PingFang.ttc");
+    if direct.is_file() {
+        for index in [3_u32, 0] {
+            if let Some(found) = try_read_font(direct, index) {
+                debug!(path = %direct.display(), index, "loaded macOS PingFang SC font");
+                return Some(found);
+            }
+        }
+    }
+
+    let assets_root = Path::new("/System/Library/AssetsV2");
+    let Ok(root_entries) = std::fs::read_dir(assets_root) else {
+        return None;
+    };
+    let mut font_dirs: Vec<PathBuf> = root_entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("com_apple_MobileAsset_Font"))
+        })
+        .collect();
+    // Prefer newest MobileAsset Font version (e.g. Font8 > Font7) deterministically.
+    font_dirs.sort();
+    font_dirs.reverse();
+
+    for font_dir in font_dirs {
+        let Ok(asset_entries) = std::fs::read_dir(&font_dir) else {
+            continue;
+        };
+        for asset in asset_entries.flatten() {
+            let candidate = asset.path().join("AssetData/PingFang.ttc");
+            if candidate.is_file() {
+                for index in [3_u32, 0] {
+                    if let Some(found) = try_read_font(&candidate, index) {
+                        debug!(
+                            path = %candidate.display(),
+                            index,
+                            "loaded macOS MobileAsset PingFang SC font"
+                        );
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Discovers a runtime OS font with CJK + Latin coverage, returning `(file_bytes, ttc_face_index)`.
 ///
 /// Searches platform system font paths without bundling any font binaries.
 pub fn find_system_cjk_font_bytes() -> Option<(Vec<u8>, u32)> {
     #[cfg(target_os = "macos")]
     {
+        // On macOS 15+ (Sequoia/Tahoe), Apple moved PingFang.ttc under MobileAsset Fonts
+        // (`/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*/AssetData/PingFang.ttc`),
+        // where face index 3 is `PingFangSC-Regular` (index 0 is PingFangHK-Regular).
+        if let Some(found) = find_macos_pingfang_sc() {
+            return Some(found);
+        }
+
         const CANDIDATES: &[(&str, u32)] = &[
+            ("/System/Library/Fonts/PingFang.ttc", 3),
             ("/System/Library/Fonts/PingFang.ttc", 0),
             ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
             ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
