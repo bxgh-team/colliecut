@@ -82,12 +82,16 @@ Write-Host "Verified: ffmpeg -buildconf contains none of --enable-gpl, --enable-
 
 $BinDir = Join-Path $InstallDir "bin"
 $ReleaseDir = Join-Path $RepoRoot "target\release"
-$ReleaseExe = Join-Path $ReleaseDir "spike-app.exe"
-if (Test-Path $ReleaseExe) {
-    Write-Host "Copying runtime FFmpeg DLLs next to $ReleaseExe ..."
+$CollieCutExe = Join-Path $ReleaseDir "colliecut.exe"
+$SpikeExe = Join-Path $ReleaseDir "spike-app.exe"
+if ((Test-Path $CollieCutExe) -or (Test-Path $SpikeExe)) {
+    $Targets = @()
+    if (Test-Path $CollieCutExe) { $Targets += $CollieCutExe }
+    if (Test-Path $SpikeExe) { $Targets += $SpikeExe }
+    Write-Host ("Copying runtime FFmpeg DLLs next to {0} ..." -f ($Targets -join ", "))
     Copy-Item -Path (Join-Path $BinDir "*.dll") -Destination $ReleaseDir -Force
 } else {
-    Write-Host "Note: $ReleaseExe not built yet; re-run this script after 'cargo build --release' or add bin to PATH."
+    Write-Host "Note: target\release\colliecut.exe not built yet; re-run this script after 'cargo build --release -p app-egui --bin colliecut' or add bin to PATH."
 }
 
 Write-Host ""
