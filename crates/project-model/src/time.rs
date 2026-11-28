@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 /// Signed integer microseconds used for all timeline and media timestamps.
 pub type Micros = i64;
 
@@ -5,14 +7,14 @@ pub type Micros = i64;
 pub const MICROS_PER_SEC: Micros = 1_000_000;
 
 /// Rational number representing a stream timebase (`num / den` seconds per tick).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rational {
     pub num: i64,
     pub den: i64,
 }
 
 /// Rational frame rate (`num / den` frames per second).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FrameRate {
     pub num: u32,
     pub den: u32,
@@ -48,7 +50,7 @@ impl FrameRate {
 }
 
 /// Half-open microsecond time range `[start, end)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TimeRange {
     pub start: Micros,
     pub end: Micros,
@@ -108,4 +110,9 @@ pub fn micros_to_pts(us: Micros, time_base: Rational) -> i64 {
         (num - half) / den
     };
     rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// Snaps a microsecond timestamp to the nearest frame boundary for `fps`.
+pub fn snap_to_frame(t: Micros, fps: FrameRate) -> Micros {
+    fps.snap_frame(t)
 }

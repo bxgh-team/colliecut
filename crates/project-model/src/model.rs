@@ -1,0 +1,675 @@
+use serde::{Deserialize, Serialize};
+
+use crate::id::{AssetId, ClipId, LinkId, MarkerId, TrackId};
+use crate::time::{FrameRate, Micros};
+
+/// Current persisted JSON project schema version.
+pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+/// Converts decibels to linear gain, treating `<= -59.5 dB` as digital silence.
+pub fn db_to_linear(db: f32) -> f32 {
+    if db <= -59.5 {
+        0.0
+    } else {
+        10.0_f32.powf(db / 20.0)
+    }
+}
+
+/// Standard canvas aspect/resolution presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AspectPreset {
+    Widescreen16x9,
+    Widescreen4K,
+    Vertical9x16,
+    Square1x1,
+    Portrait4x5,
+}
+
+impl AspectPreset {
+    pub const ALL: [AspectPreset; 5] = [
+        AspectPreset::Widescreen16x9,
+        AspectPreset::Widescreen4K,
+        AspectPreset::Vertical9x16,
+        AspectPreset::Square1x1,
+        AspectPreset::Portrait4x5,
+    ];
+
+    /// Target `(width, height)` in pixels.
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            AspectPreset::Widescreen16x9 => (1920, 1080),
+            AspectPreset::Widescreen4K => (3840, 2160),
+            AspectPreset::Vertical9x16 => (1080, 1920),
+            AspectPreset::Square1x1 => (1080, 1080),
+            AspectPreset::Portrait4x5 => (1080, 1350),
+        }
+    }
+
+    pub fn width(self) -> u32 {
+        self.dimensions().0
+    }
+
+    pub fn height(self) -> u32 {
+        self.dimensions().1
+    }
+
+    /// Matches exact preset dimensions if one corresponds to `(width, height)`.
+    pub fn from_dimensions(width: u32, height: u32) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.dimensions() == (width, height))
+    }
+}
+
+/// Linear/sRGB floating-point RGBA color in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Rgba {
+    pub const WHITE: Self = Self {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    pub const BLACK: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    pub const TRANSPARENT: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    pub const DEFAULT_SOLID: Self = Self {
+        r: 0.16,
+        g: 0.16,
+        b: 0.20,
+        a: 1.0,
+    };
+
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+}
+
+impl Default for Rgba {
+    fn default() -> Self {
+        Self::DEFAULT_SOLID
+    }
+}
+
+/// Whether a track holds visual clips or audio clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+/// A single video or audio lane on the timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: TrackId,
+    pub kind: TrackKind,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub gain_db: f32,
+}
+
+impl Track {
+    pub fn new(kind: TrackKind) -> Self {
+        Self {
+            id: TrackId::new(),
+            kind,
+            hidden: false,
+            muted: false,
+            solo: false,
+            locked: false,
+            gain_db: 0.0,
+        }
+    }
+}
+
+/// Kind of imported media file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Video,
+    Audio,
+    Image,
+}
+
+/// A media file registered in the project's Media Library.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaAsset {
+    pub id: AssetId,
+    pub path: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    pub name: String,
+    pub kind: MediaKind,
+    pub duration_us: Micros,
+    pub width: u32,
+    pub height: u32,
+    pub fps: FrameRate,
+    pub has_audio: bool,
+}
+
+/// Kind of clip placed on a timeline track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipKind {
+    Video,
+    Audio,
+    Image,
+    Solid,
+    Text,
+}
+
+impl ClipKind {
+    /// Compatible track kind for this clip.
+    pub const fn track_kind(self) -> TrackKind {
+        match self {
+            ClipKind::Audio => TrackKind::Audio,
+            ClipKind::Video | ClipKind::Image | ClipKind::Solid | ClipKind::Text => {
+                TrackKind::Video
+            }
+        }
+    }
+
+    /// Whether the clip plays linearly through a time-based media source.
+    pub const fn uses_source(self) -> bool {
+        matches!(self, ClipKind::Video | ClipKind::Audio)
+    }
+
+    /// Whether scale/pan frame transforms apply to this clip.
+    pub const fn is_transformable(self) -> bool {
+        matches!(self, ClipKind::Video | ClipKind::Image | ClipKind::Solid)
+    }
+}
+
+/// Curve shaping fade-in and fade-out opacity/volume envelopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FadeCurve {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    Smooth,
+}
+
+impl FadeCurve {
+    pub const ALL: [FadeCurve; 4] = [
+        FadeCurve::Linear,
+        FadeCurve::EaseIn,
+        FadeCurve::EaseOut,
+        FadeCurve::Smooth,
+    ];
+
+    /// Maps normalized fade progress `x` in `[0.0, 1.0]` through the curve.
+    pub fn apply(self, x: f32) -> f32 {
+        let t = x.clamp(0.0, 1.0);
+        match self {
+            FadeCurve::Linear => t,
+            FadeCurve::EaseIn => t * t * t,
+            FadeCurve::EaseOut => {
+                let inv = 1.0 - t;
+                1.0 - inv * inv * inv
+            }
+            FadeCurve::Smooth => t * t * (3.0 - 2.0 * t),
+        }
+    }
+}
+
+/// Film look + basic exposure/contrast/saturation grade for visual clips.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorGrade {
+    #[serde(default)]
+    pub look: String,
+    #[serde(default)]
+    pub exposure: f32,
+    #[serde(default = "default_one_f32")]
+    pub contrast: f32,
+    #[serde(default = "default_one_f32")]
+    pub saturation: f32,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            look: String::new(),
+            exposure: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        }
+    }
+}
+
+impl ColorGrade {
+    pub fn is_identity(&self) -> bool {
+        (self.look.is_empty() || self.look.eq_ignore_ascii_case("none"))
+            && self.exposure.abs() < 1e-6
+            && (self.contrast - 1.0).abs() < 1e-6
+            && (self.saturation - 1.0).abs() < 1e-6
+    }
+}
+
+/// Scale and normalized pan offset for visual clips.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipTransform {
+    #[serde(default = "default_one_f32")]
+    pub scale: f32,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+}
+
+impl Default for ClipTransform {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            x: 0.0,
+            y: 0.0,
+        }
+    }
+}
+
+impl ClipTransform {
+    pub fn is_identity(&self) -> bool {
+        (self.scale - 1.0).abs() < 1e-6 && self.x.abs() < 1e-6 && self.y.abs() < 1e-6
+    }
+}
+
+/// Typography and normalized screen placement for text title clips.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextStyle {
+    #[serde(default = "default_text_string")]
+    pub text: String,
+    #[serde(default)]
+    pub font_name: String,
+    #[serde(default = "default_true")]
+    pub bold: bool,
+    /// Point size relative to a 1080px-tall frame.
+    #[serde(default = "default_text_size")]
+    pub size: f32,
+    #[serde(default = "default_white")]
+    pub color: Rgba,
+    /// Normalized horizontal center `[0.0, 1.0]`.
+    #[serde(default = "default_half_f32")]
+    pub x: f32,
+    /// Normalized vertical center `[0.0, 1.0]`.
+    #[serde(default = "default_half_f32")]
+    pub y: f32,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            text: default_text_string(),
+            font_name: String::new(),
+            bold: true,
+            size: default_text_size(),
+            color: Rgba::WHITE,
+            x: 0.5,
+            y: 0.5,
+        }
+    }
+}
+
+/// Supported transition types between adjacent visual clips on the same track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    #[default]
+    CrossDissolve,
+}
+
+/// Incoming transition attached to the head of a visual clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Transition {
+    #[serde(default)]
+    pub kind: TransitionKind,
+    pub duration_us: Micros,
+}
+
+impl Default for Transition {
+    fn default() -> Self {
+        Self {
+            kind: TransitionKind::CrossDissolve,
+            duration_us: 500_000,
+        }
+    }
+}
+
+/// A single clip instance on a video or audio track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: ClipId,
+    pub track_id: TrackId,
+    pub kind: ClipKind,
+    #[serde(default)]
+    pub asset_id: Option<AssetId>,
+    pub start_us: Micros,
+    pub duration_us: Micros,
+    #[serde(default)]
+    pub source_start_us: Micros,
+    #[serde(default = "default_one_f64")]
+    pub speed: f64,
+    #[serde(default)]
+    pub fade_in_us: Micros,
+    #[serde(default)]
+    pub fade_out_us: Micros,
+    #[serde(default)]
+    pub fade_in_curve: FadeCurve,
+    #[serde(default)]
+    pub fade_out_curve: FadeCurve,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub link_id: Option<LinkId>,
+    #[serde(default)]
+    pub color: Rgba,
+    #[serde(default)]
+    pub text: TextStyle,
+    #[serde(default)]
+    pub grade: Option<ColorGrade>,
+    #[serde(default)]
+    pub transform: Option<ClipTransform>,
+    #[serde(default)]
+    pub transition_in: Option<Transition>,
+}
+
+impl Clip {
+    pub const MIN_SPEED: f64 = 0.25;
+    pub const MAX_SPEED: f64 = 4.0;
+
+    /// Creates a new clip with sensible defaults.
+    pub fn new(
+        track_id: TrackId,
+        kind: ClipKind,
+        asset_id: Option<AssetId>,
+        start_us: Micros,
+        duration_us: Micros,
+    ) -> Self {
+        Self {
+            id: ClipId::new(),
+            track_id,
+            kind,
+            asset_id,
+            start_us: start_us.max(0),
+            duration_us: duration_us.max(0),
+            source_start_us: 0,
+            speed: 1.0,
+            fade_in_us: 0,
+            fade_out_us: 0,
+            fade_in_curve: FadeCurve::Linear,
+            fade_out_curve: FadeCurve::Linear,
+            gain_db: 0.0,
+            link_id: None,
+            color: Rgba::DEFAULT_SOLID,
+            text: TextStyle::default(),
+            grade: None,
+            transform: None,
+            transition_in: None,
+        }
+    }
+
+    /// Timeline end timestamp (`start_us + duration_us`).
+    pub fn end_us(&self) -> Micros {
+        self.start_us.saturating_add(self.duration_us)
+    }
+
+    /// Playback speed clamped to `[MIN_SPEED, MAX_SPEED]`.
+    pub fn clamped_speed(&self) -> f64 {
+        if self.speed.is_finite() {
+            self.speed.clamp(Self::MIN_SPEED, Self::MAX_SPEED)
+        } else {
+            1.0
+        }
+    }
+
+    /// Amount of source media consumed across this clip's duration.
+    pub fn source_span_us(&self) -> Micros {
+        ((self.duration_us as f64) * self.clamped_speed())
+            .round()
+            .max(0.0) as Micros
+    }
+
+    /// Source media timestamp corresponding to `timeline_us`.
+    pub fn source_time_at_us(&self, timeline_us: Micros) -> Micros {
+        let offset_us = timeline_us.saturating_sub(self.start_us);
+        let source_offset = ((offset_us as f64) * self.clamped_speed()).round() as Micros;
+        self.source_start_us.saturating_add(source_offset).max(0)
+    }
+
+    /// Converts a source-media span to timeline microseconds at this clip's speed.
+    pub fn timeline_span_for_source_us(&self, source_span_us: Micros) -> Micros {
+        ((source_span_us as f64) / self.clamped_speed()).round() as Micros
+    }
+
+    /// Opacity/volume multiplier in `[0.0, 1.0]` from fade-in and fade-out at `t_us`.
+    pub fn fade_gain_at(&self, t_us: Micros) -> f32 {
+        let mut g = 1.0_f32;
+        if self.fade_in_us > 0 {
+            let p = (t_us.saturating_sub(self.start_us)) as f64 / (self.fade_in_us as f64);
+            g = g.min(self.fade_in_curve.apply(p as f32));
+        }
+        if self.fade_out_us > 0 {
+            let p = (self.end_us().saturating_sub(t_us)) as f64 / (self.fade_out_us as f64);
+            g = g.min(self.fade_out_curve.apply(p as f32));
+        }
+        g.clamp(0.0, 1.0)
+    }
+
+    /// Ensures fade durations fit non-overlapping inside `duration_us`.
+    pub fn clamp_fades(&mut self) {
+        let max_dur = self.duration_us.max(0);
+        self.fade_in_us = self.fade_in_us.clamp(0, max_dur);
+        self.fade_out_us = self.fade_out_us.clamp(0, max_dur - self.fade_in_us);
+    }
+
+    /// Internal head trim helper updating start, duration, source_start, and fades.
+    pub(crate) fn trim_head_unchecked(&mut self, new_start_us: Micros) {
+        let delta = new_start_us.saturating_sub(self.start_us);
+        let new_source = self.source_time_at_us(new_start_us);
+        self.start_us = new_start_us.max(0);
+        self.duration_us = self.duration_us.saturating_sub(delta).max(0);
+        if self.kind.uses_source() {
+            self.source_start_us = new_source.max(0);
+        }
+        self.clamp_fades();
+    }
+
+    /// Internal tail trim helper updating duration and fades.
+    pub(crate) fn trim_tail_unchecked(&mut self, new_end_us: Micros) {
+        self.duration_us = new_end_us.saturating_sub(self.start_us).max(0);
+        self.clamp_fades();
+    }
+}
+
+/// Marker accent color matching Editroom's palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerTint {
+    White,
+    #[default]
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Red,
+}
+
+impl MarkerTint {
+    pub const ALL: [MarkerTint; 6] = [
+        MarkerTint::White,
+        MarkerTint::Yellow,
+        MarkerTint::Green,
+        MarkerTint::Blue,
+        MarkerTint::Purple,
+        MarkerTint::Red,
+    ];
+
+    pub const fn hex(self) -> u32 {
+        match self {
+            MarkerTint::White => 0xED_ED_EA,
+            MarkerTint::Yellow => 0xF2_B3_3D,
+            MarkerTint::Green => 0x6C_C0_8B,
+            MarkerTint::Blue => 0x5B_9B_F0,
+            MarkerTint::Purple => 0xB0_7C_F0,
+            MarkerTint::Red => 0xF0_50_3C,
+        }
+    }
+}
+
+/// Named timeline marker at an exact microsecond timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: MarkerId,
+    pub time_us: Micros,
+    pub name: String,
+    #[serde(default)]
+    pub tint: MarkerTint,
+}
+
+/// Root CollieCut project document (`schema_version: 1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_project_name")]
+    pub name: String,
+    #[serde(default = "default_width")]
+    pub width: u32,
+    #[serde(default = "default_height")]
+    pub height: u32,
+    #[serde(default = "default_fps")]
+    pub fps: FrameRate,
+    /// Bottom-to-top video tracks: index 0 is `V1`.
+    #[serde(default = "default_video_tracks")]
+    pub video_tracks: Vec<Track>,
+    /// Top-to-bottom audio tracks: index 0 is `A1`.
+    #[serde(default = "default_audio_tracks")]
+    pub audio_tracks: Vec<Track>,
+    #[serde(default)]
+    pub clips: Vec<Clip>,
+    #[serde(default)]
+    pub assets: Vec<MediaAsset>,
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    #[serde(default)]
+    pub in_point_us: Option<Micros>,
+    #[serde(default)]
+    pub out_point_us: Option<Micros>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self::new(default_project_name())
+    }
+}
+
+impl Project {
+    /// Creates a new project with default 1920x1080 @ 30fps settings, `[V1, V2]` and `[A1, A2]`.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            name: name.into(),
+            width: default_width(),
+            height: default_height(),
+            fps: default_fps(),
+            video_tracks: default_video_tracks(),
+            audio_tracks: default_audio_tracks(),
+            clips: Vec::new(),
+            assets: Vec::new(),
+            markers: Vec::new(),
+            in_point_us: None,
+            out_point_us: None,
+        }
+    }
+
+    /// Applies an [`AspectPreset`] to the project canvas dimensions.
+    pub fn apply_aspect_preset(&mut self, preset: AspectPreset) {
+        let (w, h) = preset.dimensions();
+        self.width = w;
+        self.height = h;
+    }
+}
+
+fn default_schema_version() -> u32 {
+    PROJECT_SCHEMA_VERSION
+}
+
+fn default_project_name() -> String {
+    "Untitled".to_string()
+}
+
+fn default_width() -> u32 {
+    1920
+}
+
+fn default_height() -> u32 {
+    1080
+}
+
+fn default_fps() -> FrameRate {
+    FrameRate { num: 30, den: 1 }
+}
+
+fn default_video_tracks() -> Vec<Track> {
+    vec![Track::new(TrackKind::Video), Track::new(TrackKind::Video)]
+}
+
+fn default_audio_tracks() -> Vec<Track> {
+    vec![Track::new(TrackKind::Audio), Track::new(TrackKind::Audio)]
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+fn default_half_f32() -> f32 {
+    0.5
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_text_string() -> String {
+    "Text".to_string()
+}
+
+fn default_text_size() -> f32 {
+    110.0
+}
+
+fn default_white() -> Rgba {
+    Rgba::WHITE
+}

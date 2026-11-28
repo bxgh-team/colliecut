@@ -1,0 +1,1386 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::id::{AssetId, ClipId, LinkId, MarkerId, TrackId};
+use crate::model::{
+    Clip, ClipKind, FadeCurve, Marker, MarkerTint, MediaAsset, MediaKind, Project, Rgba, Track,
+    TrackKind, TransitionKind, db_to_linear,
+};
+use crate::time::{MICROS_PER_SEC, Micros, snap_to_frame};
+
+/// Minimum clip duration floor (1/60s in microseconds) matching Editroom.
+const MIN_CLIP_FLOOR_US: Micros = 16_667;
+/// Default duration for still image assets when none is provided (5 seconds).
+const DEFAULT_IMAGE_DURATION_US: Micros = 5 * MICROS_PER_SEC;
+
+/// Resolved transition window between two touching visual clips on the same track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransitionSpan {
+    pub start_us: Micros,
+    pub end_us: Micros,
+    /// `true` when the incoming clip leads in before its cut using head handle;
+    /// `false` when the outgoing clip extends across `[cut, cut + duration)`.
+    pub from_head: bool,
+}
+
+/// Active visual layer evaluated at a specific timeline timestamp, emitted bottom-to-top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveVideoLayer {
+    pub clip_id: ClipId,
+    pub track_index: usize,
+    pub source_time_us: Micros,
+    pub opacity: f32,
+    pub kind: ClipKind,
+}
+
+/// Audible audio clip ready for timeline mixing or export.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveAudioClip {
+    pub clip_id: ClipId,
+    pub track_id: TrackId,
+    pub asset_id: AssetId,
+    pub start_us: Micros,
+    pub duration_us: Micros,
+    pub source_start_us: Micros,
+    pub speed: f64,
+    pub gain_linear: f32,
+    pub fade_in_us: Micros,
+    pub fade_out_us: Micros,
+    pub fade_in_curve: FadeCurve,
+    pub fade_out_curve: FadeCurve,
+}
+
+impl Project {
+    // -------------------------------------------------------------------------
+    // Queries & Inspection
+    // -------------------------------------------------------------------------
+
+    /// Snaps a microsecond timestamp to the nearest project frame boundary.
+    pub fn snap_frame_us(&self, t_us: Micros) -> Micros {
+        snap_to_frame(t_us, self.fps)
+    }
+
+    /// Minimum allowed duration for a clip in this project (at least one frame and 1/60s).
+    pub fn min_clip_duration_us(&self) -> Micros {
+        self.fps.frame_duration_us().max(MIN_CLIP_FLOOR_US)
+    }
+
+    /// Total timeline duration (end of the latest clip, or `0` if empty).
+    pub fn duration_us(&self) -> Micros {
+        self.clips.iter().map(Clip::end_us).max().unwrap_or(0)
+    }
+
+    /// Active In/Out play range if either point is set and the span is at least one frame.
+    pub fn play_range_us(&self) -> Option<(Micros, Micros)> {
+        if self.in_point_us.is_none() && self.out_point_us.is_none() {
+            return None;
+        }
+        let a = self.in_point_us.unwrap_or(0).max(0);
+        let b = self.out_point_us.unwrap_or_else(|| self.duration_us()).max(0);
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let min_span = self.fps.frame_duration_us().max(1);
+        (hi.saturating_sub(lo) >= min_span).then_some((lo, hi))
+    }
+
+    pub fn asset(&self, id: &AssetId) -> Option<&MediaAsset> {
+        self.assets.iter().find(|a| &a.id == id)
+    }
+
+    pub fn clip(&self, id: &ClipId) -> Option<&Clip> {
+        self.clips.iter().find(|c| &c.id == id)
+    }
+
+    pub fn clip_mut(&mut self, id: &ClipId) -> Option<&mut Clip> {
+        self.clips.iter_mut().find(|c| &c.id == id)
+    }
+
+    pub fn track(&self, id: &TrackId) -> Option<&Track> {
+        self.video_tracks
+            .iter()
+            .chain(self.audio_tracks.iter())
+            .find(|t| &t.id == id)
+    }
+
+    pub fn track_mut(&mut self, id: &TrackId) -> Option<&mut Track> {
+        self.video_tracks
+            .iter_mut()
+            .chain(self.audio_tracks.iter_mut())
+            .find(|t| &t.id == id)
+    }
+
+    pub fn tracks(&self, kind: TrackKind) -> &[Track] {
+        match kind {
+            TrackKind::Video => &self.video_tracks,
+            TrackKind::Audio => &self.audio_tracks,
+        }
+    }
+
+    pub fn is_track_locked(&self, track_id: &TrackId) -> bool {
+        self.track(track_id).is_some_and(|t| t.locked)
+    }
+
+    /// Returns whether an audio track is audible taking mute and solo into account.
+    pub fn is_track_audible(&self, track_id: &TrackId) -> bool {
+        let Some(track) = self.audio_tracks.iter().find(|t| &t.id == track_id) else {
+            return false;
+        };
+        if track.muted {
+            return false;
+        }
+        let any_solo = self.audio_tracks.iter().any(|t| t.solo);
+        !any_solo || track.solo
+    }
+
+    /// Display name for a clip (text snippet, `"Solid"`, or media asset filename).
+    pub fn clip_name(&self, clip: &Clip) -> String {
+        match clip.kind {
+            ClipKind::Text => {
+                let s = clip.text.text.replace('\n', " ");
+                if s.trim().is_empty() {
+                    "Text".to_string()
+                } else {
+                    s
+                }
+            }
+            ClipKind::Solid => "Solid".to_string(),
+            ClipKind::Video | ClipKind::Audio | ClipKind::Image => clip
+                .asset_id
+                .as_ref()
+                .and_then(|id| self.asset(id))
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "Missing".to_string()),
+        }
+    }
+
+    /// Expands `ids` to include every clip sharing a [`LinkId`] with any clip in `ids`.
+    pub fn linked_clip_ids(&self, ids: &HashSet<ClipId>) -> HashSet<ClipId> {
+        let links: HashSet<&LinkId> = self
+            .clips
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .filter_map(|c| c.link_id.as_ref())
+            .collect();
+        if links.is_empty() {
+            return ids.clone();
+        }
+        let mut out = ids.clone();
+        for c in &self.clips {
+            if let Some(link) = c.link_id.as_ref()
+                && links.contains(link)
+            {
+                out.insert(c.id.clone());
+            }
+        }
+        out
+    }
+
+    /// Filters `ids` to keep only existing clips whose track is unlocked.
+    pub fn unlocked_clip_ids(&self, ids: &HashSet<ClipId>) -> HashSet<ClipId> {
+        let locked_tracks: HashSet<&TrackId> = self
+            .video_tracks
+            .iter()
+            .chain(self.audio_tracks.iter())
+            .filter(|t| t.locked)
+            .map(|t| &t.id)
+            .collect();
+        self.clips
+            .iter()
+            .filter(|c| ids.contains(&c.id) && !locked_tracks.contains(&c.track_id))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// Candidate snap timestamps (timeline start `0`, markers, In/Out, and edges of non-excluded clips).
+    pub fn snap_targets(&self, excluding: &HashSet<ClipId>) -> Vec<Micros> {
+        let mut set = BTreeSet::new();
+        set.insert(0);
+        for m in &self.markers {
+            set.insert(m.time_us);
+        }
+        if let Some(in_pt) = self.in_point_us {
+            set.insert(in_pt);
+        }
+        if let Some(out_pt) = self.out_point_us {
+            set.insert(out_pt);
+        }
+        for c in &self.clips {
+            if !excluding.contains(&c.id) {
+                set.insert(c.start_us);
+                set.insert(c.end_us());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Sorted, deduplicated edit points (`0`, clip starts/ends, markers) for playhead jumping.
+    pub fn edit_points(&self) -> Vec<Micros> {
+        let mut set = BTreeSet::new();
+        set.insert(0);
+        for c in &self.clips {
+            set.insert(c.start_us);
+            set.insert(c.end_us());
+        }
+        for m in &self.markers {
+            set.insert(m.time_us);
+        }
+        set.into_iter().collect()
+    }
+
+    fn source_limit_us(&self, clip: &Clip) -> Option<Micros> {
+        if !clip.kind.uses_source() {
+            return None;
+        }
+        clip.asset_id
+            .as_ref()
+            .and_then(|id| self.asset(id))
+            .map(|a| a.duration_us.max(0))
+    }
+
+    /// Allowed `(min_delta_us, max_delta_us)` range when dragging a clip's head (`left == true`)
+    /// or tail (`left == false`) edge.
+    pub fn trim_limits(
+        &self,
+        clip_id: &ClipId,
+        left: bool,
+        excluding: &HashSet<ClipId>,
+    ) -> Option<(Micros, Micros)> {
+        let c = self.clip(clip_id)?;
+        let min_dur = self.min_clip_duration_us();
+        let others = self.clips.iter().filter(|other| {
+            other.track_id == c.track_id && &other.id != clip_id && !excluding.contains(&other.id)
+        });
+
+        if left {
+            let prev_end = others
+                .filter(|other| other.end_us() <= c.start_us)
+                .map(Clip::end_us)
+                .max()
+                .unwrap_or(0);
+            let mut lo = prev_end.saturating_sub(c.start_us);
+            if c.kind.uses_source() {
+                let head_room_timeline = c.timeline_span_for_source_us(c.source_start_us);
+                lo = lo.max(-head_room_timeline);
+            }
+            let hi = c.duration_us.saturating_sub(min_dur);
+            Some((lo.min(hi), hi))
+        } else {
+            let next_start = others
+                .filter(|other| other.start_us >= c.end_us())
+                .map(|other| other.start_us)
+                .min();
+            let mut hi = match next_start {
+                Some(ns) => ns.saturating_sub(c.end_us()),
+                None => Micros::MAX / 4,
+            };
+            if let Some(limit) = self.source_limit_us(c) {
+                let avail_source = limit.saturating_sub(c.source_start_us).max(0);
+                let max_dur = c.timeline_span_for_source_us(avail_source);
+                hi = hi.min(max_dur.saturating_sub(c.duration_us));
+            }
+            let lo = min_dur.saturating_sub(c.duration_us);
+            Some((lo, hi.max(lo)))
+        }
+    }
+
+    /// First unlocked track of `kind` with no clip overlapping `[start_us, start_us + duration_us)`.
+    pub fn free_track(
+        &self,
+        kind: TrackKind,
+        start_us: Micros,
+        duration_us: Micros,
+    ) -> Option<TrackId> {
+        let end_us = start_us.saturating_add(duration_us);
+        for track in self.tracks(kind) {
+            if track.locked {
+                continue;
+            }
+            let busy = self.clips.iter().any(|c| {
+                c.track_id == track.id && c.start_us < end_us && c.end_us() > start_us
+            });
+            if !busy {
+                return Some(track.id.clone());
+            }
+        }
+        None
+    }
+
+    // -------------------------------------------------------------------------
+    // Track & Asset Management
+    // -------------------------------------------------------------------------
+
+    /// Registers a media asset in the project (replacing any existing entry with the same ID).
+    pub fn add_asset(&mut self, asset: MediaAsset) -> AssetId {
+        let id = asset.id.clone();
+        if let Some(existing) = self.assets.iter_mut().find(|a| a.id == id) {
+            *existing = asset;
+        } else {
+            self.assets.push(asset);
+        }
+        id
+    }
+
+    /// Appends a new track of `kind` and returns its [`TrackId`].
+    pub fn add_track(&mut self, kind: TrackKind) -> TrackId {
+        let track = Track::new(kind);
+        let id = track.id.clone();
+        match kind {
+            TrackKind::Video => self.video_tracks.push(track),
+            TrackKind::Audio => self.audio_tracks.push(track),
+        }
+        id
+    }
+
+    /// Removes a track and all clips on it. Refuses to remove the last track of its kind.
+    pub fn remove_track(&mut self, track_id: &TrackId) -> bool {
+        if let Some(idx) = self.video_tracks.iter().position(|t| &t.id == track_id) {
+            if self.video_tracks.len() <= 1 {
+                return false;
+            }
+            self.video_tracks.remove(idx);
+            self.clips.retain(|c| &c.track_id != track_id);
+            return true;
+        }
+        if let Some(idx) = self.audio_tracks.iter().position(|t| &t.id == track_id) {
+            if self.audio_tracks.len() <= 1 {
+                return false;
+            }
+            self.audio_tracks.remove(idx);
+            self.clips.retain(|c| &c.track_id != track_id);
+            return true;
+        }
+        false
+    }
+
+    // -------------------------------------------------------------------------
+    // Overwrite Overlap Resolution
+    // -------------------------------------------------------------------------
+
+    /// Editroom overwrite edit: clips in `keeping` win; overlapped clips on the same track are
+    /// trimmed, split into left/right pieces, or removed.
+    pub fn resolve_overlaps(&mut self, keeping: &HashSet<ClipId>) {
+        let movers: Vec<Clip> = self
+            .clips
+            .iter()
+            .filter(|c| keeping.contains(&c.id))
+            .cloned()
+            .collect();
+
+        for m in movers {
+            let m_start = m.start_us;
+            let m_end = m.end_us();
+            let mut result = Vec::with_capacity(self.clips.len() + 1);
+            for mut c in self.clips.drain(..) {
+                if keeping.contains(&c.id)
+                    || c.track_id != m.track_id
+                    || c.end_us() <= m_start
+                    || c.start_us >= m_end
+                {
+                    result.push(c);
+                    continue;
+                }
+                let has_head = c.start_us < m_start;
+                let has_tail = c.end_us() > m_end;
+                if has_head && has_tail {
+                    let mut right = c.clone();
+                    right.id = ClipId::new();
+                    right.link_id = None;
+                    right.fade_in_us = 0;
+                    right.transition_in = None;
+                    right.trim_head_unchecked(m_end);
+
+                    c.fade_out_us = 0;
+                    c.trim_tail_unchecked(m_start);
+
+                    if c.duration_us > 0 {
+                        result.push(c);
+                    }
+                    if right.duration_us > 0 {
+                        result.push(right);
+                    }
+                } else if has_head {
+                    c.trim_tail_unchecked(m_start);
+                    if c.duration_us > 0 {
+                        result.push(c);
+                    }
+                } else if has_tail {
+                    c.transition_in = None;
+                    c.trim_head_unchecked(m_end);
+                    if c.duration_us > 0 {
+                        result.push(c);
+                    }
+                }
+            }
+            self.clips = result;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Insertion Operations
+    // -------------------------------------------------------------------------
+
+    fn pick_target_track(
+        &self,
+        kind: TrackKind,
+        requested: Option<&TrackId>,
+    ) -> Option<TrackId> {
+        if let Some(tid) = requested {
+            let track = self.tracks(kind).iter().find(|t| &t.id == tid)?;
+            if track.locked {
+                return None;
+            }
+            return Some(track.id.clone());
+        }
+        self.tracks(kind)
+            .iter()
+            .find(|t| !t.locked)
+            .map(|t| t.id.clone())
+    }
+
+    /// Inserts an asset at `start_us` on `track_id` (or the first unlocked compatible track).
+    /// When inserting a `MediaKind::Video` asset with `has_audio == true`, also inserts a linked
+    /// `ClipKind::Audio` clip on a free audio track (creating one if all audio tracks are busy).
+    pub fn insert_asset_at(
+        &mut self,
+        asset_id: &AssetId,
+        track_id: Option<&TrackId>,
+        start_us: Micros,
+    ) -> Vec<ClipId> {
+        let Some(asset) = self.asset(asset_id).cloned() else {
+            return Vec::new();
+        };
+        let start_us = start_us.max(0);
+        let min_dur = self.min_clip_duration_us();
+
+        match asset.kind {
+            MediaKind::Video => {
+                let Some(video_track_id) = self.pick_target_track(TrackKind::Video, track_id)
+                else {
+                    return Vec::new();
+                };
+                let duration_us = asset.duration_us.max(min_dur);
+                let mut video_clip = Clip::new(
+                    video_track_id,
+                    ClipKind::Video,
+                    Some(asset.id.clone()),
+                    start_us,
+                    duration_us,
+                );
+                let mut inserted = Vec::with_capacity(2);
+                let video_id = video_clip.id.clone();
+
+                if asset.has_audio {
+                    let link_id = LinkId::new();
+                    video_clip.link_id = Some(link_id.clone());
+                    let audio_track_id = self
+                        .free_track(TrackKind::Audio, start_us, duration_us)
+                        .unwrap_or_else(|| self.add_track(TrackKind::Audio));
+                    let mut audio_clip = Clip::new(
+                        audio_track_id,
+                        ClipKind::Audio,
+                        Some(asset.id.clone()),
+                        start_us,
+                        duration_us,
+                    );
+                    audio_clip.link_id = Some(link_id);
+                    let audio_id = audio_clip.id.clone();
+                    self.clips.push(video_clip);
+                    self.clips.push(audio_clip);
+                    inserted.push(video_id);
+                    inserted.push(audio_id);
+                } else {
+                    self.clips.push(video_clip);
+                    inserted.push(video_id);
+                }
+
+                let keeping: HashSet<ClipId> = inserted.iter().cloned().collect();
+                self.resolve_overlaps(&keeping);
+                inserted
+            }
+            MediaKind::Image => {
+                let Some(video_track_id) = self.pick_target_track(TrackKind::Video, track_id)
+                else {
+                    return Vec::new();
+                };
+                let raw_dur = if asset.duration_us > 0 {
+                    asset.duration_us
+                } else {
+                    DEFAULT_IMAGE_DURATION_US
+                };
+                let duration_us = raw_dur.max(min_dur);
+                let clip = Clip::new(
+                    video_track_id,
+                    ClipKind::Image,
+                    Some(asset.id.clone()),
+                    start_us,
+                    duration_us,
+                );
+                let cid = clip.id.clone();
+                self.clips.push(clip);
+                self.resolve_overlaps(&HashSet::from([cid.clone()]));
+                vec![cid]
+            }
+            MediaKind::Audio => {
+                let Some(audio_track_id) = self.pick_target_track(TrackKind::Audio, track_id)
+                else {
+                    return Vec::new();
+                };
+                let duration_us = asset.duration_us.max(min_dur);
+                let clip = Clip::new(
+                    audio_track_id,
+                    ClipKind::Audio,
+                    Some(asset.id.clone()),
+                    start_us,
+                    duration_us,
+                );
+                let cid = clip.id.clone();
+                self.clips.push(clip);
+                self.resolve_overlaps(&HashSet::from([cid.clone()]));
+                vec![cid]
+            }
+        }
+    }
+
+    /// Appends an asset to the end of the first unlocked compatible track.
+    pub fn append_asset(&mut self, asset_id: &AssetId) -> Vec<ClipId> {
+        let Some(asset) = self.asset(asset_id).cloned() else {
+            return Vec::new();
+        };
+        let track_kind = match asset.kind {
+            MediaKind::Audio => TrackKind::Audio,
+            MediaKind::Video | MediaKind::Image => TrackKind::Video,
+        };
+        let Some(target_track) = self.pick_target_track(track_kind, None) else {
+            return Vec::new();
+        };
+        let start_us = self
+            .clips
+            .iter()
+            .filter(|c| c.track_id == target_track)
+            .map(Clip::end_us)
+            .max()
+            .unwrap_or(0);
+        self.insert_asset_at(asset_id, Some(&target_track), start_us)
+    }
+
+    fn pick_overlay_video_track(
+        &self,
+        requested: Option<&TrackId>,
+        start_us: Micros,
+        duration_us: Micros,
+    ) -> Option<TrackId> {
+        if requested.is_some() {
+            return self.pick_target_track(TrackKind::Video, requested);
+        }
+        self.free_track(TrackKind::Video, start_us, duration_us)
+            .or_else(|| {
+                self.video_tracks
+                    .iter()
+                    .rev()
+                    .find(|t| !t.locked)
+                    .map(|t| t.id.clone())
+            })
+    }
+
+    /// Inserts a text title clip onto a video track and resolves overlaps.
+    pub fn insert_text_clip(
+        &mut self,
+        text: impl Into<String>,
+        track_id: Option<&TrackId>,
+        start_us: Micros,
+        duration_us: Micros,
+    ) -> Option<ClipId> {
+        let start_us = start_us.max(0);
+        let duration_us = duration_us.max(self.min_clip_duration_us());
+        let tid = self.pick_overlay_video_track(track_id, start_us, duration_us)?;
+        let mut clip = Clip::new(tid, ClipKind::Text, None, start_us, duration_us);
+        clip.text.text = text.into();
+        let cid = clip.id.clone();
+        self.clips.push(clip);
+        self.resolve_overlaps(&HashSet::from([cid.clone()]));
+        Some(cid)
+    }
+
+    /// Inserts a solid color clip onto a video track and resolves overlaps.
+    pub fn insert_solid_clip(
+        &mut self,
+        color: Rgba,
+        track_id: Option<&TrackId>,
+        start_us: Micros,
+        duration_us: Micros,
+    ) -> Option<ClipId> {
+        let start_us = start_us.max(0);
+        let duration_us = duration_us.max(self.min_clip_duration_us());
+        let tid = self.pick_overlay_video_track(track_id, start_us, duration_us)?;
+        let mut clip = Clip::new(tid, ClipKind::Solid, None, start_us, duration_us);
+        clip.color = color;
+        let cid = clip.id.clone();
+        self.clips.push(clip);
+        self.resolve_overlaps(&HashSet::from([cid.clone()]));
+        Some(cid)
+    }
+
+    // -------------------------------------------------------------------------
+    // Editing Mutations
+    // -------------------------------------------------------------------------
+
+    /// Moves unlocked clips by `delta_us` and optional per-clip target tracks, resolving overlaps.
+    pub fn move_clips(
+        &mut self,
+        ids: &HashSet<ClipId>,
+        delta_us: Micros,
+        target_tracks: &HashMap<ClipId, TrackId>,
+    ) -> bool {
+        let movable = self.unlocked_clip_ids(ids);
+        if movable.is_empty() {
+            return false;
+        }
+        let min_start = self
+            .clips
+            .iter()
+            .filter(|c| movable.contains(&c.id))
+            .map(|c| c.start_us)
+            .min()
+            .unwrap_or(0);
+        let effective_delta = delta_us.max(-min_start);
+
+        // Validate target tracks before mutating.
+        let mut validated_tracks: HashMap<ClipId, TrackId> = HashMap::new();
+        for (cid, dest_tid) in target_tracks {
+            if !movable.contains(cid) {
+                continue;
+            }
+            let Some(clip) = self.clip(cid) else {
+                continue;
+            };
+            let Some(dest_track) = self.track(dest_tid) else {
+                continue;
+            };
+            if !dest_track.locked && dest_track.kind == clip.kind.track_kind() {
+                validated_tracks.insert(cid.clone(), dest_tid.clone());
+            }
+        }
+
+        let mut changed = false;
+        for c in &mut self.clips {
+            if !movable.contains(&c.id) {
+                continue;
+            }
+            let new_start = c.start_us.saturating_add(effective_delta).max(0);
+            if new_start != c.start_us {
+                c.start_us = new_start;
+                changed = true;
+            }
+            if let Some(dest) = validated_tracks.get(&c.id)
+                && &c.track_id != dest
+            {
+                c.track_id = dest.clone();
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.resolve_overlaps(&movable);
+        }
+        changed
+    }
+
+    /// Trims a clip's head edge to `new_start_us`, clamped to [`Project::trim_limits`].
+    pub fn trim_clip_head(&mut self, clip_id: &ClipId, new_start_us: Micros) -> bool {
+        let Some(c) = self.clip(clip_id) else {
+            return false;
+        };
+        if self.is_track_locked(&c.track_id) {
+            return false;
+        }
+        let Some((lo, hi)) = self.trim_limits(clip_id, true, &HashSet::new()) else {
+            return false;
+        };
+        let current_start = c.start_us;
+        let delta = new_start_us.saturating_sub(current_start).clamp(lo, hi);
+        let clamped_start = current_start.saturating_add(delta).max(0);
+        if let Some(clip) = self.clip_mut(clip_id) {
+            clip.trim_head_unchecked(clamped_start);
+            return true;
+        }
+        false
+    }
+
+    /// Trims a clip's tail edge to `new_end_us`, clamped to [`Project::trim_limits`].
+    pub fn trim_clip_tail(&mut self, clip_id: &ClipId, new_end_us: Micros) -> bool {
+        let Some(c) = self.clip(clip_id) else {
+            return false;
+        };
+        if self.is_track_locked(&c.track_id) {
+            return false;
+        }
+        let Some((lo, hi)) = self.trim_limits(clip_id, false, &HashSet::new()) else {
+            return false;
+        };
+        let current_end = c.end_us();
+        let delta = new_end_us.saturating_sub(current_end).clamp(lo, hi);
+        let clamped_end = current_end.saturating_add(delta);
+        if let Some(clip) = self.clip_mut(clip_id) {
+            clip.trim_tail_unchecked(clamped_end);
+            return true;
+        }
+        false
+    }
+
+    fn split_clips_internal(
+        &mut self,
+        ids: &HashSet<ClipId>,
+        t_us: Micros,
+        ignore_locks: bool,
+    ) -> Vec<ClipId> {
+        let targets = if ignore_locks {
+            ids.clone()
+        } else {
+            self.unlocked_clip_ids(ids)
+        };
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let min_piece = (self.fps.frame_duration_us() / 2).max(1);
+        let mut link_map: HashMap<LinkId, LinkId> = HashMap::new();
+        let mut new_clips = Vec::new();
+        let mut created_ids = Vec::new();
+
+        for clip in &mut self.clips {
+            if !targets.contains(&clip.id) {
+                continue;
+            }
+            if t_us <= clip.start_us.saturating_add(min_piece)
+                || t_us >= clip.end_us().saturating_sub(min_piece)
+            {
+                continue;
+            }
+
+            let mut right = clip.clone();
+            right.id = ClipId::new();
+            right.fade_in_us = 0;
+            right.transition_in = None;
+            right.trim_head_unchecked(t_us);
+            if let Some(old_link) = clip.link_id.as_ref() {
+                let new_link = link_map.entry(old_link.clone()).or_default().clone();
+                right.link_id = Some(new_link);
+            }
+
+            clip.fade_out_us = 0;
+            clip.trim_tail_unchecked(t_us);
+
+            created_ids.push(right.id.clone());
+            new_clips.push(right);
+        }
+
+        self.clips.extend(new_clips);
+        created_ids
+    }
+
+    /// Splits unlocked clips in `ids` at `t_us`, preserving `source_start_us` and `speed`,
+    /// and assigning a fresh shared [`LinkId`] to right-hand halves of linked pairs.
+    pub fn split_clips_at(&mut self, ids: &HashSet<ClipId>, t_us: Micros) -> Vec<ClipId> {
+        self.split_clips_internal(ids, t_us, false)
+    }
+
+    /// Removes unlocked clips in `ids` without shifting remaining clips.
+    pub fn delete_clips(&mut self, ids: &HashSet<ClipId>) -> usize {
+        let removable = self.unlocked_clip_ids(ids);
+        if removable.is_empty() {
+            return 0;
+        }
+        let before = self.clips.len();
+        self.clips.retain(|c| !removable.contains(&c.id));
+        before - self.clips.len()
+    }
+
+    /// Removes unlocked clips in `ids` and shifts later clips on each affected track left to close
+    /// the deleted spans.
+    pub fn ripple_delete_clips(&mut self, ids: &HashSet<ClipId>) -> usize {
+        let removable = self.unlocked_clip_ids(ids);
+        if removable.is_empty() {
+            return 0;
+        }
+        let mut removed: Vec<Clip> = self
+            .clips
+            .iter()
+            .filter(|c| removable.contains(&c.id))
+            .cloned()
+            .collect();
+        removed.sort_by_key(|c| std::cmp::Reverse(c.start_us));
+        let count = removed.len();
+        self.clips.retain(|c| !removable.contains(&c.id));
+
+        for r in removed {
+            let r_end = r.end_us();
+            let r_dur = r.duration_us;
+            for c in &mut self.clips {
+                if c.track_id == r.track_id && c.start_us >= r_end {
+                    c.start_us = c.start_us.saturating_sub(r_dur).max(0);
+                }
+            }
+        }
+        count
+    }
+
+    /// Returns `true` when applying `changed` leaves no clip starting before `0` and no two clips
+    /// overlapping on any track.
+    fn fits(&self, changed: &HashMap<ClipId, Clip>) -> bool {
+        if changed.values().any(|c| c.start_us < 0) {
+            return false;
+        }
+        let mut by_track: HashMap<&TrackId, Vec<&Clip>> = HashMap::new();
+        for c in &self.clips {
+            let effective = changed.get(&c.id).unwrap_or(c);
+            by_track
+                .entry(&effective.track_id)
+                .or_default()
+                .push(effective);
+        }
+        for mut group in by_track.into_values() {
+            group.sort_by_key(|c| c.start_us);
+            for pair in group.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if (changed.contains_key(&a.id) || changed.contains_key(&b.id))
+                    && a.end_us() > b.start_us
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Pulls clips on `track_id` at or after `from_us` (and their unlocked linked partners) left by
+    /// up to `amount_us`, stopping before any collision with unmoved clips. Returns actual shift.
+    pub fn pull_left(&mut self, track_id: &TrackId, from_us: Micros, amount_us: Micros) -> Micros {
+        if self.is_track_locked(track_id) || amount_us <= 0 {
+            return 0;
+        }
+        let seeds: HashSet<ClipId> = self
+            .clips
+            .iter()
+            .filter(|c| &c.track_id == track_id && c.start_us >= from_us)
+            .map(|c| c.id.clone())
+            .collect();
+        let movers = self.unlocked_clip_ids(&self.linked_clip_ids(&seeds));
+        if movers.is_empty() {
+            return 0;
+        }
+
+        let make_moved = |shift: Micros| -> HashMap<ClipId, Clip> {
+            let mut out = HashMap::with_capacity(movers.len());
+            for c in &self.clips {
+                if movers.contains(&c.id) {
+                    let mut m = c.clone();
+                    m.start_us = m.start_us.saturating_sub(shift);
+                    out.insert(c.id.clone(), m);
+                }
+            }
+            out
+        };
+
+        let mut shift = amount_us;
+        if !self.fits(&make_moved(shift)) {
+            let mut ok: Micros = 0;
+            let mut bad: Micros = shift;
+            while bad - ok > 1 {
+                let mid = ok + (bad - ok) / 2;
+                if self.fits(&make_moved(mid)) {
+                    ok = mid;
+                } else {
+                    bad = mid;
+                }
+            }
+            let snapped = self.snap_frame_us(ok);
+            shift = if snapped <= ok && self.fits(&make_moved(snapped)) {
+                snapped
+            } else {
+                ok
+            };
+        }
+
+        if shift <= 0 {
+            return 0;
+        }
+        let applied = make_moved(shift);
+        for c in &mut self.clips {
+            if let Some(updated) = applied.get(&c.id) {
+                *c = updated.clone();
+            }
+        }
+        shift
+    }
+
+    /// Closes every gap between clips on `track_id` so they run back-to-back from the first clip,
+    /// pulling linked clips along while respecting collisions and locked tracks.
+    pub fn close_gaps(&mut self, track_id: &TrackId) -> bool {
+        if self.is_track_locked(track_id) {
+            return false;
+        }
+        let mut any_moved = false;
+        for _ in 0..500 {
+            let mut here: Vec<(Micros, Micros)> = self
+                .clips
+                .iter()
+                .filter(|c| &c.track_id == track_id)
+                .map(|c| (c.start_us, c.end_us()))
+                .collect();
+            here.sort_by_key(|&(start, _)| start);
+            let gap = here.windows(2).find_map(|pair| {
+                let prev_end = pair[0].1;
+                let next_start = pair[1].0;
+                (next_start > prev_end).then_some((next_start, next_start - prev_end))
+            });
+            let Some((next_start, shift)) = gap else {
+                break;
+            };
+            let moved = self.pull_left(track_id, next_start, shift);
+            if moved <= 0 {
+                break;
+            }
+            any_moved = true;
+        }
+        any_moved
+    }
+
+    /// Breaks the link on a linked V+A clip pair (returning the audio clip's ID), or creates a new
+    /// detached audio clip on a free audio track if `clip_id` is an unlinked video clip with audio.
+    pub fn detach_audio(&mut self, clip_id: &ClipId) -> Option<ClipId> {
+        let clip = self.clip(clip_id)?.clone();
+        if self.is_track_locked(&clip.track_id) {
+            return None;
+        }
+
+        if let Some(link) = clip.link_id.as_ref() {
+            let linked_audio = self
+                .clips
+                .iter()
+                .find(|c| c.link_id.as_ref() == Some(link) && c.kind == ClipKind::Audio)
+                .map(|c| c.id.clone());
+            let linked_partner_exists = self
+                .clips
+                .iter()
+                .any(|c| c.id != clip.id && c.link_id.as_ref() == Some(link));
+
+            if linked_partner_exists {
+                for c in &mut self.clips {
+                    if c.link_id.as_ref() == Some(link) {
+                        c.link_id = None;
+                    }
+                }
+                return linked_audio.or(Some(clip.id));
+            }
+        }
+
+        // No linked audio partner: create one if this is a video clip whose asset has audio.
+        if clip.kind != ClipKind::Video {
+            return None;
+        }
+        let asset_id = clip.asset_id.as_ref()?;
+        let asset = self.asset(asset_id)?;
+        if !asset.has_audio {
+            return None;
+        }
+
+        let audio_track_id = self
+            .free_track(TrackKind::Audio, clip.start_us, clip.duration_us)
+            .unwrap_or_else(|| self.add_track(TrackKind::Audio));
+
+        let mut audio_clip = Clip::new(
+            audio_track_id,
+            ClipKind::Audio,
+            Some(asset_id.clone()),
+            clip.start_us,
+            clip.duration_us,
+        );
+        audio_clip.source_start_us = clip.source_start_us;
+        audio_clip.speed = clip.speed;
+        audio_clip.fade_in_us = clip.fade_in_us;
+        audio_clip.fade_out_us = clip.fade_out_us;
+        audio_clip.fade_in_curve = clip.fade_in_curve;
+        audio_clip.fade_out_curve = clip.fade_out_curve;
+        audio_clip.gain_db = clip.gain_db;
+        audio_clip.link_id = None;
+        let audio_id = audio_clip.id.clone();
+
+        if let Some(video_mut) = self.clip_mut(clip_id) {
+            video_mut.link_id = None;
+        }
+        self.clips.push(audio_clip);
+        self.resolve_overlaps(&HashSet::from([audio_id.clone()]));
+        Some(audio_id)
+    }
+
+    /// Duplicates unlocked clips immediately after their bounding span, preserving relative timing
+    /// and internal link pairs under fresh [`LinkId`]s.
+    pub fn duplicate_clips(&mut self, ids: &HashSet<ClipId>) -> Vec<ClipId> {
+        let targets = self.unlocked_clip_ids(ids);
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let originals: Vec<Clip> = self
+            .clips
+            .iter()
+            .filter(|c| targets.contains(&c.id))
+            .cloned()
+            .collect();
+        let min_start = originals.iter().map(|c| c.start_us).min().unwrap_or(0);
+        let max_end = originals.iter().map(Clip::end_us).max().unwrap_or(0);
+        let span = max_end.saturating_sub(min_start).max(self.min_clip_duration_us());
+
+        let mut link_map: HashMap<LinkId, LinkId> = HashMap::new();
+        let mut created = Vec::with_capacity(originals.len());
+        let mut created_set = HashSet::with_capacity(originals.len());
+
+        for mut copy in originals {
+            copy.id = ClipId::new();
+            copy.start_us = copy.start_us.saturating_add(span);
+            if let Some(old_link) = copy.link_id.as_ref() {
+                let new_link = link_map.entry(old_link.clone()).or_default().clone();
+                copy.link_id = Some(new_link);
+            }
+            created.push(copy.id.clone());
+            created_set.insert(copy.id.clone());
+            self.clips.push(copy);
+        }
+
+        self.resolve_overlaps(&created_set);
+        created
+    }
+
+    /// Retimes unlocked clips in `ids` to `new_speed` (clamped to `[0.25, 4.0]`), keeping each
+    /// clip's source span and pushing overlapped subsequent clips on the same track later.
+    pub fn set_clips_speed(&mut self, ids: &HashSet<ClipId>, new_speed: f64) -> bool {
+        let targets = self.unlocked_clip_ids(ids);
+        if targets.is_empty() {
+            return false;
+        }
+        let speed = if new_speed.is_finite() {
+            new_speed.clamp(Clip::MIN_SPEED, Clip::MAX_SPEED)
+        } else {
+            return false;
+        };
+        let min_dur = self.min_clip_duration_us();
+        let all_track_ids: Vec<TrackId> = self
+            .video_tracks
+            .iter()
+            .chain(self.audio_tracks.iter())
+            .map(|t| t.id.clone())
+            .collect();
+
+        let mut changed = false;
+        for tid in all_track_ids {
+            let mut order: Vec<usize> = self
+                .clips
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.track_id == tid)
+                .map(|(idx, _)| idx)
+                .collect();
+            if !order
+                .iter()
+                .any(|&i| targets.contains(&self.clips[i].id) && self.clips[i].kind.uses_source())
+            {
+                continue;
+            }
+            order.sort_by_key(|&i| self.clips[i].start_us);
+
+            let mut shift: Micros = 0;
+            let mut prev_end: Micros = 0;
+            for i in order {
+                let is_target = targets.contains(&self.clips[i].id);
+                if is_target && self.clips[i].kind.uses_source() {
+                    let source_span = self.clips[i].source_span_us();
+                    let old_dur = self.clips[i].duration_us;
+                    self.clips[i].speed = speed;
+                    let raw_dur = self.clips[i].timeline_span_for_source_us(source_span);
+                    let new_dur = self.snap_frame_us(raw_dur).max(min_dur);
+                    self.clips[i].duration_us = new_dur;
+                    self.clips[i].clamp_fades();
+                    self.clips[i].start_us =
+                        self.clips[i].start_us.saturating_add(shift).max(0);
+                    shift = shift.saturating_add(new_dur - old_dur);
+                    changed = true;
+                } else if is_target {
+                    self.clips[i].start_us =
+                        self.clips[i].start_us.saturating_add(shift).max(0);
+                }
+                if self.clips[i].start_us < prev_end {
+                    self.clips[i].start_us = prev_end;
+                }
+                prev_end = self.clips[i].end_us();
+            }
+        }
+        changed
+    }
+
+    /// Convenience wrapper around [`Project::set_clips_speed`] for a single clip.
+    pub fn set_clip_speed(&mut self, clip_id: &ClipId, new_speed: f64) -> bool {
+        self.set_clips_speed(&HashSet::from([clip_id.clone()]), new_speed)
+    }
+
+    /// Returns a new [`Project`] cropped to `[start_us, end_us)` shifted to start at `0`.
+    pub fn cropped_to_range(&self, start_us: Micros, end_us: Micros) -> Project {
+        let lo = start_us.max(0);
+        let hi = end_us.max(lo);
+        let mut p = self.clone();
+
+        let all_before_lo: HashSet<ClipId> = p.clips.iter().map(|c| c.id.clone()).collect();
+        p.split_clips_internal(&all_before_lo, lo, true);
+        let all_before_hi: HashSet<ClipId> = p.clips.iter().map(|c| c.id.clone()).collect();
+        p.split_clips_internal(&all_before_hi, hi, true);
+
+        p.clips.retain(|c| c.end_us() > lo && c.start_us < hi);
+        for c in &mut p.clips {
+            c.start_us = c.start_us.saturating_sub(lo).max(0);
+            c.clamp_fades();
+        }
+        p.markers.retain(|m| m.time_us >= lo && m.time_us <= hi);
+        for m in &mut p.markers {
+            m.time_us = m.time_us.saturating_sub(lo).max(0);
+        }
+        p.in_point_us = None;
+        p.out_point_us = None;
+        p
+    }
+
+    /// Adds a named timeline marker at `time_us` (clamped `>= 0`).
+    pub fn add_marker(
+        &mut self,
+        time_us: Micros,
+        name: impl Into<String>,
+        tint: MarkerTint,
+    ) -> MarkerId {
+        let marker = Marker {
+            id: MarkerId::new(),
+            time_us: time_us.max(0),
+            name: name.into(),
+            tint,
+        };
+        let id = marker.id.clone();
+        self.markers.push(marker);
+        self.markers.sort_by_key(|m| m.time_us);
+        id
+    }
+
+    /// Removes a marker by ID.
+    pub fn remove_marker(&mut self, marker_id: &MarkerId) -> bool {
+        let before = self.markers.len();
+        self.markers.retain(|m| &m.id != marker_id);
+        self.markers.len() != before
+    }
+
+    // -------------------------------------------------------------------------
+    // Timeline Evaluation (Video Layers & Audible Audio)
+    // -------------------------------------------------------------------------
+
+    /// Computes the clamped source media timestamp for `clip_id` at `timeline_us`.
+    pub fn clip_source_time_us(&self, clip_id: &ClipId, timeline_us: Micros) -> Option<Micros> {
+        let clip = self.clip(clip_id)?;
+        Some(self.source_time_for_clip(clip, timeline_us))
+    }
+
+    fn source_time_for_clip(&self, clip: &Clip, timeline_us: Micros) -> Micros {
+        if !clip.kind.uses_source() {
+            return 0;
+        }
+        let raw = clip.source_time_at_us(timeline_us).max(0);
+        if let Some(limit) = self.source_limit_us(clip)
+            && limit > 0
+        {
+            return raw.min(limit);
+        }
+        raw
+    }
+
+    fn head_room_us(&self, clip: &Clip) -> Micros {
+        if clip.kind.uses_source() {
+            clip.timeline_span_for_source_us(clip.source_start_us).max(0)
+        } else {
+            Micros::MAX / 4
+        }
+    }
+
+    fn tail_room_us(&self, clip: &Clip) -> Micros {
+        if !clip.kind.uses_source() {
+            return Micros::MAX / 4;
+        }
+        let Some(limit) = self.source_limit_us(clip) else {
+            return Micros::MAX / 4;
+        };
+        let used_end = clip.source_start_us.saturating_add(clip.source_span_us());
+        let rem_source = limit.saturating_sub(used_end).max(0);
+        clip.timeline_span_for_source_us(rem_source).max(0)
+    }
+
+    /// Resolves the active Cross-Dissolve window between touching visual clips `outgoing` and
+    /// `incoming` on the same track.
+    pub fn transition_span(&self, outgoing: &Clip, incoming: &Clip) -> Option<TransitionSpan> {
+        let transition = incoming.transition_in?;
+        if outgoing.kind == ClipKind::Audio || incoming.kind == ClipKind::Audio {
+            return None;
+        }
+        if outgoing.track_id != incoming.track_id || outgoing.id == incoming.id {
+            return None;
+        }
+        let tol = (self.fps.frame_duration_us() / 2).max(1);
+        if (outgoing.end_us() - incoming.start_us).abs() > tol {
+            return None;
+        }
+
+        match transition.kind {
+            TransitionKind::CrossDissolve => {
+                let min_span = self.fps.frame_duration_us().max(1);
+                let want = transition
+                    .duration_us
+                    .min(outgoing.duration_us)
+                    .min(incoming.duration_us);
+                if want < min_span {
+                    return None;
+                }
+                let cut = incoming.start_us;
+                let tail = self.tail_room_us(outgoing);
+                let head = self.head_room_us(incoming);
+
+                if tail >= want {
+                    Some(TransitionSpan {
+                        start_us: cut,
+                        end_us: cut.saturating_add(want),
+                        from_head: false,
+                    })
+                } else if head >= want {
+                    Some(TransitionSpan {
+                        start_us: cut.saturating_sub(want).max(0),
+                        end_us: cut,
+                        from_head: true,
+                    })
+                } else if head > tail && head >= min_span {
+                    Some(TransitionSpan {
+                        start_us: cut.saturating_sub(head).max(0),
+                        end_us: cut,
+                        from_head: true,
+                    })
+                } else {
+                    // Extend outgoing across `[cut, cut + want)` (holding tail frame if source ends)
+                    // so full-length clips back-to-back still cross-dissolve cleanly.
+                    Some(TransitionSpan {
+                        start_us: cut,
+                        end_us: cut.saturating_add(want),
+                        from_head: false,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Evaluates active visual layers at `t_us` in bottom-to-top (`V1..Vn`) draw order, skipping
+    /// hidden tracks, applying `FadeCurve` envelopes, and expanding Cross-Dissolve overlaps so the
+    /// outgoing clip remains visible underneath while the incoming clip fades `0 -> 1` on top.
+    pub fn active_video_layers_at(&self, t_us: Micros) -> Vec<ActiveVideoLayer> {
+        let mut layers = Vec::new();
+        for (track_index, track) in self.video_tracks.iter().enumerate() {
+            if track.hidden {
+                continue;
+            }
+            let mut track_clips: Vec<&Clip> = self
+                .clips
+                .iter()
+                .filter(|c| c.track_id == track.id && c.kind != ClipKind::Audio)
+                .collect();
+            track_clips.sort_by_key(|c| c.start_us);
+
+            // Precompute transition spans between consecutive touching clips on this track.
+            let mut incoming_spans: Vec<Option<TransitionSpan>> = vec![None; track_clips.len()];
+            let mut outgoing_spans: Vec<Option<TransitionSpan>> = vec![None; track_clips.len()];
+            for i in 1..track_clips.len() {
+                if let Some(span) = self.transition_span(track_clips[i - 1], track_clips[i]) {
+                    outgoing_spans[i - 1] = Some(span);
+                    incoming_spans[i] = Some(span);
+                }
+            }
+
+            for (i, clip) in track_clips.iter().enumerate() {
+                let mut draw_start = clip.start_us;
+                let mut draw_end = clip.end_us();
+
+                if let Some(span) = incoming_spans[i]
+                    && span.from_head
+                {
+                    draw_start = draw_start.min(span.start_us);
+                }
+                if let Some(span) = outgoing_spans[i]
+                    && !span.from_head
+                {
+                    draw_end = draw_end.max(span.end_us);
+                }
+
+                if t_us < draw_start || t_us >= draw_end {
+                    continue;
+                }
+
+                let clamped_t = t_us.clamp(clip.start_us, clip.end_us());
+                let mut opacity = clip.fade_gain_at(clamped_t);
+
+                if let Some(span) = incoming_spans[i]
+                    && t_us >= span.start_us
+                    && t_us < span.end_us
+                {
+                    let dur = span.end_us.saturating_sub(span.start_us).max(1);
+                    let progress =
+                        ((t_us.saturating_sub(span.start_us)) as f64 / (dur as f64)) as f32;
+                    opacity *= progress.clamp(0.0, 1.0);
+                }
+
+                layers.push(ActiveVideoLayer {
+                    clip_id: clip.id.clone(),
+                    track_index,
+                    source_time_us: self.source_time_for_clip(clip, t_us),
+                    opacity: opacity.clamp(0.0, 1.0),
+                    kind: clip.kind,
+                });
+            }
+        }
+        layers
+    }
+
+    /// Returns all audible audio clips with effective linear gain combining track and clip dB.
+    pub fn audible_audio_clips(&self) -> Vec<ActiveAudioClip> {
+        let mut out = Vec::new();
+        for track in &self.audio_tracks {
+            if !self.is_track_audible(&track.id) {
+                continue;
+            }
+            let mut track_clips: Vec<&Clip> = self
+                .clips
+                .iter()
+                .filter(|c| c.track_id == track.id && c.kind == ClipKind::Audio)
+                .collect();
+            track_clips.sort_by_key(|c| c.start_us);
+
+            for clip in track_clips {
+                let Some(asset_id) = clip.asset_id.as_ref() else {
+                    continue;
+                };
+                let gain_linear = if track.gain_db <= -59.5 || clip.gain_db <= -59.5 {
+                    0.0
+                } else {
+                    db_to_linear(track.gain_db + clip.gain_db)
+                };
+                out.push(ActiveAudioClip {
+                    clip_id: clip.id.clone(),
+                    track_id: track.id.clone(),
+                    asset_id: asset_id.clone(),
+                    start_us: clip.start_us,
+                    duration_us: clip.duration_us,
+                    source_start_us: clip.source_start_us,
+                    speed: clip.clamped_speed(),
+                    gain_linear,
+                    fade_in_us: clip.fade_in_us,
+                    fade_out_us: clip.fade_out_us,
+                    fade_in_curve: clip.fade_in_curve,
+                    fade_out_curve: clip.fade_out_curve,
+                });
+            }
+        }
+        out
+    }
+}
