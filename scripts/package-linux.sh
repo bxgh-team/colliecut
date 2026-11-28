@@ -87,13 +87,19 @@ mkdir -p \
 cp "${BIN_PATH}" "${STAGE_DIR}/bin/colliecut"
 chmod 755 "${STAGE_DIR}/bin/colliecut"
 
-# Launcher wrapper script that prefers bundled LGPL FFmpeg libraries
+# Launcher wrapper script that prefers bundled LGPL FFmpeg libraries.
+# When invoked from a desktop launcher with a single positional file path (%f),
+# forward it via `--project`; when invoked with no args or CLI flags, pass "$@" verbatim.
 cat > "${STAGE_DIR}/colliecut" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export LD_LIBRARY_PATH="${DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-exec "${DIR}/bin/colliecut" "$@"
+if [[ $# -eq 1 && "$1" != -* ]]; then
+    exec "${DIR}/bin/colliecut" --project "$1"
+else
+    exec "${DIR}/bin/colliecut" "$@"
+fi
 EOF
 chmod 755 "${STAGE_DIR}/colliecut"
 

@@ -130,7 +130,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
             <key>LSHandlerRank</key>
-            <string>Owner</string>
+            <string>Alternate</string>
             <key>CFBundleTypeIconFile</key>
             <string>colliecut.icns</string>
             <key>CFBundleTypeExtensions</key>
@@ -335,7 +335,9 @@ if [[ -n "${gpl_libs}" ]]; then
         exit 1
     else
         echo "WARNING: Local dev FFmpeg (e.g. Homebrew) linked GPL libraries into this bundle:" >&2
-        printf '  %s\n' ${gpl_libs} >&2
+        while IFS= read -r lib; do
+            [[ -n "${lib}" ]] && printf '  %s\n' "${lib}" >&2
+        done <<< "${gpl_libs}"
         echo "WARNING: For public/release distribution, build against a strict-LGPL FFmpeg" >&2
         echo "         (--disable-gpl --disable-nonfree --enable-shared) and pass --strict-lgpl." >&2
     fi

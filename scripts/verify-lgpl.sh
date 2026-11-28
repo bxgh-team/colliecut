@@ -17,6 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 SOURCE_ONLY=0
+SOURCE_DIR="${REPO_ROOT}/crates"
 FFMPEG_PATH=""
 BINARY_PATHS=()
 
@@ -26,6 +27,7 @@ Usage: verify-lgpl.sh [OPTIONS]
 
 Options:
   --source-only         Only audit runtime Rust sources under crates/
+  --source-dir <path>   Override source directory to audit (default: crates/)
   --binary <path>       Verify dynamic linkage of a binary, dylib/so, or .app/directory (repeatable)
   --ffmpeg <path>       Verify `ffmpeg -hide_banner -buildconf` contains no GPL/nonfree flags
   -h, --help            Show this help message
@@ -39,6 +41,14 @@ while [[ $# -gt 0 ]]; do
         --source-only)
             SOURCE_ONLY=1
             shift
+            ;;
+        --source-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --source-dir requires a path argument." >&2
+                exit 2
+            fi
+            SOURCE_DIR="$2"
+            shift 2
             ;;
         --binary)
             if [[ $# -lt 2 ]]; then
@@ -69,9 +79,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 check_runtime_sources() {
-    local crates_dir="${REPO_ROOT}/crates"
+    local crates_dir="${SOURCE_DIR}"
     if [[ ! -d "${crates_dir}" ]]; then
-        echo "ERROR: crates/ directory not found at ${crates_dir}" >&2
+        echo "ERROR: Source directory not found at ${crates_dir}" >&2
         exit 1
     fi
 
@@ -86,6 +96,8 @@ check_runtime_sources() {
             BEGIN {
                 in_block_comment = 0
                 pending_cfg_test = 0
+                cfg_is_block = 0
+                paren_depth = 0
                 in_cfg_test = 0
                 brace_depth = 0
             }
@@ -117,9 +129,11 @@ check_runtime_sources() {
                     }
                 }
 
-                # Track #[cfg(test)] items/blocks without skipping runtime code after inline #[cfg(test)]
+                # Track #[cfg(test)] items/fields/blocks without skipping runtime code after inline #[cfg(test)]
                 if (!in_cfg_test && clean ~ /#\[[[:space:]]*cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)[[:space:]]*\]/) {
                     pending_cfg_test = 1
+                    cfg_is_block = 0
+                    paren_depth = 0
                     sub(/#\[[[:space:]]*cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)[[:space:]]*\]/, "", clean)
                 }
 
@@ -127,17 +141,39 @@ check_runtime_sources() {
                     opens = gsub(/\{/, "{", clean)
                     closes = gsub(/\}/, "}", clean)
                     if (pending_cfg_test) {
+                        p_open = gsub(/[\(\[]/, "&", clean)
+                        p_close = gsub(/[\)\]]/, "&", clean)
+                        paren_depth += (p_open - p_close)
+                        if (paren_depth < 0) {
+                            paren_depth = 0
+                        }
+                        if (clean ~ /(^|[^[:alnum:]_])(fn|mod|impl|trait)([^[:alnum:]_]|$)/) {
+                            cfg_is_block = 1
+                        }
                         if (opens > 0) {
                             in_cfg_test = 1
                             pending_cfg_test = 0
+                            cfg_is_block = 0
+                            paren_depth = 0
                             brace_depth = opens - closes
                             if (brace_depth <= 0) {
                                 in_cfg_test = 0
                                 brace_depth = 0
                             }
                             next
-                        } else if (clean ~ /;/) {
+                        } else if (closes > 0) {
+                            # Enclosing struct/block closed before any { opened for this #[cfg(test)] item
                             pending_cfg_test = 0
+                            cfg_is_block = 0
+                            paren_depth = 0
+                        } else if (paren_depth == 0 && clean ~ /;/) {
+                            pending_cfg_test = 0
+                            cfg_is_block = 0
+                            next
+                        } else if (!cfg_is_block && paren_depth == 0 && clean ~ /,/) {
+                            # Struct field, enum variant, or struct literal field ending with comma
+                            pending_cfg_test = 0
+                            cfg_is_block = 0
                             next
                         } else {
                             next

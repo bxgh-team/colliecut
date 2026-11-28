@@ -15,6 +15,7 @@
 
 param(
     [switch]$SourceOnly,
+    [string]$SourceDir = "",
     [string]$FfmpegExe = "",
     [string]$DistDir = ""
 )
@@ -25,9 +26,9 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 
 function Test-RuntimeSources {
-    $CratesDir = Join-Path $RepoRoot "crates"
+    $CratesDir = if ([string]::IsNullOrWhiteSpace($SourceDir)) { Join-Path $RepoRoot "crates" } else { $SourceDir }
     if (-not (Test-Path $CratesDir)) {
-        throw "crates\ directory not found at $CratesDir"
+        throw "Source directory not found at $CratesDir"
     }
 
     $Files = Get-ChildItem -Path $CratesDir -Recurse -Filter "*.rs" -File | Where-Object {
@@ -38,11 +39,17 @@ function Test-RuntimeSources {
     $ForbiddenRegex = '(libx264rgb|libx264|libx265|--enable-gpl|--enable-nonfree)'
 
     foreach ($File in $Files) {
-        $RelPath = $File.FullName.Substring($RepoRoot.Length).TrimStart('\', '/')
+        $RelPath = if ($File.FullName.StartsWith($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $File.FullName.Substring($RepoRoot.Length).TrimStart('\', '/')
+        } else {
+            $File.FullName
+        }
         $Lines = Get-Content -Path $File.FullName -Encoding UTF8
 
         $InBlockComment = $false
         $PendingCfgTest = $false
+        $CfgIsBlock = $false
+        $ParenDepth = 0
         $InCfgTest = $false
         $BraceDepth = 0
 
@@ -77,6 +84,8 @@ function Test-RuntimeSources {
 
             if (-not $InCfgTest -and $Clean -match '#\[\s*cfg\s*\(\s*test\s*\)\s*\]') {
                 $PendingCfgTest = $true
+                $CfgIsBlock = $false
+                $ParenDepth = 0
                 $Clean = [Regex]::Replace($Clean, '#\[\s*cfg\s*\(\s*test\s*\)\s*\]', '')
             }
 
@@ -84,17 +93,36 @@ function Test-RuntimeSources {
                 $Opens = ([Regex]::Matches($Clean, '\{')).Count
                 $Closes = ([Regex]::Matches($Clean, '\}')).Count
                 if ($PendingCfgTest) {
+                    $POpen = ([Regex]::Matches($Clean, '[\(\[]')).Count
+                    $PClose = ([Regex]::Matches($Clean, '[\)\]]')).Count
+                    $ParenDepth = [Math]::Max(0, $ParenDepth + $POpen - $PClose)
+                    if ($Clean -match '(^|[^A-Za-z0-9_])(fn|mod|impl|trait)([^A-Za-z0-9_]|$)') {
+                        $CfgIsBlock = $true
+                    }
                     if ($Opens -gt 0) {
                         $InCfgTest = $true
                         $PendingCfgTest = $false
+                        $CfgIsBlock = $false
+                        $ParenDepth = 0
                         $BraceDepth = $Opens - $Closes
                         if ($BraceDepth -le 0) {
                             $InCfgTest = $false
                             $BraceDepth = 0
                         }
                         continue
-                    } elseif ($Clean.Contains(';')) {
+                    } elseif ($Closes -gt 0) {
+                        # Enclosing struct/block closed before any { opened for this #[cfg(test)] item
                         $PendingCfgTest = $false
+                        $CfgIsBlock = $false
+                        $ParenDepth = 0
+                    } elseif ($ParenDepth -eq 0 -and $Clean.Contains(';')) {
+                        $PendingCfgTest = $false
+                        $CfgIsBlock = $false
+                        continue
+                    } elseif (-not $CfgIsBlock -and $ParenDepth -eq 0 -and $Clean.Contains(',')) {
+                        # Struct field, enum variant, or struct literal field ending with comma
+                        $PendingCfgTest = $false
+                        $CfgIsBlock = $false
                         continue
                     } else {
                         continue
@@ -204,3 +232,5 @@ if (-not $SourceOnly) {
         Test-DistDirectory -DirPath $DistDir
     }
 }
+
+exit 0
