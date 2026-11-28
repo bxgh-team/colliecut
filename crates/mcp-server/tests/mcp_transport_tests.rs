@@ -294,12 +294,24 @@ fn http_server_full_lifecycle_draft_isolation_and_limits() {
     assert_eq!(opt_remote.status(), 204);
     assert_eq!(opt_remote.header("Access-Control-Allow-Origin"), None);
 
-    // POST /mcp with remote Origin -> 403 Forbidden (CSRF / DNS-rebinding defense)
-    let post_remote = ureq::post(&mcp_url)
-        .set("Origin", "https://evil.example")
-        .set("Content-Type", "application/json")
-        .send_string(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string());
-    assert!(matches!(post_remote, Err(ureq::Error::Status(403, _))));
+    // POST /mcp with remote or spoofed Origins -> 403 Forbidden (CSRF / DNS-rebinding defense)
+    for bad_origin in [
+        "https://evil.example",
+        "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com",
+        "http://evil@localhost",
+        "https://localhost:3000",
+        "http://localhost:+80",
+    ] {
+        let post_remote = ureq::post(&mcp_url)
+            .set("Origin", bad_origin)
+            .set("Content-Type", "application/json")
+            .send_string(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string());
+        assert!(
+            matches!(post_remote, Err(ureq::Error::Status(403, _))),
+            "expected 403 for Origin '{bad_origin}', got {post_remote:?}"
+        );
+    }
 
     // Unknown route -> 404, wrong method on /mcp -> 405
     let err_404 = ureq::get(&format!("{base}/nope")).call();
@@ -584,5 +596,47 @@ fn stdio_bridge_forwards_to_http_and_reports_unreachable_cleanly() {
     assert!(
         msg.contains("CollieCut") && msg.contains("--project"),
         "expected actionable message, got: {msg}"
+    );
+}
+
+#[test]
+fn stdio_bridge_forwards_over_10mib_response() {
+    let payload_len = 11 * 1024 * 1024;
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("start mock large-response server");
+    let addr = server.server_addr().to_ip().expect("ip addr");
+    let endpoint = format!("http://127.0.0.1:{}/mcp", addr.port());
+
+    let handle = std::thread::spawn(move || {
+        if let Ok(req) = server.recv() {
+            let big = "A".repeat(payload_len);
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "result": { "payload": big }
+            })
+            .to_string();
+            let mut resp = tiny_http::Response::from_string(body);
+            if let Ok(h) = tiny_http::Header::from_bytes(b"Content-Type", b"application/json") {
+                resp.add_header(h);
+            }
+            let _ = req.respond(resp);
+        }
+    });
+
+    let input = json!({ "jsonrpc": "2.0", "id": 55, "method": "tools/call" }).to_string() + "\n";
+    let mut out = Vec::new();
+    run_stdio_bridge_to_http(&endpoint, Cursor::new(input.as_bytes()), &mut out)
+        .expect("bridge >10 MiB response");
+
+    handle.join().expect("mock server thread");
+
+    let rendered = String::from_utf8(out).expect("utf8");
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let parsed: Value = serde_json::from_str(lines[0]).expect("valid JSON-RPC response");
+    assert_eq!(parsed["id"], 55);
+    assert_eq!(
+        parsed["result"]["payload"].as_str().map(str::len),
+        Some(payload_len)
     );
 }

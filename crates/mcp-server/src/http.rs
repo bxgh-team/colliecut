@@ -305,6 +305,8 @@ fn is_local_origin(origin: &str) -> bool {
     }
     match port_opt {
         None => true,
-        Some(p) => !p.is_empty() && p.parse::<u16>().is_ok(),
+        Some(p) => {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        }
     }
 }

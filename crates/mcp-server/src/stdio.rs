@@ -1,6 +1,6 @@
 //! Stdio MCP transport (`--mcp`): direct standalone host or HTTP bridge to running CollieCut.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
 use project_model::{Project, load_project, save_project};
@@ -12,6 +12,10 @@ use crate::protocol::{
     DEFAULT_MCP_PORT, JSONRPC_SERVER_ERROR, handle_jsonrpc_message, jsonrpc_error,
 };
 use crate::tools::SharedProjectHost;
+
+/// Hard upper bound on HTTP response bodies bridged over stdio (64 MiB), avoiding `ureq`'s
+/// built-in 10 MiB `into_string()` cap while still bounding memory use.
+pub const MAX_BRIDGE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Runs a newline-delimited JSON-RPC 2.0 MCP loop directly against `host`.
 pub fn run_stdio_with_host<R: BufRead, W: Write>(
@@ -74,36 +78,104 @@ pub fn run_stdio_bridge_to_http<R: BufRead, W: Write>(
                 if status == 202 || status == 204 {
                     continue;
                 }
-                let body = resp.into_string().unwrap_or_default();
-                let body_trimmed = body.trim();
-                if body_trimmed.is_empty() {
-                    continue;
+                match read_response_body(resp) {
+                    Ok(body) => {
+                        let body_trimmed = body.trim();
+                        if body_trimmed.is_empty() {
+                            if !is_notification {
+                                let err_json = jsonrpc_error(
+                                    req_id,
+                                    JSONRPC_SERVER_ERROR,
+                                    format!(
+                                        "MCP server at {endpoint_url} returned empty HTTP {status} response"
+                                    ),
+                                );
+                                writeln!(writer, "{err_json}")?;
+                                writer.flush()?;
+                            }
+                            continue;
+                        }
+                        let compact = compact_json_line(body_trimmed);
+                        writeln!(writer, "{compact}")?;
+                        writer.flush()?;
+                    }
+                    Err(ResponseReadError::TooLarge) => {
+                        if !is_notification {
+                            let err_json = jsonrpc_error(
+                                req_id,
+                                JSONRPC_SERVER_ERROR,
+                                format!(
+                                    "MCP server response from {endpoint_url} exceeded maximum size ({MAX_BRIDGE_RESPONSE_BYTES} bytes)"
+                                ),
+                            );
+                            writeln!(writer, "{err_json}")?;
+                            writer.flush()?;
+                        }
+                    }
+                    Err(ResponseReadError::Io(err)) => {
+                        if !is_notification {
+                            let err_json = jsonrpc_error(
+                                req_id,
+                                JSONRPC_SERVER_ERROR,
+                                format!(
+                                    "Failed to read MCP server response from {endpoint_url}: {err}"
+                                ),
+                            );
+                            writeln!(writer, "{err_json}")?;
+                            writer.flush()?;
+                        }
+                    }
                 }
-                let compact = compact_json_line(body_trimmed);
-                writeln!(writer, "{compact}")?;
-                writer.flush()?;
             }
             Err(ureq::Error::Status(status, resp)) => {
                 if is_notification {
                     continue;
                 }
-                let body = resp.into_string().unwrap_or_default();
-                let body_trimmed = body.trim();
-                if let Ok(val) = serde_json::from_str::<Value>(body_trimmed)
-                    && val.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-                {
-                    let compact = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-                    writeln!(writer, "{compact}")?;
-                    writer.flush()?;
-                } else {
-                    let detail = if body_trimmed.is_empty() {
-                        format!("MCP server at {endpoint_url} returned HTTP {status}")
-                    } else {
-                        format!("MCP server at {endpoint_url} returned HTTP {status}: {body_trimmed}")
-                    };
-                    let err_json = jsonrpc_error(req_id, JSONRPC_SERVER_ERROR, detail);
-                    writeln!(writer, "{err_json}")?;
-                    writer.flush()?;
+                match read_response_body(resp) {
+                    Ok(body) => {
+                        let body_trimmed = body.trim();
+                        if let Ok(val) = serde_json::from_str::<Value>(body_trimmed)
+                            && val.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                        {
+                            let compact =
+                                serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                            writeln!(writer, "{compact}")?;
+                            writer.flush()?;
+                        } else {
+                            let detail = if body_trimmed.is_empty() {
+                                format!("MCP server at {endpoint_url} returned HTTP {status}")
+                            } else {
+                                format!(
+                                    "MCP server at {endpoint_url} returned HTTP {status}: {body_trimmed}"
+                                )
+                            };
+                            let err_json = jsonrpc_error(req_id, JSONRPC_SERVER_ERROR, detail);
+                            writeln!(writer, "{err_json}")?;
+                            writer.flush()?;
+                        }
+                    }
+                    Err(ResponseReadError::TooLarge) => {
+                        let err_json = jsonrpc_error(
+                            req_id,
+                            JSONRPC_SERVER_ERROR,
+                            format!(
+                                "MCP server at {endpoint_url} returned HTTP {status} with an oversized response body"
+                            ),
+                        );
+                        writeln!(writer, "{err_json}")?;
+                        writer.flush()?;
+                    }
+                    Err(ResponseReadError::Io(err)) => {
+                        let err_json = jsonrpc_error(
+                            req_id,
+                            JSONRPC_SERVER_ERROR,
+                            format!(
+                                "MCP server at {endpoint_url} returned HTTP {status} (failed to read body: {err})"
+                            ),
+                        );
+                        writeln!(writer, "{err_json}")?;
+                        writer.flush()?;
+                    }
                 }
             }
             Err(ureq::Error::Transport(err)) => {
@@ -180,6 +252,24 @@ pub fn run_stdio_cli(
     }
 }
 
+enum ResponseReadError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+fn read_response_body(resp: ureq::Response) -> Result<String, ResponseReadError> {
+    let mut buf = Vec::new();
+    let limit = (MAX_BRIDGE_RESPONSE_BYTES as u64) + 1;
+    resp.into_reader()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(ResponseReadError::Io)?;
+    if buf.len() > MAX_BRIDGE_RESPONSE_BYTES {
+        return Err(ResponseReadError::TooLarge);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn inspect_incoming_frame(raw: &str) -> (Value, bool) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return (Value::Null, false);
@@ -188,12 +278,21 @@ fn inspect_incoming_frame(raw: &str) -> (Value, bool) {
         return (Value::Null, false);
     };
     let id = obj.get("id");
+    let valid_id = match id {
+        None => true,
+        Some(v) => matches!(v, Value::Null | Value::Number(_) | Value::String(_)),
+    };
+    let normalized_id = match id {
+        Some(v) if matches!(v, Value::Null | Value::Number(_) | Value::String(_)) => v.clone(),
+        _ => Value::Null,
+    };
     let method = obj.get("method").and_then(Value::as_str);
-    let is_valid_jsonrpc =
-        obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && method.is_some();
+    let is_valid_jsonrpc = valid_id
+        && obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && method.is_some_and(|m| !m.is_empty());
     let is_notification = is_valid_jsonrpc
         && (id.is_none() || method.is_some_and(|m| m.starts_with("notifications/")));
-    (id.cloned().unwrap_or(Value::Null), is_notification)
+    (normalized_id, is_notification)
 }
 
 fn compact_json_line(raw: &str) -> String {
