@@ -922,7 +922,7 @@ impl eframe::App for CollieCutApp {
     fn on_exit(&mut self) {
         self.pause_playback();
         if let Some(mut job) = self.magic_job.take() {
-            job.stop_and_join();
+            job.cancel_and_detach();
         }
         let _ = self.probe_job.take();
         if let Some(mut srv) = self.mcp_server.take() {
@@ -1134,6 +1134,9 @@ impl eframe::App for CollieCutApp {
             ctx.request_repaint();
         } else if !self.state.playing
             && (self.state.is_scrubbing
+                || self.export_job.is_some()
+                || self.magic_job.is_some()
+                || self.probe_job.is_some()
                 || self.has_pending_preview()
                 || self.has_pending_thumbnails())
         {

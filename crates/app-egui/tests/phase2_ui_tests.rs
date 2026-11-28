@@ -330,3 +330,17 @@ fn escape_shortcut_closes_settings_modal_and_idle_magic_panel() {
     apply_shortcut(ShortcutEvent::Escape, &mut state, &mut timeline, &mut actions);
     assert!(!state.magic_panel_open);
 }
+
+#[test]
+fn open_settings_modal_remasks_api_key_and_clears_stale_probe_state() {
+    let mut state = EditorState::new();
+    state.settings_show_api_key = true;
+    state.settings_probe_error = Some("old error".to_string());
+
+    state.open_settings_modal();
+
+    assert!(state.settings_modal_open);
+    assert!(!state.settings_show_api_key);
+    assert!(state.settings_probe_error.is_none());
+    assert!(state.settings_probe_report.is_none());
+}

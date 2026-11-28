@@ -108,7 +108,19 @@ impl MagicJob {
         self.finished
     }
 
-    /// Cancels and joins the background worker cleanly.
+    /// Signals cooperative cancellation and detaches any still-running worker thread so UI
+    /// shutdown never blocks on an in-flight HTTP request; joins immediately if already finished.
+    pub fn cancel_and_detach(&mut self) {
+        self.cancel();
+        self.finished = true;
+        if let Some(h) = self.handle.take()
+            && h.is_finished()
+        {
+            let _ = h.join();
+        }
+    }
+
+    /// Cancels and joins the background worker cleanly (intended for callers willing to wait).
     pub fn stop_and_join(&mut self) {
         self.cancel();
         self.finished = true;
@@ -120,7 +132,7 @@ impl MagicJob {
 
 impl Drop for MagicJob {
     fn drop(&mut self) {
-        self.stop_and_join();
+        self.cancel_and_detach();
     }
 }
 
@@ -487,4 +499,36 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
         });
 
     state.magic_panel_open = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cancel_and_detach_and_drop_do_not_block_on_inflight_worker() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel::<MagicProgressEvent>();
+        let handle = thread::spawn(|| {
+            thread::sleep(Duration::from_secs(2));
+        });
+        let mut job = MagicJob {
+            cancel: Arc::clone(&cancel),
+            rx,
+            handle: Some(handle),
+            finished: false,
+        };
+
+        let start = Instant::now();
+        job.cancel_and_detach();
+        drop(job);
+        let elapsed = start.elapsed();
+
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "cancel_and_detach/drop blocked for {elapsed:?}"
+        );
+    }
 }

@@ -64,7 +64,9 @@ impl ProbeJob {
 
 impl Drop for ProbeJob {
     fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
+        if let Some(h) = self.handle.take()
+            && h.is_finished()
+        {
             let _ = h.join();
         }
     }
@@ -503,4 +505,30 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
         });
 
     state.settings_modal_open = open && !close_clicked;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_job_drop_does_not_block_on_inflight_worker() {
+        let (_tx, rx) = mpsc::sync_channel::<Result<ProbeReport, String>>(1);
+        let handle = thread::spawn(|| {
+            thread::sleep(Duration::from_secs(2));
+        });
+        let job = ProbeJob {
+            rx,
+            handle: Some(handle),
+        };
+
+        let start = Instant::now();
+        drop(job);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "ProbeJob::drop blocked for {elapsed:?}"
+        );
+    }
 }

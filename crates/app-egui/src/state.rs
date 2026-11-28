@@ -266,6 +266,7 @@ impl EditorState {
     /// Opens the Settings modal populated with the current persisted `magic_config`.
     pub fn open_settings_modal(&mut self) {
         self.settings_draft = self.magic_config.clone();
+        self.settings_show_api_key = false;
         self.settings_probe_report = None;
         self.settings_probe_error = None;
         self.settings_modal_open = true;
