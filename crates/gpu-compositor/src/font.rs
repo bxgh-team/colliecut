@@ -406,6 +406,55 @@ struct PositionedGlyph {
     glyph: ab_glyph::Glyph,
 }
 
+struct MeasuredLine {
+    glyphs: Vec<(bool, GlyphId, f32)>,
+    width: f32,
+}
+
+fn measure_line_glyphs(
+    line: &str,
+    p_scaled: &ab_glyph::PxScaleFont<&FontArc>,
+    f_scaled: Option<&ab_glyph::PxScaleFont<&FontArc>>,
+) -> MeasuredLine {
+    let mut cursor_x = 0.0_f32;
+    let mut prev_primary: Option<GlyphId> = None;
+    let mut prev_fallback: Option<GlyphId> = None;
+    let mut line_glyphs: Vec<(bool, GlyphId, f32)> = Vec::with_capacity(line.len());
+
+    for ch in line.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        let p_id = p_scaled.glyph_id(ch);
+        let use_fallback = p_id.0 == 0 && f_scaled.is_some_and(|fs| fs.glyph_id(ch).0 != 0);
+
+        if use_fallback {
+            let fs = f_scaled.expect("fallback exists");
+            let gid = fs.glyph_id(ch);
+            if let Some(prev) = prev_fallback {
+                cursor_x += fs.kern(prev, gid);
+            }
+            line_glyphs.push((true, gid, cursor_x));
+            cursor_x += fs.h_advance(gid);
+            prev_fallback = Some(gid);
+            prev_primary = None;
+        } else {
+            if let Some(prev) = prev_primary {
+                cursor_x += p_scaled.kern(prev, p_id);
+            }
+            line_glyphs.push((false, p_id, cursor_x));
+            cursor_x += p_scaled.h_advance(p_id);
+            prev_primary = Some(p_id);
+            prev_fallback = None;
+        }
+    }
+
+    MeasuredLine {
+        glyphs: line_glyphs,
+        width: cursor_x,
+    }
+}
+
 fn rasterize_with_fonts(
     primary: &FontArc,
     fallback: Option<&FontArc>,
@@ -413,23 +462,56 @@ fn rasterize_with_fonts(
     canvas_w: u32,
     canvas_h: u32,
 ) -> RasterizedText {
-    let scale_factor = (canvas_h as f32 / 1080.0).max(0.01);
+    // Scale relative to the short canvas edge (1080p baseline) so switching between 16:9,
+    // 9:16, 1:1, and 4:5 keeps consistent visual font size instead of inflating on tall frames.
+    let short_edge = canvas_w.min(canvas_h) as f32;
+    let base_scale_factor = (short_edge / 1080.0).max(0.01);
     let raw_size = if style.size.is_finite() {
         style.size
     } else {
         110.0
     };
-    let px_size = (raw_size * scale_factor).clamp(4.0, (canvas_h as f32 * 2.0).max(4.0));
-    let scale = PxScale::from(px_size);
+    let initial_px_size = (raw_size * base_scale_factor).clamp(4.0, (short_edge * 2.0).max(4.0));
 
+    let lines: Vec<&str> = style.text.split('\n').collect();
+    let initial_scale = PxScale::from(initial_px_size);
+    let mut measured: Vec<MeasuredLine> = {
+        let p_init = primary.as_scaled(initial_scale);
+        let f_init = fallback.map(|f| f.as_scaled(initial_scale));
+        lines
+            .iter()
+            .map(|line| measure_line_glyphs(line, &p_init, f_init.as_ref()))
+            .collect()
+    };
+
+    // Guard against long horizontal titles overflowing narrow vertical/square frames:
+    // shrink proportionally into a 90% title-safe width (5% margin on each side).
+    let safe_max_width = (canvas_w as f32 * 0.90).max(1.0);
+    let max_line_width = measured
+        .iter()
+        .map(|line| line.width)
+        .fold(0.0_f32, f32::max);
+    let px_size = if max_line_width > safe_max_width {
+        (initial_px_size * (safe_max_width / max_line_width)).max(4.0)
+    } else {
+        initial_px_size
+    };
+
+    let scale = PxScale::from(px_size);
     let p_scaled = primary.as_scaled(scale);
     let f_scaled = fallback.map(|f| f.as_scaled(scale));
+    if (px_size - initial_px_size).abs() > f32::EPSILON {
+        measured = lines
+            .iter()
+            .map(|line| measure_line_glyphs(line, &p_scaled, f_scaled.as_ref()))
+            .collect();
+    }
 
+    let effective_scale_factor = base_scale_factor * (px_size / initial_px_size).min(1.0);
     let ascent = p_scaled.ascent();
     let descent = p_scaled.descent();
     let line_height = (ascent - descent + p_scaled.line_gap()).max(px_size * 1.15);
 
-    let lines: Vec<&str> = style.text.split('\n').collect();
     let num_lines = lines.len().max(1);
     let total_height = (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
 
@@ -448,44 +530,10 @@ fn rasterize_with_fonts(
     let first_baseline = center_y - total_height * 0.5 + ascent;
 
     let mut placed: Vec<PositionedGlyph> = Vec::new();
-    for (line_idx, line) in lines.iter().enumerate() {
-        let mut cursor_x = 0.0_f32;
-        let mut prev_primary: Option<GlyphId> = None;
-        let mut prev_fallback: Option<GlyphId> = None;
-        let mut line_glyphs: Vec<(bool, GlyphId, f32)> = Vec::with_capacity(line.len());
-
-        for ch in line.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            let p_id = p_scaled.glyph_id(ch);
-            let use_fallback = p_id.0 == 0
-                && f_scaled.as_ref().is_some_and(|fs| fs.glyph_id(ch).0 != 0);
-
-            if use_fallback {
-                let fs = f_scaled.as_ref().expect("fallback exists");
-                let gid = fs.glyph_id(ch);
-                if let Some(prev) = prev_fallback {
-                    cursor_x += fs.kern(prev, gid);
-                }
-                line_glyphs.push((true, gid, cursor_x));
-                cursor_x += fs.h_advance(gid);
-                prev_fallback = Some(gid);
-                prev_primary = None;
-            } else {
-                if let Some(prev) = prev_primary {
-                    cursor_x += p_scaled.kern(prev, p_id);
-                }
-                line_glyphs.push((false, p_id, cursor_x));
-                cursor_x += p_scaled.h_advance(p_id);
-                prev_primary = Some(p_id);
-                prev_fallback = None;
-            }
-        }
-
-        let start_x = center_x - cursor_x * 0.5;
+    for (line_idx, line) in measured.into_iter().enumerate() {
+        let start_x = center_x - line.width * 0.5;
         let baseline_y = first_baseline + (line_idx as f32) * line_height;
-        for (use_fallback, gid, x_off) in line_glyphs {
+        for (use_fallback, gid, x_off) in line.glyphs {
             placed.push(PositionedGlyph {
                 use_fallback,
                 glyph: gid.with_scale_and_position(scale, point(start_x + x_off, baseline_y)),
@@ -494,12 +542,12 @@ fn rasterize_with_fonts(
     }
 
     let bold_shift = if style.bold {
-        (0.75 * scale_factor).clamp(0.5, 2.0)
+        (0.75 * effective_scale_factor).clamp(0.5, 2.0)
     } else {
         0.0
     };
-    let shadow_dx = (2.0 * scale_factor).round().max(1.0) as i32;
-    let shadow_dy = (2.0 * scale_factor).round().max(1.0) as i32;
+    let shadow_dx = (2.0 * effective_scale_factor).round().max(1.0) as i32;
+    let shadow_dy = (2.0 * effective_scale_factor).round().max(1.0) as i32;
 
     // Outline all glyphs once and compute a tight pixel bounding box on the canvas.
     let mut outlined = Vec::with_capacity(placed.len() * if style.bold { 2 } else { 1 });
@@ -732,5 +780,45 @@ mod tests {
 
         let empty_env = windows_font_dirs_from(Some(std::ffi::OsString::new()));
         assert_eq!(empty_env, vec![PathBuf::from(r"C:\Windows\Fonts")]);
+    }
+
+    #[test]
+    fn vertical_9x16_title_scales_by_short_edge_and_never_clips_horizontally() {
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let style = TextStyle {
+            text: "CollieCut × Editroom".to_string(),
+            size: 110.0,
+            bold: true,
+            x: 0.5,
+            y: 0.22,
+            color: Rgba::WHITE,
+            ..TextStyle::default()
+        };
+        let w = 1080_u32;
+        let h = 1920_u32;
+        let out = r.rasterize(&style, w, h);
+        assert_eq!((out.width, out.height), (w, h));
+
+        let mut min_x = w;
+        let mut max_x = 0_u32;
+        let mut visible_pixels = 0_usize;
+        for y in 0..h {
+            for x in 0..w {
+                let alpha = out.rgba[((y * w + x) * 4 + 3) as usize];
+                if alpha > 8 {
+                    visible_pixels += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(visible_pixels > 500, "title should render clearly visible pixels");
+        assert!(
+            min_x >= 16 && max_x <= w - 17,
+            "long centered title should stay inside safe horizontal margins on 9:16 (min_x={min_x}, max_x={max_x}, width={w})"
+        );
     }
 }
