@@ -1681,6 +1681,7 @@ dependencies = [
  "anyhow",
  "audio-engine",
  "auto-planner",
+ "image",
  "mcp-server",
  "media-analyzer",
  "media-engine",
