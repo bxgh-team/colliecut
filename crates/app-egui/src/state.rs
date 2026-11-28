@@ -240,6 +240,7 @@ impl EditorState {
             && next != *base
         {
             self.history.commit(next, label);
+            self.prune_selection();
             return true;
         }
         false
@@ -330,8 +331,20 @@ impl EditorState {
         if paths.is_empty() {
             return 0;
         }
+        let mut seen_paths: HashSet<PathBuf> = self
+            .active_project()
+            .assets
+            .iter()
+            .map(|a| normalize_media_path(Path::new(&a.path)))
+            .collect();
+
         let mut new_assets = Vec::new();
+        let mut had_probe_error = false;
         for path in paths {
+            let norm = normalize_media_path(path);
+            if !seen_paths.insert(norm) {
+                continue;
+            }
             match probe_media(path) {
                 Ok(info) => {
                     let name = path
@@ -354,6 +367,7 @@ impl EditorState {
                     new_assets.push(asset);
                 }
                 Err(err) => {
+                    had_probe_error = true;
                     warn!(path = %path.display(), error = %err, "failed to probe media file");
                 }
             }
@@ -370,7 +384,7 @@ impl EditorState {
                 "{} ({count})",
                 tr(self.lang, TextKey::StatusImportedCount)
             ));
-        } else {
+        } else if had_probe_error {
             self.status_message = Some(tr(self.lang, TextKey::StatusImportFailed).to_string());
         }
         count
@@ -444,6 +458,7 @@ impl EditorState {
         let result = f(&mut next);
         if &next != self.history.current().as_ref() {
             self.history.commit(next, label);
+            self.prune_selection();
         }
         result
     }
@@ -485,6 +500,9 @@ impl EditorState {
     }
 
     pub fn select_clip(&mut self, id: &ClipId, additive: bool, include_linked: bool) {
+        if self.active_project().clip(id).is_none() {
+            return;
+        }
         let target_set = {
             let project = self.active_project();
             let base = HashSet::from([id.clone()]);
@@ -692,6 +710,10 @@ impl EditorState {
     }
 }
 
+fn normalize_media_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,5 +882,54 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_media_paths_deduplicates_existing_and_batch_duplicates() {
+        let dir = std::env::temp_dir().join(format!("colliecut_state_dedup_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("dup.png");
+        std::fs::write(&img_path, TINY_PNG).unwrap();
+        let alias_path = dir.join(".").join("dup.png");
+
+        let mut state = EditorState::new();
+        // Same file repeated twice in one batch should import only once.
+        let count1 = state.import_media_paths(&[img_path.clone(), alias_path.clone()]);
+        assert_eq!(count1, 1);
+        assert_eq!(state.active_project().assets.len(), 1);
+
+        // Re-importing the already-present file in a later call should skip it.
+        let count2 = state.import_media_paths(&[img_path, alias_path]);
+        assert_eq!(count2, 0);
+        assert_eq!(state.active_project().assets.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_clip_ignores_unknown_id_and_edits_prune_stale_selection() {
+        let mut state = EditorState::new();
+        let bogus = ClipId::new();
+        state.select_clip(&bogus, false, true);
+        assert!(state.selected_clips.is_empty());
+        assert!(!state.show_inspector);
+
+        let c1 = state.add_solid_at_playhead().expect("solid clip 1");
+        assert!(state.selected_clips.contains(&c1));
+        assert!(state.show_inspector);
+
+        // Removing the clip via commit_edit prunes stale selection.
+        state.commit_edit("Remove clip", |p| p.clips.clear());
+        assert!(state.selected_clips.is_empty());
+        assert!(!state.show_inspector);
+
+        // Removing the clip via drag edit + finish_drag_edit also prunes stale selection.
+        let c2 = state.add_solid_at_playhead().expect("solid clip 2");
+        assert!(state.selected_clips.contains(&c2));
+        state.begin_drag_edit();
+        state.update_drag_edit(|p| p.clips.clear());
+        assert!(state.finish_drag_edit("Drag remove clip"));
+        assert!(state.selected_clips.is_empty());
+        assert!(!state.show_inspector);
     }
 }

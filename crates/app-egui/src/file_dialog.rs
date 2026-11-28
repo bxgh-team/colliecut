@@ -88,8 +88,17 @@ pub fn parse_user_path(raw: &str) -> PathBuf {
     PathBuf::from(normalized)
 }
 
-fn run_dialog_command(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+fn run_dialog_command_with_env(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -98,6 +107,24 @@ fn run_dialog_command(program: &str, args: &[&str]) -> Option<String> {
         None
     } else {
         Some(text)
+    }
+}
+
+fn run_dialog_command(program: &str, args: &[&str]) -> Option<String> {
+    run_dialog_command_with_env(program, args, &[])
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sanitize_ascii_alnum_ext(ext: &str, fallback: &str) -> String {
+    let cleaned: String = ext
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -262,17 +289,20 @@ end run
 
     #[cfg(target_os = "windows")]
     {
-        let safe_name = suggested.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.SaveFileDialog; \
-             $d.Title = 'Save CollieCut Project'; \
-             $d.FileName = '{safe_name}'; \
-             $d.Filter = 'CollieCut Project (*.ccut.json)|*.ccut.json|JSON (*.json)|*.json'; \
-             if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
-        );
-        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps])
-            .map(|p| ensure_extension(PathBuf::from(p), "ccut.json"))
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.SaveFileDialog
+$d.Title = 'Save CollieCut Project'
+$d.FileName = $env:COLLIECUT_DIALOG_NAME
+$d.Filter = 'CollieCut Project (*.ccut.json)|*.ccut.json|JSON (*.json)|*.json'
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#;
+        run_dialog_command_with_env(
+            "powershell",
+            &["-NoProfile", "-STA", "-Command", ps],
+            &[("COLLIECUT_DIALOG_NAME", &suggested)],
+        )
+        .map(|p| ensure_extension(PathBuf::from(p), "ccut.json"))
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -317,18 +347,25 @@ end run
 
     #[cfg(target_os = "windows")]
     {
-        let safe_name = suggested.replace('\'', "''");
-        let safe_ext = clean_ext.replace('\'', "");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.SaveFileDialog; \
-             $d.Title = 'Export'; \
-             $d.FileName = '{safe_name}'; \
-             $d.Filter = 'Output (*.{safe_ext})|*.{safe_ext}|All Files|*.*'; \
-             if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
-        );
-        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps])
-            .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
+        let safe_ext = sanitize_ascii_alnum_ext(clean_ext, "mp4");
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.SaveFileDialog
+$d.Title = 'Export'
+$d.FileName = $env:COLLIECUT_DIALOG_NAME
+$ext = $env:COLLIECUT_DIALOG_EXT
+$d.Filter = "Output (*.$ext)|*.$ext|All Files|*.*"
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#;
+        run_dialog_command_with_env(
+            "powershell",
+            &["-NoProfile", "-STA", "-Command", ps],
+            &[
+                ("COLLIECUT_DIALOG_NAME", &suggested),
+                ("COLLIECUT_DIALOG_EXT", &safe_ext),
+            ],
+        )
+        .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -399,5 +436,13 @@ mod tests {
         assert_eq!(parse_user_path(file.to_str().unwrap()), file);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_ascii_alnum_ext_strips_special_chars_and_falls_back() {
+        assert_eq!(sanitize_ascii_alnum_ext(".mp4", "mp4"), "mp4");
+        assert_eq!(sanitize_ascii_alnum_ext("m4a'; rm", "mp4"), "m4arm");
+        assert_eq!(sanitize_ascii_alnum_ext("’'..", "colliecut"), "colliecut");
+        assert_eq!(sanitize_ascii_alnum_ext("", "mp4"), "mp4");
     }
 }
