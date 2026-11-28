@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use app_egui::file_dialog;
 use app_egui::i18n::{TextKey, tr};
+use app_egui::shortcuts;
 use app_egui::state::{EditorState, ExportUiState};
 use app_egui::theme;
 use app_egui::ui::export_modal::{
@@ -14,9 +15,10 @@ use app_egui::ui::monitor::{
     MonitorRenderer, compute_preview_render_size, next_edit_point, prev_edit_point,
     step_playhead_frames,
 };
+use app_egui::ui::timeline::TimelineInteraction;
 use app_egui::ui::{self, UiActions};
 use clap::Parser;
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use media_engine::{ExportCodec, ExportError};
 use project_model::time::Micros;
 use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
@@ -38,11 +40,13 @@ struct CollieCutApp {
     state: EditorState,
     renderer: MonitorRenderer,
     playback: TimelinePlaybackController,
+    timeline_interaction: TimelineInteraction,
     export_job: Option<ExportJob>,
     last_synced_live_rev: u64,
     last_seen_frame: Option<Arc<ResolvedFrame>>,
     pending_preview_until: Option<Instant>,
     thumbs_poll_until: Option<Instant>,
+    was_scrubbing: bool,
 }
 
 impl CollieCutApp {
@@ -83,11 +87,13 @@ impl CollieCutApp {
             state,
             renderer,
             playback,
+            timeline_interaction: TimelineInteraction::new(),
             export_job: None,
             last_synced_live_rev,
             last_seen_frame: None,
             pending_preview_until: Some(Instant::now() + PREVIEW_SETTLE_TIMEOUT),
             thumbs_poll_until: opened_any.then(|| Instant::now() + THUMB_POLL_TIMEOUT),
+            was_scrubbing: false,
         })
     }
 
@@ -104,6 +110,7 @@ impl CollieCutApp {
         if rev != self.last_synced_live_rev {
             let snapshot = Arc::new(self.state.active_project().clone());
             self.renderer.retain_thumbnails(&snapshot.assets);
+            self.timeline_interaction.retain_assets(&snapshot.assets);
             self.playback
                 .set_project(snapshot, self.state.asset_cache.audio_pcm.clone());
             self.last_synced_live_rev = rev;
@@ -219,8 +226,10 @@ impl CollieCutApp {
     fn apply_actions(&mut self, actions: UiActions) {
         if actions.new_project {
             self.pause_playback();
+            self.timeline_interaction.cancel_drag(&mut self.state);
             self.state.new_project();
             self.renderer.clear_thumbnails();
+            self.timeline_interaction.clear_textures();
             self.renderer.invalidate_preview();
             self.thumbs_poll_until = None;
             self.playback.seek(0);
@@ -231,9 +240,11 @@ impl CollieCutApp {
             && let Some(path) = file_dialog::pick_open_project()
         {
             self.pause_playback();
+            self.timeline_interaction.cancel_drag(&mut self.state);
             match self.state.open_project(&path) {
                 Ok(()) => {
                     self.renderer.clear_thumbnails();
+                    self.timeline_interaction.clear_textures();
                     self.renderer.invalidate_preview();
                     self.mark_thumbs_pending();
                     self.playback.seek(0);
@@ -449,6 +460,7 @@ impl eframe::App for CollieCutApp {
     fn on_exit(&mut self) {
         self.pause_playback();
         let _ = self.export_job.take();
+        self.timeline_interaction.clear_textures();
         self.renderer.destroy();
     }
 
@@ -523,51 +535,25 @@ impl eframe::App for CollieCutApp {
                 ui::top_bar::show(ui, &mut self.state, &mut actions);
             });
 
-        // 2. Bottom Timeline Panel placeholder (replaced by Task 6 Magnetic Multi-Track Timeline)
+        // 2. Bottom Magnetic Multi-Track Timeline Panel
         egui::TopBottomPanel::bottom("timeline_panel")
             .resizable(true)
-            .default_height(260.0)
-            .min_height(160.0)
-            .max_height(460.0)
+            .default_height(280.0)
+            .min_height(180.0)
+            .max_height(480.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        let clips_count = self.state.active_project().clips.len();
-                        let tracks_v = self.state.active_project().video_tracks.len();
-                        let tracks_a = self.state.active_project().audio_tracks.len();
-                        ui.label(
-                            RichText::new(format!(
-                                "Timeline · {tracks_v}V / {tracks_a}A · {clips_count} clip(s)"
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                        );
-                        if let Some(ref status) = self.state.status_message {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(status)
-                                        .size(11.5)
-                                        .color(theme::TEXT_MUTED),
-                                );
-                            });
-                        }
-                    });
-                    ui.separator();
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(tr(self.state.lang, TextKey::EmptyPreviewHint))
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    });
-                });
+                ui::timeline::show(
+                    ui,
+                    &mut self.state,
+                    &mut self.timeline_interaction,
+                    &mut actions,
+                );
             });
 
         // 3. Left Media Library (~245px)
@@ -643,9 +629,30 @@ impl eframe::App for CollieCutApp {
                 });
         }
 
+        // 8. Global Keyboard Shortcuts (strictly gated on !ctx.wants_keyboard_input())
+        shortcuts::handle_shortcuts(
+            ctx,
+            &mut self.state,
+            &mut self.timeline_interaction,
+            &mut actions,
+        );
+
+        let scrub_transitioned = self.was_scrubbing != self.state.is_scrubbing;
+        if self.was_scrubbing && !self.state.is_scrubbing && !self.state.playing {
+            // Settle smoothly from Half scrubbing preview back to Full resolution.
+            self.mark_preview_pending();
+        }
+        self.was_scrubbing = self.state.is_scrubbing;
+
         self.apply_actions(actions);
         self.sync_project_to_playback();
-        if !self.state.playing && (self.has_pending_preview() || self.has_pending_thumbnails()) {
+        if scrub_transitioned {
+            ctx.request_repaint();
+        } else if !self.state.playing
+            && (self.state.is_scrubbing
+                || self.has_pending_preview()
+                || self.has_pending_thumbnails())
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }

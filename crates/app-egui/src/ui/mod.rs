@@ -2,6 +2,7 @@ pub mod export_modal;
 pub mod inspector;
 pub mod media_bin;
 pub mod monitor;
+pub mod timeline;
 pub mod top_bar;
 
 use std::path::PathBuf;
