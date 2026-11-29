@@ -1,0 +1,36 @@
+//! Local speech transcription, voice-activity silence detection, transcript disk caching,
+//! and talking-head rough-cut planning for CollieCut.
+
+pub mod cache;
+pub mod cutter;
+pub mod vad;
+pub mod whisper;
+
+pub use cache::TranscriptCache;
+pub use cutter::{
+    TalkingHeadCutOptions, TalkingHeadCutReport, is_filler_word, plan_talking_head_cut,
+};
+use thiserror::Error;
+pub use vad::{VadConfig, VadReport, analyze_file_vad, analyze_pcm_vad};
+pub use whisper::{
+    AsrBackendKind, WhisperModelSpec, detect_asr_backend, download_ggml_model, models_dir,
+    parse_whisper_cpp_json, parse_whisperkit_json, transcribe_file,
+};
+
+#[derive(Debug, Error)]
+pub enum SpeechError {
+    #[error("media file not found: {0}")]
+    MissingFile(String),
+    #[error("no local ASR backend available (install whisper-cli with a ggml model, whisperkit-cli on macOS, or place a sidecar .srt next to the media)")]
+    NoAsrBackend,
+    #[error("ASR command failed: {0}")]
+    AsrProcess(String),
+    #[error("failed to parse transcript payload: {0}")]
+    Parse(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("audio decode error: {0}")]
+    Audio(String),
+    #[error("model download error: {0}")]
+    Download(String),
+}

@@ -183,7 +183,8 @@ impl TimelineDecoderPool {
         sequential: bool,
     ) -> Result<ResolvedFrame, MediaError> {
         let active_layers = project.active_video_layers_at(timeline_t_us);
-        if active_layers.is_empty() {
+        let active_caption = project.active_caption_at(timeline_t_us);
+        if active_layers.is_empty() && active_caption.is_none() {
             return Ok(ResolvedFrame {
                 timeline_pts_us: timeline_t_us,
                 layers: Vec::new(),
@@ -399,6 +400,22 @@ impl TimelineDecoderPool {
                 }
                 ClipKind::Audio => {}
             }
+        }
+
+        // Composite active sequence caption track above all video/title layers so preview and
+        // hardware export render identical word-highlighted outlined subtitles.
+        if let Some(caption) = active_caption {
+            let raster = self
+                .text_rasterizer
+                .rasterize_caption(&caption, canvas_w, canvas_h);
+            layers.push(ResolvedLayer {
+                source: ResolvedLayerSource::Text(raster),
+                opacity: 1.0,
+                look: LookId::None,
+                grade: BasicGrade::default(),
+                transform: LayerTransform::default(),
+                apply_aspect_fit: false,
+            });
         }
 
         Ok(ResolvedFrame {

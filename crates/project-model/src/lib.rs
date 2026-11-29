@@ -1,3 +1,4 @@
+pub mod captions;
 pub mod history;
 pub mod id;
 pub mod io;
@@ -5,6 +6,12 @@ pub mod model;
 pub mod ops;
 pub mod time;
 
+pub use captions::{
+    ActiveCaption, CaptionBlock, CaptionFix, CaptionStyle, CaptionTrack, CaptionWord, SpeechSpan,
+    Transcript, TranscriptOccurrence, TranscriptSentence, TranscriptSnippet, TranscriptWord,
+    active_caption_at, derive_caption_blocks, export_ass, export_srt, join_spoken_tokens,
+    needs_space_between, parse_srt,
+};
 pub use history::{DEFAULT_MAX_HISTORY, DraftSession, ProjectHistory};
 pub use id::{AssetId, ClipId, LinkId, MarkerId, TrackId};
 pub use io::{LoadResult, ProjectIoError, load_project, save_project};

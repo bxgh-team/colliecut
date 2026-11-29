@@ -5,8 +5,8 @@ use egui::{Align, Color32, CornerRadius, Layout, RichText, SliderClamping, Strok
 use gpu_compositor::LookId;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
-    ClipId, ClipKind, ClipTransform, ColorGrade, FadeCurve, Project, Rgba, TrackId, Transition,
-    TransitionKind,
+    CaptionStyle, ClipId, ClipKind, ClipTransform, ColorGrade, FadeCurve, Project, Rgba, TrackId,
+    Transition, TransitionKind, derive_caption_blocks, export_srt,
 };
 
 use crate::i18n::{Lang, TextKey, tr};
@@ -328,7 +328,146 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             // 5. Fades & Transitions (all clips)
             section_header(ui, tr(lang, TextKey::SectionFadeTransition), None);
             render_fade_transition_section(ui, state, &clip_id, &clip, lang);
+
+            // 6. Dynamic Captions (Video / Audio clips)
+            if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+                ui.separator();
+                section_header(ui, tr(lang, TextKey::SectionCaptions), None);
+                render_captions_section(ui, state, &clip_id, clip.captioned, lang);
+            }
         });
+}
+
+fn render_captions_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    clip_captioned: bool,
+    lang: Lang,
+) {
+    let mut captioned = clip_captioned;
+    if ui
+        .checkbox(&mut captioned, tr(lang, TextKey::CaptionClipToggle))
+        .changed()
+    {
+        let cid = clip_id.clone();
+        state.commit_edit("Toggle Clip Captions", |p| {
+            if captioned && p.captions.is_none() {
+                p.enable_captions(None);
+            }
+            if let Some(c) = p.clip_mut(&cid) {
+                c.captioned = captioned;
+            }
+        });
+    }
+
+    let Some(cap_track) = state.active_project().captions.clone() else {
+        return;
+    };
+    let style = cap_track.style.clamped();
+
+    let mut size = style.size;
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::CaptionSize),
+        &mut size,
+        CaptionStyle::MIN_SIZE..=CaptionStyle::MAX_SIZE,
+        " pt",
+        "Caption Size",
+        |p, v| {
+            if let Some(ref mut t) = p.captions {
+                t.style.size = v;
+                t.style = t.style.clamped();
+            }
+        },
+    );
+
+    let mut y = style.y;
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::CaptionVerticalPos),
+        &mut y,
+        CaptionStyle::MIN_Y..=CaptionStyle::MAX_Y,
+        "",
+        "Caption Vertical Position",
+        |p, v| {
+            if let Some(ref mut t) = p.captions {
+                t.style.y = v;
+                t.style = t.style.clamped();
+            }
+        },
+    );
+
+    let mut highlight = style.highlight;
+    if ui
+        .checkbox(&mut highlight, tr(lang, TextKey::CaptionHighlight))
+        .changed()
+    {
+        state.commit_edit("Toggle Caption Highlight", |p| {
+            if let Some(ref mut t) = p.captions {
+                t.style.highlight = highlight;
+            }
+        });
+    }
+
+    let mut outline = style.outline;
+    if ui
+        .checkbox(&mut outline, tr(lang, TextKey::CaptionOutline))
+        .changed()
+    {
+        state.commit_edit("Toggle Caption Outline", |p| {
+            if let Some(ref mut t) = p.captions {
+                t.style.outline = outline;
+            }
+        });
+    }
+
+    let block_count = derive_caption_blocks(state.active_project()).len();
+    if ui
+        .add_enabled(
+            block_count > 0,
+            egui::Button::new(
+                RichText::new(format!(
+                    "{} ({block_count})",
+                    tr(lang, TextKey::ExportSrtButton)
+                ))
+                .size(11.0),
+            )
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER)),
+        )
+        .clicked()
+    {
+        let blocks = derive_caption_blocks(state.active_project());
+        let srt = export_srt(&blocks);
+        let out_path = state
+            .project_path
+            .as_ref()
+            .map(|p| p.with_extension("srt"))
+            .unwrap_or_else(|| {
+                let safe = state
+                    .active_project()
+                    .name
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect::<String>();
+                std::env::temp_dir().join(format!("{safe}.srt"))
+            });
+        match std::fs::write(&out_path, srt) {
+            Ok(()) => {
+                state.status_message = Some(format!(
+                    "{}: {}",
+                    tr(lang, TextKey::ExportSrtDone),
+                    out_path.display()
+                ));
+            }
+            Err(err) => {
+                state.status_message = Some(format!("SRT export failed: {err}"));
+            }
+        }
+    }
 }
 
 fn section_header(ui: &mut egui::Ui, title: &str, reset_label: Option<&str>) -> bool {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use egui::{Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, Vec2, pos2};
 use project_model::time::{MICROS_PER_SEC, Micros};
-use project_model::{AssetId, MediaAsset, MediaKind};
+use project_model::{AssetId, MediaAsset, MediaKind, Transcript};
 
 use crate::file_dialog::parse_user_path;
 use crate::i18n::{Lang, TextKey, tr};
@@ -57,6 +57,47 @@ pub fn filter_assets_with_notes<'a>(
             terms
                 .iter()
                 .all(|term| name_lower.contains(term) || note_lower.contains(term))
+        })
+        .collect()
+}
+
+/// Filters `assets` by matching `query` against filename, SQLite FTS5 visual notes, or spoken
+/// transcript words (`asset_transcripts`), preserving order.
+pub fn filter_assets_with_notes_and_transcripts<'a>(
+    assets: &'a [MediaAsset],
+    query: &str,
+    notes_map: &HashMap<AssetId, String>,
+    transcripts: &HashMap<AssetId, Transcript>,
+) -> Vec<&'a MediaAsset> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return assets.iter().collect();
+    }
+    let terms: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|part| part.to_lowercase())
+        .collect();
+    if terms.is_empty() {
+        return assets.iter().collect();
+    }
+
+    assets
+        .iter()
+        .filter(|asset| {
+            let name_lower = asset.name.to_lowercase();
+            let note_lower = notes_map
+                .get(&asset.id)
+                .map(|n| n.to_lowercase())
+                .unwrap_or_default();
+            let text_match = terms
+                .iter()
+                .all(|term| name_lower.contains(term) || note_lower.contains(term));
+            if text_match {
+                return true;
+            }
+            transcripts
+                .get(&asset.id)
+                .is_some_and(|tr| tr.says(trimmed, true))
         })
         .collect()
 }
@@ -253,11 +294,13 @@ pub fn show(
 
     // Clone filtered assets to avoid borrowing `state` while mutating `state.selected_asset`.
     let assets_snapshot: Vec<MediaAsset> = state.active_project().assets.clone();
+    let transcripts_snapshot = state.active_project().asset_transcripts.clone();
     let total_assets = assets_snapshot.len();
-    let filtered: Vec<&MediaAsset> = filter_assets_with_notes(
+    let filtered: Vec<&MediaAsset> = filter_assets_with_notes_and_transcripts(
         &assets_snapshot,
         &state.media_search,
         &state.asset_notes_cache,
+        &transcripts_snapshot,
     );
 
     if total_assets == 0 {

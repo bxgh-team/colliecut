@@ -297,6 +297,17 @@ pub enum TextKey {
     ChoreoFade,
     ChoreoSpeed,
     ChoreoAudio,
+
+    // Captions & Speech (Phase 4)
+    ToggleCaptions,
+    SectionCaptions,
+    CaptionClipToggle,
+    CaptionSize,
+    CaptionVerticalPos,
+    CaptionHighlight,
+    CaptionOutline,
+    ExportSrtButton,
+    ExportSrtDone,
 }
 
 impl TextKey {
@@ -517,6 +528,15 @@ impl TextKey {
         TextKey::ChoreoFade,
         TextKey::ChoreoSpeed,
         TextKey::ChoreoAudio,
+        TextKey::ToggleCaptions,
+        TextKey::SectionCaptions,
+        TextKey::CaptionClipToggle,
+        TextKey::CaptionSize,
+        TextKey::CaptionVerticalPos,
+        TextKey::CaptionHighlight,
+        TextKey::CaptionOutline,
+        TextKey::ExportSrtButton,
+        TextKey::ExportSrtDone,
     ];
 }
 
@@ -990,6 +1010,26 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::ChoreoSpeed) => "Speed",
         (Lang::ZhCn, TextKey::ChoreoAudio) => "音频",
         (Lang::En, TextKey::ChoreoAudio) => "Audio",
+
+        // Captions & Speech (Phase 4)
+        (Lang::ZhCn, TextKey::ToggleCaptions) => "CC 字幕",
+        (Lang::En, TextKey::ToggleCaptions) => "CC Captions",
+        (Lang::ZhCn, TextKey::SectionCaptions) => "动态字幕",
+        (Lang::En, TextKey::SectionCaptions) => "Captions",
+        (Lang::ZhCn, TextKey::CaptionClipToggle) => "为该片段显示字幕",
+        (Lang::En, TextKey::CaptionClipToggle) => "Caption this clip",
+        (Lang::ZhCn, TextKey::CaptionSize) => "字幕字号",
+        (Lang::En, TextKey::CaptionSize) => "Caption Size",
+        (Lang::ZhCn, TextKey::CaptionVerticalPos) => "垂直位置",
+        (Lang::En, TextKey::CaptionVerticalPos) => "Vertical Y",
+        (Lang::ZhCn, TextKey::CaptionHighlight) => "逐词卡拉 OK 高亮",
+        (Lang::En, TextKey::CaptionHighlight) => "Highlight spoken word",
+        (Lang::ZhCn, TextKey::CaptionOutline) => "文字描边",
+        (Lang::En, TextKey::CaptionOutline) => "Outline",
+        (Lang::ZhCn, TextKey::ExportSrtButton) => "导出 SRT",
+        (Lang::En, TextKey::ExportSrtButton) => "Export SRT",
+        (Lang::ZhCn, TextKey::ExportSrtDone) => "已导出 SRT 字幕",
+        (Lang::En, TextKey::ExportSrtDone) => "Exported SRT captions",
     }
 }
 

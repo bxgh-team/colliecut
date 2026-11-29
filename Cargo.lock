@@ -180,6 +180,7 @@ dependencies = [
  "project-model",
  "serde",
  "serde_json",
+ "speech-engine",
  "timeline-engine",
  "tracing",
  "tracing-subscriber",
@@ -1734,6 +1735,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "speech-engine",
  "thiserror 2.0.21",
  "timeline-engine",
  "tiny_http",
@@ -2949,6 +2951,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "speech-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "audio-engine",
+ "project-model",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]

@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, point};
-use project_model::TextStyle;
+use project_model::{ActiveCaption, CaptionStyle, TextStyle, needs_space_between};
 use tracing::{debug, warn};
 
 /// Maximum number of rasterized text bitmaps retained in [`TextRasterizer`]'s LRU cache.
 pub const MAX_TEXT_CACHE_ENTRIES: usize = 32;
+/// Maximum number of rasterized caption bitmaps retained in [`TextRasterizer`]'s caption LRU cache.
+pub const MAX_CAPTION_CACHE_ENTRIES: usize = 64;
 
 /// Pre-rasterized sRGB RGBA8 text layer bitmap (straight alpha).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,12 +363,62 @@ impl TextCacheKey {
     }
 }
 
-/// CPU `ab_glyph` text rasterizer with OS CJK font discovery and a bounded 32-entry LRU cache.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CaptionCacheKey {
+    words: Vec<String>,
+    lit_word: Option<usize>,
+    size_bits: u32,
+    y_bits: u32,
+    highlight: bool,
+    outline: bool,
+    text_color_bits: [u32; 4],
+    highlight_color_bits: [u32; 4],
+    outline_color_bits: [u32; 4],
+    canvas_w: u32,
+    canvas_h: u32,
+}
+
+impl CaptionCacheKey {
+    fn from_caption(caption: &ActiveCaption, canvas_w: u32, canvas_h: u32) -> Self {
+        let s = caption.style.clamped();
+        Self {
+            words: caption.words.clone(),
+            lit_word: caption.lit_word,
+            size_bits: f32_canonical_bits(s.size),
+            y_bits: f32_canonical_bits(s.y),
+            highlight: s.highlight,
+            outline: s.outline,
+            text_color_bits: [
+                f32_canonical_bits(s.text_color.r),
+                f32_canonical_bits(s.text_color.g),
+                f32_canonical_bits(s.text_color.b),
+                f32_canonical_bits(s.text_color.a),
+            ],
+            highlight_color_bits: [
+                f32_canonical_bits(s.highlight_color.r),
+                f32_canonical_bits(s.highlight_color.g),
+                f32_canonical_bits(s.highlight_color.b),
+                f32_canonical_bits(s.highlight_color.a),
+            ],
+            outline_color_bits: [
+                f32_canonical_bits(s.outline_color.r),
+                f32_canonical_bits(s.outline_color.g),
+                f32_canonical_bits(s.outline_color.b),
+                f32_canonical_bits(s.outline_color.a),
+            ],
+            canvas_w,
+            canvas_h,
+        }
+    }
+}
+
+/// CPU `ab_glyph` text & caption rasterizer with OS CJK font discovery and bounded LRU caches.
 #[derive(Debug)]
 pub struct TextRasterizer {
     default_font: Option<FontArc>,
     family_fonts: HashMap<String, Option<FontArc>>,
     cache: VecDeque<(TextCacheKey, Arc<RasterizedText>)>,
+    caption_cache: VecDeque<(CaptionCacheKey, Arc<RasterizedText>)>,
     transparent_empty: Arc<RasterizedText>,
 }
 
@@ -392,6 +444,7 @@ impl TextRasterizer {
             default_font,
             family_fonts: HashMap::new(),
             cache: VecDeque::with_capacity(MAX_TEXT_CACHE_ENTRIES),
+            caption_cache: VecDeque::with_capacity(MAX_CAPTION_CACHE_ENTRIES),
             transparent_empty: Arc::new(RasterizedText::transparent_1x1()),
         }
     }
@@ -458,6 +511,46 @@ impl TextRasterizer {
             self.cache.pop_front();
         }
         self.cache.push_back((key, Arc::clone(&rendered)));
+        rendered
+    }
+
+    /// Rasterizes an [`ActiveCaption`] with automatic word-wrapping inside an 86% safe width,
+    /// circular dark outline stroke, and per-word karaoke highlight color.
+    pub fn rasterize_caption(
+        &mut self,
+        caption: &ActiveCaption,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> Arc<RasterizedText> {
+        if canvas_w == 0 || canvas_h == 0 || caption.words.is_empty() {
+            return Arc::clone(&self.transparent_empty);
+        }
+
+        let key = CaptionCacheKey::from_caption(caption, canvas_w, canvas_h);
+        if let Some(pos) = self.caption_cache.iter().position(|(k, _)| k == &key) {
+            let entry = self.caption_cache.remove(pos).expect("valid cache index");
+            let result = Arc::clone(&entry.1);
+            self.caption_cache.push_back(entry);
+            return result;
+        }
+
+        let Some(font) = self.default_font.as_ref() else {
+            return Arc::clone(&self.transparent_empty);
+        };
+
+        let rendered = Arc::new(rasterize_caption_with_font(
+            font,
+            &caption.words,
+            caption.lit_word,
+            &caption.style.clamped(),
+            canvas_w,
+            canvas_h,
+        ));
+
+        if self.caption_cache.len() >= MAX_CAPTION_CACHE_ENTRIES {
+            self.caption_cache.pop_front();
+        }
+        self.caption_cache.push_back((key, Arc::clone(&rendered)));
         rendered
     }
 }
@@ -766,6 +859,232 @@ fn rasterize_with_fonts(
     }
 }
 
+fn rasterize_caption_with_font(
+    font: &FontArc,
+    words: &[String],
+    lit_word: Option<usize>,
+    style: &CaptionStyle,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> RasterizedText {
+    let short_edge = canvas_w.min(canvas_h) as f32;
+    let scale_factor = (short_edge / 1080.0).max(0.01);
+    let px_size = (style.size * scale_factor).clamp(10.0, (short_edge * 0.5).max(10.0));
+    let scale = PxScale::from(px_size);
+    let scaled = font.as_scaled(scale);
+    let space_w = (scaled.h_advance(scaled.glyph_id(' ')) + px_size * 0.06).max(px_size * 0.25);
+
+    // Measure every word individually so we can wrap cleanly into <= 86% canvas width.
+    let safe_w = (canvas_w as f32 * 0.86).max(32.0);
+    let measured_words: Vec<MeasuredLine> = words
+        .iter()
+        .map(|w| measure_line_glyphs(w, &scaled, None))
+        .collect();
+
+    // Greedy word-wrap preserving word indices for karaoke highlighting.
+    let mut wrapped_lines: Vec<Vec<(usize, f32)>> = Vec::new();
+    let mut cur_line: Vec<(usize, f32)> = Vec::new();
+    let mut cur_w = 0.0_f32;
+    for (idx, mw) in measured_words.iter().enumerate() {
+        let gap = if let Some(&(prev_idx, _)) = cur_line.last() {
+            if needs_space_between(&words[prev_idx], &words[idx]) {
+                space_w
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        if !cur_line.is_empty() && cur_w + gap + mw.width > safe_w {
+            wrapped_lines.push(std::mem::take(&mut cur_line));
+            cur_line.push((idx, 0.0));
+            cur_w = mw.width;
+        } else {
+            let x = cur_w + gap;
+            cur_line.push((idx, x));
+            cur_w = x + mw.width;
+        }
+    }
+    if !cur_line.is_empty() {
+        wrapped_lines.push(cur_line);
+    }
+
+    let ascent = scaled.ascent();
+    let descent = scaled.descent();
+    let line_height = (ascent - descent + scaled.line_gap()).max(px_size * 1.18);
+    let num_lines = wrapped_lines.len().max(1);
+    let total_height = (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
+    let center_x = canvas_w as f32 * 0.5;
+    let raw_center_y = style.y.clamp(CaptionStyle::MIN_Y, CaptionStyle::MAX_Y) * canvas_h as f32;
+    let half_h = total_height * 0.5 + px_size * 0.25;
+    let center_y = raw_center_y.clamp(half_h, (canvas_h as f32 - half_h).max(half_h));
+    let first_baseline = center_y - total_height * 0.5 + ascent;
+
+    let bold_shift = (0.95 * scale_factor).clamp(0.5, 2.2);
+    let mut outlined: Vec<(bool, ab_glyph::OutlinedGlyph)> = Vec::new();
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for (line_idx, line_words) in wrapped_lines.into_iter().enumerate() {
+        let line_w = line_words
+            .last()
+            .map(|&(wi, wx)| wx + measured_words[wi].width)
+            .unwrap_or(0.0);
+        let start_x = center_x - line_w * 0.5;
+        let baseline_y = first_baseline + (line_idx as f32) * line_height;
+
+        for (wi, wx) in line_words {
+            let is_lit = style.highlight && lit_word == Some(wi);
+            for &(_, gid, gx) in &measured_words[wi].glyphs {
+                let g = gid.with_scale_and_position(scale, point(start_x + wx + gx, baseline_y));
+                if let Some(og) = font.outline_glyph(g.clone()) {
+                    let bb = og.px_bounds();
+                    min_x = min_x.min(bb.min.x.floor() as i32);
+                    min_y = min_y.min(bb.min.y.floor() as i32);
+                    max_x = max_x.max(bb.max.x.ceil() as i32);
+                    max_y = max_y.max(bb.max.y.ceil() as i32);
+                    outlined.push((is_lit, og));
+                }
+                let mut bold_g = g;
+                bold_g.position.x += bold_shift;
+                if let Some(og) = font.outline_glyph(bold_g) {
+                    let bb = og.px_bounds();
+                    min_x = min_x.min(bb.min.x.floor() as i32);
+                    min_y = min_y.min(bb.min.y.floor() as i32);
+                    max_x = max_x.max(bb.max.x.ceil() as i32);
+                    max_y = max_y.max(bb.max.y.ceil() as i32);
+                    outlined.push((is_lit, og));
+                }
+            }
+        }
+    }
+
+    let mut rgba = vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4];
+    if outlined.is_empty() || min_x >= max_x || min_y >= max_y {
+        return RasterizedText {
+            width: canvas_w,
+            height: canvas_h,
+            rgba,
+        };
+    }
+
+    let outline_r = if style.outline {
+        (3.8 * scale_factor).round().clamp(1.0, 6.0) as i32
+    } else {
+        0
+    };
+    let pad = outline_r + 2;
+    let box_x0 = (min_x - pad).max(0);
+    let box_y0 = (min_y - pad).max(0);
+    let box_x1 = (max_x + pad).min(canvas_w as i32);
+    let box_y1 = (max_y + pad).min(canvas_h as i32);
+    if box_x0 >= box_x1 || box_y0 >= box_y1 {
+        return RasterizedText {
+            width: canvas_w,
+            height: canvas_h,
+            rgba,
+        };
+    }
+
+    let bw = (box_x1 - box_x0) as usize;
+    let bh = (box_y1 - box_y0) as usize;
+    let mut normal_cov = vec![0.0_f32; bw * bh];
+    let mut lit_cov = vec![0.0_f32; bw * bh];
+
+    for (is_lit, og) in &outlined {
+        let bb = og.px_bounds();
+        let gx0 = bb.min.x.floor() as i32;
+        let gy0 = bb.min.y.floor() as i32;
+        let dst = if *is_lit { &mut lit_cov } else { &mut normal_cov };
+        og.draw(|rx, ry, cov| {
+            let px = gx0 + rx as i32;
+            let py = gy0 + ry as i32;
+            if px >= box_x0 && px < box_x1 && py >= box_y0 && py < box_y1 {
+                let idx = ((py - box_y0) as usize) * bw + ((px - box_x0) as usize);
+                if cov > dst[idx] {
+                    dst[idx] = cov.clamp(0.0, 1.0);
+                }
+            }
+        });
+    }
+
+    // Build crisp circular dilated outline alpha mask around union of all caption glyphs.
+    let mut outline_cov = vec![0.0_f32; bw * bh];
+    if outline_r > 0 {
+        let mut offsets: Vec<(isize, isize)> = Vec::new();
+        let r2 = outline_r * outline_r;
+        for dy in -outline_r..=outline_r {
+            for dx in -outline_r..=outline_r {
+                if dx * dx + dy * dy <= r2 {
+                    offsets.push((dx as isize, dy as isize));
+                }
+            }
+        }
+        for y in 0..bh {
+            for x in 0..bw {
+                let mut m = 0.0_f32;
+                for &(dx, dy) in &offsets {
+                    let sx = x as isize + dx;
+                    let sy = y as isize + dy;
+                    if sx >= 0 && sx < bw as isize && sy >= 0 && sy < bh as isize {
+                        let sidx = (sy as usize) * bw + (sx as usize);
+                        let union = normal_cov[sidx].max(lit_cov[sidx]);
+                        if union > m {
+                            m = union;
+                            if m >= 0.999 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                outline_cov[y * bw + x] = m;
+            }
+        }
+    }
+
+    let tc = style.text_color;
+    let hc = style.highlight_color;
+    let oc = style.outline_color;
+    let canvas_w_usize = canvas_w as usize;
+
+    for by in 0..bh {
+        let cy = (box_y0 as usize) + by;
+        let out_row = cy * canvas_w_usize;
+        let box_row = by * bw;
+        for bx in 0..bw {
+            let idx = box_row + bx;
+            let lc = lit_cov[idx];
+            let nc = normal_cov[idx];
+            let fg_cov = lc.max(nc);
+            let fg_col = if lc >= nc && lc > 0.0 { hc } else { tc };
+            let sa = (fg_cov * fg_col.a.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let oa = (outline_cov[idx] * oc.a.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let out_a = sa + oa * (1.0 - sa);
+            if out_a <= 1e-5 {
+                continue;
+            }
+            let r = (fg_col.r.clamp(0.0, 1.0) * sa + oc.r.clamp(0.0, 1.0) * oa * (1.0 - sa)) / out_a;
+            let g = (fg_col.g.clamp(0.0, 1.0) * sa + oc.g.clamp(0.0, 1.0) * oa * (1.0 - sa)) / out_a;
+            let b = (fg_col.b.clamp(0.0, 1.0) * sa + oc.b.clamp(0.0, 1.0) * oa * (1.0 - sa)) / out_a;
+
+            let cx = (box_x0 as usize) + bx;
+            let dst = (out_row + cx) * 4;
+            rgba[dst] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 3] = (out_a * 255.0).round() as u8;
+        }
+    }
+
+    RasterizedText {
+        width: canvas_w,
+        height: canvas_h,
+        rgba,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,6 +1199,62 @@ mod tests {
         assert!(
             min_x >= 16 && max_x <= w - 17,
             "long centered title should stay inside safe horizontal margins on 9:16 (min_x={min_x}, max_x={max_x}, width={w})"
+        );
+    }
+
+    #[test]
+    fn caption_rasterizer_draws_highlighted_word_dark_outline_and_wraps_9x16() {
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let caption = ActiveCaption {
+            block_id: "b1".into(),
+            words: vec![
+                "Smart".into(),
+                "as".into(),
+                "a".into(),
+                "Border".into(),
+                "Collie".into(),
+                "边牧聪明".into(),
+            ],
+            lit_word: Some(0),
+            style: CaptionStyle::default(),
+        };
+        let w = 1080_u32;
+        let h = 1920_u32;
+        let first = r.rasterize_caption(&caption, w, h);
+        let second = r.rasterize_caption(&caption, w, h);
+        assert!(Arc::ptr_eq(&first, &second), "caption LRU cache should hit");
+
+        let mut yellow_px = 0usize;
+        let mut white_px = 0usize;
+        let mut dark_outline_px = 0usize;
+        let mut min_x = w;
+        let mut max_x = 0u32;
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let (cr, cg, cb, ca) = (first.rgba[i], first.rgba[i + 1], first.rgba[i + 2], first.rgba[i + 3]);
+                if ca > 180 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    if cr > 220 && cg > 180 && cb < 100 {
+                        yellow_px += 1;
+                    } else if cr > 220 && cg > 220 && cb > 220 {
+                        white_px += 1;
+                    } else if cr < 30 && cg < 30 && cb < 30 {
+                        dark_outline_px += 1;
+                    }
+                }
+            }
+        }
+        assert!(yellow_px > 200, "lit word should render golden-yellow pixels (got {yellow_px})");
+        assert!(white_px > 400, "non-lit words should render white pixels (got {white_px})");
+        assert!(dark_outline_px > 400, "caption outline should render dark halo pixels (got {dark_outline_px})");
+        assert!(
+            min_x >= 16 && max_x <= w - 17,
+            "wrapped 9:16 caption must stay inside safe margins (min_x={min_x}, max_x={max_x})"
         );
     }
 }

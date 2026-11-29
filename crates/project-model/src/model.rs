@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::captions::{CaptionFix, CaptionTrack, Transcript};
 use crate::id::{AssetId, ClipId, LinkId, MarkerId, TrackId};
 use crate::time::{FrameRate, Micros};
 
@@ -399,6 +402,9 @@ pub struct Clip {
     pub transform: Option<ClipTransform>,
     #[serde(default)]
     pub transition_in: Option<Transition>,
+    /// Whether transcript-derived captions are enabled for this clip.
+    #[serde(default)]
+    pub captioned: bool,
 }
 
 impl Clip {
@@ -433,6 +439,7 @@ impl Clip {
             grade: None,
             transform: None,
             transition_in: None,
+            captioned: false,
         }
     }
 
@@ -583,6 +590,15 @@ pub struct Project {
     pub in_point_us: Option<Micros>,
     #[serde(default)]
     pub out_point_us: Option<Micros>,
+    /// Optional sequence-wide dynamic caption track derived from asset transcripts.
+    #[serde(default)]
+    pub captions: Option<CaptionTrack>,
+    /// Per-asset word corrections applied whenever an asset's transcript generates captions.
+    #[serde(default)]
+    pub caption_fixes: HashMap<AssetId, Vec<CaptionFix>>,
+    /// Per-asset word-level transcripts (populated from local ASR cache or imported SRT).
+    #[serde(default)]
+    pub asset_transcripts: HashMap<AssetId, Transcript>,
 }
 
 impl Default for Project {
@@ -607,6 +623,9 @@ impl Project {
             markers: Vec::new(),
             in_point_us: None,
             out_point_us: None,
+            captions: None,
+            caption_fixes: HashMap::new(),
+            asset_transcripts: HashMap::new(),
         }
     }
 

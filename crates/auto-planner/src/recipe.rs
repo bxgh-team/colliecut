@@ -109,6 +109,15 @@ pub struct LocalRecipe {
     pub title: Option<String>,
     /// Place the title over the end of the timeline instead of the opening.
     pub title_at_end: bool,
+    /// Turn on transcript-derived captions for the cut.
+    #[serde(default)]
+    pub captions: bool,
+    /// Remove dead-air silences/pauses from talking clips.
+    #[serde(default)]
+    pub remove_silences: bool,
+    /// Remove spoken filler words (`um`, `uh`, `嗯`, `啊`, `呃`, etc.) when transcripts exist.
+    #[serde(default)]
+    pub remove_fillers: bool,
 }
 
 impl LocalRecipe {
@@ -126,6 +135,9 @@ impl LocalRecipe {
             && !self.every_clip
             && self.speed.is_none()
             && self.title.is_none()
+            && !self.captions
+            && !self.remove_silences
+            && !self.remove_fillers
     }
 
     /// Compact human-readable summary of the active recipe fields.
@@ -179,6 +191,15 @@ impl LocalRecipe {
         }
         if !self.take_out.is_empty() {
             parts.push(format!("excluding {} clip(s)", self.take_out.len()));
+        }
+        if self.remove_silences {
+            parts.push("remove silences".to_string());
+        }
+        if self.remove_fillers {
+            parts.push("remove fillers".to_string());
+        }
+        if self.captions {
+            parts.push("captions".to_string());
         }
         parts.join(", ")
     }
@@ -250,6 +271,52 @@ pub fn parse_recipe(request: &str, project: &Project) -> LocalRecipe {
 
     // 9. Named media assets (`keep_only` / `take_out`).
     apply_named_assets(&mut recipe, &lower, &project.assets);
+
+    // 10. Talking-head cleanup & dynamic captions (EN/ZH).
+    recipe.captions = has_any(
+        &lower,
+        &[
+            "captions",
+            "caption",
+            "subtitles",
+            "subtitle",
+            "加字幕",
+            "上字幕",
+            "自动字幕",
+            "动态字幕",
+            "双语字幕",
+            "字幕",
+        ],
+    );
+    recipe.remove_silences = has_any(
+        &lower,
+        &[
+            "remove silence",
+            "cut silence",
+            "remove pause",
+            "cut pause",
+            "dead air",
+            "trim silence",
+            "去静音",
+            "去气口",
+            "去停顿",
+            "去掉停顿",
+            "剪掉停顿",
+            "删静音",
+            "口播粗剪",
+        ],
+    );
+    recipe.remove_fillers = has_any(
+        &lower,
+        &[
+            "remove filler",
+            "cut filler",
+            "remove um",
+            "去口癖",
+            "删口癖",
+            "去语气词",
+        ],
+    ) || recipe.remove_silences;
 
     recipe
 }
@@ -360,7 +427,9 @@ fn parse_title(request: &str) -> (Option<String>, Option<(usize, usize)>) {
     }
 
     let quoted = extract_quoted_span(request);
+    let has_add_text_zh = lower.contains("加字") && !lower.contains("加字幕");
     let asks = (quoted.is_some() && lower.contains("caption"))
+        || has_add_text_zh
         || has_any(
             &lower,
             &[
@@ -378,10 +447,8 @@ fn parse_title(request: &str) -> (Option<String>, Option<(usize, usize)>) {
                 "标题",
                 "片头",
                 "片尾",
-                "加字",
                 "加上文字",
                 "写上",
-                "字幕",
             ],
         );
 

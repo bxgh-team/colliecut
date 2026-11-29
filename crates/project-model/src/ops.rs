@@ -1382,4 +1382,87 @@ impl Project {
         }
         out
     }
+
+    /// Stores or replaces the word-level [`crate::Transcript`] for `asset_id`.
+    pub fn set_asset_transcript(&mut self, asset_id: AssetId, transcript: crate::Transcript) {
+        self.asset_transcripts.insert(asset_id, transcript);
+    }
+
+    /// Enables the sequence caption track, optionally updating its style, and marks all clips
+    /// whose asset currently has a non-empty transcript as captioned (or all video/audio clips if
+    /// none have transcripts yet so future transcripts appear automatically).
+    pub fn enable_captions(&mut self, style: Option<crate::CaptionStyle>) {
+        let track = self.captions.get_or_insert_with(crate::CaptionTrack::default);
+        track.hidden = false;
+        if let Some(s) = style {
+            track.style = s.clamped();
+        }
+        let any_has_transcript = self.clips.iter().any(|c| {
+            c.asset_id
+                .as_ref()
+                .and_then(|id| self.asset_transcripts.get(id))
+                .is_some_and(|t| !t.is_empty())
+        });
+        let linked_video_links: HashSet<_> = self
+            .clips
+            .iter()
+            .filter(|c| c.kind == ClipKind::Video)
+            .filter_map(|c| c.link_id.clone())
+            .collect();
+        for clip in &mut self.clips {
+            if !matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+                continue;
+            }
+            // Avoid duplicate captions on audio clips that are linked to a video clip.
+            if clip.kind == ClipKind::Audio
+                && clip
+                    .link_id
+                    .as_ref()
+                    .is_some_and(|lid| linked_video_links.contains(lid))
+            {
+                clip.captioned = false;
+                continue;
+            }
+            let has_tr = clip
+                .asset_id
+                .as_ref()
+                .and_then(|id| self.asset_transcripts.get(id))
+                .is_some_and(|t| !t.is_empty());
+            if has_tr || !any_has_transcript {
+                clip.captioned = true;
+            }
+        }
+    }
+
+    /// Disables the sequence caption track (clears track & clip captioned flags).
+    pub fn disable_captions(&mut self) {
+        self.captions = None;
+        for clip in &mut self.clips {
+            clip.captioned = false;
+        }
+    }
+
+    /// Adds or replaces a per-asset word [`crate::CaptionFix`] keyed by `source_start_us`.
+    pub fn set_caption_fix(&mut self, asset_id: AssetId, fix: crate::CaptionFix) {
+        let fixes = self.caption_fixes.entry(asset_id).or_default();
+        if let Some(existing) = fixes
+            .iter_mut()
+            .find(|f| f.source_start_us == fix.source_start_us)
+        {
+            *existing = fix;
+        } else {
+            fixes.push(fix);
+            fixes.sort_by_key(|f| f.source_start_us);
+        }
+    }
+
+    /// Derives all visible timeline [`crate::CaptionBlock`]s.
+    pub fn derive_caption_blocks(&self) -> Vec<crate::CaptionBlock> {
+        crate::derive_caption_blocks(self)
+    }
+
+    /// Evaluates the active [`crate::ActiveCaption`] at `timeline_t_us`.
+    pub fn active_caption_at(&self, timeline_t_us: Micros) -> Option<crate::ActiveCaption> {
+        crate::active_caption_at(self, timeline_t_us)
+    }
 }

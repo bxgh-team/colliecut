@@ -7,6 +7,7 @@ members = [
     "crates/audio-engine",
     "crates/timeline-engine",
     "crates/media-analyzer",
+    "crates/speech-engine",
     "crates/auto-planner",
     "crates/mcp-server",
     "crates/magic-agent",

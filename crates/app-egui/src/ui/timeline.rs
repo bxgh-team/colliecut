@@ -725,11 +725,29 @@ pub fn show(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // Compute vertical layout of rows:
+            // Optional C1 Caption track above video tracks
             // Video tracks top-to-bottom: Vn .. V1
             // Divider
             // Audio tracks top-to-bottom: A1 .. An
+            let caption_src = magic_preview
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| state.active_project());
+            let caption_track_opt = caption_src.captions.clone();
+            let caption_blocks = if caption_track_opt.is_some() {
+                project_model::derive_caption_blocks(caption_src)
+            } else {
+                Vec::new()
+            };
             let mut rows = Vec::with_capacity(video_tracks.len() + audio_tracks.len());
             let mut total_h = 0.0_f32;
+            let caption_row_y: Option<(f32, f32)> = if caption_track_opt.is_some() {
+                let y_min = total_h;
+                let y_max = y_min + 28.0;
+                total_h = y_max + TRACK_GAP;
+                Some((y_min, y_max))
+            } else {
+                None
+            };
             let v_count = video_tracks.len();
             for rev_i in (0..v_count).rev() {
                 let y_min = total_h;
@@ -777,6 +795,63 @@ pub fn show(
             {
                 let painter = ui.painter().with_clip_rect(lanes_rect);
                 painter.rect_filled(lanes_rect, CornerRadius::ZERO, theme::BG_APP);
+                if let Some((cy0, cy1)) = caption_row_y {
+                    let cap_lane_rect = Rect::from_min_max(
+                        pos2(lanes_rect.min.x, area_rect.min.y + cy0),
+                        pos2(lanes_rect.max.x, area_rect.min.y + cy1),
+                    );
+                    painter.rect_filled(
+                        cap_lane_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgb(0x16, 0x15, 0x13),
+                    );
+                    painter.line_segment(
+                        [cap_lane_rect.left_bottom(), cap_lane_rect.right_bottom()],
+                        Stroke::new(1.0, Color32::from_rgb(0x2B, 0x26, 0x1C)),
+                    );
+                    let zoom_px = state.zoom_px_per_sec;
+                    let scroll_px = state.scroll_x_px;
+                    let muted_cap = caption_track_opt.as_ref().is_some_and(|t| t.hidden);
+                    for blk in &caption_blocks {
+                        let x0 = us_to_x(blk.start_us, lanes_rect.min.x, scroll_px, zoom_px);
+                        let x1 = us_to_x(blk.end_us, lanes_rect.min.x, scroll_px, zoom_px)
+                            .max(x0 + 6.0);
+                        if x1 < lanes_rect.min.x || x0 > lanes_rect.max.x {
+                            continue;
+                        }
+                        let pill = Rect::from_min_max(
+                            pos2(x0.max(lanes_rect.min.x), cap_lane_rect.min.y + 3.0),
+                            pos2(x1.min(lanes_rect.max.x), cap_lane_rect.max.y - 3.0),
+                        );
+                        let fill = if muted_cap {
+                            Color32::from_rgba_unmultiplied(0x55, 0x48, 0x28, 120)
+                        } else {
+                            Color32::from_rgba_unmultiplied(0x9E, 0x76, 0x22, 185)
+                        };
+                        let border = if muted_cap {
+                            Color32::from_rgb(0x70, 0x62, 0x40)
+                        } else {
+                            Color32::from_rgb(0xF2, 0xB3, 0x3D)
+                        };
+                        painter.rect_filled(pill, CornerRadius::same(4), fill);
+                        painter.rect_stroke(
+                            pill,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        if pill.width() > 26.0 {
+                            let clip_painter = painter.with_clip_rect(pill.shrink2(vec2(4.0, 1.0)));
+                            clip_painter.text(
+                                pos2(pill.min.x + 5.0, pill.center().y),
+                                Align2::LEFT_CENTER,
+                                blk.text(),
+                                FontId::proportional(10.5),
+                                Color32::from_rgb(0xFF, 0xF8, 0xE6),
+                            );
+                        }
+                    }
+                }
                 for (i, row) in rows.iter().enumerate() {
                     let row_rect = Rect::from_min_max(
                         pos2(lanes_rect.min.x, area_rect.min.y + row.y_min),
@@ -811,6 +886,83 @@ pub fn show(
             );
             ui.painter()
                 .rect_filled(header_bg_rect, CornerRadius::ZERO, theme::BG_PANEL);
+
+            if let (Some((cy0, cy1)), Some(cap_track)) = (caption_row_y, caption_track_opt.as_ref()) {
+                let cap_hdr_rect = Rect::from_min_max(
+                    pos2(area_rect.min.x, area_rect.min.y + cy0),
+                    pos2(area_rect.min.x + HEADER_WIDTH, area_rect.min.y + cy1),
+                );
+                ui.painter().line_segment(
+                    [cap_hdr_rect.left_bottom(), cap_hdr_rect.right_bottom()],
+                    Stroke::new(1.0, Color32::from_rgb(0x2B, 0x26, 0x1C)),
+                );
+                let mut cap_child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(cap_hdr_rect.shrink2(vec2(6.0, 3.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                cap_child.label(
+                    RichText::new("C1")
+                        .monospace()
+                        .strong()
+                        .size(11.0)
+                        .color(if cap_track.hidden {
+                            theme::TEXT_MUTED
+                        } else {
+                            Color32::from_rgb(0xF2, 0xB3, 0x3D)
+                        }),
+                );
+                cap_child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let cap_lang = state.lang;
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if header_tiny_btn(ui, "×", false, tr(cap_lang, TextKey::ToggleCaptions))
+                        .clicked()
+                    {
+                        state.commit_edit("Disable Captions", |p| p.disable_captions());
+                    }
+                    if header_tiny_btn(
+                        ui,
+                        if cap_track.hidden { "—" } else { "◉" },
+                        cap_track.hidden,
+                        tr(cap_lang, TextKey::TrackHide),
+                    )
+                    .clicked()
+                    {
+                        state.commit_edit("Toggle Caption Visibility", |p| {
+                            if let Some(ref mut t) = p.captions {
+                                t.hidden = !t.hidden;
+                            }
+                        });
+                    }
+                });
+
+                // Click any caption block on C1 to seek playhead directly to that spoken cue!
+                let cap_lane_rect = Rect::from_min_max(
+                    pos2(lanes_rect.min.x, area_rect.min.y + cy0),
+                    pos2(lanes_rect.max.x, area_rect.min.y + cy1),
+                );
+                let cap_resp = ui.interact(
+                    cap_lane_rect,
+                    ui.make_persistent_id("timeline_caption_lane"),
+                    Sense::click(),
+                );
+                if cap_resp.clicked()
+                    && let Some(pos) = cap_resp.interact_pointer_pos()
+                {
+                    let clicked_us = x_to_us(
+                        pos.x,
+                        lanes_rect.min.x,
+                        state.scroll_x_px,
+                        state.zoom_px_per_sec,
+                    );
+                    let target_us = caption_blocks
+                        .iter()
+                        .find(|b| clicked_us >= b.start_us && clicked_us <= b.end_us)
+                        .map(|b| b.start_us)
+                        .unwrap_or(clicked_us);
+                    actions.seek_to_us = Some(target_us);
+                }
+            }
 
             for row in &rows {
                 let h_rect = Rect::from_min_max(
@@ -1041,6 +1193,26 @@ fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_viewport_w: f
                 if toolbar_btn(ui, &format!("Aa {}", tr(lang, TextKey::AddTextClip)), true).clicked()
                 {
                     state.add_text_at_playhead();
+                }
+                let captions_on = state
+                    .active_project()
+                    .captions
+                    .as_ref()
+                    .is_some_and(|t| !t.hidden);
+                if toolbar_toggle_btn(ui, tr(lang, TextKey::ToggleCaptions), captions_on, true)
+                    .clicked()
+                {
+                    if captions_on {
+                        state.commit_edit("Hide Captions", |p| {
+                            if let Some(ref mut t) = p.captions {
+                                t.hidden = true;
+                            }
+                        });
+                    } else {
+                        state.commit_edit("Enable Captions", |p| {
+                            p.enable_captions(None);
+                        });
+                    }
                 }
             });
         },

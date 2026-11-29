@@ -18,11 +18,16 @@ use media_analyzer::{
 use media_engine::{DecodeBackend, ExportCodec, ExportQuality, probe_media};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, Clip, ClipId, ClipKind, LinkId, MarkerId, MarkerTint, MediaAsset,
-    MediaKind, Project, ProjectHistory, Rgba, TrackId, TrackKind, Transition, TransitionKind,
+    AspectPreset, AssetId, CaptionFix, Clip, ClipId, ClipKind, LinkId, MarkerId, MarkerTint,
+    MediaAsset, MediaKind, Project, ProjectHistory, Rgba, TrackId, TrackKind, Transition,
+    TransitionKind, derive_caption_blocks, export_ass, export_srt, parse_srt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use speech_engine::{
+    TalkingHeadCutOptions, TranscriptCache, VadConfig, analyze_file_vad, plan_talking_head_cut,
+    transcribe_file,
+};
 use thiserror::Error;
 use timeline_engine::{
     ProjectExportConfig, TimelineDecoderPool, export_project, render_resolved_offscreen_rgba,
@@ -650,10 +655,75 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "auto_edit",
             title: "Auto edit",
-            description: "Analyzes the media library and deterministically builds a complete beat-synced rough cut (honoring optional English or Chinese request preferences such as duration, pace, look, aspect ratio, music, and title).",
+            description: "Analyzes the media library and deterministically builds a complete beat-synced rough cut (honoring optional English or Chinese request preferences such as duration, pace, look, aspect ratio, music, title, removing silences/fillers, and enabling captions).",
             input_schema: schema_obj(
                 json!({
                     "request": { "type": "string", "description": "Optional natural-language editing instructions in English or Chinese." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "get_transcript",
+            title: "Get or transcribe media speech",
+            description: "Returns word-level speech transcript, sentences, and speech/silence spans for a media asset. Uses project transcripts, disk cache, sidecar .srt, local whisper-cli/whisperkit-cli, or optional supplied srt_text.",
+            input_schema: schema_obj(
+                json!({
+                    "asset_id": { "type": "string", "description": "Media asset ID." },
+                    "language": { "type": "string", "description": "Optional BCP-47/ISO language hint (e.g. \"zh\", \"en\", \"auto\")." },
+                    "srt_text": { "type": "string", "description": "Optional raw SRT subtitle text to attach directly as this asset's word-level transcript." },
+                    "include_vad": { "type": "boolean", "description": "Also compute pure-Rust PCM voice-activity speech/silence spans when available (default true)." }
+                }),
+                &["asset_id"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "set_captions",
+            title: "Configure sequence captions",
+            description: "Enables, hides, styles, or disables the transcript-derived sequence caption track, applies per-word typo fixes, or exports .srt / .ass subtitles.",
+            input_schema: schema_obj(
+                json!({
+                    "enabled": { "type": "boolean", "description": "Enable or disable sequence captions." },
+                    "hidden": { "type": "boolean", "description": "Hide or show the caption track without clearing settings." },
+                    "size": { "type": "number", "description": "Caption font size relative to 1080px short edge (28..140, default 64)." },
+                    "y": { "type": "number", "description": "Normalized vertical center down the frame (0.08..0.94, default 0.78)." },
+                    "highlight": { "type": "boolean", "description": "Highlight the currently spoken word (default true)." },
+                    "text_color": { "type": "string", "description": "Hex color for normal caption text (e.g. \"#FFFFFF\")." },
+                    "highlight_color": { "type": "string", "description": "Hex color for the currently spoken word (e.g. \"#FFD640\")." },
+                    "outline": { "type": "boolean", "description": "Render dark outline around letters (default true)." },
+                    "outline_color": { "type": "string", "description": "Hex color for glyph outline (e.g. \"#000000\")." },
+                    "clip_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional list of specific clip IDs to enable captions on." },
+                    "fix": {
+                        "type": "object",
+                        "description": "Optional per-word typo correction or deletion (empty text deletes the word).",
+                        "properties": {
+                            "asset_id": { "type": "string" },
+                            "source_start_s": { "type": "number" },
+                            "text": { "type": "string" },
+                            "merged": { "type": "boolean" }
+                        }
+                    },
+                    "export_srt_path": { "type": "string", "description": "Optional absolute destination path to write derived .srt subtitles." },
+                    "export_ass_path": { "type": "string", "description": "Optional absolute destination path to write styled .ass subtitles." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "cut_silences",
+            title: "Cut talking-head silences and fillers",
+            description: "Automatically trims dead-air pauses and Chinese/English verbal fillers (um, uh, 嗯, 啊, 呃) from talking clips using transcripts or local PCM VAD, keeping linked video/audio synced and optionally enabling captions.",
+            input_schema: schema_obj(
+                json!({
+                    "remove_silences": { "type": "boolean", "description": "Remove dead-air pauses longer than min_silence_s (default true)." },
+                    "remove_fillers": { "type": "boolean", "description": "Remove verbal fillers when transcripts are present (default true)." },
+                    "min_silence_s": { "type": "number", "description": "Minimum pause duration in seconds to remove (default 0.45)." },
+                    "pad_s": { "type": "number", "description": "Natural breath padding kept around speech in seconds (default 0.08)." },
+                    "enable_captions": { "type": "boolean", "description": "Also enable sequence captions after cutting (default false)." },
+                    "keep_phrase": { "type": "string", "description": "Optional spoken phrase filter: keep only segments where this phrase is said." }
                 }),
                 &[],
             ),
@@ -797,6 +867,9 @@ pub fn execute_tool(
         "set_in_out" => tool_set_in_out(host, draft_token, args),
         "history" => tool_history(host, draft_token, args),
         "auto_edit" => tool_auto_edit(host, draft_token, args),
+        "get_transcript" => tool_get_transcript(host, draft_token, args),
+        "set_captions" => tool_set_captions(host, draft_token, args),
+        "cut_silences" => tool_cut_silences(host, draft_token, args),
         "export_video" => tool_export_video(host, draft_token, args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
@@ -1270,6 +1343,7 @@ fn tool_get_project(
                 "transition_in": transition_in,
                 "text": text,
                 "color": color,
+                "captioned": c.captioned,
             })
         })
         .collect();
@@ -1287,6 +1361,21 @@ fn tool_get_project(
         })
         .collect();
 
+    let captions_info = p.captions.as_ref().map(|tr| {
+        let blocks = derive_caption_blocks(p);
+        json!({
+            "enabled": true,
+            "hidden": tr.hidden,
+            "block_count": blocks.len(),
+            "style": {
+                "size": tr.style.size,
+                "y": tr.style.y,
+                "highlight": tr.style.highlight,
+                "outline": tr.style.outline,
+            }
+        })
+    });
+
     Ok(ToolResult::json(&json!({
         "name": p.name,
         "sequence": {
@@ -1303,6 +1392,7 @@ fn tool_get_project(
         "tracks": tracks,
         "clips": clips,
         "markers": markers,
+        "captions": captions_info,
     })))
 }
 
@@ -1415,26 +1505,33 @@ fn tool_search_media(
         let key = &asset_keys[idx];
         let note_match = hit_by_key.get(key);
         let name_match = name_matches[idx];
+        let transcript_snippet = ctx
+            .project
+            .asset_transcripts
+            .get(&asset.id)
+            .and_then(|tr| tr.snippet(query, true))
+            .map(|s| format!("{} [{}] {}", s.before, s.matched, s.after).trim().to_string());
 
-        if note_match.is_none() && !name_match {
+        if note_match.is_none() && !name_match && transcript_snippet.is_none() {
             continue;
         }
 
         let (matched_in, notes, snippet): (&'static str, Option<String>, String) =
-            match (name_match, note_match) {
-                (true, Some((n, s))) => {
+            match (name_match, note_match, transcript_snippet) {
+                (true, Some((n, s)), _) => {
                     let lower_note = n.to_lowercase();
                     let in_notes = query_terms.iter().any(|term| lower_note.contains(term));
                     let label = if in_notes { "both" } else { "name" };
                     (label, Some(n.clone()), s.clone())
                 }
-                (false, Some((n, s))) => ("notes", Some(n.clone()), s.clone()),
-                (true, None) => {
+                (false, Some((n, s)), _) => ("notes", Some(n.clone()), s.clone()),
+                (true, None, _) => {
                     let existing_note = extra_notes.get(&idx).cloned().flatten();
                     let snip = existing_note.clone().unwrap_or_else(|| asset.name.clone());
                     ("name", existing_note, snip)
                 }
-                (false, None) => continue,
+                (false, None, Some(tr_snip)) => ("transcript", None, tr_snip),
+                (false, None, None) => continue,
             };
 
         matches.push(json!({
@@ -3308,6 +3405,45 @@ fn tool_auto_edit(
     let ctx = snapshot_active(host, draft_token)?;
     let recipe = parse_recipe(&request, &ctx.project);
 
+    // Direct talking-head cleanup shortcut when user asks to remove silences/fillers or add
+    // captions on an already-assembled timeline without asking for a visual recut.
+    let talking_head_only = (recipe.remove_silences || recipe.remove_fillers || recipe.captions)
+        && !ctx.project.clips.is_empty()
+        && recipe.target_duration_us.is_none()
+        && recipe.look.is_none()
+        && recipe.music == MusicPref::Unchanged
+        && recipe.title.is_none()
+        && recipe.shots.is_none()
+        && !recipe.every_clip
+        && recipe.keep_only.is_empty()
+        && recipe.take_out.is_empty();
+    if talking_head_only {
+        let th_opts = TalkingHeadCutOptions {
+            remove_silences: recipe.remove_silences,
+            remove_fillers: recipe.remove_fillers,
+            enable_captions: recipe.captions,
+            ..TalkingHeadCutOptions::default()
+        };
+        let (report, dur_us) = mutate_active(host, draft_token, "Auto talking-head edit", |project, _| {
+            let vad_cfg = VadConfig::default();
+            let rep = plan_talking_head_cut(
+                project,
+                &th_opts,
+                Some(|p: &Path| analyze_file_vad(p, &vad_cfg).ok()),
+            );
+            Ok((true, (rep, project.duration_us())))
+        })?;
+        return Ok(ToolResult::json(&json!({
+            "mode": "talking_head",
+            "removed_silence_s": us_to_secs(report.removed_silence_us),
+            "removed_filler_count": report.removed_filler_count,
+            "kept_segments": report.kept_segments,
+            "captions_enabled": report.captions_enabled,
+            "timeline_duration_s": us_to_secs(dur_us),
+            "recipe_summary": recipe.summary(),
+        })));
+    }
+
     let mut analyzed_clips: Vec<(MediaAsset, ClipAnalysis)> = Vec::new();
     for asset in &ctx.project.assets {
         if asset.kind == MediaKind::Audio {
@@ -3379,6 +3515,21 @@ fn tool_auto_edit(
 
     let summary = mutate_active(host, draft_token, "Auto edit", |project, _| {
         let applied = apply_decision_to_project(project, &decision);
+        if recipe.remove_silences || recipe.remove_fillers {
+            let vad_cfg = VadConfig::default();
+            let _ = plan_talking_head_cut(
+                project,
+                &TalkingHeadCutOptions {
+                    remove_silences: recipe.remove_silences,
+                    remove_fillers: recipe.remove_fillers,
+                    enable_captions: recipe.captions,
+                    ..TalkingHeadCutOptions::default()
+                },
+                Some(|p: &Path| analyze_file_vad(p, &vad_cfg).ok()),
+            );
+        } else if recipe.captions {
+            project.enable_captions(None);
+        }
         Ok((true, applied))
     })?;
 
@@ -3387,9 +3538,350 @@ fn tool_auto_edit(
         "timeline_duration_s": us_to_secs(summary.timeline_duration_us),
         "has_music": summary.has_music,
         "has_title": summary.has_title,
+        "captions_enabled": recipe.captions,
         "look_applied": summary.look_applied,
         "bpm": decision.bpm.map(|b| (b * 100.0).round() / 100.0),
         "recipe_summary": recipe.summary(),
+    })))
+}
+
+fn parse_optional_hex_color(
+    args: &Value,
+    name: &'static str,
+) -> Result<Option<Rgba>, McpToolError> {
+    let Some(raw) = opt_str(args, name)? else {
+        return Ok(None);
+    };
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() != 6 && s.len() != 8 {
+        return Err(McpToolError::InvalidArg {
+            name,
+            message: format!("expected #RRGGBB or #RRGGBBAA hex color, got '{raw}'"),
+        });
+    }
+    let parse_byte = |i: usize| -> Result<f32, McpToolError> {
+        u8::from_str_radix(&s[i..i + 2], 16)
+            .map(|b| b as f32 / 255.0)
+            .map_err(|_| McpToolError::InvalidArg {
+                name,
+                message: format!("invalid hex color '{raw}'"),
+            })
+    };
+    let r = parse_byte(0)?;
+    let g = parse_byte(2)?;
+    let b = parse_byte(4)?;
+    let a = if s.len() == 8 { parse_byte(6)? } else { 1.0 };
+    Ok(Some(Rgba::new(r, g, b, a)))
+}
+
+fn tool_get_transcript(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let asset_id_str = req_str(args, "asset_id")?.trim();
+    let asset_id = AssetId::from(asset_id_str.to_string());
+    let language = opt_str(args, "language")?.map(str::to_string);
+    let srt_text = opt_str(args, "srt_text")?.map(str::to_string);
+    let include_vad = opt_bool(args, "include_vad")?.unwrap_or(true);
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let asset = ctx
+        .project
+        .asset(&asset_id)
+        .ok_or_else(|| McpToolError::OperationFailed(format!("asset '{asset_id_str}' not found")))?
+        .clone();
+
+    let cache = match ctx.cache_dir.as_ref() {
+        Some(dir) => TranscriptCache::at_dir(dir.join("transcripts")),
+        None => TranscriptCache::default_location(),
+    };
+
+    let (transcript_opt, asr_note) = if let Some(raw_srt) = srt_text {
+        let tr = parse_srt(&raw_srt, language.as_deref().unwrap_or("auto"));
+        if Path::new(&asset.path).is_file() {
+            let _ = cache.put_for_file(Path::new(&asset.path), &tr);
+        }
+        (Some(tr), None)
+    } else if let Some(existing) = ctx.project.asset_transcripts.get(&asset_id)
+        && !existing.is_empty()
+    {
+        (Some(existing.clone()), None)
+    } else {
+        match transcribe_file(Path::new(&asset.path), language.as_deref(), &cache, None) {
+            Ok(tr) => (Some(tr), None),
+            Err(err) => (None, Some(err.to_string())),
+        }
+    };
+
+    if let Some(ref tr) = transcript_opt {
+        mutate_active(host, draft_token, "Attach transcript", |project, _| {
+            project.set_asset_transcript(asset_id.clone(), tr.clone());
+            Ok((true, ()))
+        })?;
+    }
+
+    let vad = if include_vad && Path::new(&asset.path).is_file() {
+        analyze_file_vad(Path::new(&asset.path), &VadConfig::default()).ok()
+    } else {
+        None
+    };
+
+    let (lang, full_text, words_json, sentences_json, speech_spans_json) =
+        if let Some(ref tr) = transcript_opt {
+            let words: Vec<Value> = tr
+                .words
+                .iter()
+                .map(|w| {
+                    json!({
+                        "start": us_to_secs(w.start_us),
+                        "end": us_to_secs(w.end_us),
+                        "text": w.text,
+                    })
+                })
+                .collect();
+            let sentences: Vec<Value> = tr
+                .sentences(750_000)
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "start": us_to_secs(s.start_us),
+                        "end": us_to_secs(s.end_us),
+                        "text": s.text,
+                    })
+                })
+                .collect();
+            let spans: Vec<Value> = tr
+                .speech_spans(450_000)
+                .into_iter()
+                .map(|sp| {
+                    json!({
+                        "start": us_to_secs(sp.start_us),
+                        "end": us_to_secs(sp.end_us),
+                    })
+                })
+                .collect();
+            (tr.language.clone(), tr.full_text(), words, sentences, spans)
+        } else {
+            (String::new(), String::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
+    let vad_silences: Vec<Value> = vad
+        .as_ref()
+        .map(|v| {
+            v.silence_spans
+                .iter()
+                .map(|s| json!({ "start": us_to_secs(s.start_us), "end": us_to_secs(s.end_us) }))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ToolResult::json(&json!({
+        "asset_id": asset.id.as_str(),
+        "name": asset.name,
+        "has_transcript": transcript_opt.is_some(),
+        "language": lang,
+        "full_text": full_text,
+        "word_count": words_json.len(),
+        "words": words_json,
+        "sentences": sentences_json,
+        "speech_spans": speech_spans_json,
+        "vad_silences": vad_silences,
+        "asr_note": asr_note,
+    })))
+}
+
+fn tool_set_captions(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let enabled = opt_bool(args, "enabled")?;
+    let hidden = opt_bool(args, "hidden")?;
+    let size = opt_f64(args, "size")?;
+    let y = opt_f64(args, "y")?;
+    let highlight = opt_bool(args, "highlight")?;
+    let outline = opt_bool(args, "outline")?;
+    let text_color = parse_optional_hex_color(args, "text_color")?;
+    let highlight_color = parse_optional_hex_color(args, "highlight_color")?;
+    let outline_color = parse_optional_hex_color(args, "outline_color")?;
+    let export_srt_path = opt_str(args, "export_srt_path")?.map(PathBuf::from);
+    let export_ass_path = opt_str(args, "export_ass_path")?.map(PathBuf::from);
+    let clip_ids_arg: Option<Vec<ClipId>> = args
+        .get("clip_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| ClipId::from(s.to_string()))
+                .collect()
+        });
+
+    let fix_arg = if let Some(fix_obj) = args.get("fix") {
+        let aid = req_str(fix_obj, "asset_id")?.trim().to_string();
+        let start_s = req_f64(fix_obj, "source_start_s")?;
+        let text = opt_str(fix_obj, "text")?.unwrap_or("").to_string();
+        let merged = opt_bool(fix_obj, "merged")?.unwrap_or(false);
+        Some((
+            AssetId::from(aid),
+            CaptionFix {
+                source_start_us: non_neg_secs_to_us("fix.source_start_s", start_s)?,
+                text,
+                merged,
+            },
+        ))
+    } else {
+        None
+    };
+
+    let (enabled_out, hidden_out, blocks, style_out, width, height) =
+        mutate_active(host, draft_token, "Set captions", |project, _| {
+            if let Some((aid, fix)) = fix_arg.clone() {
+                project.set_caption_fix(aid, fix);
+            }
+            if enabled == Some(false) {
+                project.disable_captions();
+            } else {
+                let any_style = size.is_some()
+                    || y.is_some()
+                    || highlight.is_some()
+                    || outline.is_some()
+                    || text_color.is_some()
+                    || highlight_color.is_some()
+                    || outline_color.is_some();
+                if enabled == Some(true) || (project.captions.is_none() && (any_style || hidden.is_some() || clip_ids_arg.is_some())) {
+                    project.enable_captions(None);
+                }
+                if let Some(ref mut track) = project.captions {
+                    if let Some(h) = hidden {
+                        track.hidden = h;
+                    }
+                    if let Some(sz) = size {
+                        track.style.size = sz as f32;
+                    }
+                    if let Some(yv) = y {
+                        track.style.y = yv as f32;
+                    }
+                    if let Some(hl) = highlight {
+                        track.style.highlight = hl;
+                    }
+                    if let Some(ol) = outline {
+                        track.style.outline = ol;
+                    }
+                    if let Some(tc) = text_color {
+                        track.style.text_color = tc;
+                    }
+                    if let Some(hc) = highlight_color {
+                        track.style.highlight_color = hc;
+                    }
+                    if let Some(oc) = outline_color {
+                        track.style.outline_color = oc;
+                    }
+                    track.style = track.style.clamped();
+                }
+                if let Some(ref cids) = clip_ids_arg {
+                    let set: HashSet<&ClipId> = cids.iter().collect();
+                    for c in &mut project.clips {
+                        c.captioned = set.contains(&c.id);
+                    }
+                }
+            }
+            let blocks = derive_caption_blocks(project);
+            let tr = project.captions.clone();
+            Ok((
+                true,
+                (
+                    tr.is_some(),
+                    tr.as_ref().is_some_and(|t| t.hidden),
+                    blocks,
+                    tr.map(|t| t.style).unwrap_or_default(),
+                    project.width,
+                    project.height,
+                ),
+            ))
+        })?;
+
+    let mut srt_exported = None;
+    if let Some(path) = export_srt_path {
+        let srt = export_srt(&blocks);
+        std::fs::write(&path, srt).map_err(|e| {
+            McpToolError::OperationFailed(format!("failed to write SRT {}: {e}", path.display()))
+        })?;
+        srt_exported = Some(path.display().to_string());
+    }
+    let mut ass_exported = None;
+    if let Some(path) = export_ass_path {
+        let ass = export_ass(&blocks, &style_out, width, height);
+        std::fs::write(&path, ass).map_err(|e| {
+            McpToolError::OperationFailed(format!("failed to write ASS {}: {e}", path.display()))
+        })?;
+        ass_exported = Some(path.display().to_string());
+    }
+
+    let preview: Vec<Value> = blocks
+        .iter()
+        .take(20)
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "start": us_to_secs(b.start_us),
+                "end": us_to_secs(b.end_us),
+                "text": b.text(),
+            })
+        })
+        .collect();
+
+    Ok(ToolResult::json(&json!({
+        "enabled": enabled_out,
+        "hidden": hidden_out,
+        "block_count": blocks.len(),
+        "blocks_preview": preview,
+        "srt_exported": srt_exported,
+        "ass_exported": ass_exported,
+    })))
+}
+
+fn tool_cut_silences(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let remove_silences = opt_bool(args, "remove_silences")?.unwrap_or(true);
+    let remove_fillers = opt_bool(args, "remove_fillers")?.unwrap_or(true);
+    let min_silence_s = opt_f64(args, "min_silence_s")?.unwrap_or(0.45);
+    let pad_s = opt_f64(args, "pad_s")?.unwrap_or(0.08);
+    let enable_captions = opt_bool(args, "enable_captions")?.unwrap_or(false);
+    let keep_phrase = opt_str(args, "keep_phrase")?.map(str::to_string);
+
+    let opts = TalkingHeadCutOptions {
+        remove_silences,
+        remove_fillers,
+        min_silence_us: non_neg_secs_to_us("min_silence_s", min_silence_s)?,
+        pad_us: non_neg_secs_to_us("pad_s", pad_s)?,
+        enable_captions,
+        keep_phrase,
+    };
+
+    let (report, dur_us) = mutate_active(host, draft_token, "Cut silences", |project, _| {
+        let vad_cfg = VadConfig {
+            min_silence_us: opts.min_silence_us,
+            pad_us: opts.pad_us,
+            ..VadConfig::default()
+        };
+        let rep = plan_talking_head_cut(
+            project,
+            &opts,
+            Some(|p: &Path| analyze_file_vad(p, &vad_cfg).ok()),
+        );
+        Ok((true, (rep, project.duration_us())))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "removed_silence_s": us_to_secs(report.removed_silence_us),
+        "removed_filler_count": report.removed_filler_count,
+        "kept_segments": report.kept_segments,
+        "captions_enabled": report.captions_enabled,
+        "timeline_duration_s": us_to_secs(dur_us),
     })))
 }
 
