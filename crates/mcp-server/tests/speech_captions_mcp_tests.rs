@@ -143,3 +143,40 @@ fn mcp_transcript_captions_search_and_cut_silences_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn generate_tts_mcp_synthesizes_voiceover_and_attaches_karaoke_captions() {
+    let dir = std::env::temp_dir().join("colliecut_tts_mcp_e2e");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let host = SharedProjectHost::in_memory(Project::new("TtsMcpTest")).unwrap();
+    host.set_cache_dir(Some(dir.clone()));
+    let res = execute_tool(
+        &host,
+        None,
+        "generate_tts",
+        &json!({
+            "text": "欢迎使用 CollieCut 智能配音！",
+            "voice": "auto",
+            "speed": 1.1,
+            "enable_captions": true,
+            "duck_bgm": true
+        }),
+    );
+    let data = parse_tool_json(&res);
+    assert!(data["duration"].as_f64().unwrap() > 0.5);
+    assert!(data["word_count"].as_u64().unwrap() >= 4);
+    assert_eq!(data["captions_enabled"], true);
+    let wav_path = std::path::PathBuf::from(data["path"].as_str().unwrap());
+    assert!(wav_path.is_file(), "expected synthesized wav at {wav_path:?}");
+
+    let proj = host.project_snapshot();
+    assert_eq!(proj.assets.len(), 1);
+    assert_eq!(proj.clips.len(), 1);
+    assert!(proj.captions.is_some());
+    assert!(!proj.asset_transcripts.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}

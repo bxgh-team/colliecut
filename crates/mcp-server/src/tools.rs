@@ -34,8 +34,8 @@ use project_model::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use speech_engine::{
-    TalkingHeadCutOptions, TranscriptCache, VadConfig, analyze_file_vad, plan_talking_head_cut,
-    transcribe_file,
+    TalkingHeadCutOptions, TranscriptCache, TtsProvider, TtsRequest, VadConfig, analyze_file_vad,
+    default_tts_output_path, plan_talking_head_cut, synthesize_tts, transcribe_file,
 };
 use thiserror::Error;
 use timeline_engine::{
@@ -1209,6 +1209,28 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
             read_only: false,
         },
+        ToolDefinition {
+            name: "generate_tts",
+            title: "Generate Text-to-Speech voiceover",
+            description: "Synthesizes a 48kHz stereo WAV voiceover from text (using free offline local OS voices or an OpenAI-compatible /v1/audio/speech API), imports it into the timeline, attaches word-timed karaoke captions, and optionally auto-ducks overlapping BGM.",
+            input_schema: schema_obj(
+                json!({
+                    "text": { "type": "string", "description": "Voiceover script text (Chinese, English, or mixed)." },
+                    "voice": { "type": "string", "description": "Voice name (e.g. 'auto', 'Tingting', 'Samantha', 'nova'). Defaults to 'auto'." },
+                    "speed": { "type": "number", "description": "Speaking rate multiplier in [0.5, 2.0] (default 1.0)." },
+                    "provider": { "type": "string", "enum": ["local", "openai_compat"], "description": "TTS engine backend (default 'local')." },
+                    "start": { "type": "number", "description": "Timeline insertion time in seconds (defaults to current playhead)." },
+                    "track": { "type": "string", "description": "Optional audio track label (e.g. A1, A2)." },
+                    "enable_captions": { "type": "boolean", "description": "Enable dynamic karaoke captions from generated voiceover (default true)." },
+                    "duck_bgm": { "type": "boolean", "description": "Auto-duck overlapping BGM clips by -9 dB (default true)." },
+                    "base_url": { "type": "string", "description": "Optional OpenAI-compatible API base URL when provider='openai_compat'." },
+                    "api_key": { "type": "string", "description": "Optional Bearer API key when provider='openai_compat'." },
+                    "model": { "type": "string", "description": "Optional TTS model name when provider='openai_compat' (default 'tts-1')." }
+                }),
+                &["text"],
+            ),
+            read_only: false,
+        },
         // ---- Explicit Draft Session Tools (External MCP Clients) ----
         ToolDefinition {
             name: "begin_draft",
@@ -1357,6 +1379,7 @@ pub fn execute_tool(
         "visual_critique" => tool_visual_critique(host, draft_token, args),
         "auto_reframe" => tool_auto_reframe(host, draft_token, args),
         "multi_agent_studio" => tool_multi_agent_studio(host, draft_token, args),
+        "generate_tts" => tool_generate_tts(host, draft_token, args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),
@@ -5633,4 +5656,160 @@ fn tool_discard_draft(
         "draft_token": token,
         "discarded": discarded,
     })))
+}
+
+fn tool_generate_tts(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let text = req_str(args, "text")?.trim().to_string();
+    if text.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "text",
+            message: "voiceover text cannot be empty".to_string(),
+        });
+    }
+    let voice = opt_str(args, "voice")?.unwrap_or("auto").trim().to_string();
+    let speed = opt_f64(args, "speed")?.unwrap_or(1.0).clamp(0.5, 2.0) as f32;
+    let provider_str = opt_str(args, "provider")?
+        .unwrap_or("local")
+        .trim()
+        .to_ascii_lowercase();
+    let provider = match provider_str.as_str() {
+        "local" | "local_system" | "system" => TtsProvider::LocalSystem,
+        "openai_compat" | "openai" | "cloud" => TtsProvider::OpenAiCompat,
+        other => {
+            return Err(McpToolError::InvalidArg {
+                name: "provider",
+                message: format!("unsupported provider '{other}' (use 'local' or 'openai_compat')"),
+            });
+        }
+    };
+    let start_override_us = match opt_f64(args, "start")? {
+        Some(s) => Some(non_neg_secs_to_us("start", s)?),
+        None => None,
+    };
+    let track_spec = opt_str(args, "track")?.map(str::to_string);
+    let enable_captions = opt_bool(args, "enable_captions")?.unwrap_or(true);
+    let duck_bgm = opt_bool(args, "duck_bgm")?.unwrap_or(true);
+    let cloud_base_url = opt_str(args, "base_url")?.map(str::to_string);
+    let cloud_api_key = opt_str(args, "api_key")?.map(str::to_string);
+    let cloud_model = opt_str(args, "model")?.map(str::to_string);
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let output_path = match ctx.cache_dir.as_ref() {
+        Some(dir) => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            dir.join("tts").join(format!("tts_{ts}.wav"))
+        }
+        None => default_tts_output_path(&text),
+    };
+
+    let req = TtsRequest {
+        text,
+        provider,
+        voice,
+        speed,
+        output_path,
+        cloud_base_url,
+        cloud_api_key,
+        cloud_model,
+    };
+    let tts_out =
+        synthesize_tts(&req).map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
+    let probed = probe_media(&tts_out.path)
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to probe TTS wav: {e}")))?;
+
+    let out = mutate_active(host, draft_token, "Generate TTS voiceover", |project, playhead_us| {
+        let start_us = start_override_us.unwrap_or(playhead_us.max(0));
+        let target_track = if let Some(ref spec) = track_spec {
+            resolve_track(project, spec, TrackKind::Audio, true)?
+        } else {
+            // Find an unlocked audio track with no overlap at [start_us, start_us + dur],
+            // or append a new audio track so we never overwrite existing dialogue/BGM.
+            let end_us = start_us.saturating_add(tts_out.duration_us.max(1));
+            let free = project
+                .audio_tracks
+                .iter()
+                .find(|t| {
+                    !t.locked
+                        && !project.clips.iter().any(|c| {
+                            c.track_id == t.id
+                                && c.start_us < end_us
+                                && c.end_us() > start_us
+                        })
+                })
+                .map(|t| t.id.clone());
+            match free {
+                Some(tid) => tid,
+                None => project.add_track(TrackKind::Audio),
+            }
+        };
+
+        let name = tts_out
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "voiceover.wav".to_string());
+        let asset = MediaAsset {
+            id: AssetId::new(),
+            path: tts_out.path.to_string_lossy().into_owned(),
+            relative_path: None,
+            name,
+            kind: probed.kind,
+            duration_us: tts_out.duration_us.max(probed.duration_us),
+            width: probed.width,
+            height: probed.height,
+            fps: probed.fps,
+            has_audio: true,
+        };
+        let asset_id = asset.id.clone();
+        project.assets.push(asset);
+        project.set_asset_transcript(asset_id.clone(), tts_out.transcript.clone());
+
+        let inserted = project.insert_asset_at(&asset_id, Some(&target_track), start_us);
+        let clip_id = inserted.first().cloned().ok_or_else(|| {
+            McpToolError::OperationFailed("failed to place generated TTS clip on timeline".into())
+        })?;
+
+        if enable_captions {
+            if project.captions.is_none() {
+                project.enable_captions(None);
+            }
+            if let Some(cap) = project.captions.as_mut() {
+                cap.style.y = if project.width < project.height {
+                    0.76
+                } else {
+                    0.84
+                };
+            }
+        }
+        let ducked = if duck_bgm {
+            apply_dialogue_ducking(project, -9.0)
+        } else {
+            0
+        };
+
+        Ok((
+            true,
+            json!({
+                "asset_id": asset_id.as_str(),
+                "clip_id": clip_id.as_str(),
+                "path": tts_out.path.to_string_lossy(),
+                "duration": us_to_secs(tts_out.duration_us),
+                "track": track_label(project, &target_track),
+                "start": us_to_secs(start_us),
+                "voice": tts_out.voice_used,
+                "word_count": tts_out.transcript.words.len(),
+                "captions_enabled": project.captions.is_some(),
+                "ducked_bgm_clips": ducked,
+            }),
+        ))
+    })?;
+
+    Ok(ToolResult::json(&out))
 }

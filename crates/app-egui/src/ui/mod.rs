@@ -9,6 +9,7 @@ pub mod monitor;
 pub mod settings_modal;
 pub mod timeline;
 pub mod top_bar;
+pub mod tts_modal;
 
 use std::path::PathBuf;
 
@@ -28,6 +29,10 @@ pub struct UiActions {
     pub append_asset: Option<AssetId>,
     pub add_text_at_playhead: bool,
     pub add_solid_at_playhead: bool,
+    pub open_tts_modal: bool,
+    pub tts_preview: bool,
+    pub tts_stop_preview: bool,
+    pub tts_generate_insert: bool,
     pub toggle_play: bool,
     pub start_playback: bool,
     pub pause_playback: bool,

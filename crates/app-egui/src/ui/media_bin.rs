@@ -178,15 +178,15 @@ pub fn show(
 
     ui.add_space(6.0);
 
-    // Dedicated full-width quick-create row so "Aa 文字" and "■ 纯色" are always visible and unmistakable.
+    // Dedicated full-width quick-create row so "Aa 文字", "■ 纯色", and "♪ 配音" are always visible and unmistakable.
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let btn_w = ((ui.available_width() - 6.0) * 0.5).max(70.0);
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let btn_w = ((ui.available_width() - 10.0) / 3.0).max(56.0);
         if ui
             .add(
                 egui::Button::new(
-                    RichText::new(format!("Aa  {}", tr(lang, TextKey::AddTextClip)))
-                        .size(11.5)
+                    RichText::new(format!("Aa {}", tr(lang, TextKey::AddTextClip)))
+                        .size(11.0)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 )
@@ -203,8 +203,8 @@ pub fn show(
         if ui
             .add(
                 egui::Button::new(
-                    RichText::new(format!("■  {}", tr(lang, TextKey::AddSolidClip)))
-                        .size(11.5)
+                    RichText::new(format!("■ {}", tr(lang, TextKey::AddSolidClip)))
+                        .size(11.0)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 )
@@ -216,6 +216,24 @@ pub fn show(
             .clicked()
         {
             actions.add_solid_at_playhead = true;
+        }
+
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("♪ {}", tr(lang, TextKey::AddVoiceover)))
+                        .size(11.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::CLIP_AUDIO)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .min_size(Vec2::new(btn_w, 26.0)),
+            )
+            .on_hover_text(tr(lang, TextKey::TtsTitle))
+            .clicked()
+        {
+            actions.open_tts_modal = true;
         }
     });
 

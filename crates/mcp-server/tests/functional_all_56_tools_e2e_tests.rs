@@ -1015,6 +1015,24 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
     );
     assert!(px_res["errors"].as_array().unwrap().is_empty());
 
+    // 55b. generate_tts (built-in voiceover synthesis + auto karaoke captions + BGM ducking)
+    let (tts_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "generate_tts",
+        json!({
+            "text": "CollieCut built-in voiceover ready.",
+            "voice": "auto",
+            "speed": 1.15,
+            "start": 0.0,
+            "enable_captions": true,
+            "duck_bgm": true
+        }),
+    );
+    assert!(tts_res["duration"].as_f64().unwrap() > 0.3);
+    assert_eq!(tts_res["captions_enabled"], true);
+
     // 56. export_video & 57(status). export_status
     let out_mp4 = qa_dir.path.join("qa_e2e_render.mp4");
     let (exp_res, _) = call_tool(

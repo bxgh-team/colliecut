@@ -442,6 +442,7 @@ fn write_wav_16k_mono(path: &Path, pcm_48k_stereo: &[f32]) -> Result<(), SpeechE
 }
 
 fn find_binary(names: &[&str]) -> Option<PathBuf> {
+    #[allow(unused_mut)]
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();

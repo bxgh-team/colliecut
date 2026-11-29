@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use audio_engine::decode_audio_48k_stereo;
+use audio_engine::{apply_dialogue_ducking, decode_audio_48k_stereo};
 use magic_agent::{MagicConfig, MagicMode, MagicOutcome, MagicPointers, ProbeReport};
 use mcp_server::MediaNotesStore;
 use media_engine::{
@@ -13,8 +13,9 @@ use media_engine::{
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
     AssetId, ClipId, FolderId, MarkerId, MarkerTint, MediaAsset, MediaKind, Project,
-    ProjectHistory, ProjectIoError, Rgba, TrackId,
+    ProjectHistory, ProjectIoError, Rgba, TrackId, TrackKind,
 };
+use speech_engine::{TtsOutput, TtsProvider, TtsVoiceInfo, list_local_voices};
 use tracing::warn;
 
 use crate::i18n::{Lang, TextKey, tr};
@@ -198,6 +199,22 @@ pub struct EditorState {
     pub mcp_status_url: Option<String>,
     pub mcp_error: Option<String>,
     pub asset_notes_cache: HashMap<AssetId, String>,
+
+    // Built-in Text-to-Speech (TTS / Voiceover)
+    pub tts_modal_open: bool,
+    pub tts_text: String,
+    pub tts_provider: TtsProvider,
+    pub tts_voice: String,
+    pub tts_cloud_voice: String,
+    pub tts_cloud_model: String,
+    pub tts_speed: f32,
+    pub tts_auto_captions: bool,
+    pub tts_auto_duck_bgm: bool,
+    pub tts_running: bool,
+    pub tts_preview_playing: bool,
+    pub tts_status: Option<String>,
+    pub tts_error: Option<String>,
+    pub tts_local_voices: Vec<TtsVoiceInfo>,
 }
 
 impl Default for EditorState {
@@ -270,6 +287,20 @@ impl EditorState {
             mcp_status_url: None,
             mcp_error: None,
             asset_notes_cache: HashMap::new(),
+            tts_modal_open: false,
+            tts_text: String::new(),
+            tts_provider: TtsProvider::LocalSystem,
+            tts_voice: "auto".to_string(),
+            tts_cloud_voice: "nova".to_string(),
+            tts_cloud_model: "tts-1".to_string(),
+            tts_speed: 1.0,
+            tts_auto_captions: true,
+            tts_auto_duck_bgm: true,
+            tts_running: false,
+            tts_preview_playing: false,
+            tts_status: None,
+            tts_error: None,
+            tts_local_voices: Vec::new(),
         }
     }
 
@@ -287,6 +318,98 @@ impl EditorState {
         self.settings_probe_report = None;
         self.settings_probe_error = None;
         self.settings_modal_open = true;
+    }
+
+    /// Opens the built-in Text-to-Speech (Voiceover) modal and lazily discovers OS voices.
+    pub fn open_tts_modal(&mut self) {
+        if self.tts_local_voices.is_empty() {
+            self.tts_local_voices = list_local_voices();
+        }
+        self.tts_error = None;
+        self.tts_modal_open = true;
+    }
+
+    /// Inserts a synthesized TTS voiceover clip at `self.playhead_us` as 1 atomic Undo step,
+    /// attaching its timed transcript, optionally enabling karaoke captions & auto-ducking BGM.
+    pub fn insert_tts_voiceover(
+        &mut self,
+        tts_out: &TtsOutput,
+        enable_captions: bool,
+        duck_bgm: bool,
+    ) -> Result<ClipId, String> {
+        let info = probe_media(&tts_out.path)
+            .map_err(|e| format!("failed to probe TTS wav: {e}"))?;
+        let name = tts_out
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "voiceover.wav".to_string());
+        let asset = MediaAsset {
+            id: AssetId::new(),
+            path: tts_out.path.to_string_lossy().into_owned(),
+            relative_path: None,
+            name,
+            kind: info.kind,
+            duration_us: tts_out.duration_us.max(info.duration_us),
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+            has_audio: true,
+        };
+        let asset_for_cache = asset.clone();
+        let start_us = self.playhead_us.max(0);
+        let mut created_clip_id: Option<ClipId> = None;
+
+        self.commit_edit("Add TTS Voiceover", |project| {
+            let end_us = start_us.saturating_add(asset.duration_us.max(1));
+            let target_track = project
+                .audio_tracks
+                .iter()
+                .find(|t| {
+                    !t.locked
+                        && !project.clips.iter().any(|c| {
+                            c.track_id == t.id
+                                && c.start_us < end_us
+                                && c.end_us() > start_us
+                        })
+                })
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| project.add_track(TrackKind::Audio));
+
+            let asset_id = asset.id.clone();
+            project.assets.push(asset);
+            project.set_asset_transcript(asset_id.clone(), tts_out.transcript.clone());
+
+            let inserted = project.insert_asset_at(&asset_id, Some(&target_track), start_us);
+            created_clip_id = inserted.first().cloned();
+
+            if enable_captions {
+                if project.captions.is_none() {
+                    project.enable_captions(None);
+                }
+                if let Some(cap) = project.captions.as_mut() {
+                    cap.style.y = if project.width < project.height {
+                        0.76
+                    } else {
+                        0.84
+                    };
+                }
+            }
+            if duck_bgm {
+                let _ = apply_dialogue_ducking(project, -9.0);
+            }
+        });
+
+        let clip_id = created_clip_id
+            .ok_or_else(|| "failed to place generated voiceover clip on timeline".to_string())?;
+        self.asset_cache.load_asset_extras(&asset_for_cache);
+        self.select_clip(&clip_id, false, false);
+        let dur_s = tts_out.duration_us as f64 / MICROS_PER_SEC as f64;
+        self.status_message = Some(match self.lang {
+            Lang::ZhCn => format!("已生成配音并插入时间线 ({dur_s:.1}s)"),
+            Lang::En => format!("Voiceover generated & inserted ({dur_s:.1}s)"),
+        });
+        Ok(clip_id)
     }
 
     /// Captures current playhead, selection, and In/Out pointers for a Magic AI run.

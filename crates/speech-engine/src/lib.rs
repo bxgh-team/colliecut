@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod cutter;
+pub mod tts;
 pub mod vad;
 pub mod whisper;
 
@@ -11,6 +12,11 @@ pub use cutter::{
     TalkingHeadCutOptions, TalkingHeadCutReport, is_filler_word, plan_talking_head_cut,
 };
 use thiserror::Error;
+pub use tts::{
+    TtsOutput, TtsProvider, TtsRequest, TtsVoiceInfo, build_timed_transcript_from_pcm,
+    contains_cjk, default_tts_output_path, list_local_voices, openai_compat_voices,
+    spawn_wav_preview, synthesize_tts, write_canonical_wav_48k_stereo,
+};
 pub use vad::{VadConfig, VadReport, analyze_file_vad, analyze_pcm_vad};
 pub use whisper::{
     AsrBackendKind, WhisperModelSpec, detect_asr_backend, download_ggml_model,
@@ -26,6 +32,8 @@ pub enum SpeechError {
     NoAsrBackend,
     #[error("ASR command failed: {0}")]
     AsrProcess(String),
+    #[error("TTS synthesis failed: {0}")]
+    Tts(String),
     #[error("failed to parse transcript payload: {0}")]
     Parse(String),
     #[error("I/O error: {0}")]

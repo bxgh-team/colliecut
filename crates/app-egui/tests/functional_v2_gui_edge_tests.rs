@@ -420,6 +420,7 @@ fn render_full_editor_frame(
         ui::magic_panel::show(ctx, state, &mut actions);
         ui::settings_modal::show(ctx, state, &mut actions);
         ui::export_modal::show(ctx, state, &mut actions);
+        ui::tts_modal::show(ctx, state, &mut actions);
         ui::help_modal::show(ctx, state);
 
         if !presence_events.is_empty() {
@@ -707,6 +708,8 @@ fn full_gui_headless_render_sweep_bilingual_compact_and_wide() {
                 state.magic_panel_open = true;
                 state.settings_modal_open = true;
                 state.export_modal_open = true;
+                state.tts_modal_open = true;
+                state.tts_text = "欢迎使用 CollieCut 内置文字转语音！".to_string();
                 state.help_modal_open = true;
 
                 let label = format!("{lang:?} {vw}x{vh} frame#{frame_idx}");

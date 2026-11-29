@@ -31,6 +31,7 @@ use app_egui::ui::monitor::{
 };
 use app_egui::ui::settings_modal::{ProbeJob, validate_magic_config};
 use app_egui::ui::timeline::TimelineInteraction;
+use app_egui::ui::tts_modal::TtsJob;
 use app_egui::ui::{self, UiActions};
 use clap::Parser;
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
@@ -38,6 +39,7 @@ use magic_agent::{MagicMode, MagicOutcome, MagicProgressEvent};
 use mcp_server::{McpHttpServer, MediaNotesStore, PlaybackCommand, SharedProjectHost};
 use media_engine::{ExportCodec, ExportError};
 use project_model::time::Micros;
+use speech_engine::{TtsProvider, TtsRequest, default_tts_output_path, spawn_wav_preview};
 use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
@@ -167,6 +169,9 @@ struct CollieCutApp {
     ui_anchors: UiLayoutAnchors,
     playback_showing_magic_preview: bool,
     probe_job: Option<ProbeJob>,
+    tts_job: Option<TtsJob>,
+    tts_preview_child: Option<std::process::Child>,
+    tts_preview_temp_file: Option<PathBuf>,
     mcp_host: Option<SharedProjectHost>,
     mcp_server: Option<McpHttpServer>,
     mcp_port_running: Option<u16>,
@@ -232,6 +237,9 @@ impl CollieCutApp {
             ui_anchors: UiLayoutAnchors::default(),
             playback_showing_magic_preview: false,
             probe_job: None,
+            tts_job: None,
+            tts_preview_child: None,
+            tts_preview_temp_file: None,
             mcp_host: None,
             mcp_server: None,
             mcp_port_running: None,
@@ -1035,6 +1043,18 @@ impl CollieCutApp {
         if actions.add_solid_at_playhead {
             self.state.add_solid_at_playhead();
         }
+        if actions.open_tts_modal {
+            self.state.open_tts_modal();
+        }
+        if actions.tts_stop_preview {
+            self.stop_tts_preview();
+        }
+        if actions.tts_preview {
+            self.start_tts_job(false);
+        }
+        if actions.tts_generate_insert {
+            self.start_tts_job(true);
+        }
 
         if actions.toggle_play {
             if self.state.playing {
@@ -1188,12 +1208,152 @@ impl CollieCutApp {
         }
         true
     }
+
+    fn stop_tts_preview(&mut self) {
+        if let Some(mut child) = self.tts_preview_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(tmp) = self.tts_preview_temp_file.take() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        self.state.tts_preview_playing = false;
+    }
+
+    fn start_tts_job(&mut self, insert_to_timeline: bool) {
+        if self.tts_job.is_some() {
+            return;
+        }
+        let text = self.state.tts_text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.stop_tts_preview();
+        self.pause_playback();
+
+        let output_path = if insert_to_timeline {
+            default_tts_output_path(&text)
+        } else {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            std::env::temp_dir().join(format!("colliecut_tts_preview_{ts}.wav"))
+        };
+
+        let (voice, cloud_base_url, cloud_api_key, cloud_model) = match self.state.tts_provider {
+            TtsProvider::LocalSystem => (self.state.tts_voice.clone(), None, None, None),
+            TtsProvider::OpenAiCompat => {
+                let api_key = {
+                    let k = self.state.magic_config.api_key.trim();
+                    if !k.is_empty() {
+                        Some(k.to_string())
+                    } else {
+                        self.state
+                            .magic_config
+                            .preset
+                            .env_api_key_vars()
+                            .iter()
+                            .find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty()))
+                    }
+                };
+                (
+                    self.state.tts_cloud_voice.clone(),
+                    Some(self.state.magic_config.normalized_base_url()),
+                    api_key,
+                    Some(self.state.tts_cloud_model.clone()),
+                )
+            }
+        };
+
+        let req = TtsRequest {
+            text,
+            provider: self.state.tts_provider,
+            voice,
+            speed: self.state.tts_speed,
+            output_path,
+            cloud_base_url,
+            cloud_api_key,
+            cloud_model,
+        };
+        self.state.tts_running = true;
+        self.state.tts_error = None;
+        self.state.tts_status = None;
+        self.tts_job = Some(TtsJob::spawn(req, insert_to_timeline));
+    }
+
+    fn poll_tts_job(&mut self) {
+        // Check if an active preview playback process has finished naturally.
+        if let Some(ref mut child) = self.tts_preview_child
+            && matches!(child.try_wait(), Ok(Some(_)))
+        {
+            self.stop_tts_preview();
+        }
+
+        let Some(job) = self.tts_job.as_ref() else {
+            return;
+        };
+        let Some(result) = job.try_recv() else {
+            return;
+        };
+        self.tts_job = None;
+        self.state.tts_running = false;
+
+        match result.outcome {
+            Ok(tts_out) => {
+                if result.insert_to_timeline {
+                    let enable_caps = self.state.tts_auto_captions;
+                    let duck_bgm = self.state.tts_auto_duck_bgm;
+                    match self
+                        .state
+                        .insert_tts_voiceover(&tts_out, enable_caps, duck_bgm)
+                    {
+                        Ok(_) => {
+                            self.state.tts_modal_open = false;
+                            self.state.tts_text.clear();
+                            self.state.tts_status = None;
+                            self.mark_preview_pending();
+                        }
+                        Err(err) => {
+                            self.state.tts_error = Some(err);
+                        }
+                    }
+                } else {
+                    let dur_s = tts_out.duration_us as f64 / 1_000_000.0;
+                    self.tts_preview_temp_file = Some(tts_out.path.clone());
+                    match spawn_wav_preview(&tts_out.path) {
+                        Ok(child) => {
+                            self.tts_preview_child = Some(child);
+                            self.state.tts_preview_playing = true;
+                            self.state.tts_status = Some(match self.state.lang {
+                                Lang::ZhCn => {
+                                    format!("正在试听（{}，{dur_s:.1}s）", tts_out.voice_used)
+                                }
+                                Lang::En => {
+                                    format!("Playing preview ({}, {dur_s:.1}s)", tts_out.voice_used)
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            self.stop_tts_preview();
+                            self.state.tts_error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.state.tts_error = Some(err);
+            }
+        }
+    }
 }
 
 impl eframe::App for CollieCutApp {
     fn on_exit(&mut self) {
         self.cancel_magic_show();
         self.pause_playback();
+        self.stop_tts_preview();
+        let _ = self.tts_job.take();
         if let Some(mut job) = self.magic_job.take() {
             job.cancel_and_detach();
         }
@@ -1215,6 +1375,7 @@ impl eframe::App for CollieCutApp {
         self.poll_export_job();
         self.poll_magic_job(&mut actions);
         self.poll_probe_job();
+        self.poll_tts_job();
         self.sync_mcp_host();
 
         // Advance active MagicShow choreography & flash newly landed video frames on Monitor
@@ -1296,6 +1457,8 @@ impl eframe::App for CollieCutApp {
                 || self.agent_presence.has_active()
                 || self.state.magic_running
                 || self.probe_job.is_some()
+                || self.tts_job.is_some()
+                || self.tts_preview_child.is_some()
                 || waiting_for_frame
                 || pending_preview
                 || pending_thumbs)
@@ -1422,6 +1585,7 @@ impl eframe::App for CollieCutApp {
         ui::settings_modal::show(ctx, &mut self.state, &mut actions);
         ui::help_modal::show(ctx, &mut self.state);
         ui::export_modal::show(ctx, &mut self.state, &mut actions);
+        ui::tts_modal::show(ctx, &mut self.state, &mut actions);
         self.show_confirm_new_project_modal(ctx);
 
         // 6b. MagicShow 60fps Multi-Cursor Overlay, Live External AgentPresence & Completion Toast
@@ -1472,8 +1636,11 @@ impl eframe::App for CollieCutApp {
                 });
         }
 
-        // 8. Global Keyboard Shortcuts (disabled while an OS file dialog or confirm modal is active)
-        if self.pending_dialog.is_none() && !self.confirm_new_project_open {
+        // 8. Global Keyboard Shortcuts (disabled while an OS file dialog, TTS modal, or confirm modal is active)
+        if self.pending_dialog.is_none()
+            && !self.confirm_new_project_open
+            && !self.state.tts_modal_open
+        {
             shortcuts::handle_shortcuts(
                 ctx,
                 &mut self.state,
@@ -1502,6 +1669,8 @@ impl eframe::App for CollieCutApp {
                 || self.agent_presence.has_active()
                 || self.state.magic_running
                 || self.probe_job.is_some()
+                || self.tts_job.is_some()
+                || self.tts_preview_child.is_some()
                 || self.has_pending_preview()
                 || self.has_pending_thumbnails())
         {
