@@ -41,8 +41,9 @@ use media_engine::{ExportCodec, ExportError, generate_720p_proxy, needs_proxy};
 use project_model::time::Micros;
 use project_model::{AssetId, Transcript, parse_srt};
 use speech_engine::{
-    TranscriptCache, TtsProvider, TtsRequest, WhisperModelSpec, default_tts_output_path,
-    download_ggml_model, models_dir, spawn_wav_preview, transcribe_file,
+    PluginCategory, TranscriptCache, TtsProvider, TtsRequest, WhisperModelSpec,
+    default_tts_output_path, download_ggml_model, install_plugin_manifest, models_dir,
+    spawn_wav_preview, transcribe_file,
 };
 use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
 use tracing::warn;
@@ -57,6 +58,7 @@ enum PendingDialogResult {
     ImportMedia(Vec<PathBuf>),
     BrowseExport(Option<PathBuf>),
     ImportSrt(AssetId, Option<PathBuf>),
+    ImportPlugin(Option<PathBuf>),
 }
 
 enum BgUtilityOutcome {
@@ -924,6 +926,34 @@ impl CollieCutApp {
                 }
             }
             PendingDialogResult::ImportSrt(_, None) => {}
+            PendingDialogResult::ImportPlugin(Some(path)) => match install_plugin_manifest(&path) {
+                Ok(manifest) => {
+                    self.state.refresh_plugins();
+                    if manifest.category == PluginCategory::Tts {
+                        self.state.tts_provider = TtsProvider::CustomPlugin;
+                        self.state.tts_plugin_id = manifest.id.clone();
+                        self.state.tts_voice = manifest
+                            .voices
+                            .first()
+                            .map(|v| v.id.clone())
+                            .unwrap_or_else(|| "auto".to_string());
+                        self.state.tts_status = Some(format!(
+                            "已导入插件: {} ({})",
+                            manifest.name_zh.as_deref().unwrap_or(&manifest.name),
+                            manifest.id
+                        ));
+                    }
+                    self.state.status_message = Some(format!(
+                        "Plugin installed: {} ({})",
+                        manifest.name, manifest.id
+                    ));
+                }
+                Err(err) => {
+                    self.state.tts_error = Some(err.to_string());
+                    self.state.status_message = Some(format!("Plugin import failed: {err}"));
+                }
+            },
+            PendingDialogResult::ImportPlugin(None) => {}
         }
         ctx.request_repaint();
     }
@@ -1117,6 +1147,11 @@ impl CollieCutApp {
         }
         if actions.tts_generate_insert {
             self.start_tts_job(true);
+        }
+        if actions.import_plugin_dialog && self.pending_dialog.is_none() {
+            self.pending_dialog = PendingFileDialog::spawn(|| {
+                PendingDialogResult::ImportPlugin(file_dialog::pick_plugin_json_file())
+            });
         }
         if actions.transcribe_selected_clip {
             self.start_transcribe_selected();
@@ -1329,30 +1364,76 @@ impl CollieCutApp {
             std::env::temp_dir().join(format!("colliecut_tts_preview_{ts}.wav"))
         };
 
-        let (voice, cloud_base_url, cloud_api_key, cloud_model) = match self.state.tts_provider {
-            TtsProvider::LocalSystem => (self.state.tts_voice.clone(), None, None, None),
-            TtsProvider::OpenAiCompat => {
-                let api_key = {
-                    let k = self.state.magic_config.api_key.trim();
-                    if !k.is_empty() {
-                        Some(k.to_string())
-                    } else {
-                        self.state
-                            .magic_config
-                            .preset
-                            .env_api_key_vars()
-                            .iter()
-                            .find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty()))
-                    }
-                };
-                (
-                    self.state.tts_cloud_voice.clone(),
-                    Some(self.state.magic_config.normalized_base_url()),
-                    api_key,
-                    Some(self.state.tts_cloud_model.clone()),
-                )
-            }
-        };
+        let (voice, cloud_base_url, cloud_api_key, cloud_model, plugin_id) =
+            match self.state.tts_provider {
+                TtsProvider::LocalSystem
+                | TtsProvider::EdgeNeural
+                | TtsProvider::LocalNeural => (self.state.tts_voice.clone(), None, None, None, None),
+                TtsProvider::AliyunDashScope => {
+                    let api_key = {
+                        let ov = self.state.tts_api_key_override.trim();
+                        if !ov.is_empty() {
+                            Some(ov.to_string())
+                        } else {
+                            std::env::var("DASHSCOPE_API_KEY")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                        }
+                    };
+                    let base = {
+                        let ov = self.state.tts_base_url_override.trim();
+                        if !ov.is_empty() {
+                            Some(ov.to_string())
+                        } else {
+                            None
+                        }
+                    };
+                    let model = {
+                        let m = self.state.tts_cloud_model.trim();
+                        if m.is_empty() || m == "tts-1" {
+                            "cosyvoice-v2".to_string()
+                        } else {
+                            m.to_string()
+                        }
+                    };
+                    (self.state.tts_voice.clone(), base, api_key, Some(model), None)
+                }
+                TtsProvider::OpenAiCompat => {
+                    let api_key = {
+                        let k = self.state.magic_config.api_key.trim();
+                        if !k.is_empty() {
+                            Some(k.to_string())
+                        } else {
+                            self.state
+                                .magic_config
+                                .preset
+                                .env_api_key_vars()
+                                .iter()
+                                .find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty()))
+                        }
+                    };
+                    (
+                        self.state.tts_cloud_voice.clone(),
+                        Some(self.state.magic_config.normalized_base_url()),
+                        api_key,
+                        Some(self.state.tts_cloud_model.clone()),
+                        None,
+                    )
+                }
+                TtsProvider::CustomPlugin => {
+                    let api_key = {
+                        let ov = self.state.tts_api_key_override.trim();
+                        (!ov.is_empty()).then(|| ov.to_string())
+                    };
+                    (
+                        self.state.tts_voice.clone(),
+                        None,
+                        api_key,
+                        Some(self.state.tts_cloud_model.clone()),
+                        Some(self.state.tts_plugin_id.clone()),
+                    )
+                }
+            };
 
         let req = TtsRequest {
             text,
@@ -1363,6 +1444,7 @@ impl CollieCutApp {
             cloud_base_url,
             cloud_api_key,
             cloud_model,
+            plugin_id,
         };
         self.state.tts_running = true;
         self.state.tts_error = None;

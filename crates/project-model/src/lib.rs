@@ -24,9 +24,9 @@ pub use keyframes::{
 };
 pub use model::{
     AspectPreset, Clip, ClipEffects, ClipKind, ClipTransform, ColorGrade, ColorPipeline,
-    FadeCurve, LogProfile, Marker, MarkerTint, MediaAsset, MediaFolder, MediaKind,
-    PROJECT_SCHEMA_VERSION, Project, Rgba, TextStyle, Track, TrackKind, Transition, TransitionKind,
-    db_to_linear,
+    DelogoMode, DelogoRegion, FadeCurve, LogProfile, Marker, MarkerTint, MediaAsset, MediaFolder,
+    MediaKind, PROJECT_SCHEMA_VERSION, Project, Rgba, TextStyle, Track, TrackKind, Transition,
+    TransitionKind, db_to_linear,
 };
 pub use motion::{SpeedRamp, ZoomMode, ZoomMove};
 pub use ops::{ActiveAudioClip, ActiveVideoLayer, TransitionSpan};

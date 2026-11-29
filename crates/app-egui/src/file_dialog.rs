@@ -405,6 +405,47 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
     }
 }
 
+/// Opens a native file picker for importing a CollieCut plugin manifest (`.json`).
+pub fn pick_plugin_json_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set p to choose file with prompt "Import CollieCut Plugin (.json)" of type {"json", "public.json", "public.plain-text"}
+return POSIX path of p
+"#;
+        run_dialog_command("osascript", &["-e", script]).map(PathBuf::from)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = wrap_windows_ps_utf8(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Import CollieCut Plugin (.json)'
+$d.Filter = 'CollieCut Plugin Manifest (*.json)|*.json|All Files|*.*'
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#,
+        );
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps]).map(PathBuf::from)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--title=Import CollieCut Plugin (.json)",
+                "--file-filter=CollieCut Plugin | *.json",
+            ],
+        ) {
+            return Some(PathBuf::from(stdout));
+        }
+        run_dialog_command("kdialog", &["--getopenfilename", ".", "*.json"]).map(PathBuf::from)
+    }
+}
+
 /// Opens a native save-file dialog for choosing an export destination with extension `ext`.
 pub fn pick_export_path(default_name: &str, ext: &str) -> Option<PathBuf> {
     let clean_ext = ext.trim_start_matches('.');

@@ -1,7 +1,7 @@
-# CollieCut AI Agent Integration & 57-Tool MCP Playbook
+# CollieCut AI Agent Integration & 58-Tool MCP Playbook
 
-> **Authoritative integration, protocol, and workflow reference for AI Agents (Claude Code, Cursor, OpenAI Codex, Antigravity, Windsurf, and custom MCP clients).**  
-> Chinese version: [AI_AGENT_GUIDE.zh-CN.md](AI_AGENT_GUIDE.zh-CN.md) · Human manual: [USER_GUIDE.md](USER_GUIDE.md)
+> **Authoritative integration, film-editor Skill, plugin catalog, and workflow reference for AI Agents (Claude Code, Cursor, OpenAI Codex, Antigravity, Windsurf, and custom MCP clients).**  
+> Chinese version: [AI_AGENT_GUIDE.zh-CN.md](AI_AGENT_GUIDE.zh-CN.md) · Human manual: [USER_GUIDE.md](USER_GUIDE.md) · Film Editor Skill: [skills/colliecut-video-editor/SKILL.md](../skills/colliecut-video-editor/SKILL.md)
 
 ---
 
@@ -62,9 +62,9 @@ url = "http://127.0.0.1:17865/mcp"
 
 ---
 
-## 3. Complete 57-Tool MCP Catalog
+## 3. Complete 58-Tool MCP Catalog
 
-### A. Project Inspection & Multimodal Understanding (8)
+### A. Project Inspection, Plugin Discovery & Multimodal Understanding (9)
 | Tool | Key Arguments | Purpose |
 | :--- | :--- | :--- |
 | `get_project` | — | Full timeline snapshot (tracks, clips, grades, FX, keyframes, captions, markers, I/O) |
@@ -75,6 +75,7 @@ url = "http://127.0.0.1:17865/mcp"
 | `note_media` | `asset_id`, `notes` | Persist searchable visual/editorial notes into SQLite FTS5 |
 | `get_frame` | `time`, `max_side?` | Render an actual offscreen GPU preview frame JPEG at timeline `time` (sec) |
 | `list_looks` | — | List all 8 built-in 3D film LUT looks |
+| `list_plugins` | `category?` (`tts`/`delogo`) | List built-in & user-imported TTS and Delogo plugins, availability, voices, and plugins directory |
 
 ### B. Media Import, Proxies & Core Timeline Editing (14)
 | Tool | Key Arguments | Purpose |
@@ -105,15 +106,15 @@ url = "http://127.0.0.1:17865/mcp"
 | `set_keyframes` | `clip_id`, `channel`, `points[]` | Animate `scale`/`x`/`y`/`rotation_deg`/`opacity`/`volume_db` with `linear`/`hold`/`ease_in`/`ease_out`/`ease_in_out`/`cubic_bezier` |
 | `set_grade` | `clip_id`, `look?`, `exposure?`, `contrast?`, `saturation?`, `temperature?` | Grade exposure, contrast, saturation, warmth, and 8 built-in film looks |
 | `set_lut` | `clip_id`, `log_profile?`, `lut_path?`, `intensity?` | Apply camera Log IDT (`apple_log`/`slog3`/`dlog_m`) and `.cube` 3D LUT |
-| `set_effects` | `clip_id`, `rotation_deg?`, `vignette?`, `film_grain?`, `corner_radius?`, `chroma_key_*` | Creative GPU shader FX and green/blue-screen chroma keying |
+| `set_effects` | `clip_id`, `rotation_deg?`, `vignette?`, `film_grain?`, `corner_radius?`, `chroma_key_*`, `delogo?` | Creative GPU shader FX, chroma keying, and **60fps GPU Watermark Removal / Delogo** (`edge_inpaint` / `soft_blur` / `mosaic`) |
 | `set_transition` | `clip_id`, `kind`, `duration?` | Incoming transition: `dissolve`, `whip_pan`, `zoom_blur`, or `none` |
 
-### D. Audio, Built-In TTS Voiceover, ASR & Talking-Head Cutter (6)
+### D. Audio, Pluggable TTS Voiceover, ASR & Talking-Head Cutter (6)
 | Tool | Key Arguments | Purpose |
 | :--- | :--- | :--- |
 | `set_audio` | `clip_id`, `gain_db?`, `muted?`, `fade_in?`, `fade_out?` | Gain, mute, and audio fades |
 | `normalize_loudness` | `target_lufs?`, `duck_bgm_db?` | ITU-R BS.1770 `-14 LUFS` normalization + dialogue BGM auto-ducking |
-| `generate_tts` | `text`, `voice?`, `speed?`, `provider?`, `start?`, `track?`, `enable_captions?`, `duck_bgm?`, `base_url?`, `api_key?`, `model?` | Synthesize 48 kHz WAV voiceover (offline OS voices or OpenAI-compatible API), place on free track, attach speech-aligned karaoke captions, and duck BGM |
+| `generate_tts` | `text`, `voice?`, `speed?`, `provider?`, `plugin_id?`, `start?`, `track?`, `enable_captions?`, `duck_bgm?`, `base_url?`, `api_key?`, `model?` | Synthesize 48 kHz WAV voiceover via `edge_neural` (free Microsoft neural voices), `aliyun_dashscope` (CosyVoice v2), `local_neural` (Kokoro/Sherpa/Piper), `openai_compat`, `local_system`, or `custom_plugin` JSON manifest; auto-align karaoke captions & duck BGM |
 | `get_transcript` | `asset_id`, `language?`, `srt_text?`, `include_vad?` | Run local ASR / import SRT and return word timestamps + VAD silence spans |
 | `set_captions` | `enabled?`, `size?`, `y?`, `highlight?`, `outline?`, `fixes?`, `export_srt_path?`, `export_ass_path?` | Enable/style karaoke captions, apply `CaptionFix` typo overrides, and export `.srt`/`.ass` |
 | `cut_silences` | `min_silence_s?`, `padding_s?`, `remove_fillers?`, `keep_phrase?` | Remove dead air and filler words with locked A/V & captions |
@@ -170,3 +171,10 @@ url = "http://127.0.0.1:17865/mcp"
 4. set_captions(enabled=true, fixes=[...], export_ass_path="/path/out.ass")
 5. normalize_loudness(target_lufs=-14.0) -> visual_critique(auto_fix=true) -> commit_draft()
 ```
+
+---
+
+## 5. Film Editor Skill & Plugin Manifests
+
+- **Official Film Editor Skill**: [skills/colliecut-video-editor/SKILL.md](../skills/colliecut-video-editor/SKILL.md) codifies a 6-phase senior editor workflow (Visual Audit → Interactive Decision Gates asking the user on ambiguous creative/provider choices → Voiceover-First Pacing → Draft-Isolated Assembly → Visual & Audio QC → Delivery).
+- **Custom Plugin Directory**: Drop `.json` manifests (see templates in [skills/colliecut-video-editor/examples/](../skills/colliecut-video-editor/examples/)) into `~/Library/Application Support/CollieCut/plugins/` (macOS), `%LOCALAPPDATA%\CollieCut\plugins\` (Windows), or `~/.config/colliecut/plugins/`, or import via **`+ Import Plugin (.json)`** in the GUI.

@@ -182,6 +182,12 @@ pub struct LayerEffects {
     pub transition_mode: u32,
     /// Normalized creative transition progress `[0.0, 1.0]`.
     pub transition_progress: f32,
+    /// 0 = Off, 1 = EdgeInpaint, 2 = SoftBlur, 3 = Mosaic.
+    pub delogo_mode: u32,
+    /// Normalized watermark rectangle `[x, y, w, h]` in source UV space `[0.0, 1.0]`.
+    pub delogo_rect: [f32; 4],
+    /// Delogo edge feather width in normalized UV space `[0.0, 0.08]`.
+    pub delogo_feather: f32,
 }
 
 impl Default for LayerEffects {
@@ -199,6 +205,9 @@ impl Default for LayerEffects {
             chroma_key_softness: 0.10,
             transition_mode: 0,
             transition_progress: 1.0,
+            delogo_mode: 0,
+            delogo_rect: [0.0; 4],
+            delogo_feather: 0.012,
         }
     }
 }
@@ -338,8 +347,13 @@ struct LayerUniforms {
 
     transition_progress: f32,
     canvas_aspect: f32,
-    _pad0: u32,
-    _pad1: u32,
+    delogo_mode: u32,
+    delogo_feather: f32,
+
+    delogo_x: f32,
+    delogo_y: f32,
+    delogo_w: f32,
+    delogo_h: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1264,8 +1278,12 @@ impl GpuCompositor {
                 transition_mode: fx.transition_mode,
                 transition_progress: fx.transition_progress.clamp(0.0, 1.0),
                 canvas_aspect: (target_w as f32) / (target_h.max(1) as f32),
-                _pad0: 0,
-                _pad1: 0,
+                delogo_mode: fx.delogo_mode.min(3),
+                delogo_feather: fx.delogo_feather.clamp(0.001, 0.08),
+                delogo_x: fx.delogo_rect[0].clamp(0.0, 0.995),
+                delogo_y: fx.delogo_rect[1].clamp(0.0, 0.995),
+                delogo_w: fx.delogo_rect[2].clamp(0.004, 1.0),
+                delogo_h: fx.delogo_rect[3].clamp(0.004, 1.0),
             };
 
             let slot = &self.layer_slots[slot_idx];
@@ -1400,7 +1418,7 @@ mod tests {
 
     #[test]
     fn layer_uniforms_matches_wgsl_16_byte_alignment() {
-        assert_eq!(std::mem::size_of::<LayerUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<LayerUniforms>(), 144);
         assert_eq!(std::mem::size_of::<LayerUniforms>() % 16, 0);
     }
 }

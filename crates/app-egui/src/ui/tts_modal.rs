@@ -3,10 +3,12 @@ use std::thread;
 
 use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke, Vec2};
 use speech_engine::{
-    TtsOutput, TtsProvider, TtsRequest, openai_compat_voices, synthesize_tts,
+    PluginCategory, TtsOutput, TtsProvider, TtsRequest, aliyun_dashscope_voices,
+    edge_neural_voices, local_neural_voices, openai_compat_voices, synthesize_tts,
+    voices_for_provider,
 };
 
-use crate::i18n::{TextKey, tr};
+use crate::i18n::{Lang, TextKey, tr};
 use crate::state::EditorState;
 use crate::theme;
 use crate::ui::UiActions;
@@ -49,6 +51,20 @@ impl TtsJob {
     }
 }
 
+fn provider_label(lang: Lang, provider: TtsProvider, plugin_name: Option<&str>) -> String {
+    match provider {
+        TtsProvider::EdgeNeural => tr(lang, TextKey::TtsEngineEdgeNeural).to_string(),
+        TtsProvider::AliyunDashScope => tr(lang, TextKey::TtsEngineAliyun).to_string(),
+        TtsProvider::LocalNeural => tr(lang, TextKey::TtsEngineLocalNeural).to_string(),
+        TtsProvider::OpenAiCompat => tr(lang, TextKey::TtsEngineCloud).to_string(),
+        TtsProvider::LocalSystem => tr(lang, TextKey::TtsEngineLocal).to_string(),
+        TtsProvider::CustomPlugin => match plugin_name {
+            Some(n) if !n.is_empty() => format!("{}: {n}", tr(lang, TextKey::TtsEngineCustomPlugin)),
+            _ => tr(lang, TextKey::TtsEngineCustomPlugin).to_string(),
+        },
+    }
+}
+
 /// Renders the floating Text-to-Speech (Voiceover) modal when `state.tts_modal_open` is true.
 pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiActions) {
     if !state.tts_modal_open {
@@ -63,9 +79,9 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_width(470.0)
+        .default_width(510.0)
         .show(ctx, |ui| {
-            ui.set_min_width(450.0);
+            ui.set_min_width(490.0);
             ui.spacing_mut().item_spacing.y = 8.0;
 
             // 1. Voiceover script multiline input
@@ -76,80 +92,123 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     .hint_text(tr(lang, TextKey::TtsScriptHint)),
             );
 
-            // 2. Engine selector: Local Free Offline vs Cloud OpenAI-Compatible
+            // 2. Pluggable TTS Engine selector + "+ Import Plugin (.json)" button
+            let custom_tts_plugins: Vec<(String, String)> = state
+                .installed_plugins
+                .iter()
+                .filter(|p| p.category == PluginCategory::Tts && p.transport.is_some())
+                .map(|p| {
+                    let display = if lang == Lang::ZhCn {
+                        p.name_zh.clone().unwrap_or_else(|| p.name.clone())
+                    } else {
+                        p.name.clone()
+                    };
+                    (p.id.clone(), display)
+                })
+                .collect();
+
+            let active_custom_name = custom_tts_plugins
+                .iter()
+                .find(|(id, _)| id == &state.tts_plugin_id)
+                .map(|(_, n)| n.as_str());
+
+            let prev_provider = state.tts_provider;
+            let prev_plugin_id = state.tts_plugin_id.clone();
+
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(tr(lang, TextKey::TtsEngineLabel))
                         .size(12.0)
                         .color(theme::TEXT_MUTED),
                 );
-                ui.selectable_value(
-                    &mut state.tts_provider,
-                    TtsProvider::LocalSystem,
-                    tr(lang, TextKey::TtsEngineLocal),
-                );
-                ui.selectable_value(
-                    &mut state.tts_provider,
-                    TtsProvider::OpenAiCompat,
-                    tr(lang, TextKey::TtsEngineCloud),
-                );
+                let selected_engine_text =
+                    provider_label(lang, state.tts_provider, active_custom_name);
+                egui::ComboBox::from_id_salt("tts_engine_plugin_combo")
+                    .width(265.0)
+                    .selected_text(selected_engine_text)
+                    .show_ui(ui, |ui| {
+                        for prov in [
+                            TtsProvider::EdgeNeural,
+                            TtsProvider::AliyunDashScope,
+                            TtsProvider::LocalNeural,
+                            TtsProvider::OpenAiCompat,
+                            TtsProvider::LocalSystem,
+                        ] {
+                            let label = provider_label(lang, prov, None);
+                            let selected = state.tts_provider == prov;
+                            if ui.selectable_label(selected, label).clicked() {
+                                state.tts_provider = prov;
+                                state.tts_plugin_id.clear();
+                            }
+                        }
+                        if !custom_tts_plugins.is_empty() {
+                            ui.separator();
+                            for (pid, pname) in &custom_tts_plugins {
+                                let selected = state.tts_provider == TtsProvider::CustomPlugin
+                                    && state.tts_plugin_id == *pid;
+                                let label = format!(
+                                    "{}: {pname}",
+                                    tr(lang, TextKey::TtsEngineCustomPlugin)
+                                );
+                                if ui.selectable_label(selected, label).clicked() {
+                                    state.tts_provider = TtsProvider::CustomPlugin;
+                                    state.tts_plugin_id = pid.clone();
+                                }
+                            }
+                        }
+                    });
+
+                if ui
+                    .small_button(tr(lang, TextKey::ImportPluginBtn))
+                    .clicked()
+                {
+                    actions.import_plugin_dialog = true;
+                }
             });
 
-            // 3. Voice & Speed controls
-            match state.tts_provider {
-                TtsProvider::LocalSystem => {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr(lang, TextKey::TtsVoiceLabel))
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                        let selected_label = state
-                            .tts_local_voices
-                            .iter()
-                            .find(|v| v.id == state.tts_voice)
-                            .map(|v| v.label.as_str())
-                            .unwrap_or(state.tts_voice.as_str());
-                        egui::ComboBox::from_id_salt("tts_local_voice_combo")
-                            .width(280.0)
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                for v in &state.tts_local_voices {
-                                    ui.selectable_value(
-                                        &mut state.tts_voice,
-                                        v.id.clone(),
-                                        v.label.as_str(),
-                                    );
-                                }
-                            });
-                    });
+            // Reset sensible defaults when user switches provider/plugin
+            if state.tts_provider != prev_provider || state.tts_plugin_id != prev_plugin_id {
+                match state.tts_provider {
+                    TtsProvider::EdgeNeural => {
+                        state.tts_voice = "zh-CN-YunjianNeural".to_string();
+                    }
+                    TtsProvider::AliyunDashScope => {
+                        state.tts_voice = "longxiaochun".to_string();
+                        if state.tts_cloud_model.trim().is_empty()
+                            || state.tts_cloud_model == "tts-1"
+                        {
+                            state.tts_cloud_model = "cosyvoice-v2".to_string();
+                        }
+                    }
+                    TtsProvider::OpenAiCompat => {
+                        if state.tts_cloud_model.trim().is_empty()
+                            || state.tts_cloud_model == "cosyvoice-v2"
+                        {
+                            state.tts_cloud_model = "tts-1".to_string();
+                        }
+                    }
+                    TtsProvider::LocalNeural
+                    | TtsProvider::LocalSystem
+                    | TtsProvider::CustomPlugin => {
+                        state.tts_voice = "auto".to_string();
+                    }
                 }
-                TtsProvider::OpenAiCompat => {
-                    let cloud_voices = openai_compat_voices();
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr(lang, TextKey::TtsVoiceLabel))
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                        let selected_label = cloud_voices
-                            .iter()
-                            .find(|v| v.id == state.tts_cloud_voice)
-                            .map(|v| v.label.as_str())
-                            .unwrap_or(state.tts_cloud_voice.as_str());
-                        egui::ComboBox::from_id_salt("tts_cloud_voice_combo")
-                            .width(210.0)
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                for v in &cloud_voices {
-                                    ui.selectable_value(
-                                        &mut state.tts_cloud_voice,
-                                        v.id.clone(),
-                                        v.label.as_str(),
-                                    );
-                                }
-                            });
-                    });
+            }
+
+            // 3. Provider-specific Voice & Config controls
+            match state.tts_provider {
+                TtsProvider::EdgeNeural => {
+                    let voices = edge_neural_voices();
+                    render_voice_combo(ui, lang, "tts_edge_voice_combo", &voices, &mut state.tts_voice);
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::TtsEdgeHint))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+                TtsProvider::AliyunDashScope => {
+                    let voices = aliyun_dashscope_voices();
+                    render_voice_combo(ui, lang, "tts_aliyun_voice_combo", &voices, &mut state.tts_voice);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(tr(lang, TextKey::TtsModelLabel))
@@ -158,7 +217,69 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut state.tts_cloud_model)
-                                .desired_width(170.0)
+                                .desired_width(140.0)
+                                .hint_text("cosyvoice-v2"),
+                        );
+                        ui.label(
+                            RichText::new(tr(lang, TextKey::TtsApiKeyLabel))
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.tts_api_key_override)
+                                .password(true)
+                                .desired_width(175.0)
+                                .hint_text("DASHSCOPE_API_KEY"),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::TtsAliyunHint))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+                TtsProvider::LocalNeural => {
+                    let voices = local_neural_voices();
+                    render_voice_combo(
+                        ui,
+                        lang,
+                        "tts_local_neural_voice_combo",
+                        &voices,
+                        &mut state.tts_voice,
+                    );
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::TtsLocalNeuralHint))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+                TtsProvider::LocalSystem => {
+                    render_voice_combo(
+                        ui,
+                        lang,
+                        "tts_local_voice_combo",
+                        &state.tts_local_voices,
+                        &mut state.tts_voice,
+                    );
+                }
+                TtsProvider::OpenAiCompat => {
+                    let cloud_voices = openai_compat_voices();
+                    render_voice_combo(
+                        ui,
+                        lang,
+                        "tts_cloud_voice_combo",
+                        &cloud_voices,
+                        &mut state.tts_cloud_voice,
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, TextKey::TtsModelLabel))
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.tts_cloud_model)
+                                .desired_width(160.0)
                                 .hint_text("tts-1"),
                         );
                         if ui
@@ -173,6 +294,32 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                             .size(11.0)
                             .color(theme::TEXT_MUTED),
                     );
+                }
+                TtsProvider::CustomPlugin => {
+                    let voices = voices_for_provider(
+                        TtsProvider::CustomPlugin,
+                        Some(state.tts_plugin_id.as_str()),
+                    );
+                    render_voice_combo(
+                        ui,
+                        lang,
+                        "tts_custom_plugin_voice_combo",
+                        &voices,
+                        &mut state.tts_voice,
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, TextKey::TtsApiKeyLabel))
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.tts_api_key_override)
+                                .password(true)
+                                .desired_width(240.0)
+                                .hint_text("Optional API Key"),
+                        );
+                    });
                 }
             }
 
@@ -220,7 +367,11 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(egui::Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(err).size(11.5).color(Color32::from_rgb(255, 190, 190)));
+                        ui.label(
+                            RichText::new(err)
+                                .size(11.5)
+                                .color(Color32::from_rgb(255, 190, 190)),
+                        );
                     });
             } else if let Some(ref info) = state.tts_status {
                 ui.label(RichText::new(info).size(11.5).color(theme::TEXT_MUTED));
@@ -289,4 +440,33 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
         actions.tts_stop_preview = true;
     }
     state.tts_modal_open = open;
+}
+
+fn render_voice_combo(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    id_salt: &str,
+    voices: &[speech_engine::TtsVoiceInfo],
+    current_voice: &mut String,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::TtsVoiceLabel))
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+        );
+        let selected_label = voices
+            .iter()
+            .find(|v| v.id == *current_voice)
+            .map(|v| v.label.as_str())
+            .unwrap_or(current_voice.as_str());
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(300.0)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                for v in voices {
+                    ui.selectable_value(current_voice, v.id.clone(), v.label.as_str());
+                }
+            });
+    });
 }

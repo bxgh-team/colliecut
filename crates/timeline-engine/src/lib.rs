@@ -530,6 +530,11 @@ fn resolve_clip_effects_and_pipeline(
         ];
         fx.chroma_key_tolerance = e.chroma_key_tolerance;
         fx.chroma_key_softness = e.chroma_key_softness;
+        if let Some(d) = e.delogo {
+            fx.delogo_mode = d.mode.shader_id();
+            fx.delogo_rect = [d.x, d.y, d.w, d.h];
+            fx.delogo_feather = d.feather;
+        }
     }
 
     if let Some(ref kf) = clip.keyframes

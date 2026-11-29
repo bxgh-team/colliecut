@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod cutter;
+pub mod plugins;
 pub mod tts;
 pub mod vad;
 pub mod whisper;
@@ -11,11 +12,18 @@ pub use cache::TranscriptCache;
 pub use cutter::{
     TalkingHeadCutOptions, TalkingHeadCutReport, is_filler_word, plan_talking_head_cut,
 };
+pub use plugins::{
+    ColliePluginManifest, PluginCategory, PluginRuntime, PluginTransport, PluginVoiceSpec,
+    all_plugins, builtin_plugin_catalog, default_plugins_dir, detect_local_neural_binary,
+    discover_user_plugins, find_user_plugin, install_plugin_manifest, is_edge_neural_available,
+    plugins_by_category, resolve_tool_binary,
+};
 use thiserror::Error;
 pub use tts::{
-    TtsOutput, TtsProvider, TtsRequest, TtsVoiceInfo, build_timed_transcript_from_pcm,
-    contains_cjk, default_tts_output_path, list_local_voices, openai_compat_voices,
-    spawn_wav_preview, synthesize_tts, write_canonical_wav_48k_stereo,
+    TtsOutput, TtsProvider, TtsRequest, TtsVoiceInfo, aliyun_dashscope_voices,
+    build_timed_transcript_from_pcm, contains_cjk, default_tts_output_path, edge_neural_voices,
+    list_local_voices, local_neural_voices, openai_compat_voices, spawn_wav_preview,
+    synthesize_tts, voices_for_provider, write_canonical_wav_48k_stereo,
 };
 pub use vad::{VadConfig, VadReport, analyze_file_vad, analyze_pcm_vad};
 pub use whisper::{

@@ -1,0 +1,22 @@
+{
+  "id": "local_iopaint_lama",
+  "name": "Local IOPaint LaMa Delogo",
+  "name_zh": "本地 IOPaint LaMa 深度去水印插件示例",
+  "category": "delogo",
+  "version": "1.0.0",
+  "runtime": "local_cli",
+  "description": "Example external Delogo plugin manifest pointing to a local IOPaint / LaMa CLI wrapper.",
+  "description_zh": "本地 AI 深度去水印（IOPaint / LaMa）插件清单示例，导入后将注册到去水印插件目录。",
+  "requires_api_key": false,
+  "default_model": "lama",
+  "transport": {
+    "kind": "cli",
+    "command": "iopaint",
+    "args": [
+      "run",
+      "--model=lama",
+      "--image={{input}}",
+      "--output={{out}}"
+    ]
+  }
+}

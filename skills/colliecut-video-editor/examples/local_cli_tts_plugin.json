@@ -1,0 +1,31 @@
+{
+  "id": "edge_tts_cli_custom",
+  "name": "Custom Edge-TTS CLI Plugin",
+  "name_zh": "自定义 Edge-TTS 本地命令行插件示例",
+  "category": "tts",
+  "version": "1.0.0",
+  "runtime": "local_cli",
+  "description": "Example local CLI TTS plugin manifest demonstrating placeholder substitution ({{voice}}, {{rate_pct}}, {{text}}, {{out}}).",
+  "description_zh": "本地命令行 TTS 插件模板，演示如何通过占位符接入任意开源语音 CLI（如 edge-tts、Kokoro、Fish-Speech、ChatTTS）。",
+  "requires_api_key": false,
+  "voices": [
+    { "id": "zh-CN-YunjianNeural", "label": "云健 · 磁性广告男声", "locale": "zh-CN" },
+    { "id": "zh-CN-XiaoxiaoNeural", "label": "晓晓 · 温暖女声", "locale": "zh-CN" }
+  ],
+  "transport": {
+    "kind": "cli",
+    "command": "uvx",
+    "args": [
+      "--from",
+      "edge-tts",
+      "edge-tts",
+      "--voice",
+      "{{voice}}",
+      "--rate={{rate_pct}}",
+      "--text",
+      "{{text}}",
+      "--write-media",
+      "{{out}}"
+    ]
+  }
+}

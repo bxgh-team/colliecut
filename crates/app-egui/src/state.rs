@@ -15,7 +15,10 @@ use project_model::{
     AspectPreset, AssetId, ClipId, EasingKind, FolderId, MarkerId, MarkerTint, MediaAsset,
     MediaKind, Project, ProjectHistory, ProjectIoError, Rgba, TrackId, TrackKind,
 };
-use speech_engine::{TtsOutput, TtsProvider, TtsVoiceInfo, list_local_voices};
+use speech_engine::{
+    ColliePluginManifest, TtsOutput, TtsProvider, TtsVoiceInfo, all_plugins,
+    is_edge_neural_available, list_local_voices,
+};
 use tracing::warn;
 
 use crate::i18n::{Lang, TextKey, tr};
@@ -200,13 +203,16 @@ pub struct EditorState {
     pub mcp_error: Option<String>,
     pub asset_notes_cache: HashMap<AssetId, String>,
 
-    // Built-in Text-to-Speech (TTS / Voiceover)
+    // Built-in & Pluggable Text-to-Speech (TTS / Voiceover)
     pub tts_modal_open: bool,
     pub tts_text: String,
     pub tts_provider: TtsProvider,
     pub tts_voice: String,
     pub tts_cloud_voice: String,
     pub tts_cloud_model: String,
+    pub tts_api_key_override: String,
+    pub tts_base_url_override: String,
+    pub tts_plugin_id: String,
     pub tts_speed: f32,
     pub tts_auto_captions: bool,
     pub tts_auto_duck_bgm: bool,
@@ -215,6 +221,7 @@ pub struct EditorState {
     pub tts_status: Option<String>,
     pub tts_error: Option<String>,
     pub tts_local_voices: Vec<TtsVoiceInfo>,
+    pub installed_plugins: Vec<ColliePluginManifest>,
 
     // Full GUI Parity state (CaptionFix, Notes, Reframe Aspect, Keyframe Easing, Markers, BG Jobs)
     pub caption_fix_word_idx: usize,
@@ -301,10 +308,17 @@ impl EditorState {
             asset_notes_cache: HashMap::new(),
             tts_modal_open: false,
             tts_text: String::new(),
-            tts_provider: TtsProvider::LocalSystem,
+            tts_provider: if is_edge_neural_available() {
+                TtsProvider::EdgeNeural
+            } else {
+                TtsProvider::LocalSystem
+            },
             tts_voice: "auto".to_string(),
             tts_cloud_voice: "nova".to_string(),
             tts_cloud_model: "tts-1".to_string(),
+            tts_api_key_override: String::new(),
+            tts_base_url_override: String::new(),
+            tts_plugin_id: String::new(),
             tts_speed: 1.0,
             tts_auto_captions: true,
             tts_auto_duck_bgm: true,
@@ -313,6 +327,7 @@ impl EditorState {
             tts_status: None,
             tts_error: None,
             tts_local_voices: Vec::new(),
+            installed_plugins: Vec::new(),
             caption_fix_word_idx: 0,
             caption_fix_replace: String::new(),
             editing_note_asset: None,
@@ -342,13 +357,19 @@ impl EditorState {
         self.settings_modal_open = true;
     }
 
-    /// Opens the built-in Text-to-Speech (Voiceover) modal and lazily discovers OS voices.
+    /// Opens the built-in Text-to-Speech (Voiceover) modal and refreshes voice/plugin discovery.
     pub fn open_tts_modal(&mut self) {
         if self.tts_local_voices.is_empty() {
             self.tts_local_voices = list_local_voices();
         }
+        self.refresh_plugins();
         self.tts_error = None;
         self.tts_modal_open = true;
+    }
+
+    /// Refreshes the cached built-in + user-imported TTS and Delogo plugin registry.
+    pub fn refresh_plugins(&mut self) {
+        self.installed_plugins = all_plugins();
     }
 
     /// Inserts a synthesized TTS voiceover clip at `self.playhead_us` as 1 atomic Undo step,

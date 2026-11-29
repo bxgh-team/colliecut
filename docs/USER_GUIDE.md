@@ -66,6 +66,7 @@ Select any video or audio clip and open **Captions** in the Inspector:
 ## 6. Keyframes, Color, Audio & Beat Markers
 
 - **6-Channel Keyframes**: Choose an easing curve (`Linear`, `Hold`, `EaseIn`, `EaseOut`, `EaseInOut`, `Bezier`) and click **`◆ Keyframe`** at any playhead position to keyframe Scale, X, Y, Rotation, Opacity, and Volume dB. Golden **`◆`** markers appear directly on timeline clips.
+- **Pluggable TTS & 60fps GPU Watermark Removal (Delogo)**: In the **Voiceover (TTS)** modal, switch between **Edge Free Neural (recommended)**, **Aliyun Bailian CosyVoice**, **Local Open-Source Neural (Kokoro/Sherpa/Piper)**, **OpenAI-Compatible API**, **System Offline**, or click **`+ Import Plugin (.json)`** to load custom manifests. In the Inspector **Effects** section, enable **Watermark Removal (Delogo)** (`GPU Edge Inpaint`, `GPU Soft Blur`, `GPU Mosaic` with 4-corner presets and X/Y/W/H/Feather sliders) for both video and images.
 - **BPM Beat Markers**: Click **`♪ Beat Marks`** on the timeline toolbar to detect audio BPM and place Purple beat markers along the music clip. Double-click any marker flag on the ruler to rename it or change its 6-color tint; click **`Clear Marks`** to wipe all markers.
 
 ---

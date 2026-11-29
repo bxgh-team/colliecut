@@ -673,7 +673,7 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
     );
     assert_eq!(lut["updated"], true);
 
-    // 31. set_effects (WGSL GPU effects)
+    // 31. set_effects (WGSL GPU effects + GPU Delogo)
     let (fx, _) = call_tool(
         &mcp_url,
         &mut req_id,
@@ -684,7 +684,16 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
             "rotation_deg": 2.0,
             "vignette": 0.25,
             "film_grain": 0.1,
-            "corner_radius": 0.04
+            "corner_radius": 0.04,
+            "delogo": {
+                "enabled": true,
+                "x": 0.78,
+                "y": 0.04,
+                "w": 0.18,
+                "h": 0.08,
+                "feather": 0.012,
+                "mode": "edge_inpaint"
+            }
         }),
     );
     assert_eq!(fx["updated"], true);
@@ -1032,6 +1041,30 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
     );
     assert!(tts_res["duration"].as_f64().unwrap() > 0.3);
     assert_eq!(tts_res["captions_enabled"], true);
+
+    // 55b. list_plugins (TTS + Delogo plugin catalog)
+    let (plug_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "list_plugins",
+        json!({}),
+    );
+    assert!(plug_res["count"].as_u64().unwrap() >= 8);
+    assert!(
+        plug_res["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "edge_neural")
+    );
+    assert!(
+        plug_res["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "gpu_delogo")
+    );
 
     // 56. export_video & 57(status). export_status
     let out_mp4 = qa_dir.path.join("qa_e2e_render.mp4");

@@ -1,0 +1,28 @@
+{
+  "id": "aliyun_cosyvoice_custom",
+  "name": "Aliyun CosyVoice Custom Gateway",
+  "name_zh": "阿里云 CosyVoice 自定义网关插件示例",
+  "category": "tts",
+  "version": "1.0.0",
+  "runtime": "cloud_http",
+  "description": "Example custom HTTP plugin manifest for Alibaba Cloud DashScope CosyVoice compatible TTS endpoints.",
+  "description_zh": "阿里云百炼 CosyVoice HTTP 插件模板，导入后可在文字转语音弹窗中直接选用。",
+  "requires_api_key": true,
+  "api_key_env": "DASHSCOPE_API_KEY",
+  "default_model": "cosyvoice-v2",
+  "voices": [
+    { "id": "longxiaochun", "label": "龙小淳 · 知性广告女声 (zh-CN)", "locale": "zh-CN" },
+    { "id": "longshu", "label": "龙书 · 磁性男声 (zh-CN)", "locale": "zh-CN" },
+    { "id": "longcheng", "label": "龙橙 · 活力解说男声 (zh-CN)", "locale": "zh-CN" }
+  ],
+  "transport": {
+    "kind": "http",
+    "url": "https://dashscope.aliyuncs.com/compatible-mode/v1/audio/speech",
+    "method": "POST",
+    "headers": {
+      "Authorization": "Bearer {{api_key}}"
+    },
+    "body_template": "{\"model\":\"{{model}}\",\"input\":\"{{text}}\",\"voice\":\"{{voice}}\",\"speed\":{{speed}},\"response_format\":\"wav\"}",
+    "response_format": "wav"
+  }
+}

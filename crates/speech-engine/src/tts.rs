@@ -12,6 +12,7 @@
 //! stereo 16-bit PCM `.wav` files with exact headers, plus an automatically word-timed
 //! [`Transcript`] aligned to the real speech onset/offset for instant karaoke captions.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::SpeechError;
+use crate::plugins::{
+    PluginCategory, PluginTransport, detect_local_neural_binary, find_user_plugin,
+    render_template, resolve_tool_binary,
+};
 
 const SAMPLE_RATE_48K: u32 = 48_000;
 const CHANNELS_STEREO: u16 = 2;
@@ -36,8 +41,16 @@ pub enum TtsProvider {
     /// Free, zero-config local OS voice engine (macOS `say`, Windows SAPI, Linux `espeak-ng`).
     #[default]
     LocalSystem,
+    /// Free Microsoft Edge Neural voices via `edge-tts` / `uvx` (natural broadcast & ad cadence).
+    EdgeNeural,
+    /// Alibaba Cloud Bailian DashScope CosyVoice (`cosyvoice-v2` / `cosyvoice-v1`).
+    AliyunDashScope,
+    /// Local open-source offline neural CLI (`kokoro-tts`, `sherpa-onnx-offline-tts`, `piper`).
+    LocalNeural,
     /// OpenAI-compatible `POST /v1/audio/speech` cloud or self-hosted AI voice API.
     OpenAiCompat,
+    /// User-imported custom JSON plugin manifest (`category: "tts"`).
+    CustomPlugin,
 }
 
 /// Metadata describing an available TTS voice.
@@ -60,12 +73,15 @@ pub struct TtsRequest {
     pub speed: f32,
     /// Target `.wav` output path (canonical 48 kHz stereo `pcm_s16le`).
     pub output_path: PathBuf,
-    /// Base URL for [`TtsProvider::OpenAiCompat`] (e.g. `https://api.openai.com/v1`).
+    /// Base URL for cloud/OpenAI-compatible providers (e.g. `https://api.openai.com/v1`).
     pub cloud_base_url: Option<String>,
-    /// Bearer API key for [`TtsProvider::OpenAiCompat`] (optional for local proxies).
+    /// Bearer API key for cloud providers (optional for local proxies; falls back to env vars).
     pub cloud_api_key: Option<String>,
-    /// Model name for [`TtsProvider::OpenAiCompat`] (defaults to `tts-1`).
+    /// Model name for cloud providers (e.g. `tts-1`, `cosyvoice-v2`).
     pub cloud_model: Option<String>,
+    /// Plugin manifest `id` when `provider == TtsProvider::CustomPlugin`.
+    #[serde(default)]
+    pub plugin_id: Option<String>,
 }
 
 /// Result of a completed TTS synthesis pass.
@@ -86,6 +102,112 @@ pub fn contains_cjk(text: &str) -> bool {
             0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3000..=0x303F
         )
     })
+}
+
+/// Lists built-in free Microsoft Edge Neural voices (`edge-tts`).
+pub fn edge_neural_voices() -> Vec<TtsVoiceInfo> {
+    const VOICES: &[(&str, &str, &str)] = &[
+        ("auto", "Auto (自动匹配中/英神经语音)", "auto"),
+        ("zh-CN-YunjianNeural", "云健 · 磁性广告男声 (zh-CN)", "zh-CN"),
+        ("zh-CN-YunxiNeural", "云希 · 阳光叙事男声 (zh-CN)", "zh-CN"),
+        ("zh-CN-XiaoxiaoNeural", "晓晓 · 温暖自然女声 (zh-CN)", "zh-CN"),
+        ("zh-CN-XiaoyiNeural", "晓伊 · 灵动解说女声 (zh-CN)", "zh-CN"),
+        ("zh-CN-YunyangNeural", "云扬 · 专业新闻男声 (zh-CN)", "zh-CN"),
+        ("zh-TW-HsiaoChenNeural", "晓臻 · 温柔台湾女声 (zh-TW)", "zh-TW"),
+        ("zh-HK-HiuMaanNeural", "晓曼 · 自然粤语女声 (zh-HK)", "zh-HK"),
+        ("en-US-AndrewNeural", "Andrew · Warm Ad Narrator (en-US)", "en-US"),
+        ("en-US-AriaNeural", "Aria · Expressive Female (en-US)", "en-US"),
+        ("en-US-GuyNeural", "Guy · Confident Male (en-US)", "en-US"),
+        ("en-GB-SoniaNeural", "Sonia · Crisp British (en-GB)", "en-GB"),
+        ("ja-JP-NanamiNeural", "Nanami · Natural Japanese (ja-JP)", "ja-JP"),
+    ];
+    VOICES
+        .iter()
+        .map(|(id, label, locale)| TtsVoiceInfo {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            locale: (*locale).to_string(),
+            provider: TtsProvider::EdgeNeural,
+        })
+        .collect()
+}
+
+/// Lists built-in Alibaba Cloud Bailian DashScope CosyVoice voices.
+pub fn aliyun_dashscope_voices() -> Vec<TtsVoiceInfo> {
+    const VOICES: &[(&str, &str, &str)] = &[
+        ("auto", "Auto (自动推荐龙小淳)", "auto"),
+        ("longxiaochun", "龙小淳 · 知性广告女声 (zh-CN)", "zh-CN"),
+        ("longxiaoxia", "龙小夏 · 沉稳纪录片女声 (zh-CN)", "zh-CN"),
+        ("longcheng", "龙橙 · 活力解说男声 (zh-CN)", "zh-CN"),
+        ("longshu", "龙书 · 磁性有声书男声 (zh-CN)", "zh-CN"),
+        ("longlaotie", "龙老铁 · 幽默东北男声 (zh-CN)", "zh-CN"),
+        ("longwan", "龙婉 · 温柔叙事女声 (zh-CN)", "zh-CN"),
+        ("longyue", "龙悦 · 悦耳播音女声 (zh-CN)", "zh-CN"),
+        ("longjing", "龙婧 · 干练职场女声 (zh-CN)", "zh-CN"),
+    ];
+    VOICES
+        .iter()
+        .map(|(id, label, locale)| TtsVoiceInfo {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            locale: (*locale).to_string(),
+            provider: TtsProvider::AliyunDashScope,
+        })
+        .collect()
+}
+
+/// Lists curated presets for local open-source offline neural CLI engines (Kokoro / Sherpa / Piper).
+pub fn local_neural_voices() -> Vec<TtsVoiceInfo> {
+    const VOICES: &[(&str, &str, &str)] = &[
+        ("auto", "Auto (默认本机开源音色)", "auto"),
+        ("zf_xiaoxiao", "Kokoro · zf_xiaoxiao (zh-CN)", "zh-CN"),
+        ("zm_yunjian", "Kokoro · zm_yunjian (zh-CN)", "zh-CN"),
+        ("af_heart", "Kokoro · af_heart (en-US)", "en-US"),
+        ("am_adam", "Kokoro · am_adam (en-US)", "en-US"),
+    ];
+    VOICES
+        .iter()
+        .map(|(id, label, locale)| TtsVoiceInfo {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            locale: (*locale).to_string(),
+            provider: TtsProvider::LocalNeural,
+        })
+        .collect()
+}
+
+/// Lists voices for a given [`TtsProvider`] (and optional custom `plugin_id`).
+pub fn voices_for_provider(provider: TtsProvider, plugin_id: Option<&str>) -> Vec<TtsVoiceInfo> {
+    match provider {
+        TtsProvider::EdgeNeural => edge_neural_voices(),
+        TtsProvider::AliyunDashScope => aliyun_dashscope_voices(),
+        TtsProvider::LocalNeural => local_neural_voices(),
+        TtsProvider::OpenAiCompat => openai_compat_voices(),
+        TtsProvider::LocalSystem => list_local_voices(),
+        TtsProvider::CustomPlugin => {
+            if let Some(pid) = plugin_id
+                && let Some(manifest) = find_user_plugin(pid)
+                && !manifest.voices.is_empty()
+            {
+                return manifest
+                    .voices
+                    .into_iter()
+                    .map(|v| TtsVoiceInfo {
+                        id: v.id,
+                        label: v.label,
+                        locale: v.locale,
+                        provider: TtsProvider::CustomPlugin,
+                    })
+                    .collect();
+            }
+            vec![TtsVoiceInfo {
+                id: "auto".to_string(),
+                label: "Auto (插件默认音色)".to_string(),
+                locale: "auto".to_string(),
+                provider: TtsProvider::CustomPlugin,
+            }]
+        }
+    }
 }
 
 /// Lists built-in OpenAI-compatible AI voices.
@@ -326,10 +448,14 @@ pub fn synthesize_tts(req: &TtsRequest) -> Result<TtsOutput, SpeechError> {
         fs::create_dir_all(parent)?;
     }
 
-    let raw_tmp = unique_temp_path(&req.output_path);
+    let raw_tmp = unique_temp_path(&req.output_path, req.provider);
     let voice_used = match req.provider {
         TtsProvider::LocalSystem => synthesize_local_system(text, &req.voice, speed, &raw_tmp)?,
+        TtsProvider::EdgeNeural => synthesize_edge_neural(text, &req.voice, speed, &raw_tmp)?,
+        TtsProvider::AliyunDashScope => synthesize_aliyun_dashscope(req, text, speed, &raw_tmp)?,
+        TtsProvider::LocalNeural => synthesize_local_neural(text, &req.voice, speed, &raw_tmp)?,
         TtsProvider::OpenAiCompat => synthesize_openai_compat(req, text, speed, &raw_tmp)?,
+        TtsProvider::CustomPlugin => synthesize_custom_plugin(req, text, speed, &raw_tmp)?,
     };
 
     // Decode via FFmpeg LGPL and re-emit a clean, canonical 44-byte RIFF 48 kHz stereo PCM WAV
@@ -359,7 +485,7 @@ pub fn synthesize_tts(req: &TtsRequest) -> Result<TtsOutput, SpeechError> {
     })
 }
 
-fn unique_temp_path(target: &Path) -> PathBuf {
+fn unique_temp_path(target: &Path, provider: TtsProvider) -> PathBuf {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -368,10 +494,10 @@ fn unique_temp_path(target: &Path) -> PathBuf {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("tts");
-    let ext = if cfg!(target_os = "macos") {
-        "aiff"
-    } else {
-        "wav"
+    let ext = match provider {
+        TtsProvider::EdgeNeural => "mp3",
+        TtsProvider::LocalSystem if cfg!(target_os = "macos") => "aiff",
+        _ => "wav",
     };
     target.with_file_name(format!(".{stem}_{ts}.raw.{ext}"))
 }
@@ -536,6 +662,413 @@ fn pick_auto_local_voice(is_cjk: bool) -> String {
     }
 }
 
+fn format_edge_rate_pct(speed: f32) -> String {
+    let pct = ((speed - 1.0) * 100.0).round().clamp(-50.0, 100.0) as i32;
+    if pct >= 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
+    }
+}
+
+fn synthesize_edge_neural(
+    text: &str,
+    requested_voice: &str,
+    speed: f32,
+    raw_out: &Path,
+) -> Result<String, SpeechError> {
+    let is_cjk = contains_cjk(text);
+    let req_clean = requested_voice.trim();
+    let voice = if req_clean.is_empty() || req_clean.eq_ignore_ascii_case("auto") {
+        if is_cjk {
+            "zh-CN-YunjianNeural"
+        } else {
+            "en-US-AndrewNeural"
+        }
+    } else {
+        req_clean
+    };
+    let rate_arg = format!("--rate={}", format_edge_rate_pct(speed));
+
+    let mut cmd = if let Some(edge_bin) = resolve_tool_binary(&["edge-tts"]) {
+        Command::new(edge_bin)
+    } else if let Some(uvx_bin) = resolve_tool_binary(&["uvx"]) {
+        let mut c = Command::new(uvx_bin);
+        c.args(["--from", "edge-tts", "edge-tts"]);
+        c
+    } else {
+        return Err(SpeechError::Tts(
+            "Edge Neural TTS requires `edge-tts` or `uvx` (install via `pip install edge-tts` or `brew install uv`, or switch provider to Aliyun / Local System)".into(),
+        ));
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd
+        .arg("--voice")
+        .arg(voice)
+        .arg(&rate_arg)
+        .arg("--text")
+        .arg(text)
+        .arg("--write-media")
+        .arg(raw_out)
+        .output()
+        .map_err(|e| SpeechError::Tts(format!("failed to invoke edge-tts: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(SpeechError::Tts(format!(
+            "edge-tts exited with {}: {}",
+            output.status,
+            detail.chars().take(280).collect::<String>()
+        )));
+    }
+    Ok(voice.to_string())
+}
+
+fn synthesize_aliyun_dashscope(
+    req: &TtsRequest,
+    text: &str,
+    speed: f32,
+    raw_out: &Path,
+) -> Result<String, SpeechError> {
+    let api_key = req
+        .cloud_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("DASHSCOPE_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            SpeechError::Tts(
+                "Aliyun DashScope requires an API key (enter it in the dialog or set DASHSCOPE_API_KEY)".into(),
+            )
+        })?;
+
+    let base_url = req
+        .cloud_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://dashscope.aliyuncs.com/compatible-mode/v1")
+        .trim_end_matches('/');
+    let endpoint = if base_url.ends_with("/audio/speech") {
+        base_url.to_string()
+    } else {
+        format!("{base_url}/audio/speech")
+    };
+    let model = req
+        .cloud_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cosyvoice-v2");
+    let voice = {
+        let v = req.voice.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+            "longxiaochun"
+        } else {
+            v
+        }
+    };
+
+    let body = json!({
+        "model": model,
+        "input": text,
+        "voice": voice,
+        "response_format": "wav",
+        "speed": speed,
+    });
+
+    let resp = ureq::post(&endpoint)
+        .timeout(std::time::Duration::from_secs(60))
+        .set("Content-Type", "application/json")
+        .set("Authorization", &format!("Bearer {api_key}"))
+        .send_json(body)
+        .map_err(|e| match e {
+            ureq::Error::Status(code, r) => {
+                let detail = r.into_string().unwrap_or_default();
+                SpeechError::Tts(format!(
+                    "Aliyun DashScope HTTP {code} from {endpoint}: {}",
+                    detail.chars().take(240).collect::<String>()
+                ))
+            }
+            other => SpeechError::Tts(format!(
+                "Aliyun DashScope request failed ({endpoint}): {other}"
+            )),
+        })?;
+
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(SpeechError::Tts(
+            "Aliyun DashScope returned an empty audio body".into(),
+        ));
+    }
+    fs::write(raw_out, &bytes)?;
+    Ok(format!("{model}/{voice}"))
+}
+
+fn synthesize_local_neural(
+    text: &str,
+    requested_voice: &str,
+    speed: f32,
+    raw_out: &Path,
+) -> Result<String, SpeechError> {
+    let Some((kind, bin)) = detect_local_neural_binary() else {
+        return Err(SpeechError::Tts(
+            "No local open-source neural TTS binary found (`kokoro-tts`, `sherpa-onnx-offline-tts`, or `piper`). Install one, import a JSON plugin, or use Edge Neural / Aliyun / Local System.".into(),
+        ));
+    };
+
+    let is_cjk = contains_cjk(text);
+    let req_clean = requested_voice.trim();
+    let voice = if req_clean.is_empty() || req_clean.eq_ignore_ascii_case("auto") {
+        if is_cjk { "zf_xiaoxiao" } else { "af_heart" }
+    } else {
+        req_clean
+    };
+
+    let mut cmd = Command::new(&bin);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = match kind {
+        "kokoro-tts" => {
+            let txt_tmp = raw_out.with_extension("txt");
+            fs::write(&txt_tmp, text)?;
+            let res = cmd
+                .arg(&txt_tmp)
+                .arg(raw_out)
+                .arg("--voice")
+                .arg(voice)
+                .arg("--speed")
+                .arg(format!("{speed:.2}"))
+                .arg("--lang")
+                .arg(if is_cjk { "cmn" } else { "en-us" })
+                .output();
+            let _ = fs::remove_file(&txt_tmp);
+            res.map_err(|e| SpeechError::Tts(format!("failed to invoke kokoro-tts: {e}")))?
+        }
+        "piper" => {
+            let mut child = cmd
+                .arg("--output_file")
+                .arg(raw_out)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| SpeechError::Tts(format!("failed to invoke piper: {e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+                let _ = stdin.write_all(b"\n");
+            }
+            child
+                .wait_with_output()
+                .map_err(|e| SpeechError::Tts(format!("failed waiting on piper: {e}")))?
+        }
+        _ => {
+            // sherpa-onnx-offline-tts
+            cmd.arg(format!("--output-filename={}", raw_out.display()))
+                .arg(text)
+                .output()
+                .map_err(|e| SpeechError::Tts(format!("failed to invoke {kind}: {e}")))?
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SpeechError::Tts(format!(
+            "{kind} exited with {}: {}",
+            output.status,
+            stderr.trim().chars().take(240).collect::<String>()
+        )));
+    }
+    Ok(format!("{kind}/{voice}"))
+}
+
+fn synthesize_custom_plugin(
+    req: &TtsRequest,
+    text: &str,
+    speed: f32,
+    raw_out: &Path,
+) -> Result<String, SpeechError> {
+    let plugin_id = req
+        .plugin_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            SpeechError::Tts("custom_plugin provider requires `plugin_id`".into())
+        })?;
+    let manifest = find_user_plugin(plugin_id).ok_or_else(|| {
+        SpeechError::Tts(format!(
+            "custom TTS plugin '{plugin_id}' not found in plugins directory"
+        ))
+    })?;
+    if manifest.category != PluginCategory::Tts {
+        return Err(SpeechError::Tts(format!(
+            "plugin '{plugin_id}' is not a TTS plugin"
+        )));
+    }
+    let Some(transport) = manifest.transport.as_ref() else {
+        return Err(SpeechError::Tts(format!(
+            "plugin '{plugin_id}' has no transport configured"
+        )));
+    };
+
+    let voice = {
+        let v = req.voice.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+            manifest
+                .voices
+                .first()
+                .map(|v| v.id.as_str())
+                .unwrap_or("default")
+        } else {
+            v
+        }
+    };
+    let api_key = req
+        .cloud_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            manifest
+                .api_key_env
+                .as_deref()
+                .and_then(|k| std::env::var(k).ok())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default();
+
+    let mut vars = BTreeMap::new();
+    vars.insert("text", text.to_string());
+    vars.insert("voice", voice.to_string());
+    vars.insert("speed", format!("{speed:.2}"));
+    vars.insert("rate_pct", format_edge_rate_pct(speed));
+    vars.insert("out", raw_out.display().to_string());
+    vars.insert("api_key", api_key);
+    vars.insert(
+        "model",
+        req.cloud_model
+            .clone()
+            .or_else(|| manifest.default_model.clone())
+            .unwrap_or_default(),
+    );
+
+    match transport {
+        PluginTransport::Cli { command, args, env } => {
+            let bin_str = render_template(command, &vars);
+            let resolved = resolve_tool_binary(&[bin_str.as_str()])
+                .unwrap_or_else(|| PathBuf::from(&bin_str));
+            let mut cmd = Command::new(resolved);
+            for arg in args {
+                cmd.arg(render_template(arg, &vars));
+            }
+            for (k, v) in env {
+                cmd.env(k, render_template(v, &vars));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let output = cmd.output().map_err(|e| {
+                SpeechError::Tts(format!("failed to run plugin '{}' CLI: {e}", manifest.id))
+            })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(SpeechError::Tts(format!(
+                    "plugin '{}' exited with {}: {}",
+                    manifest.id,
+                    output.status,
+                    stderr.trim().chars().take(240).collect::<String>()
+                )));
+            }
+            Ok(format!("{}/{voice}", manifest.id))
+        }
+        PluginTransport::Http {
+            url,
+            method,
+            headers,
+            body_template,
+            ..
+        } => {
+            let resolved_url = render_template(url, &vars);
+            let http_method = method.trim().to_ascii_uppercase();
+            let mut request = if http_method == "GET" {
+                ureq::get(&resolved_url)
+            } else {
+                ureq::post(&resolved_url)
+            }
+            .timeout(std::time::Duration::from_secs(60));
+            for (k, v) in headers {
+                request = request.set(k, &render_template(v, &vars));
+            }
+            let resp = if http_method == "GET" {
+                request.call()
+            } else {
+                let body = if body_template.trim().is_empty() {
+                    json!({
+                        "input": text,
+                        "text": text,
+                        "voice": voice,
+                        "speed": speed,
+                        "model": vars.get("model").cloned().unwrap_or_default(),
+                    })
+                    .to_string()
+                } else {
+                    render_template(body_template, &vars)
+                };
+                request.set("Content-Type", "application/json").send_string(&body)
+            }
+            .map_err(|e| {
+                SpeechError::Tts(format!("plugin '{}' HTTP failed: {e}", manifest.id))
+            })?;
+
+            let mut bytes = Vec::new();
+            resp.into_reader()
+                .take(64 * 1024 * 1024)
+                .read_to_end(&mut bytes)?;
+            if bytes.is_empty() {
+                return Err(SpeechError::Tts(format!(
+                    "plugin '{}' returned empty audio body",
+                    manifest.id
+                )));
+            }
+            fs::write(raw_out, &bytes)?;
+            Ok(format!("{}/{voice}", manifest.id))
+        }
+    }
+}
+
 fn synthesize_openai_compat(
     req: &TtsRequest,
     text: &str,
@@ -585,6 +1118,13 @@ fn synthesize_openai_compat(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("OPENAI_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
     {
         http = http.set("Authorization", &format!("Bearer {key}"));
     }

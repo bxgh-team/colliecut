@@ -453,6 +453,85 @@ impl ColorPipeline {
     }
 }
 
+/// Built-in real-time GPU watermark / logo removal algorithm mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelogoMode {
+    /// Coons-patch 4-edge bilinear boundary inpainting with feathered border.
+    #[default]
+    EdgeInpaint,
+    /// Multi-tap Gaussian-style soft blur over the watermark rectangle.
+    SoftBlur,
+    /// Crisp pixel mosaic redaction over the watermark rectangle.
+    Mosaic,
+}
+
+impl DelogoMode {
+    pub fn from_name(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "soft_blur" | "blur" | "gpu_blur" => Self::SoftBlur,
+            "mosaic" | "pixelate" | "gpu_mosaic" => Self::Mosaic,
+            _ => Self::EdgeInpaint,
+        }
+    }
+
+    pub fn shader_id(self) -> u32 {
+        match self {
+            Self::EdgeInpaint => 1,
+            Self::SoftBlur => 2,
+            Self::Mosaic => 3,
+        }
+    }
+}
+
+/// Normalized `[0.0, 1.0]` source-space rectangle for real-time GPU watermark / logo removal.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DelogoRegion {
+    /// Left edge in normalized source UV space `[0.0, 1.0]`.
+    #[serde(default)]
+    pub x: f32,
+    /// Top edge in normalized source UV space `[0.0, 1.0]`.
+    #[serde(default)]
+    pub y: f32,
+    /// Width in normalized source UV space `(0.0, 1.0]`.
+    #[serde(default = "default_delogo_w")]
+    pub w: f32,
+    /// Height in normalized source UV space `(0.0, 1.0]`.
+    #[serde(default = "default_delogo_h")]
+    pub h: f32,
+    /// Edge blend feather width in normalized UV space `[0.0, 0.08]`.
+    #[serde(default = "default_delogo_feather")]
+    pub feather: f32,
+    /// Removal algorithm mode (`edge_inpaint`, `soft_blur`, `mosaic`).
+    #[serde(default)]
+    pub mode: DelogoMode,
+}
+
+impl Default for DelogoRegion {
+    fn default() -> Self {
+        Self {
+            x: 0.78,
+            y: 0.04,
+            w: 0.18,
+            h: 0.08,
+            feather: default_delogo_feather(),
+            mode: DelogoMode::EdgeInpaint,
+        }
+    }
+}
+
+fn default_delogo_w() -> f32 {
+    0.18
+}
+
+fn default_delogo_h() -> f32 {
+    0.08
+}
+
+fn default_delogo_feather() -> f32 {
+    0.012
+}
+
 /// Creative WGSL GPU effects applied per visual clip in preview and export.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClipEffects {
@@ -480,6 +559,9 @@ pub struct ClipEffects {
     /// Edge feather softness in `[0.01, 0.4]`.
     #[serde(default = "default_chroma_softness")]
     pub chroma_key_softness: f32,
+    /// Optional real-time GPU watermark / logo removal region in source UV space.
+    #[serde(default)]
+    pub delogo: Option<DelogoRegion>,
 }
 
 impl Default for ClipEffects {
@@ -493,6 +575,7 @@ impl Default for ClipEffects {
             chroma_key_color: default_chroma_green(),
             chroma_key_tolerance: default_chroma_tolerance(),
             chroma_key_softness: default_chroma_softness(),
+            delogo: None,
         }
     }
 }
@@ -504,6 +587,7 @@ impl ClipEffects {
             && self.film_grain <= 1e-4
             && self.corner_radius <= 1e-4
             && !self.chroma_key_enabled
+            && self.delogo.is_none()
     }
 }
 

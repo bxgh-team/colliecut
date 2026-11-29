@@ -78,7 +78,8 @@
 ### 6.3 电影级调色、Log 还原与绿幕抠像
 - 内置 8 款 3D 胶片 LUT（`Film print`、`Warm film`、`Golden hour`、`Teal and orange`、`Pastel`、`Bleach bypass`、`Mono`、`Cool night`）。
 - 支持 **Camera Log 还原**（Apple Log / Sony S-Log3 / DJI D-Log M）和加载任意本地 **`.cube` 3D LUT** 文件并调节混合强度。
-- 创意特效区提供旋转、暗角、胶片颗粒、圆角画中画及**绿幕/蓝幕色度抠像**（可调容差与边缘柔化）。
+- 创意特效区提供旋转、暗角、胶片颗粒、圆角画中画、**绿幕/蓝幕色度抠像**，以及 **60fps GPU 区域去水印（Delogo）**：支持「智能边界修补（Coons-patch）」、「柔和模糊」、「马赛克」与四角快捷定位，视频和图片通用，并支持点击 **`+ 导入插件 (.json)`** 扩展本地 AI（IOPaint/LaMa）或云端（阿里云视觉智能）去水印引擎。
+- 语音配音弹窗（`配音`）内置 **Edge 免费神经语音（推荐）**、**阿里云百炼 CosyVoice**、**本地开源神经语音（Kokoro/Sherpa/Piper）**、**OpenAI 兼容接口**、**系统内置离线语音**，同样支持点击 **`+ 导入插件 (.json)`** 导入自定义语音插件。
 - 转场区支持**叠化（Dissolve）**、**甩镜模糊（Whip Pan）**、**缩放模糊（Zoom Blur）**。
 
 ### 6.4 专业音频与 BPM 节拍打点

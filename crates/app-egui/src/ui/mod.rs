@@ -33,6 +33,7 @@ pub struct UiActions {
     pub tts_preview: bool,
     pub tts_stop_preview: bool,
     pub tts_generate_insert: bool,
+    pub import_plugin_dialog: bool,
     pub transcribe_selected_clip: bool,
     pub import_srt_for_selected: bool,
     pub download_whisper_model: bool,

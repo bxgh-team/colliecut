@@ -26,16 +26,17 @@ use media_engine::{
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
     AspectPreset, AssetId, CaptionFix, Clip, ClipEffects, ClipId, ClipKeyframes, ClipKind,
-    ColorPipeline, EasingKind, KeyframeChannel, LinkId, LogProfile, MarkerId, MarkerTint,
-    MediaAsset, MediaKind, Project, ProjectHistory, Rgba, SpeedRamp, TrackId, TrackKind,
-    Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_edl,
-    export_fcpxml, export_srt, parse_srt, save_project as save_project_file,
+    ColorPipeline, DelogoMode, DelogoRegion, EasingKind, KeyframeChannel, LinkId, LogProfile,
+    MarkerId, MarkerTint, MediaAsset, MediaKind, Project, ProjectHistory, Rgba, SpeedRamp, TrackId,
+    TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass,
+    export_edl, export_fcpxml, export_srt, parse_srt, save_project as save_project_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use speech_engine::{
-    TalkingHeadCutOptions, TranscriptCache, TtsProvider, TtsRequest, VadConfig, analyze_file_vad,
-    default_tts_output_path, plan_talking_head_cut, synthesize_tts, transcribe_file,
+    PluginCategory, TalkingHeadCutOptions, TranscriptCache, TtsProvider, TtsRequest, VadConfig,
+    all_plugins, analyze_file_vad, default_plugins_dir, default_tts_output_path,
+    plan_talking_head_cut, plugins_by_category, synthesize_tts, transcribe_file,
 };
 use thiserror::Error;
 use timeline_engine::{
@@ -1109,8 +1110,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "set_effects",
-            title: "Configure WGSL GPU effects",
-            description: "Configures creative WGSL GPU effects on a visual clip: rotation_deg, vignette, film_grain, corner_radius (rounded PiP), and Chroma Key green/blue screen matting.",
+            title: "Configure WGSL GPU effects & Delogo",
+            description: "Configures creative WGSL GPU effects on a visual clip: rotation_deg, vignette, film_grain, corner_radius (rounded PiP), Chroma Key green/blue screen matting, and real-time GPU watermark/logo removal (delogo).",
             input_schema: schema_obj(
                 json!({
                     "clip_id": { "type": "string", "description": "Target visual clip ID." },
@@ -1122,6 +1123,26 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "chroma_key_color": { "type": "string", "description": "Key color hex (#RRGGBB, default #00B140)." },
                     "chroma_key_tolerance": { "type": "number", "description": "Key tolerance (0.02..0.8)." },
                     "chroma_key_softness": { "type": "number", "description": "Edge softness (0.01..0.4)." },
+                    "delogo": {
+                        "type": "object",
+                        "description": "Real-time GPU watermark/logo removal region in normalized source UV coordinates [0..1].",
+                        "properties": {
+                            "enabled": { "type": "boolean", "description": "Set false to remove delogo." },
+                            "x": { "type": "number", "description": "Left edge in [0..1]." },
+                            "y": { "type": "number", "description": "Top edge in [0..1]." },
+                            "w": { "type": "number", "description": "Width in (0..1]." },
+                            "h": { "type": "number", "description": "Height in (0..1]." },
+                            "feather": { "type": "number", "description": "Edge feather in [0.001..0.08] (default 0.012)." },
+                            "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." }
+                        }
+                    },
+                    "delogo_enabled": { "type": "boolean", "description": "Shorthand toggle for GPU delogo." },
+                    "delogo_x": { "type": "number", "description": "Shorthand delogo left edge [0..1]." },
+                    "delogo_y": { "type": "number", "description": "Shorthand delogo top edge [0..1]." },
+                    "delogo_w": { "type": "number", "description": "Shorthand delogo width (0..1]." },
+                    "delogo_h": { "type": "number", "description": "Shorthand delogo height (0..1]." },
+                    "delogo_feather": { "type": "number", "description": "Shorthand delogo feather [0.001..0.08]." },
+                    "delogo_mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Shorthand delogo mode." },
                     "clear": { "type": "boolean", "description": "Reset all creative effects on this clip." }
                 }),
                 &["clip_id"],
@@ -1218,18 +1239,31 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "text": { "type": "string", "description": "Voiceover script text (Chinese, English, or mixed)." },
                     "voice": { "type": "string", "description": "Voice name (e.g. 'auto', 'Tingting', 'Samantha', 'nova'). Defaults to 'auto'." },
                     "speed": { "type": "number", "description": "Speaking rate multiplier in [0.5, 2.0] (default 1.0)." },
-                    "provider": { "type": "string", "enum": ["local", "openai_compat"], "description": "TTS engine backend (default 'local')." },
+                    "provider": { "type": "string", "enum": ["edge_neural", "aliyun_dashscope", "local_neural", "openai_compat", "local_system", "local", "custom_plugin"], "description": "TTS engine plugin ('edge_neural' free Microsoft neural voices, 'aliyun_dashscope' CosyVoice, 'local_neural' Kokoro/Sherpa/Piper, 'openai_compat', 'local_system'/'local' offline OS voice, or 'custom_plugin')." },
+                    "plugin_id": { "type": "string", "description": "Custom plugin ID from list_plugins when provider='custom_plugin'." },
                     "start": { "type": "number", "description": "Timeline insertion time in seconds (defaults to current playhead)." },
                     "track": { "type": "string", "description": "Optional audio track label (e.g. A1, A2)." },
                     "enable_captions": { "type": "boolean", "description": "Enable dynamic karaoke captions from generated voiceover (default true)." },
                     "duck_bgm": { "type": "boolean", "description": "Auto-duck overlapping BGM clips by -9 dB (default true)." },
-                    "base_url": { "type": "string", "description": "Optional OpenAI-compatible API base URL when provider='openai_compat'." },
-                    "api_key": { "type": "string", "description": "Optional Bearer API key when provider='openai_compat'." },
-                    "model": { "type": "string", "description": "Optional TTS model name when provider='openai_compat' (default 'tts-1')." }
+                    "base_url": { "type": "string", "description": "Optional API base URL for cloud providers." },
+                    "api_key": { "type": "string", "description": "Optional Bearer API key (falls back to DASHSCOPE_API_KEY / OPENAI_API_KEY)." },
+                    "model": { "type": "string", "description": "Optional TTS model name (e.g. 'cosyvoice-v2', 'tts-1')." }
                 }),
                 &["text"],
             ),
             read_only: false,
+        },
+        ToolDefinition {
+            name: "list_plugins",
+            title: "List TTS & Delogo plugins",
+            description: "Lists all built-in and user-installed TTS (Text-to-Speech) and Delogo (Watermark Removal) plugins along with availability, voices, and the user plugins directory.",
+            input_schema: schema_obj(
+                json!({
+                    "category": { "type": "string", "enum": ["tts", "delogo"], "description": "Optional plugin category filter." }
+                }),
+                &[],
+            ),
+            read_only: true,
         },
         // ---- Explicit Draft Session Tools (External MCP Clients) ----
         ToolDefinition {
@@ -1380,6 +1414,7 @@ pub fn execute_tool(
         "auto_reframe" => tool_auto_reframe(host, draft_token, args),
         "multi_agent_studio" => tool_multi_agent_studio(host, draft_token, args),
         "generate_tts" => tool_generate_tts(host, draft_token, args),
+        "list_plugins" => tool_list_plugins(args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),
@@ -5265,6 +5300,42 @@ fn tool_set_effects(
     let chroma_tol = opt_f64(args, "chroma_key_tolerance")?.map(|v| (v as f32).clamp(0.02, 0.8));
     let chroma_soft = opt_f64(args, "chroma_key_softness")?.map(|v| (v as f32).clamp(0.01, 0.4));
 
+    // Support both nested `delogo: { enabled, x, y, w, h, feather, mode }` and flat `delogo_*` args.
+    let delogo_obj = args.get("delogo").and_then(Value::as_object);
+    let delogo_enabled = delogo_obj
+        .and_then(|o| o.get("enabled").and_then(Value::as_bool))
+        .or(opt_bool(args, "delogo_enabled")?);
+    let delogo_x = delogo_obj
+        .and_then(|o| o.get("x").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_x")?)
+        .map(|v| (v as f32).clamp(0.0, 0.995));
+    let delogo_y = delogo_obj
+        .and_then(|o| o.get("y").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_y")?)
+        .map(|v| (v as f32).clamp(0.0, 0.995));
+    let delogo_w = delogo_obj
+        .and_then(|o| o.get("w").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_w")?)
+        .map(|v| (v as f32).clamp(0.004, 1.0));
+    let delogo_h = delogo_obj
+        .and_then(|o| o.get("h").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_h")?)
+        .map(|v| (v as f32).clamp(0.004, 1.0));
+    let delogo_feather = delogo_obj
+        .and_then(|o| o.get("feather").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_feather")?)
+        .map(|v| (v as f32).clamp(0.001, 0.08));
+    let delogo_mode = delogo_obj
+        .and_then(|o| o.get("mode").and_then(Value::as_str))
+        .or(opt_str(args, "delogo_mode")?)
+        .map(DelogoMode::from_name);
+    let has_delogo_geom = delogo_x.is_some()
+        || delogo_y.is_some()
+        || delogo_w.is_some()
+        || delogo_h.is_some()
+        || delogo_feather.is_some()
+        || delogo_mode.is_some();
+
     mutate_active(host, draft_token, "Set GPU effects", |project, _| {
         let Some(clip) = project.clip_mut(&clip_id) else {
             return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
@@ -5297,6 +5368,29 @@ fn tool_set_effects(
         }
         if let Some(v) = chroma_soft {
             fx.chroma_key_softness = v;
+        }
+        if delogo_enabled == Some(false) {
+            fx.delogo = None;
+        } else if delogo_enabled == Some(true) || has_delogo_geom {
+            let region = fx.delogo.get_or_insert_with(DelogoRegion::default);
+            if let Some(v) = delogo_x {
+                region.x = v;
+            }
+            if let Some(v) = delogo_y {
+                region.y = v;
+            }
+            if let Some(v) = delogo_w {
+                region.w = v;
+            }
+            if let Some(v) = delogo_h {
+                region.h = v;
+            }
+            if let Some(v) = delogo_feather {
+                region.feather = v;
+            }
+            if let Some(m) = delogo_mode {
+                region.mode = m;
+            }
         }
         if fx.is_identity() {
             clip.effects = None;
@@ -5673,19 +5767,26 @@ fn tool_generate_tts(
     let voice = opt_str(args, "voice")?.unwrap_or("auto").trim().to_string();
     let speed = opt_f64(args, "speed")?.unwrap_or(1.0).clamp(0.5, 2.0) as f32;
     let provider_str = opt_str(args, "provider")?
-        .unwrap_or("local")
+        .unwrap_or("local_system")
         .trim()
         .to_ascii_lowercase();
     let provider = match provider_str.as_str() {
         "local" | "local_system" | "system" => TtsProvider::LocalSystem,
+        "edge" | "edge_neural" | "edge_tts" => TtsProvider::EdgeNeural,
+        "aliyun" | "aliyun_dashscope" | "dashscope" | "cosyvoice" => TtsProvider::AliyunDashScope,
+        "local_neural" | "kokoro" | "sherpa" | "piper" => TtsProvider::LocalNeural,
         "openai_compat" | "openai" | "cloud" => TtsProvider::OpenAiCompat,
+        "custom" | "custom_plugin" | "plugin" => TtsProvider::CustomPlugin,
         other => {
             return Err(McpToolError::InvalidArg {
                 name: "provider",
-                message: format!("unsupported provider '{other}' (use 'local' or 'openai_compat')"),
+                message: format!(
+                    "unsupported provider '{other}' (use 'edge_neural', 'aliyun_dashscope', 'local_neural', 'openai_compat', 'local_system', or 'custom_plugin')"
+                ),
             });
         }
     };
+    let plugin_id = opt_str(args, "plugin_id")?.map(str::to_string);
     let start_override_us = match opt_f64(args, "start")? {
         Some(s) => Some(non_neg_secs_to_us("start", s)?),
         None => None,
@@ -5718,6 +5819,7 @@ fn tool_generate_tts(
         cloud_base_url,
         cloud_api_key,
         cloud_model,
+        plugin_id,
     };
     let tts_out =
         synthesize_tts(&req).map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
@@ -5812,4 +5914,30 @@ fn tool_generate_tts(
     })?;
 
     Ok(ToolResult::json(&out))
+}
+
+fn tool_list_plugins(args: &Value) -> Result<ToolResult, McpToolError> {
+    let category = match opt_str(args, "category")? {
+        None => None,
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "tts" => Some(PluginCategory::Tts),
+            "delogo" | "watermark" => Some(PluginCategory::Delogo),
+            other => {
+                return Err(McpToolError::InvalidArg {
+                    name: "category",
+                    message: format!("expected 'tts' or 'delogo', got '{other}'"),
+                });
+            }
+        },
+    };
+    let plugins = match category {
+        Some(cat) => plugins_by_category(cat),
+        None => all_plugins(),
+    };
+    let dir = default_plugins_dir();
+    Ok(ToolResult::json(&json!({
+        "plugins_dir": dir.to_string_lossy(),
+        "count": plugins.len(),
+        "plugins": plugins,
+    })))
 }

@@ -7,9 +7,9 @@ use gpu_compositor::LookId;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
     CaptionFix, CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind, ClipTransform,
-    ColorGrade, ColorPipeline, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp,
-    TrackId, Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass,
-    export_srt,
+    ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, EasingKind, FadeCurve, LogProfile,
+    Project, Rgba, SpeedRamp, TrackId, Transition, TransitionKind, ZoomMode, ZoomMove,
+    derive_caption_blocks, export_ass, export_srt,
 };
 use speech_engine::{AsrBackendKind, detect_asr_backend};
 
@@ -344,6 +344,7 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                     &clip_id,
                     clip.effects.unwrap_or_default(),
                     lang,
+                    actions,
                 );
                 ui.separator();
             }
@@ -1393,6 +1394,7 @@ fn render_effects_section(
     clip_id: &ClipId,
     mut fx: ClipEffects,
     lang: Lang,
+    actions: &mut UiActions,
 ) {
     let cid = clip_id.clone();
     inspector_slider(
@@ -1511,6 +1513,193 @@ fn render_effects_section(
                 if let Some(c) = p.clip_mut(&cid) {
                     let mut e = c.effects.unwrap_or_default();
                     e.chroma_key_tolerance = v.clamp(0.02, 0.8);
+                    c.effects = Some(e);
+                }
+            },
+        );
+    }
+
+    ui.add_space(4.0);
+    // Real-time GPU Delogo / Watermark Removal (Video & Image) + Extensible Plugin Import
+    let mut delogo_on = fx.delogo.is_some();
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut delogo_on, tr(lang, TextKey::DelogoToggle))
+            .changed()
+        {
+            let cid = clip_id.clone();
+            state.commit_edit("Toggle Watermark Removal", |p| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    e.delogo = delogo_on.then(DelogoRegion::default);
+                    c.effects = (!e.is_identity()).then_some(e);
+                }
+            });
+            fx.delogo = delogo_on.then(DelogoRegion::default);
+        }
+        if ui
+            .small_button(tr(lang, TextKey::ImportPluginBtn))
+            .clicked()
+        {
+            actions.import_plugin_dialog = true;
+        }
+    });
+
+    if let Some(mut d) = fx.delogo {
+        let mode_label = |m: DelogoMode| match m {
+            DelogoMode::EdgeInpaint => tr(lang, TextKey::DelogoModeEdgeInpaint),
+            DelogoMode::SoftBlur => tr(lang, TextKey::DelogoModeSoftBlur),
+            DelogoMode::Mosaic => tr(lang, TextKey::DelogoModeMosaic),
+        };
+        let mut chosen_mode = d.mode;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, TextKey::DelogoPluginLabel))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            egui::ComboBox::from_id_salt(("delogo_mode_combo", clip_id.as_str()))
+                .width(155.0)
+                .selected_text(mode_label(chosen_mode))
+                .show_ui(ui, |ui| {
+                    for m in [
+                        DelogoMode::EdgeInpaint,
+                        DelogoMode::SoftBlur,
+                        DelogoMode::Mosaic,
+                    ] {
+                        ui.selectable_value(&mut chosen_mode, m, mode_label(m));
+                    }
+                });
+        });
+        if chosen_mode != d.mode {
+            let cid = clip_id.clone();
+            state.commit_edit("Set Delogo Mode", |p| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    let mut r = e.delogo.unwrap_or_default();
+                    r.mode = chosen_mode;
+                    e.delogo = Some(r);
+                    c.effects = Some(e);
+                }
+            });
+            d.mode = chosen_mode;
+        }
+
+        // Quick 4-corner watermark position presets
+        ui.horizontal(|ui| {
+            for (label_key, px, py) in [
+                (TextKey::DelogoCornerTR, 0.78f32, 0.04f32),
+                (TextKey::DelogoCornerTL, 0.04, 0.04),
+                (TextKey::DelogoCornerBR, 0.78, 0.88),
+                (TextKey::DelogoCornerBL, 0.04, 0.88),
+            ] {
+                if ui.small_button(tr(lang, label_key)).clicked() {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Move Delogo Corner", |p| {
+                        if let Some(c) = p.clip_mut(&cid) {
+                            let mut e = c.effects.unwrap_or_default();
+                            let mut r = e.delogo.unwrap_or_default();
+                            r.x = px;
+                            r.y = py;
+                            e.delogo = Some(r);
+                            c.effects = Some(e);
+                        }
+                    });
+                }
+            }
+        });
+
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::DelogoX),
+            &mut d.x,
+            0.0..=0.95,
+            "",
+            "Adjust Delogo X",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    let mut r = e.delogo.unwrap_or_default();
+                    r.x = v.clamp(0.0, 0.995);
+                    e.delogo = Some(r);
+                    c.effects = Some(e);
+                }
+            },
+        );
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::DelogoY),
+            &mut d.y,
+            0.0..=0.95,
+            "",
+            "Adjust Delogo Y",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    let mut r = e.delogo.unwrap_or_default();
+                    r.y = v.clamp(0.0, 0.995);
+                    e.delogo = Some(r);
+                    c.effects = Some(e);
+                }
+            },
+        );
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::DelogoW),
+            &mut d.w,
+            0.02..=0.60,
+            "",
+            "Adjust Delogo Width",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    let mut r = e.delogo.unwrap_or_default();
+                    r.w = v.clamp(0.004, 1.0);
+                    e.delogo = Some(r);
+                    c.effects = Some(e);
+                }
+            },
+        );
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::DelogoH),
+            &mut d.h,
+            0.02..=0.40,
+            "",
+            "Adjust Delogo Height",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    let mut r = e.delogo.unwrap_or_default();
+                    r.h = v.clamp(0.004, 1.0);
+                    e.delogo = Some(r);
+                    c.effects = Some(e);
+                }
+            },
+        );
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::DelogoFeather),
+            &mut d.feather,
+            0.002..=0.05,
+            "",
+            "Adjust Delogo Feather",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    let mut r = e.delogo.unwrap_or_default();
+                    r.feather = v.clamp(0.001, 0.08);
+                    e.delogo = Some(r);
                     c.effects = Some(e);
                 }
             },

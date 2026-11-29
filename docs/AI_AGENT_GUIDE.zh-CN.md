@@ -1,7 +1,7 @@
-# CollieCut AI Agent 接入与 57 工具 MCP 操作手册
+# CollieCut AI Agent 接入与 58 工具 MCP 操作手册
 
-> **给 AI Agent（Claude Code / Cursor / Codex / Antigravity / 自定义 Agent）的权威接口与编排指南**  
-> English version: [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) · 用户手册：[USER_GUIDE.zh-CN.md](USER_GUIDE.zh-CN.md)
+> **给 AI Agent（Claude Code / Cursor / Codex / Antigravity / 自定义 Agent）的权威接口、剪辑师 Skill 与插件编排指南**  
+> English version: [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) · 用户手册：[USER_GUIDE.zh-CN.md](USER_GUIDE.zh-CN.md) · 剪辑师 Skill：[skills/colliecut-video-editor/SKILL.md](../skills/colliecut-video-editor/SKILL.md)
 
 ---
 
@@ -71,9 +71,9 @@ url = "http://127.0.0.1:17865/mcp"
 
 ---
 
-## 3. 全部 57 个 MCP 工具分类速查
+## 3. 全部 58 个 MCP 工具分类速查
 
-### A. 工程检查与视觉理解（8 个 · 只读为主）
+### A. 工程检查、插件发现与视觉理解（9 个 · 只读为主）
 | 工具名 | 核心参数 | 说明 |
 | :--- | :--- | :--- |
 | `get_project` | — | 获取完整工程状态（画幅、帧率、所有轨道/片段/转场/特效/字幕/标记/出入点） |
@@ -84,6 +84,7 @@ url = "http://127.0.0.1:17865/mcp"
 | `note_media` | `asset_id`, `notes` | 写入/更新素材持久化视觉备注（SQLite FTS5） |
 | `get_frame` | `time`, `max_side?` | 在时间线 `time` 秒处真实 GPU 离屏渲染一帧 JPEG |
 | `list_looks` | — | 列出全部 8 款内置 3D 胶片 LUT 名称与描述 |
+| `list_plugins` | `category?` (`tts`/`delogo`) | 列出所有内置及用户导入的配音（TTS）与去水印（Delogo）插件、可用状态、音色表与插件目录 |
 
 ### B. 素材入库、代理与基础剪辑（14 个）
 | 工具名 | 核心参数 | 说明 |
@@ -114,15 +115,15 @@ url = "http://127.0.0.1:17865/mcp"
 | `set_keyframes` | `clip_id`, `channel`, `points[]` | 写入 6 通道关键帧（`scale`/`x`/`y`/`rotation_deg`/`opacity`/`volume_db`）与缓动（`linear`/`hold`/`ease_in`/`ease_out`/`ease_in_out`/`cubic_bezier`） |
 | `set_grade` | `clip_id`, `look?`, `exposure?`, `contrast?`, `saturation?`, `temperature?` | 调色与套用 8 款内置胶片 Look |
 | `set_lut` | `clip_id`, `log_profile?`, `lut_path?`, `intensity?` | Camera Log 还原（`apple_log`/`slog3`/`dlog_m`）与加载 `.cube` 3D LUT |
-| `set_effects` | `clip_id`, `rotation_deg?`, `vignette?`, `film_grain?`, `corner_radius?`, `chroma_key_enabled?`, `chroma_key_color?`, `chroma_key_tolerance?`, `chroma_key_softness?` | 旋转、暗角、颗粒、圆角画中画、绿幕/蓝幕色度抠像 |
+| `set_effects` | `clip_id`, `rotation_deg?`, `vignette?`, `film_grain?`, `corner_radius?`, `chroma_key_*`, `delogo?` (`{enabled,x,y,w,h,feather,mode}`) | 旋转、暗角、颗粒、圆角画中画、绿幕/蓝幕抠像，以及 **60fps GPU 实时去水印（`edge_inpaint` / `soft_blur` / `mosaic`）** |
 | `set_transition` | `clip_id`, `kind`, `duration?` | 设置入场转场：`dissolve` / `whip_pan` / `zoom_blur` / `none` |
 
-### D. 音频、语音合成（TTS）、语音转文字（ASR）与口播精剪（6 个）
+### D. 音频、插件化配音（TTS）、语音转文字（ASR）与口播精剪（6 个）
 | 工具名 | 核心参数 | 说明 |
 | :--- | :--- | :--- |
 | `set_audio` | `clip_id`, `gain_db?`, `muted?`, `fade_in?`, `fade_out?` | 调节音量增益、静音与淡入淡出 |
 | `normalize_loudness` | `target_lufs?`, `duck_bgm_db?` | 全工程 ITU-R BS.1770 `-14 LUFS` 响度标准化 + 对白自动闪避 BGM |
-| `generate_tts` | `text`, `voice?`, `speed?`, `provider?`, `start?`, `track?`, `enable_captions?`, `duck_bgm?`, `base_url?`, `api_key?`, `model?` | **内置文字转语音**：本地免费离线或 OpenAI 兼容 API 生成 48kHz WAV 配音、自动入轨、自动对齐卡拉 OK 字幕并闪避 BGM |
+| `generate_tts` | `text`, `voice?`, `speed?`, `provider?`, `plugin_id?`, `start?`, `track?`, `enable_captions?`, `duck_bgm?`, `base_url?`, `api_key?`, `model?` | **插件化文字转语音**：支持 `edge_neural`（免费微软神经语音）、`aliyun_dashscope`（阿里云百炼 CosyVoice）、`local_neural`（Kokoro/Sherpa/Piper）、`openai_compat`、`local_system` 及 `custom_plugin` 自定义 JSON 插件，生成 48kHz WAV 并自动对齐字幕、闪避 BGM |
 | `get_transcript` | `asset_id`, `language?`, `srt_text?`, `include_vad?` | 语音识别或注入 SRT 字幕并返回词级时间戳与 VAD 静音段 |
 | `set_captions` | `enabled?`, `size?`, `y?`, `highlight?`, `outline?`, `fixes?`, `export_srt_path?`, `export_ass_path?` | 开关/样式化动态字幕、词级错字修复（`CaptionFix`）及导出 `.srt`/`.ass` |
 | `cut_silences` | `min_silence_s?`, `padding_s?`, `remove_fillers?`, `keep_phrase?` | 口播一键去静音、去气口、去语气词或只保留指定词句 |
@@ -176,7 +177,22 @@ url = "http://127.0.0.1:17865/mcp"
 
 ---
 
-## 5. Agent 开发注意事项与排错
+## 5. 剪辑师工作流 Skill 与插件扩展
+
+### 5.1 安装剪辑师视角 Skill（`colliecut-video-editor`）
+仓库内置专业剪辑师工作流 Skill：[skills/colliecut-video-editor/SKILL.md](../skills/colliecut-video-editor/SKILL.md)（包含 6 阶段规范：看片审素材 → **创意分歧主动询问用户决策** → 配音定节奏 → Draft 隔离剪辑 → 实渲帧视觉质检 → 交付）。复制到全局技能目录即可被 Claude Code / Cursor / Codex / Antigravity 自动发现：
+```bash
+mkdir -p ~/.agents/skills/colliecut-video-editor
+cp -R skills/colliecut-video-editor/. ~/.agents/skills/colliecut-video-editor/
+```
+
+### 5.2 插件目录与自定义 JSON 插件模板
+CollieCut 自动扫描用户插件目录中的 `.json` 清单（或在 GUI 中点击 **`+ 导入插件 (.json)`** 导入）：
+- macOS：`~/Library/Application Support/CollieCut/plugins/`（同时兼容 `~/.config/colliecut/plugins/`）
+- Windows：`%LOCALAPPDATA%\CollieCut\plugins\`
+- 示例模板见 [skills/colliecut-video-editor/examples/](../skills/colliecut-video-editor/examples/)（含阿里云 CosyVoice、本地 CLI TTS 与 IOPaint LaMa 去水印模板）。
+
+## 6. Agent 开发注意事项与排错
 - **严格 LGPL 编码器限制**：CollieCut 严禁调用 GPL 编码器（`libx264`/`libx265`）；`export_video` 会自动选择原生硬件编码（VideoToolbox / MediaFoundation / NVENC / QSV / AMF）或 BSD `libopenh264`。
 - **锁轨保护**：若目标轨道已锁定（`locked: true`），修改类工具会返回明确错误；如需调整请先检查 `get_project` 或向用户确认后再调用 `set_track`。
 - **端口冲突排查**：若连接 `http://127.0.0.1:17865/mcp` 失败，确认桌面端「设置 → 启用本地 MCP 服务」已开启，或通过 `--mcp-endpoint` 指向自定义端口。

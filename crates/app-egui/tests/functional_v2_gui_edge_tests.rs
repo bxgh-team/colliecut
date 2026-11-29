@@ -541,6 +541,7 @@ fn full_gui_headless_render_sweep_bilingual_compact_and_wide() {
                 chroma_key_color: Rgba::new(0.0, 0.694, 0.251, 1.0),
                 chroma_key_tolerance: 0.26,
                 chroma_key_softness: 0.10,
+                delogo: None,
             });
             c.color_pipeline = Some(ColorPipeline {
                 log_profile: LogProfile::AppleLog,
@@ -898,6 +899,7 @@ fn combined_phase4_to_8_stress_export_mp4() {
             chroma_key_color: Rgba::new(0.0, 0.694, 0.251, 1.0),
             chroma_key_tolerance: 0.24,
             chroma_key_softness: 0.10,
+            delogo: None,
         });
         c.transition_in = Some(Transition {
             kind: TransitionKind::WhipPan,

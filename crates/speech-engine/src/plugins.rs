@@ -1,0 +1,691 @@
+//! Unified plugin registry for CollieCut TTS (Text-to-Speech) and Delogo (Watermark Removal)
+//! engines. Supports built-in local/cloud engines plus user-importable JSON plugin manifests
+//! stored in [`default_plugins_dir`].
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::SpeechError;
+
+/// Capability category provided by a CollieCut plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCategory {
+    Tts,
+    Delogo,
+}
+
+/// Execution model of a plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginRuntime {
+    Builtin,
+    LocalCli,
+    CloudHttp,
+    #[default]
+    Custom,
+}
+
+/// Transport definition for external user-imported plugins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginTransport {
+    /// Invokes a local executable/CLI with template placeholders such as
+    /// `{{text}}`, `{{voice}}`, `{{speed}}`, `{{rate_pct}}`, `{{out}}`, `{{api_key}}`.
+    Cli {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    /// Sends an HTTP POST request to a cloud or self-hosted endpoint.
+    Http {
+        url: String,
+        #[serde(default = "default_http_method")]
+        method: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        body_template: String,
+        #[serde(default = "default_response_format")]
+        response_format: String,
+    },
+}
+
+fn default_http_method() -> String {
+    "POST".to_string()
+}
+
+fn default_response_format() -> String {
+    "wav".to_string()
+}
+
+fn default_version() -> String {
+    "1.0.0".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Voice metadata declared inside a TTS plugin manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginVoiceSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_multi_locale")]
+    pub locale: String,
+}
+
+fn default_multi_locale() -> String {
+    "multi".to_string()
+}
+
+/// Declarative manifest for a CollieCut TTS or Delogo plugin (`.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColliePluginManifest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub name_zh: Option<String>,
+    pub category: PluginCategory,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default)]
+    pub runtime: PluginRuntime,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub description_zh: Option<String>,
+    #[serde(default)]
+    pub requires_api_key: bool,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_base_url: Option<String>,
+    #[serde(default)]
+    pub voices: Vec<PluginVoiceSpec>,
+    #[serde(default)]
+    pub transport: Option<PluginTransport>,
+    #[serde(default = "default_true")]
+    pub available: bool,
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
+}
+
+/// Returns the canonical directory where CollieCut stores imported user plugin manifests.
+pub fn default_plugins_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("COLLIECUT_PLUGINS_DIR") {
+        let p = PathBuf::from(override_dir);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("CollieCut")
+            .join("plugins");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))
+    {
+        return PathBuf::from(appdata).join("CollieCut").join("plugins");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("colliecut").join("plugins");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("colliecut")
+            .join("plugins");
+    }
+    std::env::temp_dir().join("colliecut-plugins")
+}
+
+/// Returns all search directories for user-installed plugin manifests.
+pub fn plugin_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![default_plugins_dir()];
+    if let Some(home) = std::env::var_os("HOME") {
+        let xdg_fallback = PathBuf::from(home)
+            .join(".config")
+            .join("colliecut")
+            .join("plugins");
+        if !dirs.contains(&xdg_fallback) {
+            dirs.push(xdg_fallback);
+        }
+    }
+    dirs
+}
+
+/// Discovers all valid `.json` plugin manifests from user plugin directories.
+pub fn discover_user_plugins() -> Vec<ColliePluginManifest> {
+    discover_user_plugins_in(&plugin_search_dirs())
+}
+
+/// Discovers all valid `.json` plugin manifests inside the provided directories.
+pub fn discover_user_plugins_in(dirs: &[PathBuf]) -> Vec<ColliePluginManifest> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(mut manifest) = serde_json::from_str::<ColliePluginManifest>(&raw) else {
+                continue;
+            };
+            let id = manifest.id.trim().to_string();
+            if id.is_empty() || !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            manifest.id = id;
+            manifest.source_path = Some(path);
+            manifest.available = true;
+            out.push(manifest);
+        }
+    }
+
+    out
+}
+
+/// Validates and copies an external `.json` plugin manifest into [`default_plugins_dir`].
+pub fn install_plugin_manifest(src: &Path) -> Result<ColliePluginManifest, SpeechError> {
+    install_plugin_manifest_to(src, &default_plugins_dir())
+}
+
+/// Validates and copies an external `.json` plugin manifest into `target_dir`.
+pub fn install_plugin_manifest_to(
+    src: &Path,
+    target_dir: &Path,
+) -> Result<ColliePluginManifest, SpeechError> {
+    if !src.is_file() {
+        return Err(SpeechError::MissingFile(src.display().to_string()));
+    }
+    let raw = fs::read_to_string(src)?;
+    let mut manifest: ColliePluginManifest = serde_json::from_str(&raw)
+        .map_err(|e| SpeechError::Parse(format!("invalid plugin manifest JSON: {e}")))?;
+
+    manifest.id = manifest.id.trim().to_string();
+    manifest.name = manifest.name.trim().to_string();
+    if manifest.id.is_empty() {
+        return Err(SpeechError::Parse(
+            "plugin manifest requires a non-empty `id`".into(),
+        ));
+    }
+    if manifest.name.is_empty() {
+        return Err(SpeechError::Parse(
+            "plugin manifest requires a non-empty `name`".into(),
+        ));
+    }
+    if manifest.transport.is_none() {
+        return Err(SpeechError::Parse(
+            "external plugin manifest must define a `transport` (`cli` or `http`)".into(),
+        ));
+    }
+
+    fs::create_dir_all(target_dir)?;
+    let safe_id: String = manifest
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dest = target_dir.join(format!("{safe_id}.json"));
+    let pretty = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| SpeechError::Parse(format!("failed to serialize plugin manifest: {e}")))?;
+    fs::write(&dest, pretty)?;
+    manifest.source_path = Some(dest);
+    manifest.available = true;
+    Ok(manifest)
+}
+
+/// Looks up a user-installed plugin manifest by `id`.
+pub fn find_user_plugin(id: &str) -> Option<ColliePluginManifest> {
+    let target = id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    discover_user_plugins()
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(target))
+}
+
+/// Checks if a binary exists either on `PATH` or common macOS/Linux user bin directories.
+pub fn resolve_tool_binary(candidates: &[&str]) -> Option<PathBuf> {
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        extra_dirs.push(h.join(".local").join("bin"));
+        extra_dirs.push(h.join(".cargo").join("bin"));
+        extra_dirs.push(h.join("bin"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        extra_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let p = PathBuf::from(profile);
+            extra_dirs.push(p.join(".local").join("bin"));
+            extra_dirs.push(p.join(".cargo").join("bin"));
+        }
+    }
+
+    let path_var = std::env::var_os("PATH");
+    let path_dirs: Vec<PathBuf> = path_var
+        .as_deref()
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+
+    for &name in candidates {
+        let direct = PathBuf::from(name);
+        if direct.is_absolute() && direct.is_file() {
+            return Some(direct);
+        }
+        for dir in path_dirs.iter().chain(extra_dirs.iter()) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let exe = dir.join(format!("{name}.exe"));
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if `edge-tts` or `uvx` is discoverable on this machine.
+pub fn is_edge_neural_available() -> bool {
+    resolve_tool_binary(&["edge-tts", "uvx"]).is_some()
+}
+
+/// Returns the first detected local open-source neural TTS CLI (`kokoro-tts`, `sherpa-onnx-offline-tts`, `piper`).
+pub fn detect_local_neural_binary() -> Option<(&'static str, PathBuf)> {
+    for name in ["kokoro-tts", "sherpa-onnx-offline-tts", "piper"] {
+        if let Some(path) = resolve_tool_binary(&[name]) {
+            return Some((name, path));
+        }
+    }
+    None
+}
+
+/// Returns true if an external binary can be invoked cleanly with `--help` or `--version`.
+pub fn binary_responds(bin: &Path) -> bool {
+    Command::new(bin)
+        .arg("--help")
+        .output()
+        .map(|o| o.status.success() || !o.stdout.is_empty() || !o.stderr.is_empty())
+        .unwrap_or(false)
+}
+
+/// Built-in catalog of TTS and Delogo plugins shipped with CollieCut.
+pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
+    let edge_avail = is_edge_neural_available();
+    let local_neural_avail = detect_local_neural_binary().is_some();
+    let aliyun_key_set = std::env::var("DASHSCOPE_API_KEY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+
+    vec![
+        // ── TTS Plugins ─────────────────────────────────────────────────────
+        ColliePluginManifest {
+            id: "edge_neural".to_string(),
+            name: "Edge Neural TTS (Free)".to_string(),
+            name_zh: Some("Edge 免费神经语音（推荐）".to_string()),
+            category: PluginCategory::Tts,
+            version: "2.0.0".to_string(),
+            runtime: PluginRuntime::LocalCli,
+            description: "Free Microsoft neural voices via edge-tts / uvx with natural ad & storytelling cadence.".to_string(),
+            description_zh: Some("免费微软神经语音（edge-tts / uvx），自然广告男声与播音女声，开箱即用。".to_string()),
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: None,
+            voices: vec![
+                PluginVoiceSpec { id: "zh-CN-YunjianNeural".into(), label: "云健 · 磁性广告男声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "zh-CN-YunxiNeural".into(), label: "云希 · 阳光叙事男声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "zh-CN-XiaoxiaoNeural".into(), label: "晓晓 · 温暖自然女声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "zh-CN-XiaoyiNeural".into(), label: "晓伊 · 灵动解说女声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "zh-CN-YunyangNeural".into(), label: "云扬 · 专业新闻男声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "en-US-AndrewNeural".into(), label: "Andrew · Warm Narrator (en-US)".into(), locale: "en-US".into() },
+                PluginVoiceSpec { id: "en-US-AriaNeural".into(), label: "Aria · Expressive Female (en-US)".into(), locale: "en-US".into() },
+                PluginVoiceSpec { id: "en-GB-SoniaNeural".into(), label: "Sonia · Crisp British (en-GB)".into(), locale: "en-GB".into() },
+            ],
+            transport: None,
+            available: edge_avail,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "aliyun_dashscope".to_string(),
+            name: "Aliyun Bailian CosyVoice".to_string(),
+            name_zh: Some("阿里云百炼 CosyVoice（云端）".to_string()),
+            category: PluginCategory::Tts,
+            version: "2.0.0".to_string(),
+            runtime: PluginRuntime::CloudHttp,
+            description: "Alibaba Cloud DashScope CosyVoice v2 ultra-natural Chinese & English neural speech.".to_string(),
+            description_zh: Some("阿里云百炼 CosyVoice v2 高拟真情绪配音，支持龙小淳、龙小夏、龙老铁等精品音色。".to_string()),
+            requires_api_key: true,
+            api_key_env: Some("DASHSCOPE_API_KEY".to_string()),
+            default_model: Some("cosyvoice-v2".to_string()),
+            default_base_url: Some("https://dashscope.aliyuncs.com/compatible-mode/v1".to_string()),
+            voices: vec![
+                PluginVoiceSpec { id: "longxiaochun".into(), label: "龙小淳 · 知性广告女声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "longxiaoxia".into(), label: "龙小夏 · 沉稳纪录片女声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "longcheng".into(), label: "龙橙 · 活力解说男声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "longshu".into(), label: "龙书 · 磁性有声书男声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "longlaotie".into(), label: "龙老铁 · 幽默东北男声 (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "longwan".into(), label: "龙婉 · 温柔叙事女声 (zh-CN)".into(), locale: "zh-CN".into() },
+            ],
+            transport: None,
+            available: aliyun_key_set,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "local_neural".to_string(),
+            name: "Local Open-Source Neural TTS".to_string(),
+            name_zh: Some("本地开源神经语音 (Kokoro / Sherpa / Piper)".to_string()),
+            category: PluginCategory::Tts,
+            version: "2.0.0".to_string(),
+            runtime: PluginRuntime::LocalCli,
+            description: "100% offline open-source neural TTS auto-detecting kokoro-tts, sherpa-onnx-offline-tts, or piper.".to_string(),
+            description_zh: Some("100% 离线开源神经语音，自动检测本机 kokoro-tts / sherpa-onnx / piper。".to_string()),
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: None,
+            voices: vec![
+                PluginVoiceSpec { id: "auto".into(), label: "Auto · 默认开源音色".into(), locale: "auto".into() },
+                PluginVoiceSpec { id: "zf_xiaoxiao".into(), label: "Kokoro · zf_xiaoxiao (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "zm_yunjian".into(), label: "Kokoro · zm_yunjian (zh-CN)".into(), locale: "zh-CN".into() },
+                PluginVoiceSpec { id: "af_heart".into(), label: "Kokoro · af_heart (en-US)".into(), locale: "en-US".into() },
+            ],
+            transport: None,
+            available: local_neural_avail,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "openai_compat".to_string(),
+            name: "OpenAI-Compatible TTS API".to_string(),
+            name_zh: Some("OpenAI 兼容接口（自托管/云端）".to_string()),
+            category: PluginCategory::Tts,
+            version: "2.0.0".to_string(),
+            runtime: PluginRuntime::CloudHttp,
+            description: "Any /v1/audio/speech endpoint: OpenAI TTS, Fish-Speech, ChatTTS, CosyVoice self-hosted, SiliconFlow.".to_string(),
+            description_zh: Some("兼容任意 /v1/audio/speech 服务：OpenAI、Fish-Speech、ChatTTS、硅基流动等。".to_string()),
+            requires_api_key: true,
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            default_model: Some("tts-1".to_string()),
+            default_base_url: Some("https://api.openai.com/v1".to_string()),
+            voices: vec![
+                PluginVoiceSpec { id: "nova".into(), label: "Nova (Warm / Natural)".into(), locale: "multi".into() },
+                PluginVoiceSpec { id: "onyx".into(), label: "Onyx (Deep Male)".into(), locale: "multi".into() },
+                PluginVoiceSpec { id: "coral".into(), label: "Coral (Expressive)".into(), locale: "multi".into() },
+                PluginVoiceSpec { id: "alloy".into(), label: "Alloy (Balanced)".into(), locale: "multi".into() },
+            ],
+            transport: None,
+            available: true,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "local_system".to_string(),
+            name: "System Built-in Offline TTS".to_string(),
+            name_zh: Some("系统内置离线语音（零依赖）".to_string()),
+            category: PluginCategory::Tts,
+            version: "2.0.0".to_string(),
+            runtime: PluginRuntime::Builtin,
+            description: "Built-in OS speech synthesizer (macOS say / Windows SAPI / Linux espeak-ng), zero setup.".to_string(),
+            description_zh: Some("操作系统原生离线语音（macOS say / Windows SAPI / Linux espeak-ng），断网可用。".to_string()),
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: None,
+            voices: vec![],
+            transport: None,
+            available: true,
+            source_path: None,
+        },
+        // ── Delogo / Watermark Removal Plugins ──────────────────────────────
+        ColliePluginManifest {
+            id: "gpu_delogo".to_string(),
+            name: "GPU Edge Inpaint (Built-in)".to_string(),
+            name_zh: Some("GPU 智能边界修补（内置 60fps）".to_string()),
+            category: PluginCategory::Delogo,
+            version: "2.0.0".to_string(),
+            runtime: PluginRuntime::Builtin,
+            description: "Real-time 60fps wgpu Coons-patch 4-edge bilinear inpainting with feathered edges. Works on both video and images.".to_string(),
+            description_zh: Some("内置 60fps GPU 实时四边双线性修补（Coons-patch）+ 边缘羽化，视频和图片通用，零额外依赖。".to_string()),
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: None,
+            voices: vec![],
+            transport: None,
+            available: true,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "gpu_blur".to_string(),
+            name: "GPU Soft Blur (Built-in)".to_string(),
+            name_zh: Some("GPU 柔和模糊遮盖（内置 60fps）".to_string()),
+            category: PluginCategory::Delogo,
+            version: "2.0.0".to_string(),
+            runtime: PluginRuntime::Builtin,
+            description: "Real-time GPU Gaussian-style soft blur over the watermark rectangle.".to_string(),
+            description_zh: Some("内置 GPU 实时柔和模糊，适合半透明台标或隐私文字遮盖。".to_string()),
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: None,
+            voices: vec![],
+            transport: None,
+            available: true,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "gpu_mosaic".to_string(),
+            name: "GPU Mosaic (Built-in)".to_string(),
+            name_zh: Some("GPU 马赛克遮盖（内置 60fps）".to_string()),
+            category: PluginCategory::Delogo,
+            version: "2.0.0".to_string(),
+            runtime: PluginRuntime::Builtin,
+            description: "Real-time GPU pixel mosaic redaction over the selected region.".to_string(),
+            description_zh: Some("内置 GPU 实时马赛克，适合快速打码敏感信息与角标。".to_string()),
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: None,
+            voices: vec![],
+            transport: None,
+            available: true,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "local_ai_lama".to_string(),
+            name: "Local AI Inpaint (IOPaint / LaMa)".to_string(),
+            name_zh: Some("本地 AI 深度修补（IOPaint / LaMa 插件）".to_string()),
+            category: PluginCategory::Delogo,
+            version: "1.0.0".to_string(),
+            runtime: PluginRuntime::LocalCli,
+            description: "Pluggable local AI inpainting backend (import a JSON manifest pointing to iopaint or lama-cleaner).".to_string(),
+            description_zh: Some("可扩展本地 AI 去水印插件位，导入 IOPaint / LaMa JSON 清单后启用。".to_string()),
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: Some("lama".to_string()),
+            default_base_url: None,
+            voices: vec![],
+            transport: None,
+            available: resolve_tool_binary(&["iopaint", "lama-cleaner"]).is_some(),
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "aliyun_viapi".to_string(),
+            name: "Aliyun VIAPI Watermark Removal".to_string(),
+            name_zh: Some("阿里云视觉智能去水印（云端插件）".to_string()),
+            category: PluginCategory::Delogo,
+            version: "1.0.0".to_string(),
+            runtime: PluginRuntime::CloudHttp,
+            description: "Pluggable Alibaba Cloud VIAPI image/video logo removal endpoint (import JSON manifest with your gateway).".to_string(),
+            description_zh: Some("可扩展阿里云视觉智能去水印插件位，导入自定义 JSON 清单后即可一键调用。".to_string()),
+            requires_api_key: true,
+            api_key_env: Some("ALIYUN_VIAPI_KEY".to_string()),
+            default_model: Some("EraseVideoLogo".to_string()),
+            default_base_url: Some("https://videoenhan.cn-shanghai.aliyuncs.com".to_string()),
+            voices: vec![],
+            transport: None,
+            available: false,
+            source_path: None,
+        },
+    ]
+}
+
+/// Returns built-in plugins merged with user-installed plugins from [`plugin_search_dirs`].
+pub fn all_plugins() -> Vec<ColliePluginManifest> {
+    let mut catalog = builtin_plugin_catalog();
+    let user_plugins = discover_user_plugins();
+    for up in user_plugins {
+        if let Some(existing) = catalog
+            .iter_mut()
+            .find(|p| p.id.eq_ignore_ascii_case(&up.id))
+        {
+            *existing = up;
+        } else {
+            catalog.push(up);
+        }
+    }
+    catalog
+}
+
+/// Returns plugins filtered by [`PluginCategory`].
+pub fn plugins_by_category(category: PluginCategory) -> Vec<ColliePluginManifest> {
+    all_plugins()
+        .into_iter()
+        .filter(|p| p.category == category)
+        .collect()
+}
+
+/// Renders a template string replacing `{{key}}` placeholders from `vars`.
+pub fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> String {
+    let mut out = template.to_string();
+    for (k, v) in vars {
+        out = out.replace(&format!("{{{{{k}}}}}"), v);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_catalog_exposes_tts_and_delogo_plugins() {
+        let catalog = builtin_plugin_catalog();
+        assert!(catalog.iter().any(|p| p.id == "edge_neural" && p.category == PluginCategory::Tts));
+        assert!(catalog.iter().any(|p| p.id == "aliyun_dashscope" && p.category == PluginCategory::Tts));
+        assert!(catalog.iter().any(|p| p.id == "gpu_delogo" && p.category == PluginCategory::Delogo && p.available));
+        assert!(catalog.iter().any(|p| p.id == "aliyun_viapi" && p.category == PluginCategory::Delogo));
+    }
+
+    #[test]
+    fn install_and_discover_custom_tts_plugin_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_plugin_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src_my_tts.json");
+        let manifest_json = r#"{
+            "id": "my_custom_tts",
+            "name": "My Custom TTS",
+            "name_zh": "我的自定义配音插件",
+            "category": "tts",
+            "runtime": "local_cli",
+            "description": "Test custom CLI TTS plugin",
+            "voices": [{"id": "narrator", "label": "Narrator", "locale": "zh-CN"}],
+            "transport": {
+                "kind": "cli",
+                "command": "echo",
+                "args": ["{{text}}", "{{out}}"]
+            }
+        }"#;
+        fs::write(&src, manifest_json).unwrap();
+
+        let install_dir = dir.join("installed");
+        let installed = install_plugin_manifest_to(&src, &install_dir).unwrap();
+        assert_eq!(installed.id, "my_custom_tts");
+        assert!(installed.source_path.as_ref().unwrap().is_file());
+
+        let discovered = discover_user_plugins_in(&[install_dir]);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "my_custom_tts");
+        assert_eq!(discovered[0].voices.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_rejects_manifest_without_transport() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_plugin_bad_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("bad.json");
+        fs::write(&src, r#"{"id":"x","name":"X","category":"tts"}"#).unwrap();
+        let err = install_plugin_manifest_to(&src, &dir.join("out")).unwrap_err();
+        assert!(err.to_string().contains("transport"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_renderer_substitutes_all_vars() {
+        let mut vars = BTreeMap::new();
+        vars.insert("text", "Hello".to_string());
+        vars.insert("voice", "zh-CN-YunjianNeural".to_string());
+        let rendered = render_template("--voice {{voice}} --text {{text}}", &vars);
+        assert_eq!(rendered, "--voice zh-CN-YunjianNeural --text Hello");
+    }
+}

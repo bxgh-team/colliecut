@@ -105,3 +105,55 @@ fn gpu_shader_renders_chroma_key_rounded_corners_vignette_grain_and_transitions(
         assert_eq!(out.len(), 64 * 64 * 4);
     }
 }
+
+#[test]
+fn gpu_delogo_edge_inpaint_erases_bright_watermark_on_dark_background() {
+    let mut comp = GpuCompositor::new_headless().expect("headless GPU compositor");
+    let (w, h) = (128u32, 128u32);
+    // Deep forest green background with a harsh bright white watermark box in the top-right quadrant.
+    let mut src_rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let in_wm = (76..114).contains(&x) && (16..38).contains(&y);
+            if in_wm {
+                src_rgba[idx] = 250;
+                src_rgba[idx + 1] = 250;
+                src_rgba[idx + 2] = 250;
+                src_rgba[idx + 3] = 255;
+            } else {
+                src_rgba[idx] = 22;
+                src_rgba[idx + 1] = 68;
+                src_rgba[idx + 2] = 36;
+                src_rgba[idx + 3] = 255;
+            }
+        }
+    }
+
+    let mut layer = RenderLayer::rgba(&src_rgba, w, h);
+    layer.effects.delogo_mode = 1; // EdgeInpaint (Coons patch)
+    layer.effects.delogo_rect = [74.0 / 128.0, 14.0 / 128.0, 42.0 / 128.0, 26.0 / 128.0];
+    layer.effects.delogo_feather = 0.01;
+
+    let out = comp
+        .render_layers_offscreen_rgba(w, h, &[layer])
+        .expect("delogo render");
+    // Center of the erased watermark at (95, 27) must match the dark green background, NOT white!
+    let wm_center = ((27 * w + 95) * 4) as usize;
+    assert!(
+        out[wm_center] < 45 && out[wm_center + 1] < 95 && out[wm_center + 2] < 60,
+        "watermark center should be cleanly inpainted to dark green, got {:?}",
+        &out[wm_center..wm_center + 4]
+    );
+
+    // SoftBlur (mode 2) and Mosaic (mode 3) also run cleanly.
+    for mode in [2u32, 3u32] {
+        let mut l2 = RenderLayer::rgba(&src_rgba, w, h);
+        l2.effects.delogo_mode = mode;
+        l2.effects.delogo_rect = layer.effects.delogo_rect;
+        let rendered = comp
+            .render_layers_offscreen_rgba(w, h, &[l2])
+            .expect("delogo alt mode render");
+        assert_eq!(rendered.len(), (w * h * 4) as usize);
+    }
+}

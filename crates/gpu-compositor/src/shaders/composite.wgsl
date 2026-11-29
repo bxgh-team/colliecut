@@ -52,8 +52,15 @@ struct LayerUniforms {
 
     transition_progress: f32,
     canvas_aspect: f32,
-    _pad0: u32,
-    _pad1: u32,
+    // 0 = Off, 1 = EdgeInpaint (Coons patch), 2 = SoftBlur, 3 = Mosaic
+    delogo_mode: u32,
+    delogo_feather: f32,
+
+    // Normalized source UV rectangle for GPU watermark / logo removal
+    delogo_x: f32,
+    delogo_y: f32,
+    delogo_w: f32,
+    delogo_h: f32,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -340,6 +347,82 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     var graded = sampled.rgb;
     var src_alpha = sampled.a;
+
+    // Real-time GPU Delogo / Watermark Removal in source UV space.
+    if (params.delogo_mode != 0u && in_bounds) {
+        let rx = clamp(params.delogo_x, 0.0, 0.995);
+        let ry = clamp(params.delogo_y, 0.0, 0.995);
+        let rw = clamp(params.delogo_w, 0.004, 1.0 - rx);
+        let rh = clamp(params.delogo_h, 0.004, 1.0 - ry);
+        let u = (sample_uv.x - rx) / rw;
+        let v = (sample_uv.y - ry) / rh;
+        if (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) {
+            let edge_dist = min(min(u, 1.0 - u) * rw, min(v, 1.0 - v) * rh);
+            let feather = clamp(params.delogo_feather, 0.001, 0.08);
+            let blend = smoothstep(0.0, feather, edge_dist);
+            var clean_rgb = graded;
+            if (params.delogo_mode == 1u) {
+                // Coons-patch 4-edge bilinear inpainting sampled just outside the logo box
+                // with 3-tap tangential smoothing to suppress single-pixel streaks.
+                let pad = 0.006;
+                let x0 = max(rx - pad, 0.0);
+                let x1 = min(rx + rw + pad, 1.0);
+                let y0 = max(ry - pad, 0.0);
+                let y1 = min(ry + rh + pad, 1.0);
+                let dt = 0.005;
+
+                let c_l = (
+                    sample_source_sdr(vec2<f32>(x0, clamp(sample_uv.y - dt, 0.0, 1.0))).rgb
+                    + sample_source_sdr(vec2<f32>(x0, sample_uv.y)).rgb * 2.0
+                    + sample_source_sdr(vec2<f32>(x0, clamp(sample_uv.y + dt, 0.0, 1.0))).rgb
+                ) * 0.25;
+                let c_r = (
+                    sample_source_sdr(vec2<f32>(x1, clamp(sample_uv.y - dt, 0.0, 1.0))).rgb
+                    + sample_source_sdr(vec2<f32>(x1, sample_uv.y)).rgb * 2.0
+                    + sample_source_sdr(vec2<f32>(x1, clamp(sample_uv.y + dt, 0.0, 1.0))).rgb
+                ) * 0.25;
+                let c_t = (
+                    sample_source_sdr(vec2<f32>(clamp(sample_uv.x - dt, 0.0, 1.0), y0)).rgb
+                    + sample_source_sdr(vec2<f32>(sample_uv.x, y0)).rgb * 2.0
+                    + sample_source_sdr(vec2<f32>(clamp(sample_uv.x + dt, 0.0, 1.0), y0)).rgb
+                ) * 0.25;
+                let c_b = (
+                    sample_source_sdr(vec2<f32>(clamp(sample_uv.x - dt, 0.0, 1.0), y1)).rgb
+                    + sample_source_sdr(vec2<f32>(sample_uv.x, y1)).rgb * 2.0
+                    + sample_source_sdr(vec2<f32>(clamp(sample_uv.x + dt, 0.0, 1.0), y1)).rgb
+                ) * 0.25;
+
+                let c_tl = sample_source_sdr(vec2<f32>(x0, y0)).rgb;
+                let c_tr = sample_source_sdr(vec2<f32>(x1, y0)).rgb;
+                let c_bl = sample_source_sdr(vec2<f32>(x0, y1)).rgb;
+                let c_br = sample_source_sdr(vec2<f32>(x1, y1)).rgb;
+
+                let h = mix(c_l, c_r, u);
+                let vert = mix(c_t, c_b, v);
+                let bilinear = mix(mix(c_tl, c_tr, u), mix(c_bl, c_br, u), v);
+                clean_rgb = clamp(h + vert - bilinear, vec3<f32>(0.0), vec3<f32>(1.0));
+            } else if (params.delogo_mode == 2u) {
+                // Soft 9-tap blur inside the region.
+                let r = max(max(rw, rh) * 0.16, 0.012);
+                let s0 = sample_source_sdr(sample_uv).rgb;
+                let s1 = sample_source_sdr(sample_uv + vec2<f32>(r, 0.0)).rgb;
+                let s2 = sample_source_sdr(sample_uv + vec2<f32>(-r, 0.0)).rgb;
+                let s3 = sample_source_sdr(sample_uv + vec2<f32>(0.0, r)).rgb;
+                let s4 = sample_source_sdr(sample_uv + vec2<f32>(0.0, -r)).rgb;
+                let s5 = sample_source_sdr(sample_uv + vec2<f32>(r * 0.7, r * 0.7)).rgb;
+                let s6 = sample_source_sdr(sample_uv + vec2<f32>(-r * 0.7, r * 0.7)).rgb;
+                let s7 = sample_source_sdr(sample_uv + vec2<f32>(r * 0.7, -r * 0.7)).rgb;
+                let s8 = sample_source_sdr(sample_uv + vec2<f32>(-r * 0.7, -r * 0.7)).rgb;
+                clean_rgb = (s0 * 2.0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8) / 10.0;
+            } else {
+                // Crisp pixel mosaic redaction.
+                let grid = vec2<f32>(96.0, 54.0);
+                let q_uv = (floor(sample_uv * grid) + vec2<f32>(0.5)) / grid;
+                clean_rgb = sample_source_sdr(q_uv).rgb;
+            }
+            graded = mix(graded, clean_rgb, blend);
+        }
+    }
 
     // Rounded-corner PiP SDF mask in layer UV space [0, 1]^2.
     if (params.corner_radius > 0.001 && in_bounds) {
