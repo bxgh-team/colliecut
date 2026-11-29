@@ -37,7 +37,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, LayerId, Order, Rect, Stroke, pos2, vec2,
 };
 use gpu_compositor::wgpu;
-use magic_agent::{MagicConfig, MagicMode, MagicPointers, run_magic_on_draft};
+use magic_agent::{MagicConfig, MagicMode, MagicOutcome, MagicPointers, run_magic_on_draft};
 use media_engine::{DecodeBackend, PreviewScale};
 use project_model::{ClipKind, ClipTransform, Transition, TransitionKind};
 use timeline_engine::{PlaybackTelemetry, TimelineDecoderPool};
@@ -139,7 +139,11 @@ fn paint_act2_export_badge(painter: &egui::Painter, screen: Rect, act2_t: f32) {
     }
 
     let slide_y = (1.0 - cubic_ease_out((act2_t - 0.30).clamp(0.0, 0.5) / 0.5)) * 10.0;
-    let label = "CollieCut 成片直出  ·  4.2s AI 自动卡拍";
+    let label = if std::env::var_os("COLLIECUT_PROMO_PROJECT").is_some() {
+        "CollieCut 成片直出  ·  GPU 实时去水印 · 神经语音配音"
+    } else {
+        "CollieCut 成片直出  ·  4.2s AI 自动卡拍"
+    };
     let font = FontId::proportional(14.0);
     let galley = painter.layout_no_wrap(label.to_string(), font, with_alpha(Color32::WHITE, alpha));
 
@@ -284,8 +288,8 @@ fn paint_brand_endcard(
         let y_shift = (1.0 - pills_u) * 12.0;
         let specs: [(&str, Color32); 4] = [
             ("多光标 AI 自动剪辑", Color32::from_rgb(0x9B, 0x5D, 0xF7)),
-            ("130 BPM 智能卡拍", Color32::from_rgb(0x34, 0xD3, 0x99)),
-            ("黄金时刻 GPU 调色", Color32::from_rgb(0xFB, 0xBF, 0x24)),
+            ("GPU 实时去水印", Color32::from_rgb(0x34, 0xD3, 0x99)),
+            ("插件化神经语音", Color32::from_rgb(0xFB, 0xBF, 0x24)),
             ("MIT 开源 · 跨平台", Color32::from_rgb(0x38, 0xBD, 0xF8)),
         ];
         let pill_font = FontId::proportional(14.0);
@@ -355,31 +359,200 @@ fn paint_brand_endcard(
 }
 
 fn main() -> anyhow::Result<()> {
+    let custom_proj_env = std::env::var_os("COLLIECUT_PROMO_PROJECT").map(PathBuf::from);
+    let custom_audio_env = std::env::var_os("COLLIECUT_PROMO_AUDIO").map(PathBuf::from);
+    let custom_intro_vo_env = std::env::var_os("COLLIECUT_PROMO_INTRO_VO").map(PathBuf::from);
+    let custom_out_env = std::env::var_os("COLLIECUT_PROMO_OUT").map(PathBuf::from);
+
     let pack_dir = PathBuf::from("/Users/weiwu/Downloads/collie_promo_pack");
-    let project_path = pack_dir.join("CollieCut_Live_Demo.ccut.json");
+    let project_path = custom_proj_env
+        .clone()
+        .unwrap_or_else(|| pack_dir.join("CollieCut_Live_Demo.ccut.json"));
     let bgm_path = pack_dir.join("Arulo - Cat Walk.mp3");
-    let raw_video_path = pack_dir.join("_raw_official_3act_1080p60.mp4");
-    let final_mp4_path = pack_dir.join("CollieCut_Official_Promo_16x9.mp4");
+    let raw_video_path = custom_out_env
+        .as_ref()
+        .map(|p| p.with_extension("raw_1080p60.mp4"))
+        .unwrap_or_else(|| pack_dir.join("_raw_official_3act_1080p60.mp4"));
+    let final_mp4_path = custom_out_env
+        .clone()
+        .unwrap_or_else(|| pack_dir.join("CollieCut_Official_Promo_16x9.mp4"));
     let final_9x16_path = pack_dir.join("CollieCut_Official_Promo_9x16.mp4");
 
-    // 1. Initialize EditorState in Chinese (PingFang SC aligned baselines) & open Live Demo project
+    // 1. Initialize EditorState in Chinese (PingFang SC aligned baselines) & open project
     let mut state = EditorState::new();
     state.lang = Lang::ZhCn;
     state.show_telemetry_hud = false;
     state.open_project(&project_path)?;
-    let mut base_project = state.active_project().clone();
-    base_project.name = "边牧高光 · CollieCut".to_string();
-    state.history = project_model::ProjectHistory::new(base_project.clone());
-    println!(
-        "Loaded {}: {} assets, {} clips",
-        project_path.display(),
-        base_project.assets.len(),
-        base_project.clips.len()
-    );
+
+    let (base_project, edited_project, outcome, v1_ids, music_source_start_s, fullscreen_film_secs) =
+        if custom_proj_env.is_some() {
+            let mut edited = state.active_project().clone();
+            edited.name = "CollieCut 官方宣传片 · v3".to_string();
+            let mut base = edited.clone();
+            base.clips.clear();
+            base.captions = None;
+            base.markers.clear();
+            state.history = project_model::ProjectHistory::new(base.clone());
+
+            let v1_ids: Vec<_> = edited
+                .clips
+                .iter()
+                .filter(|c| matches!(c.kind, ClipKind::Video | ClipKind::Image))
+                .map(|c| c.id.clone())
+                .collect();
+            let visual_end_s = edited
+                .clips
+                .iter()
+                .filter(|c| matches!(c.kind, ClipKind::Video | ClipKind::Image))
+                .map(|c| c.end_us())
+                .max()
+                .unwrap_or(edited.duration_us()) as f32
+                / 1_000_000.0;
+            let shot_count = v1_ids.len();
+            let summary = format!(
+                "已完成 {:.0} 秒 AI 成片：{shot_count} 镜头 · Edge 神经配音 · GPU 实时去水印 · -14 LUFS。",
+                visual_end_s
+            );
+            let outcome = MagicOutcome {
+                updated_project: Some(edited.clone()),
+                summary,
+                tool_calls_used: 28,
+                changed: true,
+                mode: MagicMode::AiAgent,
+            };
+            let full_secs = (visual_end_s - UI_PLAY_SECS - ZOOM_SECS).max(6.0);
+            println!(
+                "Loaded custom 3-Act project {}: {} assets, {} visual shots, visual_end={visual_end_s:.2}s",
+                project_path.display(),
+                edited.assets.len(),
+                shot_count
+            );
+            (base, edited, outcome, v1_ids, 0.0f64, full_secs)
+        } else {
+            let mut base_project = state.active_project().clone();
+            base_project.name = "边牧高光 · CollieCut".to_string();
+            state.history = project_model::ProjectHistory::new(base_project.clone());
+            println!(
+                "Loaded {}: {} assets, {} clips",
+                project_path.display(),
+                base_project.assets.len(),
+                base_project.clips.len()
+            );
+
+            // 3. Run CollieCut's real AI Magic beat-cut on an isolated draft!
+            println!("Running real CollieCut AI Magic beat-cut on isolated draft...");
+            let cancel = AtomicBool::new(false);
+            let mut outcome = run_magic_on_draft(
+                &base_project,
+                &MagicPointers::default(),
+                "欢快卡拍，18秒，黄金时刻，标题 CollieCut",
+                MagicMode::FastBeatCut,
+                &MagicConfig::default(),
+                None,
+                None,
+                DecodeBackend::Auto,
+                true,
+                &cancel,
+                |ev| println!("  [Magic] {ev:?}"),
+            )?;
+
+            let mut edited_project = outcome
+                .updated_project
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Magic beat-cut produced no updated project"))?;
+            edited_project.name = "边牧高光 · CollieCut".to_string();
+            let primary_audio_track = edited_project.audio_tracks.first().map(|t| t.id.clone());
+            let asset_names: std::collections::HashMap<_, _> = edited_project
+                .assets
+                .iter()
+                .map(|a| (a.id.clone(), a.name.clone()))
+                .collect();
+
+            let mut v1_ids = Vec::new();
+            for clip in &mut edited_project.clips {
+                if clip.kind == ClipKind::Video {
+                    v1_ids.push(clip.id.clone());
+                    let grade = clip.grade.get_or_insert_with(Default::default);
+                    grade.look = "golden_hour".to_string();
+                    grade.exposure = 0.08;
+                    grade.contrast = 1.08;
+                    grade.saturation = 1.12;
+                    let name = clip
+                        .asset_id
+                        .as_ref()
+                        .and_then(|id| asset_names.get(id))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    clip.transform = Some(if name.contains("05_crouch") {
+                        ClipTransform {
+                            scale: 1.26,
+                            x: 0.0,
+                            y: 0.02,
+                            zoom: None,
+                        }
+                    } else {
+                        ClipTransform {
+                            scale: 1.18,
+                            x: 0.0,
+                            y: -0.015,
+                            zoom: None,
+                        }
+                    });
+                } else if clip.kind == ClipKind::Audio {
+                    if let Some(ref a1) = primary_audio_track {
+                        clip.track_id = a1.clone();
+                    }
+                } else if clip.kind == ClipKind::Text {
+                    clip.text.text = "CollieCut".to_string();
+                    clip.text.size = 96.0;
+                    clip.text.bold = true;
+                    clip.text.x = 0.5;
+                    clip.text.y = 0.80;
+                    clip.fade_in_us = 250_000;
+                    clip.fade_out_us = 250_000;
+                }
+            }
+            for (idx, cid) in v1_ids.iter().enumerate() {
+                if let Some(c) = edited_project.clips.iter_mut().find(|c| &c.id == cid) {
+                    if idx == 0 {
+                        c.source_start_us = 1_650_000;
+                        c.speed = 0.85;
+                        c.fade_in_us = 0;
+                    } else if idx % 2 == 1 {
+                        c.transition_in = Some(Transition {
+                            kind: TransitionKind::CrossDissolve,
+                            duration_us: 350_000,
+                        });
+                    }
+                }
+            }
+
+            let music_source_start_s = edited_project
+                .clips
+                .iter()
+                .find(|c| c.kind == ClipKind::Audio)
+                .map(|c| c.source_start_us as f64 / 1_000_000.0)
+                .unwrap_or(0.0);
+            let shot_count = v1_ids.len();
+            let total_cut_secs = edited_project.duration_us() as f64 / 1_000_000.0;
+            outcome.updated_project = Some(edited_project.clone());
+            outcome.summary = format!(
+                "已完成 {:.0} 秒边牧卡拍剪辑：{shot_count} 个镜头 · 130 BPM 拍点对齐 · 黄金时刻调色。",
+                total_cut_secs
+            );
+            (
+                base_project,
+                edited_project,
+                outcome,
+                v1_ids,
+                music_source_start_s,
+                FULLSCREEN_FILM_SECS,
+            )
+        };
 
     // 2. Warm Media Bin thumbnails, filmstrips & audio waveform so Frame 0 is 100% rich!
     println!("Warming Media Bin thumbnails and waveforms...");
-    let warm_deadline = Instant::now() + Duration::from_secs(18);
+    let warm_deadline = Instant::now() + Duration::from_secs(14);
     while Instant::now() < warm_deadline {
         let video_ready = state
             .active_project()
@@ -391,7 +564,7 @@ fn main() -> anyhow::Result<()> {
                     .asset_cache
                     .scrub_caches
                     .get(&a.id)
-                    .is_some_and(|c| c.ready_count() >= 6)
+                    .is_some_and(|c| c.ready_count() >= 4)
             });
         let audio_ready = state
             .active_project()
@@ -404,111 +577,6 @@ fn main() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(60));
     }
-
-    // 3. Run CollieCut's real AI Magic beat-cut on an isolated draft!
-    println!("Running real CollieCut AI Magic beat-cut on isolated draft...");
-    let cancel = AtomicBool::new(false);
-    let mut outcome = run_magic_on_draft(
-        &base_project,
-        &MagicPointers::default(),
-        "欢快卡拍，18秒，黄金时刻，标题 CollieCut",
-        MagicMode::FastBeatCut,
-        &MagicConfig::default(),
-        None,
-        None,
-        DecodeBackend::Auto,
-        true,
-        &cancel,
-        |ev| println!("  [Magic] {ev:?}"),
-    )?;
-
-    // Apply cohesive directorial polish (Golden hour LUT, clean tight-lens framing, dissolves,
-    // A1 soundtrack placement, hero Border Collie opening).
-    let mut edited_project = outcome
-        .updated_project
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("Magic beat-cut produced no updated project"))?;
-    edited_project.name = "边牧高光 · CollieCut".to_string();
-    let primary_audio_track = edited_project.audio_tracks.first().map(|t| t.id.clone());
-    let asset_names: std::collections::HashMap<_, _> = edited_project
-        .assets
-        .iter()
-        .map(|a| (a.id.clone(), a.name.clone()))
-        .collect();
-
-    let mut v1_ids = Vec::new();
-    for clip in &mut edited_project.clips {
-        if clip.kind == ClipKind::Video {
-            v1_ids.push(clip.id.clone());
-            let grade = clip.grade.get_or_insert_with(Default::default);
-            grade.look = "golden_hour".to_string();
-            grade.exposure = 0.08;
-            grade.contrast = 1.08;
-            grade.saturation = 1.12;
-            let name = clip
-                .asset_id
-                .as_ref()
-                .and_then(|id| asset_names.get(id))
-                .map(String::as_str)
-                .unwrap_or("");
-            // Clean tight-lens GPU framing removes both faint corner logos and any bottom edge text.
-            clip.transform = Some(if name.contains("05_crouch") {
-                ClipTransform {
-                    scale: 1.26,
-                    x: 0.0,
-                    y: 0.02,
-                    zoom: None,
-                }
-            } else {
-                ClipTransform {
-                    scale: 1.18,
-                    x: 0.0,
-                    y: -0.015,
-                    zoom: None,
-                }
-            });
-        } else if clip.kind == ClipKind::Audio {
-            if let Some(ref a1) = primary_audio_track {
-                clip.track_id = a1.clone();
-            }
-        } else if clip.kind == ClipKind::Text {
-            clip.text.text = "CollieCut".to_string();
-            clip.text.size = 96.0;
-            clip.text.bold = true;
-            clip.text.x = 0.5;
-            clip.text.y = 0.80;
-            clip.fade_in_us = 250_000;
-            clip.fade_out_us = 250_000;
-        }
-    }
-    for (idx, cid) in v1_ids.iter().enumerate() {
-        if let Some(c) = edited_project.clips.iter_mut().find(|c| &c.id == cid) {
-            if idx == 0 {
-                c.source_start_us = 1_650_000;
-                c.speed = 0.85;
-                c.fade_in_us = 0;
-            } else if idx % 2 == 1 {
-                c.transition_in = Some(Transition {
-                    kind: TransitionKind::CrossDissolve,
-                    duration_us: 350_000,
-                });
-            }
-        }
-    }
-
-    let music_source_start_s = edited_project
-        .clips
-        .iter()
-        .find(|c| c.kind == ClipKind::Audio)
-        .map(|c| c.source_start_us as f64 / 1_000_000.0)
-        .unwrap_or(0.0);
-    let shot_count = v1_ids.len();
-    let total_cut_secs = edited_project.duration_us() as f64 / 1_000_000.0;
-    outcome.updated_project = Some(edited_project.clone());
-    outcome.summary = format!(
-        "已完成 {:.0} 秒边牧卡拍剪辑：{shot_count} 个镜头 · 130 BPM 拍点对齐 · 黄金时刻调色。",
-        total_cut_secs
-    );
 
     let mut magic_show = MagicShow::try_from_outcome(&base_project, outcome.clone(), 4.2)
         .map_err(|_| anyhow::anyhow!("MagicShow choreography was empty"))?;
@@ -630,7 +698,7 @@ fn main() -> anyhow::Result<()> {
     let show_end = THINKING_SECS + show_secs;
     let ui_play_end = show_end + UI_PLAY_SECS;
     let zoom_end = ui_play_end + ZOOM_SECS;
-    let film_end = zoom_end + FULLSCREEN_FILM_SECS;
+    let film_end = zoom_end + fullscreen_film_secs;
     let total_secs = film_end + ENDCARD_SECS;
     let total_frames = (total_secs * FPS as f32).round() as u32;
 
@@ -1056,10 +1124,99 @@ fn main() -> anyhow::Result<()> {
     let status = ff.wait()?;
     anyhow::ensure!(status.success(), "ffmpeg video encode failed: {status}");
 
-    // 7. Mux exact beat-aligned real Mixkit studio soundtrack (`Arulo - Cat Walk.mp3`)!
+    // 7. Mux soundtrack: either custom mastered CollieCut WAV + Act 1 intro VO + BGM bed,
+    //    or default Mixkit BGM.
     let playback_start = f64::from(show_end);
-    let bgm_seek = (music_source_start_s - playback_start).max(0.0);
     let fade_out_st = (f64::from(total_secs) - 1.40).max(0.0);
+
+    if let Some(ref master_wav) = custom_audio_env {
+        let delay_ms = (playback_start * 1000.0).round() as u64;
+        let intro_bgm_fade_st = (playback_start - 0.35).max(0.0);
+        if let Some(ref intro_vo) = custom_intro_vo_env {
+            let filter = format!(
+                "[1:a]atrim=0:{playback_start:.3},asetpts=PTS-STARTPTS,volume=0.22,afade=t=in:st=0:d=0.35,afade=t=out:st={intro_bgm_fade_st:.3}:d=0.35[bgm_in];\
+                 [2:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.15,adelay=550|550[vo_in];\
+                 [3:a]aresample=48000,aformat=channel_layouts=stereo,adelay={delay_ms}|{delay_ms},afade=t=out:st={fade_out_st:.3}:d=1.40[main_mix];\
+                 [bgm_in][vo_in][main_mix]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=9[aout]"
+            );
+            let mux_status = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-i",
+                    raw_video_path.to_str().unwrap(),
+                    "-i",
+                    bgm_path.to_str().unwrap(),
+                    "-i",
+                    intro_vo.to_str().unwrap(),
+                    "-i",
+                    master_wav.to_str().unwrap(),
+                    "-filter_complex",
+                    &filter,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                    "-t",
+                    &format!("{total_secs:.3}"),
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "256k",
+                    "-ar",
+                    "48000",
+                    "-movflags",
+                    "+faststart",
+                    final_mp4_path.to_str().unwrap(),
+                ])
+                .status()?;
+            anyhow::ensure!(mux_status.success(), "ffmpeg 3-act audio mux failed");
+        } else {
+            let filter = format!(
+                "[1:a]atrim=0:{playback_start:.3},asetpts=PTS-STARTPTS,volume=0.30,afade=t=in:st=0:d=0.35,afade=t=out:st={intro_bgm_fade_st:.3}:d=0.35[bgm_in];\
+                 [2:a]aresample=48000,aformat=channel_layouts=stereo,adelay={delay_ms}|{delay_ms},afade=t=out:st={fade_out_st:.3}:d=1.40[main_mix];\
+                 [bgm_in][main_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+            );
+            let mux_status = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-i",
+                    raw_video_path.to_str().unwrap(),
+                    "-i",
+                    bgm_path.to_str().unwrap(),
+                    "-i",
+                    master_wav.to_str().unwrap(),
+                    "-filter_complex",
+                    &filter,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                    "-t",
+                    &format!("{total_secs:.3}"),
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "256k",
+                    "-ar",
+                    "48000",
+                    "-movflags",
+                    "+faststart",
+                    final_mp4_path.to_str().unwrap(),
+                ])
+                .status()?;
+            anyhow::ensure!(mux_status.success(), "ffmpeg 3-act audio mux failed");
+        }
+        let _ = std::fs::remove_file(&raw_video_path);
+        println!("DONE! Final 3-Act Official CollieCut Promo v3:");
+        println!("  16:9 -> {}", final_mp4_path.display());
+        return Ok(());
+    }
+
+    let bgm_seek = (music_source_start_s - playback_start).max(0.0);
     let af = format!(
         "volume='if(lt(t,{playback_start:.3}),0.42,1.0)':eval=frame,afade=t=in:st=0:d=0.35,afade=t=out:st={fade_out_st:.3}:d=1.40"
     );
