@@ -6,14 +6,17 @@ use egui::{Align, Color32, CornerRadius, Layout, RichText, SliderClamping, Strok
 use gpu_compositor::LookId;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
-    CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind, ClipTransform, ColorGrade,
-    ColorPipeline, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp, TrackId,
-    Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_srt,
+    CaptionFix, CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind, ClipTransform,
+    ColorGrade, ColorPipeline, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp,
+    TrackId, Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass,
+    export_srt,
 };
+use speech_engine::{AsrBackendKind, detect_asr_backend};
 
 use crate::i18n::{Lang, TextKey, tr};
 use crate::state::EditorState;
 use crate::theme;
+use crate::ui::UiActions;
 
 const TEXT_COLOR_PRESETS: [(&str, Rgba); 5] = [
     ("White", Rgba::WHITE),
@@ -156,6 +159,13 @@ pub fn track_badge_label(project: &Project, track_id: &TrackId) -> String {
 /// Renders the right collapsible Inspector panel. Caller should only mount the side panel when
 /// `state.show_inspector && inspected_clip_id(state).is_some()`.
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
+    let mut ignored = UiActions::default();
+    show_with_actions(ui, state, &mut ignored);
+}
+
+/// Renders the right collapsible Inspector panel and emits deferred [`UiActions`] (such as ASR
+/// transcription, SRT import, or Whisper model download).
+pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions) {
     let Some(clip_id) = inspected_clip_id(state) else {
         return;
     };
@@ -360,7 +370,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
                 ui.separator();
                 section_header(ui, tr(lang, TextKey::SectionCaptions), None);
-                render_captions_section(ui, state, &clip_id, clip.captioned, lang);
+                render_captions_section(ui, state, &clip_id, clip.captioned, lang, actions);
             }
         });
 }
@@ -371,7 +381,66 @@ fn render_captions_section(
     clip_id: &ClipId,
     clip_captioned: bool,
     lang: Lang,
+    actions: &mut UiActions,
 ) {
+    // Action row: ASR Transcribe + Import SRT + Download Whisper Model (if local backend absent)
+    let busy = state.bg_task_running.is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(
+                    RichText::new(tr(lang, TextKey::TranscribeClipBtn))
+                        .size(10.5)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .clicked()
+        {
+            actions.transcribe_selected_clip = true;
+        }
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(
+                    RichText::new(tr(lang, TextKey::ImportSrtBtn))
+                        .size(10.5)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .clicked()
+        {
+            actions.import_srt_for_selected = true;
+        }
+        if matches!(detect_asr_backend(None), AsrBackendKind::SidecarOnly)
+            && ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(
+                        RichText::new(tr(lang, TextKey::DownloadWhisperBtn))
+                            .size(10.0)
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+                )
+                .clicked()
+        {
+            actions.download_whisper_model = true;
+        }
+    });
+    if let Some(ref task) = state.bg_task_running {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(task).size(10.5).color(theme::ACCENT));
+        });
+    }
+
     let mut captioned = clip_captioned;
     if ui
         .checkbox(&mut captioned, tr(lang, TextKey::CaptionClipToggle))
@@ -451,50 +520,193 @@ fn render_captions_section(
         });
     }
 
-    let block_count = derive_caption_blocks(state.active_project()).len();
-    if ui
-        .add_enabled(
-            block_count > 0,
-            egui::Button::new(
-                RichText::new(format!(
-                    "{} ({block_count})",
-                    tr(lang, TextKey::ExportSrtButton)
+    // CaptionFix: word-level typo correction editor for this clip's asset transcript
+    let asset_and_words = {
+        let p = state.active_project();
+        p.clip(clip_id)
+            .and_then(|c| c.asset_id.clone())
+            .and_then(|aid| {
+                let words = p.asset_transcripts.get(&aid)?.words.clone();
+                let fix_count = p.caption_fixes.get(&aid).map(|v| v.len()).unwrap_or(0);
+                (!words.is_empty()).then_some((aid, words, fix_count))
+            })
+    };
+    if let Some((aid, words, fix_count)) = asset_and_words {
+        ui.add_space(4.0);
+        if state.caption_fix_word_idx >= words.len() {
+            state.caption_fix_word_idx = 0;
+        }
+        let selected_word = &words[state.caption_fix_word_idx];
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, TextKey::CaptionFixTitle))
+                    .size(10.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            egui::ComboBox::from_id_salt("caption_fix_word_combo")
+                .width(120.0)
+                .selected_text(format!(
+                    "{:.1}s {}",
+                    selected_word.start_us as f64 / MICROS_PER_SEC as f64,
+                    selected_word.text
                 ))
-                .size(11.0),
-            )
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER)),
-        )
-        .clicked()
-    {
-        let blocks = derive_caption_blocks(state.active_project());
-        let srt = export_srt(&blocks);
-        let out_path = state
-            .project_path
-            .as_ref()
-            .map(|p| p.with_extension("srt"))
-            .unwrap_or_else(|| {
-                let safe = state
-                    .active_project()
-                    .name
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                    .collect::<String>();
-                std::env::temp_dir().join(format!("{safe}.srt"))
+                .show_ui(ui, |ui| {
+                    for (idx, w) in words.iter().take(120).enumerate() {
+                        let lbl = format!(
+                            "{:.1}s {}",
+                            w.start_us as f64 / MICROS_PER_SEC as f64,
+                            w.text
+                        );
+                        if ui
+                            .selectable_value(&mut state.caption_fix_word_idx, idx, lbl)
+                            .clicked()
+                        {
+                            state.caption_fix_replace = w.text.clone();
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            let edit_w = (ui.available_width() - 56.0).max(80.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.caption_fix_replace)
+                    .desired_width(edit_w)
+                    .hint_text(tr(lang, TextKey::CaptionFixReplaceHint)),
+            );
+            if ui
+                .small_button(tr(lang, TextKey::CaptionFixApplyBtn))
+                .clicked()
+            {
+                let src_us = selected_word.start_us;
+                let replacement = state.caption_fix_replace.trim().to_string();
+                let aid_c = aid.clone();
+                state.commit_edit("Fix Caption Word", |p| {
+                    p.set_caption_fix(
+                        aid_c,
+                        CaptionFix {
+                            source_start_us: src_us,
+                            text: replacement,
+                            merged: false,
+                        },
+                    );
+                });
+            }
+        });
+        if fix_count > 0
+            && ui
+                .small_button(format!(
+                    "{} ({fix_count})",
+                    tr(lang, TextKey::CaptionFixClearBtn)
+                ))
+                .clicked()
+        {
+            let aid_c = aid.clone();
+            state.commit_edit("Clear Caption Fixes", |p| {
+                p.caption_fixes.remove(&aid_c);
             });
-        match std::fs::write(&out_path, srt) {
-            Ok(()) => {
-                state.status_message = Some(format!(
-                    "{}: {}",
-                    tr(lang, TextKey::ExportSrtDone),
-                    out_path.display()
-                ));
-            }
-            Err(err) => {
-                state.status_message = Some(format!("SRT export failed: {err}"));
-            }
         }
     }
+
+    ui.add_space(4.0);
+    let block_count = derive_caption_blocks(state.active_project()).len();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        if ui
+            .add_enabled(
+                block_count > 0,
+                egui::Button::new(
+                    RichText::new(format!(
+                        "{} ({block_count})",
+                        tr(lang, TextKey::ExportSrtButton)
+                    ))
+                    .size(11.0),
+                )
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .clicked()
+        {
+            let blocks = derive_caption_blocks(state.active_project());
+            let srt = export_srt(&blocks);
+            let out_path = state
+                .project_path
+                .as_ref()
+                .map(|p| p.with_extension("srt"))
+                .unwrap_or_else(|| {
+                    let safe = state
+                        .active_project()
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect::<String>();
+                    std::env::temp_dir().join(format!("{safe}.srt"))
+                });
+            match std::fs::write(&out_path, srt) {
+                Ok(()) => {
+                    state.status_message = Some(format!(
+                        "{}: {}",
+                        tr(lang, TextKey::ExportSrtDone),
+                        out_path.display()
+                    ));
+                }
+                Err(err) => {
+                    state.status_message = Some(format!("SRT export failed: {err}"));
+                }
+            }
+        }
+
+        if ui
+            .add_enabled(
+                block_count > 0,
+                egui::Button::new(
+                    RichText::new(tr(lang, TextKey::ExportAssBtn)).size(11.0),
+                )
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .clicked()
+        {
+            let p = state.active_project();
+            let blocks = derive_caption_blocks(p);
+            let ass = export_ass(&blocks, &style, p.width, p.height);
+            let out_path = state
+                .project_path
+                .as_ref()
+                .map(|path| path.with_extension("ass"))
+                .unwrap_or_else(|| {
+                    let safe = p
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect::<String>();
+                    std::env::temp_dir().join(format!("{safe}.ass"))
+                });
+            match std::fs::write(&out_path, ass) {
+                Ok(()) => {
+                    state.status_message = Some(format!(
+                        "{}: {}",
+                        tr(lang, TextKey::ExportAssDone),
+                        out_path.display()
+                    ));
+                }
+                Err(err) => {
+                    state.status_message = Some(format!("ASS export failed: {err}"));
+                }
+            }
+        }
+    });
 }
 
 fn section_header(ui: &mut egui::Ui, title: &str, reset_label: Option<&str>) -> bool {
@@ -830,15 +1042,85 @@ fn render_transform_section(
         }
     });
 
-    // Phase 7: Bezier Keyframe controls at current playhead
+    // Opacity slider (drives `keyframes.opacity` channel)
+    let cur_opacity = state
+        .active_project()
+        .clip(clip_id)
+        .and_then(|c| {
+            let local_us = state.playhead_us.saturating_sub(c.start_us).clamp(0, c.duration_us);
+            c.keyframes
+                .as_ref()
+                .and_then(|k| k.opacity.evaluate(local_us))
+        })
+        .unwrap_or(1.0);
+    let mut opacity_pct = (cur_opacity * 100.0).clamp(0.0, 100.0);
+    let cid_op = clip_id.clone();
+    let playhead_op = state.playhead_us;
+    let easing_op = state.keyframe_easing;
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::OpacityLabel),
+        &mut opacity_pct,
+        0.0..=100.0,
+        "%",
+        "Adjust Opacity",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid_op) {
+                let local_us = playhead_op.saturating_sub(c.start_us).clamp(0, c.duration_us);
+                let kf = c.keyframes.get_or_insert_with(ClipKeyframes::default);
+                kf.opacity.set_point(local_us, (v / 100.0).clamp(0.0, 1.0), easing_op);
+            }
+        },
+    );
+
+    // Phase 7: Full 6-Channel Bezier Keyframe controls + Easing Curve selector
     let kf_count = state
         .active_project()
         .clip(clip_id)
         .and_then(|c| c.keyframes.as_ref())
-        .map(|k| k.scale.points.len() + k.x.points.len() + k.y.points.len() + k.rotation_deg.points.len())
+        .map(|k| {
+            k.scale.points.len()
+                + k.x.points.len()
+                + k.y.points.len()
+                + k.rotation_deg.points.len()
+                + k.opacity.points.len()
+                + k.volume_db.points.len()
+        })
         .unwrap_or(0);
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        let easing_label = |e: EasingKind| match e {
+            EasingKind::Linear => "Linear",
+            EasingKind::Hold => "Hold",
+            EasingKind::EaseIn => "EaseIn",
+            EasingKind::EaseOut => "EaseOut",
+            EasingKind::EaseInOut => "EaseInOut",
+            EasingKind::CubicBezier { .. } => "Bezier",
+        };
+        let bezier_preset = EasingKind::CubicBezier {
+            x1: 0.22,
+            y1: 0.1,
+            x2: 0.25,
+            y2: 1.0,
+        };
+        egui::ComboBox::from_id_salt("keyframe_easing_combo")
+            .width(78.0)
+            .selected_text(easing_label(state.keyframe_easing))
+            .show_ui(ui, |ui| {
+                for opt in [
+                    EasingKind::Linear,
+                    EasingKind::Hold,
+                    EasingKind::EaseIn,
+                    EasingKind::EaseOut,
+                    EasingKind::EaseInOut,
+                    bezier_preset,
+                ] {
+                    ui.selectable_value(&mut state.keyframe_easing, opt, easing_label(opt));
+                }
+            });
+
         let kf_btn_label = if kf_count > 0 {
             format!("{} ({kf_count})", tr(lang, TextKey::KeyframeAtPlayhead))
         } else {
@@ -867,16 +1149,34 @@ fn render_transform_section(
         {
             let cid = clip_id.clone();
             let playhead = state.playhead_us;
-            state.commit_edit("Add Transform Keyframe", |p| {
+            let easing = state.keyframe_easing;
+            let op_val = (opacity_pct / 100.0).clamp(0.0, 1.0);
+            state.commit_edit("Add 6-Channel Keyframe", |p| {
+                let linked_audio = linked_audio_clip_id(p, &cid);
+                let audio_gain = linked_audio
+                    .as_ref()
+                    .and_then(|aid| p.clip(aid))
+                    .map(|ac| ac.gain_db)
+                    .unwrap_or(0.0);
                 if let Some(c) = p.clip_mut(&cid) {
                     let local_us = playhead.saturating_sub(c.start_us).clamp(0, c.duration_us);
                     let tf = c.transform.unwrap_or_default();
                     let rot = c.effects.map(|e| e.rotation_deg).unwrap_or(0.0);
                     let kf = c.keyframes.get_or_insert_with(ClipKeyframes::default);
-                    kf.scale.set_point(local_us, tf.scale, EasingKind::EaseInOut);
-                    kf.x.set_point(local_us, tf.x, EasingKind::EaseInOut);
-                    kf.y.set_point(local_us, tf.y, EasingKind::EaseInOut);
-                    kf.rotation_deg.set_point(local_us, rot, EasingKind::EaseInOut);
+                    kf.scale.set_point(local_us, tf.scale, easing);
+                    kf.x.set_point(local_us, tf.x, easing);
+                    kf.y.set_point(local_us, tf.y, easing);
+                    kf.rotation_deg.set_point(local_us, rot, easing);
+                    kf.opacity.set_point(local_us, op_val, easing);
+                    kf.volume_db.set_point(local_us, audio_gain, easing);
+                }
+                if let Some(aid) = linked_audio
+                    && aid != cid
+                    && let Some(ac) = p.clip_mut(&aid)
+                {
+                    let local_us = playhead.saturating_sub(ac.start_us).clamp(0, ac.duration_us);
+                    let kf = ac.keyframes.get_or_insert_with(ClipKeyframes::default);
+                    kf.volume_db.set_point(local_us, audio_gain, easing);
                 }
             });
         }

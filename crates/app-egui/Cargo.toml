@@ -29,6 +29,7 @@ speech-engine = { path = "../speech-engine" }
 timeline-engine = { path = "../timeline-engine" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true

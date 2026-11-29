@@ -12,8 +12,8 @@ use media_engine::{
 };
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AssetId, ClipId, FolderId, MarkerId, MarkerTint, MediaAsset, MediaKind, Project,
-    ProjectHistory, ProjectIoError, Rgba, TrackId, TrackKind,
+    AspectPreset, AssetId, ClipId, EasingKind, FolderId, MarkerId, MarkerTint, MediaAsset,
+    MediaKind, Project, ProjectHistory, ProjectIoError, Rgba, TrackId, TrackKind,
 };
 use speech_engine::{TtsOutput, TtsProvider, TtsVoiceInfo, list_local_voices};
 use tracing::warn;
@@ -215,6 +215,18 @@ pub struct EditorState {
     pub tts_status: Option<String>,
     pub tts_error: Option<String>,
     pub tts_local_voices: Vec<TtsVoiceInfo>,
+
+    // Full GUI Parity state (CaptionFix, Notes, Reframe Aspect, Keyframe Easing, Markers, BG Jobs)
+    pub caption_fix_word_idx: usize,
+    pub caption_fix_replace: String,
+    pub editing_note_asset: Option<AssetId>,
+    pub editing_note_text: String,
+    pub reframe_aspect: AspectPreset,
+    pub keyframe_easing: EasingKind,
+    pub editing_marker_id: Option<MarkerId>,
+    pub editing_marker_name: String,
+    pub bg_task_running: Option<String>,
+    pub proxy_ready_assets: HashSet<AssetId>,
 }
 
 impl Default for EditorState {
@@ -301,6 +313,16 @@ impl EditorState {
             tts_status: None,
             tts_error: None,
             tts_local_voices: Vec::new(),
+            caption_fix_word_idx: 0,
+            caption_fix_replace: String::new(),
+            editing_note_asset: None,
+            editing_note_text: String::new(),
+            reframe_aspect: AspectPreset::Vertical9x16,
+            keyframe_easing: EasingKind::EaseInOut,
+            editing_marker_id: None,
+            editing_marker_name: String::new(),
+            bg_task_running: None,
+            proxy_ready_assets: HashSet::new(),
         }
     }
 

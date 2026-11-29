@@ -184,6 +184,7 @@ dependencies = [
  "timeline-engine",
  "tracing",
  "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]

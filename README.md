@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="LICENSE">MIT License</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ FFmpeg Notice</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/AI_AGENT_GUIDE.md">AI Agent MCP Guide (57 Tools)</a> · <a href="LICENSE">MIT License</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ FFmpeg Notice</a>
 </p>
 
 <p align="center">

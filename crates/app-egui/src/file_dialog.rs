@@ -364,6 +364,47 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
     }
 }
 
+/// Opens a native file picker for importing an external `.srt` subtitle file.
+pub fn pick_srt_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set p to choose file with prompt "Import SRT Subtitles" of type {"srt", "txt", "public.plain-text"}
+return POSIX path of p
+"#;
+        run_dialog_command("osascript", &["-e", script]).map(PathBuf::from)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = wrap_windows_ps_utf8(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Import SRT Subtitles'
+$d.Filter = 'SubRip Subtitles (*.srt)|*.srt|All Files|*.*'
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#,
+        );
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps]).map(PathBuf::from)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--title=Import SRT Subtitles",
+                "--file-filter=SubRip Subtitles | *.srt",
+            ],
+        ) {
+            return Some(PathBuf::from(stdout));
+        }
+        run_dialog_command("kdialog", &["--getopenfilename", ".", "*.srt"]).map(PathBuf::from)
+    }
+}
+
 /// Opens a native save-file dialog for choosing an export destination with extension `ext`.
 pub fn pick_export_path(default_name: &str, ext: &str) -> Option<PathBuf> {
     let clean_ext = ext.trim_start_matches('.');

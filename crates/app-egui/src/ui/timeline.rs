@@ -11,7 +11,7 @@ use project_model::{
     TrackId, TrackKind,
 };
 
-use crate::i18n::{TextKey, tr};
+use crate::i18n::{Lang, TextKey, tr};
 use crate::state::{
     AssetRuntimeCache, DEFAULT_ZOOM_PX_PER_SEC, EditTool, EditorState, MAX_ZOOM_PX_PER_SEC,
     MIN_ZOOM_PX_PER_SEC,
@@ -697,9 +697,104 @@ pub fn show(
         &mut remove_marker_id,
     );
     if let Some(mid) = remove_marker_id {
+        if state.editing_marker_id.as_ref() == Some(&mid) {
+            state.editing_marker_id = None;
+        }
         state.commit_edit("Remove Marker", |p| {
             p.remove_marker(&mid);
         });
+    }
+
+    // Floating Marker Rename & Tint Editor (opened by double-clicking any marker flag)
+    let marker_lang = state.lang;
+    if let Some(edit_mid) = state.editing_marker_id.clone() {
+        let marker_opt = state
+            .active_project()
+            .markers
+            .iter()
+            .find(|m| m.id == edit_mid)
+            .cloned();
+        if let Some(marker) = marker_opt {
+            let mut open = true;
+            egui::Window::new(tr(marker_lang, TextKey::AddMarker))
+                .id(egui::Id::new("marker_editor_popover"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.editing_marker_name)
+                                .desired_width(160.0)
+                                .hint_text(tr(marker_lang, TextKey::MarkerRenameHint)),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter || ui.small_button(tr(marker_lang, TextKey::SaveNoteBtn)).clicked()
+                        {
+                            let new_name = state.editing_marker_name.trim().to_string();
+                            let mid_c = edit_mid.clone();
+                            state.commit_edit("Rename Marker", |p| {
+                                if let Some(m) = p.markers.iter_mut().find(|m| m.id == mid_c) {
+                                    m.name = new_name;
+                                }
+                            });
+                            state.editing_marker_id = None;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for tint in [
+                            MarkerTint::White,
+                            MarkerTint::Yellow,
+                            MarkerTint::Green,
+                            MarkerTint::Blue,
+                            MarkerTint::Purple,
+                            MarkerTint::Red,
+                        ] {
+                            let c = marker_tint_color(tint);
+                            let selected = marker.tint == tint;
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("●").size(14.0).color(c))
+                                        .fill(if selected {
+                                            theme::BG_ELEVATED
+                                        } else {
+                                            theme::BG_SURFACE
+                                        })
+                                        .stroke(Stroke::new(
+                                            if selected { 1.5 } else { 0.8 },
+                                            if selected { theme::ACCENT } else { theme::BORDER },
+                                        )),
+                                )
+                                .clicked()
+                            {
+                                let mid_c = edit_mid.clone();
+                                state.commit_edit("Change Marker Color", |p| {
+                                    if let Some(m) = p.markers.iter_mut().find(|m| m.id == mid_c) {
+                                        m.tint = tint;
+                                    }
+                                });
+                            }
+                        }
+                        if ui
+                            .small_button(tr(marker_lang, TextKey::RemoveMarker))
+                            .clicked()
+                        {
+                            let mid_c = edit_mid.clone();
+                            state.commit_edit("Remove Marker", |p| {
+                                p.remove_marker(&mid_c);
+                            });
+                            state.editing_marker_id = None;
+                        }
+                    });
+                });
+            if !open {
+                state.editing_marker_id = None;
+            }
+        } else {
+            state.editing_marker_id = None;
+        }
     }
 
     // 3. Synchronized Scrollable Track Headers + Lanes
@@ -1214,6 +1309,107 @@ fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_viewport_w: f
                         });
                     }
                 }
+
+                // BPM Beat Auto-Markers from active/first audio clip or asset
+                let has_audio_for_bpm = state
+                    .active_project()
+                    .clips
+                    .iter()
+                    .any(|c| c.kind == ClipKind::Audio && c.asset_id.is_some());
+                if toolbar_btn(ui, tr(lang, TextKey::BeatMarkersBtn), has_audio_for_bpm).clicked() {
+                    let target = state
+                        .active_project()
+                        .clips
+                        .iter()
+                        .find(|c| {
+                            c.kind == ClipKind::Audio
+                                && c.asset_id.is_some()
+                                && state.selected_clips.contains(&c.id)
+                        })
+                        .or_else(|| {
+                            state
+                                .active_project()
+                                .clips
+                                .iter()
+                                .find(|c| c.kind == ClipKind::Audio && c.asset_id.is_some())
+                        })
+                        .and_then(|c| {
+                            let aid = c.asset_id.as_ref()?;
+                            let asset = state.active_project().asset(aid)?;
+                            Some((
+                                asset.path.clone(),
+                                c.start_us,
+                                c.source_start_us,
+                                c.duration_us,
+                                c.clamped_speed(),
+                            ))
+                        });
+                    if let Some((path, clip_start_us, src_start_us, clip_dur_us, speed)) = target {
+                        match media_analyzer::analyze_music(std::path::Path::new(&path), None) {
+                            Ok(Some(analysis)) => {
+                                let clip_end_us = clip_start_us.saturating_add(clip_dur_us);
+                                let mut placed = 0usize;
+                                state.commit_edit("Add Beat Markers", |p| {
+                                    for (i, &src_us) in analysis.beats_us.iter().enumerate() {
+                                        if src_us < src_start_us {
+                                            continue;
+                                        }
+                                        let t_us = clip_start_us
+                                            + (((src_us - src_start_us) as f64) / speed).round()
+                                                as Micros;
+                                        if t_us > clip_end_us {
+                                            break;
+                                        }
+                                        p.add_marker(
+                                            t_us,
+                                            format!("Beat {}", i + 1),
+                                            MarkerTint::Purple,
+                                        );
+                                        placed += 1;
+                                        if placed >= 120 {
+                                            break;
+                                        }
+                                    }
+                                });
+                                state.status_message = Some(match lang {
+                                    Lang::ZhCn => format!(
+                                        "检测到 {:.1} BPM，已添加 {placed} 个节拍标记",
+                                        analysis.bpm
+                                    ),
+                                    Lang::En => format!(
+                                        "Detected {:.1} BPM — added {placed} beat marker(s)",
+                                        analysis.bpm
+                                    ),
+                                });
+                            }
+                            Ok(None) => {
+                                state.status_message = Some(match lang {
+                                    Lang::ZhCn => "未检测到明显音乐节拍".to_string(),
+                                    Lang::En => "No clear musical beats detected".to_string(),
+                                });
+                            }
+                            Err(err) => {
+                                state.status_message = Some(format!("BPM analysis failed: {err}"));
+                            }
+                        }
+                    }
+                }
+
+                // Clear all markers button when markers exist
+                let marker_count = state.active_project().markers.len();
+                if marker_count > 0
+                    && toolbar_btn(
+                        ui,
+                        &format!("{} ({marker_count})", tr(lang, TextKey::ClearMarkersBtn)),
+                        true,
+                    )
+                    .clicked()
+                {
+                    state.editing_marker_id = None;
+                    state.commit_edit("Clear All Markers", |p| {
+                        p.markers.clear();
+                    });
+                }
             });
         },
     );
@@ -1431,7 +1627,11 @@ fn render_ruler(
         if let Some(pos) = interact_pos
             && hit_rect.contains(pos)
         {
-            if primary_clicked {
+            if ruler_resp.double_clicked_by(egui::PointerButton::Primary) {
+                state.editing_marker_id = Some(marker.id.clone());
+                state.editing_marker_name = marker.name.clone();
+                marker_handled_click = true;
+            } else if primary_clicked {
                 actions.seek_to_us = Some(marker.time_us);
                 marker_handled_click = true;
             } else if secondary_clicked {
@@ -1547,7 +1747,13 @@ fn render_track_header(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     if row.can_remove
-                        && header_tiny_btn(ui, "×", false, "Remove Track").clicked()
+                        && header_tiny_btn(
+                            ui,
+                            "×",
+                            false,
+                            tr(lang, TextKey::DeleteEmptyTrackTip),
+                        )
+                        .clicked()
                     {
                         *deferred_remove = Some(row.track.id.clone());
                     }
@@ -1591,7 +1797,13 @@ fn render_track_header(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if row.can_remove
-                        && header_tiny_btn(ui, "×", false, "Remove Track").clicked()
+                        && header_tiny_btn(
+                            ui,
+                            "×",
+                            false,
+                            tr(lang, TextKey::DeleteEmptyTrackTip),
+                        )
+                        .clicked()
                     {
                         *deferred_remove = Some(row.track.id.clone());
                     }
@@ -2757,6 +2969,47 @@ fn paint_clip(
                 [pos2(x_start, clip_rect.min.y), clip_rect.right_bottom()],
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(237, 237, 234, 140)),
             );
+        }
+    }
+
+    // 3b. Golden keyframe diamonds along bottom edge for animated clips
+    if let Some(ref kf) = clip.keyframes
+        && clip_rect.width() > 12.0
+    {
+        let mut kf_times: Vec<Micros> = Vec::new();
+        for pts in [
+            &kf.scale.points,
+            &kf.x.points,
+            &kf.y.points,
+            &kf.rotation_deg.points,
+            &kf.opacity.points,
+            &kf.volume_db.points,
+        ] {
+            for pt in pts {
+                if !kf_times.contains(&pt.time_us) {
+                    kf_times.push(pt.time_us);
+                }
+            }
+        }
+        let kf_color = Color32::from_rgb(0xFB, 0xBF, 0x24);
+        let kf_y = clip_rect.max.y - 6.0;
+        for t_local in kf_times {
+            let x = clip_rect.min.x
+                + ((t_local.clamp(0, clip.duration_us) as f64 / MICROS_PER_SEC as f64) * zoom as f64)
+                    as f32;
+            if x >= clip_vis.min.x - 4.0 && x <= clip_vis.max.x + 4.0 {
+                let r = 3.2_f32;
+                clip_painter.add(Shape::convex_polygon(
+                    vec![
+                        pos2(x, kf_y - r),
+                        pos2(x + r, kf_y),
+                        pos2(x, kf_y + r),
+                        pos2(x - r, kf_y),
+                    ],
+                    kf_color,
+                    Stroke::new(0.8, theme::BG_APP),
+                ));
+            }
         }
     }
 

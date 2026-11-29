@@ -310,11 +310,37 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 let has_clips = !state.active_project().clips.is_empty();
                 let has_any = has_clips || !state.active_project().assets.is_empty();
 
+                // Multi-aspect Smart Auto-Reframe selector (9:16, 1:1, 4:5, 16:9)
+                let aspect_label = |a: project_model::AspectPreset| match a {
+                    project_model::AspectPreset::Vertical9x16 => "9:16",
+                    project_model::AspectPreset::Square1x1 => "1:1",
+                    project_model::AspectPreset::Portrait4x5 => "4:5",
+                    project_model::AspectPreset::Widescreen16x9
+                    | project_model::AspectPreset::Widescreen4K => "16:9",
+                };
+                egui::ComboBox::from_id_salt("studio_reframe_aspect_combo")
+                    .width(56.0)
+                    .selected_text(aspect_label(state.reframe_aspect))
+                    .show_ui(ui, |ui| {
+                        for preset in [
+                            project_model::AspectPreset::Vertical9x16,
+                            project_model::AspectPreset::Square1x1,
+                            project_model::AspectPreset::Portrait4x5,
+                            project_model::AspectPreset::Widescreen16x9,
+                        ] {
+                            ui.selectable_value(
+                                &mut state.reframe_aspect,
+                                preset,
+                                aspect_label(preset),
+                            );
+                        }
+                    });
+
                 if ui
                     .add_enabled(
                         !is_running && has_clips,
                         egui::Button::new(
-                            RichText::new(tr(lang, TextKey::StudioAutoReframe9x16))
+                            RichText::new(tr(lang, TextKey::AutoReframeBtn))
                                 .size(10.5)
                                 .color(theme::TEXT_PRIMARY),
                         )
@@ -325,28 +351,67 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     .clicked()
                 {
                     let backend = state.decode_backend;
-                    let rep = state.commit_project_edit("Smart Auto-Reframe 9:16", |p| {
-                        media_analyzer::auto_reframe_project(
-                            p,
-                            project_model::AspectPreset::Vertical9x16,
-                            true,
-                            backend,
-                        )
+                    let target_aspect = state.reframe_aspect;
+                    let rep = state.commit_project_edit("Smart Auto-Reframe", |p| {
+                        media_analyzer::auto_reframe_project(p, target_aspect, true, backend)
                     });
                     state.magic_last_summary = Some(if is_zh {
                         format!(
-                            "智能竖屏重构图完成：{} 个片段，{} 个主体跟踪关键帧",
+                            "智能重构图 ({}) 完成：{} 个片段，{} 个主体跟踪关键帧",
+                            aspect_label(target_aspect),
                             rep.reframed_clips.len(),
                             rep.total_keyframes_created
                         )
                     } else {
                         format!(
-                            "Auto-Reframe 9:16: {} clip(s), {} tracking keyframe(s)",
+                            "Auto-Reframe ({}): {} clip(s), {} tracking keyframe(s)",
+                            aspect_label(target_aspect),
                             rep.reframed_clips.len(),
                             rep.total_keyframes_created
                         )
                     });
                     state.magic_last_changed = true;
+                }
+
+                // 1-click Talking-Head Silence & Filler Word Auto-Cut
+                if ui
+                    .add_enabled(
+                        !is_running && has_clips,
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::StudioCutSilencesBtn))
+                                .size(10.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .clicked()
+                {
+                    let cfg = speech_engine::VadConfig::default();
+                    let opts = speech_engine::TalkingHeadCutOptions::default();
+                    let rep = state.commit_project_edit("Talking-Head Cut Silences", |p| {
+                        speech_engine::plan_talking_head_cut(
+                            p,
+                            &opts,
+                            Some(|path: &std::path::Path| {
+                                speech_engine::analyze_file_vad(path, &cfg).ok()
+                            }),
+                        )
+                    });
+                    let removed_s = rep.removed_silence_us as f64 / 1_000_000.0;
+                    state.magic_last_summary = Some(if is_zh {
+                        format!(
+                            "口播精剪完成：切除 {removed_s:.2}s 静音、{} 个语气词（保留 {} 段）",
+                            rep.removed_filler_count, rep.kept_segments
+                        )
+                    } else {
+                        format!(
+                            "Cut Silences: removed {removed_s:.2}s silence, {} filler(s) ({} kept)",
+                            rep.removed_filler_count, rep.kept_segments
+                        )
+                    });
+                    state.magic_last_changed = rep.removed_silence_us > 0 || rep.removed_filler_count > 0;
                 }
 
                 if ui

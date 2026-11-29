@@ -37,9 +37,13 @@ use clap::Parser;
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use magic_agent::{MagicMode, MagicOutcome, MagicProgressEvent};
 use mcp_server::{McpHttpServer, MediaNotesStore, PlaybackCommand, SharedProjectHost};
-use media_engine::{ExportCodec, ExportError};
+use media_engine::{ExportCodec, ExportError, generate_720p_proxy, needs_proxy};
 use project_model::time::Micros;
-use speech_engine::{TtsProvider, TtsRequest, default_tts_output_path, spawn_wav_preview};
+use project_model::{AssetId, Transcript, parse_srt};
+use speech_engine::{
+    TranscriptCache, TtsProvider, TtsRequest, WhisperModelSpec, default_tts_output_path,
+    download_ggml_model, models_dir, spawn_wav_preview, transcribe_file,
+};
 use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
@@ -52,6 +56,40 @@ enum PendingDialogResult {
     SaveProject(Option<PathBuf>),
     ImportMedia(Vec<PathBuf>),
     BrowseExport(Option<PathBuf>),
+    ImportSrt(AssetId, Option<PathBuf>),
+}
+
+enum BgUtilityOutcome {
+    Transcribed {
+        asset_id: AssetId,
+        result: Result<Transcript, String>,
+    },
+    WhisperDownloaded(Result<PathBuf, String>),
+    ProxiesGenerated {
+        ready_ids: Vec<AssetId>,
+        errors: Vec<String>,
+    },
+    MediaDownloaded(Result<PathBuf, String>),
+}
+
+struct BgUtilityJob {
+    rx: mpsc::Receiver<BgUtilityOutcome>,
+}
+
+impl BgUtilityJob {
+    fn spawn(f: impl FnOnce() -> BgUtilityOutcome + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("colliecut-bg-util".to_string())
+            .spawn(move || {
+                let _ = tx.send(f());
+            });
+        Self { rx }
+    }
+
+    fn try_recv(&self) -> Option<BgUtilityOutcome> {
+        self.rx.try_recv().ok()
+    }
 }
 
 /// Runs native OS file dialogs off the GUI thread so macOS Cocoa / `eframe` never blocks
@@ -172,6 +210,7 @@ struct CollieCutApp {
     tts_job: Option<TtsJob>,
     tts_preview_child: Option<std::process::Child>,
     tts_preview_temp_file: Option<PathBuf>,
+    bg_util_job: Option<BgUtilityJob>,
     mcp_host: Option<SharedProjectHost>,
     mcp_server: Option<McpHttpServer>,
     mcp_port_running: Option<u16>,
@@ -240,6 +279,7 @@ impl CollieCutApp {
             tts_job: None,
             tts_preview_child: None,
             tts_preview_temp_file: None,
+            bg_util_job: None,
             mcp_host: None,
             mcp_server: None,
             mcp_port_running: None,
@@ -861,6 +901,29 @@ impl CollieCutApp {
                 self.state.export_path = chosen;
             }
             PendingDialogResult::BrowseExport(None) => {}
+            PendingDialogResult::ImportSrt(asset_id, Some(srt_path)) => {
+                match std::fs::read_to_string(&srt_path) {
+                    Ok(raw) => {
+                        let tr = parse_srt(&raw, "auto");
+                        let word_count = tr.words.len();
+                        let aid_c = asset_id.clone();
+                        self.state.commit_edit("Import SRT Captions", |p| {
+                            p.set_asset_transcript(aid_c, tr);
+                            if p.captions.is_none() {
+                                p.enable_captions(None);
+                            }
+                        });
+                        self.state.status_message = Some(match self.state.lang {
+                            Lang::ZhCn => format!("已导入 SRT 字幕（{word_count} 词）"),
+                            Lang::En => format!("Imported SRT captions ({word_count} words)"),
+                        });
+                    }
+                    Err(err) => {
+                        self.state.status_message = Some(format!("SRT import failed: {err}"));
+                    }
+                }
+            }
+            PendingDialogResult::ImportSrt(_, None) => {}
         }
         ctx.request_repaint();
     }
@@ -1054,6 +1117,31 @@ impl CollieCutApp {
         }
         if actions.tts_generate_insert {
             self.start_tts_job(true);
+        }
+        if actions.transcribe_selected_clip {
+            self.start_transcribe_selected();
+        }
+        if actions.import_srt_for_selected
+            && self.pending_dialog.is_none()
+            && let Some(aid) = ui::inspector::inspected_clip_id(&self.state)
+                .and_then(|cid| self.state.active_project().clip(&cid))
+                .and_then(|c| c.asset_id.clone())
+        {
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::ImportSrt(aid, file_dialog::pick_srt_file())
+            });
+        }
+        if actions.download_whisper_model {
+            self.start_download_whisper_model();
+        }
+        if actions.generate_proxies {
+            self.start_generate_proxies();
+        }
+        if let Some(url) = actions.download_media_url {
+            self.start_download_media_url(url);
+        }
+        if let Some((aid, note_text)) = actions.save_asset_note {
+            self.save_asset_note_to_store(&aid, &note_text);
         }
 
         if actions.toggle_play {
@@ -1346,6 +1434,234 @@ impl CollieCutApp {
             }
         }
     }
+
+    fn save_asset_note_to_store(&mut self, asset_id: &AssetId, note: &str) {
+        let Some(asset) = self.state.active_project().asset(asset_id).cloned() else {
+            return;
+        };
+        if let Ok(store) = MediaNotesStore::open_default() {
+            if note.is_empty() {
+                let _ = store.delete_note(&asset.path);
+            } else {
+                let _ = store.upsert_note(&asset.path, &asset.name, note);
+            }
+        }
+        if note.is_empty() {
+            self.state.asset_notes_cache.remove(asset_id);
+        } else {
+            self.state
+                .asset_notes_cache
+                .insert(asset_id.clone(), note.to_string());
+        }
+        self.state.status_message = Some(match self.state.lang {
+            Lang::ZhCn => format!("已保存素材备注：{}", asset.name),
+            Lang::En => format!("Saved media note for {}", asset.name),
+        });
+    }
+
+    fn start_transcribe_selected(&mut self) {
+        if self.bg_util_job.is_some() {
+            return;
+        }
+        let Some((aid, path)) = ui::inspector::inspected_clip_id(&self.state)
+            .and_then(|cid| self.state.active_project().clip(&cid))
+            .and_then(|c| c.asset_id.as_ref())
+            .and_then(|aid| self.state.active_project().asset(aid))
+            .map(|a| (a.id.clone(), PathBuf::from(&a.path)))
+        else {
+            return;
+        };
+        self.state.bg_task_running = Some(match self.state.lang {
+            Lang::ZhCn => "正在语音转文字识别字幕...".to_string(),
+            Lang::En => "Transcribing speech to captions...".to_string(),
+        });
+        self.bg_util_job = Some(BgUtilityJob::spawn(move || {
+            let cache = TranscriptCache::default_location();
+            let result = transcribe_file(&path, None, &cache, None).map_err(|e| e.to_string());
+            BgUtilityOutcome::Transcribed {
+                asset_id: aid,
+                result,
+            }
+        }));
+    }
+
+    fn start_download_whisper_model(&mut self) {
+        if self.bg_util_job.is_some() {
+            return;
+        }
+        self.state.bg_task_running = Some(match self.state.lang {
+            Lang::ZhCn => "正在下载 Whisper Base 模型 (~142MB)...".to_string(),
+            Lang::En => "Downloading Whisper Base GGML model...".to_string(),
+        });
+        self.bg_util_job = Some(BgUtilityJob::spawn(move || {
+            let dir = models_dir();
+            let res = download_ggml_model(WhisperModelSpec::Base, &dir).map_err(|e| e.to_string());
+            BgUtilityOutcome::WhisperDownloaded(res)
+        }));
+    }
+
+    fn start_generate_proxies(&mut self) {
+        if self.bg_util_job.is_some() {
+            return;
+        }
+        let assets: Vec<(AssetId, PathBuf, u32, u32)> = self
+            .state
+            .active_project()
+            .assets
+            .iter()
+            .filter(|a| a.kind == project_model::MediaKind::Video)
+            .map(|a| (a.id.clone(), PathBuf::from(&a.path), a.width, a.height))
+            .collect();
+        if assets.is_empty() {
+            return;
+        }
+        self.state.bg_task_running = Some(match self.state.lang {
+            Lang::ZhCn => "正在后台生成 720p 代理文件...".to_string(),
+            Lang::En => "Generating 720p editing proxies...".to_string(),
+        });
+        let proxy_dir = std::env::temp_dir().join("colliecut_proxies");
+        self.bg_util_job = Some(BgUtilityJob::spawn(move || {
+            let mut ready_ids = Vec::new();
+            let mut errors = Vec::new();
+            for (aid, path, w, h) in assets {
+                if !needs_proxy(w, h) && h <= 720 {
+                    ready_ids.push(aid);
+                    continue;
+                }
+                match generate_720p_proxy(&path, Some(&proxy_dir)) {
+                    Ok(_) => ready_ids.push(aid),
+                    Err(err) => errors.push(format!("{}: {err}", path.display())),
+                }
+            }
+            BgUtilityOutcome::ProxiesGenerated { ready_ids, errors }
+        }));
+    }
+
+    fn start_download_media_url(&mut self, url: String) {
+        if self.bg_util_job.is_some() {
+            return;
+        }
+        self.state.bg_task_running = Some(match self.state.lang {
+            Lang::ZhCn => "正在下载网络素材...".to_string(),
+            Lang::En => "Downloading media from URL...".to_string(),
+        });
+        self.bg_util_job = Some(BgUtilityJob::spawn(move || {
+            let res = (|| -> Result<PathBuf, String> {
+                use std::io::Read as _;
+                let dl_dir = std::env::temp_dir().join("colliecut_downloads");
+                std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
+                let raw_name = url
+                    .split('?')
+                    .next()
+                    .unwrap_or(&url)
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty() && s.contains('.'))
+                    .unwrap_or("downloaded_media.mp4");
+                let safe_name: String = raw_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let out_path = dl_dir.join(format!("{ts}_{safe_name}"));
+                let resp = ureq::get(&url)
+                    .timeout(Duration::from_secs(90))
+                    .call()
+                    .map_err(|e| format!("download failed: {e}"))?;
+                let mut bytes = Vec::new();
+                resp.into_reader()
+                    .take(256 * 1024 * 1024)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if bytes.is_empty() {
+                    return Err("downloaded file is empty".to_string());
+                }
+                std::fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+                Ok(out_path)
+            })();
+            BgUtilityOutcome::MediaDownloaded(res)
+        }));
+    }
+
+    fn poll_bg_util_job(&mut self) {
+        let Some(job) = self.bg_util_job.as_ref() else {
+            return;
+        };
+        let Some(outcome) = job.try_recv() else {
+            return;
+        };
+        self.bg_util_job = None;
+        self.state.bg_task_running = None;
+
+        match outcome {
+            BgUtilityOutcome::Transcribed { asset_id, result } => match result {
+                Ok(tr) => {
+                    let word_count = tr.words.len();
+                    self.state.commit_edit("Transcribe Captions", |p| {
+                        p.set_asset_transcript(asset_id, tr);
+                        if p.captions.is_none() {
+                            p.enable_captions(None);
+                        }
+                    });
+                    self.state.status_message = Some(match self.state.lang {
+                        Lang::ZhCn => format!("识别完成：已生成 {word_count} 词动态字幕"),
+                        Lang::En => format!("Transcribed {word_count} word(s) into captions"),
+                    });
+                }
+                Err(err) => {
+                    self.state.status_message = Some(format!("ASR: {err}"));
+                }
+            },
+            BgUtilityOutcome::WhisperDownloaded(res) => match res {
+                Ok(path) => {
+                    self.state.status_message = Some(match self.state.lang {
+                        Lang::ZhCn => format!("Whisper 模型已就绪：{}", path.display()),
+                        Lang::En => format!("Whisper model ready: {}", path.display()),
+                    });
+                }
+                Err(err) => {
+                    self.state.status_message = Some(format!("Model download failed: {err}"));
+                }
+            },
+            BgUtilityOutcome::ProxiesGenerated { ready_ids, errors } => {
+                let count = ready_ids.len();
+                for id in ready_ids {
+                    self.state.proxy_ready_assets.insert(id);
+                }
+                self.state.status_message = Some(if errors.is_empty() {
+                    match self.state.lang {
+                        Lang::ZhCn => format!("720p 代理已就绪（{count} 个视频素材）"),
+                        Lang::En => format!("720p proxies ready for {count} video asset(s)"),
+                    }
+                } else {
+                    format!("Proxies ready: {count}, errors: {}", errors.join("; "))
+                });
+            }
+            BgUtilityOutcome::MediaDownloaded(res) => match res {
+                Ok(path) => {
+                    if self.state.import_media_paths(std::slice::from_ref(&path)) > 0 {
+                        self.mark_thumbs_pending();
+                        self.state.status_message = Some(match self.state.lang {
+                            Lang::ZhCn => format!("已下载并导入素材：{}", path.display()),
+                            Lang::En => format!("Downloaded & imported: {}", path.display()),
+                        });
+                    }
+                }
+                Err(err) => {
+                    self.state.status_message = Some(err);
+                }
+            },
+        }
+    }
 }
 
 impl eframe::App for CollieCutApp {
@@ -1376,6 +1692,7 @@ impl eframe::App for CollieCutApp {
         self.poll_magic_job(&mut actions);
         self.poll_probe_job();
         self.poll_tts_job();
+        self.poll_bg_util_job();
         self.sync_mcp_host();
 
         // Advance active MagicShow choreography & flash newly landed video frames on Monitor
@@ -1459,6 +1776,7 @@ impl eframe::App for CollieCutApp {
                 || self.probe_job.is_some()
                 || self.tts_job.is_some()
                 || self.tts_preview_child.is_some()
+                || self.bg_util_job.is_some()
                 || waiting_for_frame
                 || pending_preview
                 || pending_thumbs)
@@ -1564,7 +1882,7 @@ impl eframe::App for CollieCutApp {
                         .stroke(Stroke::new(1.0, theme::BORDER)),
                 )
                 .show(ctx, |ui| {
-                    ui::inspector::show(ui, &mut self.state);
+                    ui::inspector::show_with_actions(ui, &mut self.state, &mut actions);
                 });
             self.ui_anchors.inspector_rect = Some(inspector_resp.response.rect);
             theme::paint_top_specular_hairline(
@@ -1671,6 +1989,7 @@ impl eframe::App for CollieCutApp {
                 || self.probe_job.is_some()
                 || self.tts_job.is_some()
                 || self.tts_preview_child.is_some()
+                || self.bg_util_job.is_some()
                 || self.has_pending_preview()
                 || self.has_pending_thumbnails())
         {

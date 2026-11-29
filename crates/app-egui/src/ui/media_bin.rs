@@ -157,6 +157,7 @@ pub fn show(
                 .color(theme::TEXT_MUTED),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if ui
                 .add(
                     egui::Button::new(
@@ -172,6 +173,25 @@ pub fn show(
                 .clicked()
             {
                 actions.import_media_dialog = true;
+            }
+            let has_assets = !state.active_project().assets.is_empty();
+            let busy = state.bg_task_running.is_some();
+            if has_assets
+                && ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::GenerateProxiesBtn))
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .min_size(Vec2::new(0.0, 24.0)),
+                    )
+                    .clicked()
+            {
+                actions.generate_proxies = true;
             }
         });
     });
@@ -297,10 +317,16 @@ pub fn show(
                 .clicked();
 
             if (submitted || clicked_add) && !state.manual_import_path.trim().is_empty() {
-                let parsed = parse_user_path(&state.manual_import_path);
-                if !parsed.as_os_str().is_empty() {
-                    actions.import_paths.push(parsed);
+                let raw = state.manual_import_path.trim().to_string();
+                if raw.starts_with("http://") || raw.starts_with("https://") {
+                    actions.download_media_url = Some(raw);
                     state.manual_import_path.clear();
+                } else {
+                    let parsed = parse_user_path(&raw);
+                    if !parsed.as_os_str().is_empty() {
+                        actions.import_paths.push(parsed);
+                        state.manual_import_path.clear();
+                    }
                 }
             }
         });
@@ -572,6 +598,14 @@ pub fn show(
                                         .size(10.5)
                                         .color(theme::TEXT_MUTED),
                                 );
+                                if state.proxy_ready_assets.contains(&asset.id) {
+                                    ui.label(
+                                        RichText::new(tr(lang, TextKey::ProxyReadyBadge))
+                                            .size(9.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                                    );
+                                }
                                 if let Some(note) = state.asset_notes_cache.get(&asset.id) {
                                     ui.label(
                                         RichText::new("✦")
@@ -586,8 +620,9 @@ pub fn show(
                             });
                         });
 
-                        // Quick append `+` button
+                        // Quick append `+` and manual note edit `✎` buttons
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
                             let btn_resp = ui
                                 .add(
                                     egui::Button::new(RichText::new("+").strong().size(13.0))
@@ -596,13 +631,52 @@ pub fn show(
                                         .min_size(Vec2::new(22.0, 22.0)),
                                 )
                                 .on_hover_text(tr(lang, TextKey::AppendToTimeline));
-                            append_btn_rect = btn_resp.rect;
+                            let note_btn = ui
+                                .add(
+                                    egui::Button::new(RichText::new("✎").size(10.5))
+                                        .fill(theme::BG_PANEL)
+                                        .stroke(Stroke::new(1.0, theme::BORDER))
+                                        .min_size(Vec2::new(20.0, 22.0)),
+                                )
+                                .on_hover_text(tr(lang, TextKey::EditNoteTip));
+                            append_btn_rect = btn_resp.rect.union(note_btn.rect);
                             if btn_resp.clicked() {
                                 append_clicked = true;
+                            }
+                            if note_btn.clicked() {
+                                if state.editing_note_asset.as_ref() == Some(&asset.id) {
+                                    state.editing_note_asset = None;
+                                } else {
+                                    state.editing_note_asset = Some(asset.id.clone());
+                                    state.editing_note_text = state
+                                        .asset_notes_cache
+                                        .get(&asset.id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                }
                             }
                         });
                     });
                 });
+
+                // Inline manual media note editor (persists to SQLite FTS5 MediaNotesStore)
+                if state.editing_note_asset.as_ref() == Some(&asset.id) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let w = (ui.available_width() - 48.0).max(80.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.editing_note_text)
+                                .desired_width(w)
+                                .hint_text(tr(lang, TextKey::NotePlaceholder)),
+                        );
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter || ui.small_button(tr(lang, TextKey::SaveNoteBtn)).clicked() {
+                            actions.save_asset_note =
+                                Some((asset.id.clone(), state.editing_note_text.trim().to_string()));
+                            state.editing_note_asset = None;
+                        }
+                    });
+                }
 
                 anchors
                     .asset_card_rects
