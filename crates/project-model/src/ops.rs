@@ -30,6 +30,8 @@ pub struct ActiveVideoLayer {
     pub source_time_us: Micros,
     pub opacity: f32,
     pub kind: ClipKind,
+    /// Active incoming creative transition `(kind, progress ∈ [0, 1])` when inside a transition window.
+    pub active_transition: Option<(TransitionKind, f32)>,
 }
 
 /// Audible audio clip ready for timeline mixing or export.
@@ -749,11 +751,17 @@ impl Project {
                 continue;
             }
 
+            let split_local_us = t_us.saturating_sub(clip.start_us);
             let mut right = clip.clone();
             right.id = ClipId::new();
             right.fade_in_us = 0;
             right.transition_in = None;
             right.trim_head_unchecked(t_us);
+            if let Some(ref kf) = clip.keyframes {
+                let (left_kf, right_kf) = kf.split_at(split_local_us);
+                clip.keyframes = (!left_kf.is_empty()).then_some(left_kf);
+                right.keyframes = (!right_kf.is_empty()).then_some(right_kf);
+            }
             if let Some(old_link) = clip.link_id.as_ref() {
                 let new_link = link_map.entry(old_link.clone()).or_default().clone();
                 right.link_id = Some(new_link);
@@ -1231,7 +1239,7 @@ impl Project {
         }
 
         match transition.kind {
-            TransitionKind::CrossDissolve => {
+            TransitionKind::CrossDissolve | TransitionKind::WhipPan | TransitionKind::ZoomBlur => {
                 let min_span = self.fps.frame_duration_us().max(1);
                 let want = transition
                     .duration_us
@@ -1322,7 +1330,13 @@ impl Project {
 
                 let clamped_t = t_us.clamp(clip.start_us, clip.end_us());
                 let mut opacity = clip.fade_gain_at(clamped_t);
+                if let Some(ref kf) = clip.keyframes
+                    && let Some(kf_op) = kf.opacity.evaluate(clamped_t.saturating_sub(clip.start_us))
+                {
+                    opacity *= kf_op.clamp(0.0, 1.0);
+                }
 
+                let mut active_transition = None;
                 if let Some(span) = incoming_spans[i]
                     && t_us >= span.start_us
                     && t_us < span.end_us
@@ -1330,7 +1344,13 @@ impl Project {
                     let dur = span.end_us.saturating_sub(span.start_us).max(1);
                     let progress =
                         ((t_us.saturating_sub(span.start_us)) as f64 / (dur as f64)) as f32;
-                    opacity *= progress.clamp(0.0, 1.0);
+                    let p = progress.clamp(0.0, 1.0);
+                    let kind = clip
+                        .transition_in
+                        .map(|tr| tr.kind)
+                        .unwrap_or(TransitionKind::CrossDissolve);
+                    opacity *= p;
+                    active_transition = Some((kind, p));
                 }
 
                 layers.push(ActiveVideoLayer {
@@ -1339,6 +1359,7 @@ impl Project {
                     source_time_us: self.source_time_for_clip(clip, t_us),
                     opacity: opacity.clamp(0.0, 1.0),
                     kind: clip.kind,
+                    active_transition,
                 });
             }
         }

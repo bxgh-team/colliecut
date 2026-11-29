@@ -6,8 +6,9 @@ use egui::{Align, Color32, CornerRadius, Layout, RichText, SliderClamping, Strok
 use gpu_compositor::LookId;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
-    CaptionStyle, ClipId, ClipKind, ClipTransform, ColorGrade, FadeCurve, Project, Rgba, SpeedRamp,
-    TrackId, Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_srt,
+    CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind, ClipTransform, ColorGrade,
+    ColorPipeline, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp, TrackId,
+    Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_srt,
 };
 
 use crate::i18n::{Lang, TextKey, tr};
@@ -299,6 +300,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                     state.commit_edit("Reset Color", |p| {
                         if let Some(c) = p.clip_mut(&cid) {
                             c.grade = None;
+                            c.color_pipeline = None;
                         }
                     });
                 }
@@ -307,6 +309,30 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                     state,
                     &clip_id,
                     clip.grade.clone().unwrap_or_default(),
+                    clip.color_pipeline.clone().unwrap_or_default(),
+                    lang,
+                );
+                ui.separator();
+
+                // 3b. Phase 7: WGSL GPU Effects & Chroma Key
+                let reset_fx = section_header(
+                    ui,
+                    tr(lang, TextKey::SectionEffects),
+                    Some(tr(lang, TextKey::Reset)),
+                );
+                if reset_fx {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Reset GPU Effects", |p| {
+                        if let Some(c) = p.clip_mut(&cid) {
+                            c.effects = None;
+                        }
+                    });
+                }
+                render_effects_section(
+                    ui,
+                    state,
+                    &clip_id,
+                    clip.effects.unwrap_or_default(),
                     lang,
                 );
                 ui.separator();
@@ -782,7 +808,7 @@ fn render_transform_section(
                 1.0,
                 if active { theme::ACCENT } else { theme::BORDER },
             ));
-            if ui.add(btn).clicked() {
+                    if ui.add(btn).clicked() {
                 let cid_z = clip_id.clone();
                 state.commit_edit("Set Zoom Motion", |p| {
                     if let Some(c) = p.clip_mut(&cid_z) {
@@ -803,6 +829,78 @@ fn render_transform_section(
             }
         }
     });
+
+    // Phase 7: Bezier Keyframe controls at current playhead
+    let kf_count = state
+        .active_project()
+        .clip(clip_id)
+        .and_then(|c| c.keyframes.as_ref())
+        .map(|k| k.scale.points.len() + k.x.points.len() + k.y.points.len() + k.rotation_deg.points.len())
+        .unwrap_or(0);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let kf_btn_label = if kf_count > 0 {
+            format!("{} ({kf_count})", tr(lang, TextKey::KeyframeAtPlayhead))
+        } else {
+            tr(lang, TextKey::KeyframeAtPlayhead).to_string()
+        };
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(kf_btn_label).size(10.5).color(if kf_count > 0 {
+                        Color32::from_rgb(0xFB, 0xBF, 0x24)
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+                )
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(
+                    1.0,
+                    if kf_count > 0 {
+                        Color32::from_rgb(0xFB, 0xBF, 0x24)
+                    } else {
+                        theme::BORDER
+                    },
+                )),
+            )
+            .clicked()
+        {
+            let cid = clip_id.clone();
+            let playhead = state.playhead_us;
+            state.commit_edit("Add Transform Keyframe", |p| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let local_us = playhead.saturating_sub(c.start_us).clamp(0, c.duration_us);
+                    let tf = c.transform.unwrap_or_default();
+                    let rot = c.effects.map(|e| e.rotation_deg).unwrap_or(0.0);
+                    let kf = c.keyframes.get_or_insert_with(ClipKeyframes::default);
+                    kf.scale.set_point(local_us, tf.scale, EasingKind::EaseInOut);
+                    kf.x.set_point(local_us, tf.x, EasingKind::EaseInOut);
+                    kf.y.set_point(local_us, tf.y, EasingKind::EaseInOut);
+                    kf.rotation_deg.set_point(local_us, rot, EasingKind::EaseInOut);
+                }
+            });
+        }
+        if kf_count > 0
+            && ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(tr(lang, TextKey::ClearKeyframes))
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+                )
+                .clicked()
+        {
+            let cid = clip_id.clone();
+            state.commit_edit("Clear Keyframes", |p| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    c.keyframes = None;
+                }
+            });
+        }
+    });
 }
 
 fn render_color_section(
@@ -810,6 +908,7 @@ fn render_color_section(
     state: &mut EditorState,
     clip_id: &ClipId,
     mut grade: ColorGrade,
+    mut pipeline: ColorPipeline,
     lang: Lang,
 ) {
     let current_look = LookId::from_name(&grade.look);
@@ -906,6 +1005,217 @@ fn render_color_section(
             }
         },
     );
+
+    // Phase 7: Camera Log-to-Rec.709 IDT & Custom .cube 3D LUT
+    let mut chosen_log: Option<LogProfile> = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::LogProfileLabel))
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt("inspector_log_profile")
+                .selected_text(pipeline.log_profile.display_name())
+                .width(136.0)
+                .show_ui(ui, |ui| {
+                    for lp in LogProfile::ALL {
+                        if ui
+                            .selectable_label(pipeline.log_profile == lp, lp.display_name())
+                            .clicked()
+                        {
+                            chosen_log = Some(lp);
+                        }
+                    }
+                });
+        });
+    });
+    if let Some(lp) = chosen_log {
+        let cid = clip_id.clone();
+        state.commit_edit("Change Log Profile", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut cp = c.color_pipeline.clone().unwrap_or_default();
+                cp.log_profile = lp;
+                c.color_pipeline = (!cp.is_identity()).then_some(cp);
+            }
+        });
+    }
+
+    let mut lut_path_buf = pipeline.custom_lut_path.clone().unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::CustomLutLabel))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+    });
+    let lut_resp = ui.add(
+        egui::TextEdit::singleline(&mut lut_path_buf)
+            .desired_width(f32::INFINITY)
+            .hint_text(tr(lang, TextKey::CustomLutHint)),
+    );
+    if lut_resp.lost_focus() {
+        let trimmed = lut_path_buf.trim().to_string();
+        if trimmed != pipeline.custom_lut_path.as_deref().unwrap_or("") {
+            let cid = clip_id.clone();
+            state.commit_edit("Set Custom .cube LUT", |p| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut cp = c.color_pipeline.clone().unwrap_or_default();
+                    cp.custom_lut_path = (!trimmed.is_empty()).then_some(trimmed.clone());
+                    c.color_pipeline = (!cp.is_identity()).then_some(cp);
+                }
+            });
+        }
+    }
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::LutIntensityLabel),
+        &mut pipeline.lut_intensity,
+        0.0..=1.0,
+        "",
+        "Adjust LUT Intensity",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut cp = c.color_pipeline.clone().unwrap_or_default();
+                cp.lut_intensity = v.clamp(0.0, 1.0);
+                c.color_pipeline = (!cp.is_identity()).then_some(cp);
+            }
+        },
+    );
+}
+
+fn render_effects_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    mut fx: ClipEffects,
+    lang: Lang,
+) {
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::RotationLabel),
+        &mut fx.rotation_deg,
+        -180.0..=180.0,
+        "°",
+        "Adjust Rotation",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut e = c.effects.unwrap_or_default();
+                e.rotation_deg = v;
+                c.effects = (!e.is_identity()).then_some(e);
+            }
+        },
+    );
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::VignetteLabel),
+        &mut fx.vignette,
+        0.0..=1.0,
+        "",
+        "Adjust Vignette",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut e = c.effects.unwrap_or_default();
+                e.vignette = v.clamp(0.0, 1.0);
+                c.effects = (!e.is_identity()).then_some(e);
+            }
+        },
+    );
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::FilmGrainLabel),
+        &mut fx.film_grain,
+        0.0..=1.0,
+        "",
+        "Adjust Film Grain",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut e = c.effects.unwrap_or_default();
+                e.film_grain = v.clamp(0.0, 1.0);
+                c.effects = (!e.is_identity()).then_some(e);
+            }
+        },
+    );
+
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::CornerRadiusLabel),
+        &mut fx.corner_radius,
+        0.0..=0.45,
+        "",
+        "Adjust Corner Radius",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut e = c.effects.unwrap_or_default();
+                e.corner_radius = v.clamp(0.0, 0.5);
+                c.effects = (!e.is_identity()).then_some(e);
+            }
+        },
+    );
+
+    let mut chroma_on = fx.chroma_key_enabled;
+    if ui
+        .checkbox(&mut chroma_on, tr(lang, TextKey::ChromaKeyToggle))
+        .changed()
+    {
+        let cid = clip_id.clone();
+        state.commit_edit("Toggle Chroma Key", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut e = c.effects.unwrap_or_default();
+                e.chroma_key_enabled = chroma_on;
+                c.effects = (!e.is_identity()).then_some(e);
+            }
+        });
+    }
+    if chroma_on {
+        ui.horizontal(|ui| {
+            for (name, preset) in [
+                ("Green", Rgba::new(0.0, 0.694, 0.251, 1.0)),
+                ("Blue", Rgba::new(0.0, 0.28, 0.73, 1.0)),
+            ] {
+                if color_swatch_button(ui, preset, name).clicked() {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Set Chroma Key Color", |p| {
+                        if let Some(c) = p.clip_mut(&cid) {
+                            let mut e = c.effects.unwrap_or_default();
+                            e.chroma_key_color = preset;
+                            c.effects = Some(e);
+                        }
+                    });
+                }
+            }
+        });
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::ChromaToleranceLabel),
+            &mut fx.chroma_key_tolerance,
+            0.05..=0.65,
+            "",
+            "Adjust Chroma Tolerance",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    e.chroma_key_tolerance = v.clamp(0.02, 0.8);
+                    c.effects = Some(e);
+                }
+            },
+        );
+    }
 }
 
 fn render_solid_color_section(
@@ -1016,6 +1326,53 @@ fn render_fade_transition_section(
     }
 
     if clip.kind.is_transformable() {
+        let cur_kind = clip
+            .transition_in
+            .map(|t| t.kind)
+            .unwrap_or(TransitionKind::CrossDissolve);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (kind, key) in [
+                (TransitionKind::CrossDissolve, TextKey::TransitionDissolve),
+                (TransitionKind::WhipPan, TextKey::TransitionWhipPan),
+                (TransitionKind::ZoomBlur, TextKey::TransitionZoomBlur),
+            ] {
+                let active = clip.transition_in.is_some() && cur_kind == kind;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(tr(lang, key)).size(10.5).color(
+                            if active {
+                                theme::ACCENT
+                            } else {
+                                theme::TEXT_PRIMARY
+                            },
+                        ))
+                        .fill(if active {
+                            theme::BG_ELEVATED
+                        } else {
+                            theme::BG_SURFACE
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if active { theme::ACCENT } else { theme::BORDER },
+                        )),
+                    )
+                    .clicked()
+                {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Change Transition Style", |p| {
+                        if let Some(c) = p.clip_mut(&cid) {
+                            let dur = c.transition_in.map(|t| t.duration_us).unwrap_or(400_000);
+                            c.transition_in = Some(Transition {
+                                kind,
+                                duration_us: dur,
+                            });
+                        }
+                    });
+                }
+            }
+        });
+
         let mut dissolve_s = clip
             .transition_in
             .map(|t| (t.duration_us as f32) / (MICROS_PER_SEC as f32))
@@ -1028,15 +1385,19 @@ fn render_fade_transition_section(
             &mut dissolve_s,
             0.0..=3.0,
             "s",
-            "Adjust Cross-Dissolve",
+            "Adjust Transition Duration",
             move |p, v| {
                 if let Some(c) = p.clip_mut(&cid) {
                     if v <= 0.005 {
                         c.transition_in = None;
                     } else {
                         let dur_us = ((v as f64) * (MICROS_PER_SEC as f64)).round() as i64;
+                        let kind = c
+                            .transition_in
+                            .map(|t| t.kind)
+                            .unwrap_or(TransitionKind::CrossDissolve);
                         c.transition_in = Some(Transition {
-                            kind: TransitionKind::CrossDissolve,
+                            kind,
                             duration_us: dur_us.max(1),
                         });
                     }

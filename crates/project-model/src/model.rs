@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::captions::{CaptionFix, CaptionTrack, Transcript};
 use crate::id::{AssetId, ClipId, FolderId, LinkId, MarkerId, TrackId};
+use crate::keyframes::ClipKeyframes;
 use crate::motion::{SpeedRamp, ZoomMove};
 use crate::time::{FrameRate, MICROS_PER_SEC, Micros};
 
@@ -368,6 +369,154 @@ impl Default for TextStyle {
 pub enum TransitionKind {
     #[default]
     CrossDissolve,
+    /// High-energy horizontal directional motion-blur slide transition.
+    WhipPan,
+    /// Dynamic radial zoom-blur push transition.
+    ZoomBlur,
+}
+
+/// Camera Log input transfer profile converted analytically into Rec.709 before grading/LUTs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogProfile {
+    #[default]
+    None,
+    AppleLog,
+    SonySLog3,
+    DjiDLogM,
+}
+
+impl LogProfile {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::AppleLog,
+        Self::SonySLog3,
+        Self::DjiDLogM,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "Rec.709 (None)",
+            Self::AppleLog => "Apple Log",
+            Self::SonySLog3 => "Sony S-Log3",
+            Self::DjiDLogM => "DJI D-Log M",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Self {
+        let norm: String = s
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "applelog" | "apple" => Self::AppleLog,
+            "sonyslog3" | "slog3" => Self::SonySLog3,
+            "djidlogm" | "dlogm" | "dlog" => Self::DjiDLogM,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Extended color management pipeline: camera Log-to-Rec.709 IDT + custom `.cube` 3D LUT.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorPipeline {
+    #[serde(default)]
+    pub log_profile: LogProfile,
+    /// Optional path to a user-supplied Adobe/Iridas `.cube` 3D LUT file.
+    #[serde(default)]
+    pub custom_lut_path: Option<String>,
+    /// Blend intensity for the active built-in or `.cube` 3D LUT in `[0.0, 1.0]`.
+    #[serde(default = "default_one_f32")]
+    pub lut_intensity: f32,
+}
+
+impl Default for ColorPipeline {
+    fn default() -> Self {
+        Self {
+            log_profile: LogProfile::None,
+            custom_lut_path: None,
+            lut_intensity: 1.0,
+        }
+    }
+}
+
+impl ColorPipeline {
+    pub fn is_identity(&self) -> bool {
+        self.log_profile == LogProfile::None
+            && self
+                .custom_lut_path
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && (self.lut_intensity - 1.0).abs() < 1e-4
+    }
+}
+
+/// Creative WGSL GPU effects applied per visual clip in preview and export.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipEffects {
+    /// Rotation angle in degrees (`0.0` = upright).
+    #[serde(default)]
+    pub rotation_deg: f32,
+    /// Radial darkening vignette strength in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub vignette: f32,
+    /// Organic animated film grain strength in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub film_grain: f32,
+    /// Normalized rounded-corner PiP radius in `[0.0, 0.5]`.
+    #[serde(default)]
+    pub corner_radius: f32,
+    /// Enables green/blue/custom color Chroma Key matting.
+    #[serde(default)]
+    pub chroma_key_enabled: bool,
+    /// Target key color (defaults to studio chroma green `#00B140`).
+    #[serde(default = "default_chroma_green")]
+    pub chroma_key_color: Rgba,
+    /// Chroma distance threshold in `[0.02, 0.8]`.
+    #[serde(default = "default_chroma_tolerance")]
+    pub chroma_key_tolerance: f32,
+    /// Edge feather softness in `[0.01, 0.4]`.
+    #[serde(default = "default_chroma_softness")]
+    pub chroma_key_softness: f32,
+}
+
+impl Default for ClipEffects {
+    fn default() -> Self {
+        Self {
+            rotation_deg: 0.0,
+            vignette: 0.0,
+            film_grain: 0.0,
+            corner_radius: 0.0,
+            chroma_key_enabled: false,
+            chroma_key_color: default_chroma_green(),
+            chroma_key_tolerance: default_chroma_tolerance(),
+            chroma_key_softness: default_chroma_softness(),
+        }
+    }
+}
+
+impl ClipEffects {
+    pub fn is_identity(&self) -> bool {
+        self.rotation_deg.abs() < 1e-4
+            && self.vignette <= 1e-4
+            && self.film_grain <= 1e-4
+            && self.corner_radius <= 1e-4
+            && !self.chroma_key_enabled
+    }
+}
+
+fn default_chroma_green() -> Rgba {
+    Rgba::new(0.0, 0.694, 0.251, 1.0)
+}
+
+fn default_chroma_tolerance() -> f32 {
+    0.26
+}
+
+fn default_chroma_softness() -> f32 {
+    0.10
 }
 
 /// Incoming transition attached to the head of a visual clip.
@@ -435,6 +584,15 @@ pub struct Clip {
     /// When `Some(src_us)`, holds a single frozen source video frame across the clip's duration.
     #[serde(default)]
     pub freeze_frame_us: Option<Micros>,
+    /// Optional multi-point Bezier keyframe animation curves (Phase 7).
+    #[serde(default)]
+    pub keyframes: Option<ClipKeyframes>,
+    /// Optional creative WGSL GPU effects (vignette, grain, rounded PiP, chroma key, rotation).
+    #[serde(default)]
+    pub effects: Option<ClipEffects>,
+    /// Optional extended color pipeline (camera Log-to-Rec.709 + custom `.cube` 3D LUT).
+    #[serde(default)]
+    pub color_pipeline: Option<ColorPipeline>,
 }
 
 impl Clip {
@@ -473,6 +631,9 @@ impl Clip {
             speed_ramp: None,
             reversed: false,
             freeze_frame_us: None,
+            keyframes: None,
+            effects: None,
+            color_pipeline: None,
         }
     }
 

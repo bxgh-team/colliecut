@@ -345,6 +345,9 @@ fn cjk_and_english_text_rasterizer_and_preview_offscreen_parity() {
             offset_y: -0.3,
         },
         apply_aspect_fit: true,
+        effects: Default::default(),
+        log_profile: project_model::LogProfile::None,
+        custom_lut_path: None,
     };
     badge_layer.grade.contrast = 1.1;
 

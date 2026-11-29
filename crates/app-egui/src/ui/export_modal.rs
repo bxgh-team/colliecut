@@ -9,7 +9,7 @@ use project_model::Project;
 use timeline_engine::{ProjectExportConfig, export_project};
 
 use crate::file_dialog::parse_user_path;
-use crate::i18n::{TextKey, tr};
+use crate::i18n::{Lang, TextKey, tr};
 use crate::state::{EditorState, ExportUiState};
 use crate::theme;
 use crate::ui::UiActions;
@@ -240,6 +240,55 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                         );
                     });
                 });
+            });
+
+            ui.separator();
+
+            // Phase 7: Professional NLE Interchange export (FCPXML v1.10 / CMX 3600 EDL)
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if lang == Lang::ZhCn {
+                        "专业工程互通："
+                    } else {
+                        "NLE Interchange:"
+                    })
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::ExportFcpxmlButton)).size(11.0),
+                        )
+                        .fill(theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                    )
+                    .clicked()
+                {
+                    let xml_path = state.export_path.with_extension("fcpxml");
+                    let xml = project_model::export_fcpxml(state.active_project());
+                    if std::fs::write(&xml_path, xml.as_bytes()).is_ok() {
+                        state.status_message =
+                            Some(format!("FCPXML -> {}", xml_path.display()));
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::ExportEdlButton)).size(11.0),
+                        )
+                        .fill(theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                    )
+                    .clicked()
+                {
+                    let edl_path = state.export_path.with_extension("edl");
+                    let edl = project_model::export_edl(state.active_project());
+                    if std::fs::write(&edl_path, edl.as_bytes()).is_ok() {
+                        state.status_message =
+                            Some(format!("EDL -> {}", edl_path.display()));
+                    }
+                }
             });
 
             ui.separator();

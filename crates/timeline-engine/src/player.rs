@@ -49,8 +49,14 @@ pub fn build_audio_tracks_from_project(
         if pcm.is_empty() || clip.duration_us <= 0 || clip.gain_linear <= 0.0 {
             continue;
         }
-        if clip.reversed || clip.speed_ramp.is_some() {
-            let warped = render_clip_pcm_48k(
+        let vol_kf = project
+            .clip(&clip.clip_id)
+            .and_then(|c| c.keyframes.as_ref())
+            .map(|k| &k.volume_db)
+            .filter(|t| !t.is_empty());
+
+        if clip.reversed || clip.speed_ramp.is_some() || vol_kf.is_some() {
+            let mut warped = render_clip_pcm_48k(
                 pcm,
                 clip.source_start_us,
                 clip.duration_us,
@@ -60,6 +66,17 @@ pub fn build_audio_tracks_from_project(
             );
             if warped.is_empty() {
                 continue;
+            }
+            if let Some(vkf) = vol_kf {
+                let total_frames = warped.len() / 2;
+                for frame_idx in 0..total_frames {
+                    let local_us = ((frame_idx as i128) * 1_000_000 / 48_000) as Micros;
+                    if let Some(db) = vkf.evaluate(local_us) {
+                        let mult = project_model::db_to_linear(db);
+                        warped[frame_idx * 2] *= mult;
+                        warped[frame_idx * 2 + 1] *= mult;
+                    }
+                }
             }
             tracks.push(AudioTrackSource {
                 samples_48k_stereo: Arc::new(warped),
@@ -103,6 +120,7 @@ struct LatestOutput {
 struct PlayerShared {
     playing: AtomicBool,
     shutdown: AtomicBool,
+    use_proxies: AtomicBool,
     seek_gen: AtomicU64,
     project_gen: AtomicU64,
     config_gen: AtomicU64,
@@ -144,6 +162,7 @@ impl TimelinePlaybackController {
         let shared = Arc::new(PlayerShared {
             playing: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            use_proxies: AtomicBool::new(false),
             seek_gen: AtomicU64::new(1), // Trigger initial frame resolution at t=0.
             project_gen: AtomicU64::new(1),
             config_gen: AtomicU64::new(0),
@@ -269,6 +288,15 @@ impl TimelinePlaybackController {
         }
     }
 
+    /// Toggles 720p editing proxy preference for live preview playback.
+    pub fn set_use_proxies(&self, enabled: bool) {
+        let prev = self.shared.use_proxies.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.shared.config_gen.fetch_add(1, Ordering::AcqRel);
+            self.shared.notify();
+        }
+    }
+
     /// Current playback head timestamp in microseconds.
     pub fn position_us(&self) -> Micros {
         self.clock.position_us()
@@ -353,6 +381,7 @@ fn playback_worker_loop(
                     )
                 };
                 pool.set_backend(backend);
+                pool.set_use_proxies(shared.use_proxies.load(Ordering::Acquire));
 
                 let target_us = clock.position_us().max(0);
                 match pool.resolve_frame_at(&project, target_us, w, h, false) {

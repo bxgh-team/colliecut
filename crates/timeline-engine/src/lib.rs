@@ -8,13 +8,16 @@ use std::thread;
 
 pub use audio_engine;
 use gpu_compositor::{
-    BasicGrade, CompositorError, GpuCompositor, LayerSource, LayerTransform, LookId,
+    BasicGrade, CompositorError, GpuCompositor, LayerEffects, LayerSource, LayerTransform, LookId,
     RasterizedText, RenderLayer, TextRasterizer, wgpu,
 };
 pub use gpu_compositor;
-use media_engine::{DecodeBackend, DecodedFrame, MediaError, RgbaFrame, VideoDecoder, load_image_rgba};
+use media_engine::{
+    DecodeBackend, DecodedFrame, MediaError, RgbaFrame, VideoDecoder, load_image_rgba,
+    resolve_playback_path,
+};
 pub use media_engine;
-use project_model::{AssetId, Clip, ClipKind, Project, time::Micros};
+use project_model::{AssetId, Clip, ClipKind, LogProfile, Project, TransitionKind, time::Micros};
 pub use project_model;
 use tracing::warn;
 
@@ -52,6 +55,9 @@ pub struct ResolvedLayer {
     pub grade: BasicGrade,
     pub transform: LayerTransform,
     pub apply_aspect_fit: bool,
+    pub effects: LayerEffects,
+    pub log_profile: LogProfile,
+    pub custom_lut_path: Option<String>,
 }
 
 /// All visual layers evaluated and decoded for one timeline timestamp.
@@ -81,6 +87,8 @@ struct ImageCacheEntry {
 /// Bounded LRU decoder pool + still-image cache + OS-font text rasterizer for resolving timeline frames.
 pub struct TimelineDecoderPool {
     backend: DecodeBackend,
+    use_proxies: bool,
+    proxy_dir: Option<PathBuf>,
     decoders: HashMap<DecoderKey, DecoderEntry>,
     images: HashMap<AssetId, ImageCacheEntry>,
     text_rasterizer: TextRasterizer,
@@ -92,11 +100,27 @@ impl TimelineDecoderPool {
     pub fn new(backend: DecodeBackend) -> Self {
         Self {
             backend,
+            use_proxies: false,
+            proxy_dir: None,
             decoders: HashMap::new(),
             images: HashMap::new(),
             text_rasterizer: TextRasterizer::new(),
             access_seq: 0,
         }
+    }
+
+    /// Toggles 720p proxy preference for live preview decoding (never enabled during final export).
+    pub fn set_use_proxies(&mut self, enabled: bool) {
+        if self.use_proxies != enabled {
+            self.use_proxies = enabled;
+            self.decoders.clear();
+        }
+    }
+
+    /// Overrides the proxy cache directory (useful for isolated tests).
+    pub fn set_proxy_dir(&mut self, dir: Option<PathBuf>) {
+        self.proxy_dir = dir;
+        self.decoders.clear();
     }
 
     /// Updates the preferred decode backend, clearing cached decoders if it changed.
@@ -223,7 +247,11 @@ impl TimelineDecoderPool {
             let occurrence = *occ_ref;
             *occ_ref += 1;
             let key = (asset_id.clone(), active.track_index, occurrence);
-            let path = PathBuf::from(&asset.path);
+            let path = resolve_playback_path(
+                Path::new(&asset.path),
+                self.use_proxies,
+                self.proxy_dir.as_deref(),
+            );
 
             let existing = self.decoders.remove(&key).filter(|entry| entry.path == path);
 
@@ -338,6 +366,8 @@ impl TimelineDecoderPool {
             };
             let (look, grade) = resolve_clip_color(clip);
             let transform = resolve_clip_transform(clip, timeline_t_us);
+            let (effects, log_profile, custom_lut_path) =
+                resolve_clip_effects_and_pipeline(clip, timeline_t_us, active.active_transition);
 
             match active.kind {
                 ClipKind::Video => {
@@ -352,6 +382,9 @@ impl TimelineDecoderPool {
                             grade,
                             transform,
                             apply_aspect_fit: true,
+                            effects,
+                            log_profile,
+                            custom_lut_path,
                         });
                     }
                 }
@@ -371,6 +404,9 @@ impl TimelineDecoderPool {
                                 grade,
                                 transform,
                                 apply_aspect_fit: true,
+                                effects,
+                                log_profile,
+                                custom_lut_path,
                             });
                         }
                         Err(err) => {
@@ -390,6 +426,9 @@ impl TimelineDecoderPool {
                         grade,
                         transform,
                         apply_aspect_fit: false,
+                        effects,
+                        log_profile,
+                        custom_lut_path,
                     });
                 }
                 ClipKind::Text => {
@@ -401,6 +440,9 @@ impl TimelineDecoderPool {
                         grade: BasicGrade::default(),
                         transform: LayerTransform::default(),
                         apply_aspect_fit: false,
+                        effects: LayerEffects::default(),
+                        log_profile: LogProfile::None,
+                        custom_lut_path: None,
                     });
                 }
                 ClipKind::Audio => {}
@@ -420,6 +462,9 @@ impl TimelineDecoderPool {
                 grade: BasicGrade::default(),
                 transform: LayerTransform::default(),
                 apply_aspect_fit: false,
+                effects: LayerEffects::default(),
+                log_profile: LogProfile::None,
+                custom_lut_path: None,
             });
         }
 
@@ -439,10 +484,80 @@ fn resolve_clip_color(clip: &Clip) -> (LookId, BasicGrade) {
 }
 
 fn resolve_clip_transform(clip: &Clip, timeline_t_us: Micros) -> LayerTransform {
-    match clip.transform.as_ref() {
-        Some(t) => LayerTransform::from(&t.evaluate_at_us(timeline_t_us.saturating_sub(clip.start_us))),
+    let local_us = timeline_t_us.saturating_sub(clip.start_us);
+    let mut tf = match clip.transform.as_ref() {
+        Some(t) => LayerTransform::from(&t.evaluate_at_us(local_us)),
         None => LayerTransform::default(),
+    };
+    if let Some(ref kf) = clip.keyframes {
+        if let Some(s) = kf.scale.evaluate(local_us) {
+            tf.scale = s.clamp(0.05, 8.0);
+        }
+        if let Some(x) = kf.x.evaluate(local_us) {
+            tf.offset_x = x.clamp(-2.0, 2.0);
+        }
+        if let Some(y) = kf.y.evaluate(local_us) {
+            tf.offset_y = y.clamp(-2.0, 2.0);
+        }
     }
+    tf
+}
+
+fn resolve_clip_effects_and_pipeline(
+    clip: &Clip,
+    timeline_t_us: Micros,
+    active_transition: Option<(TransitionKind, f32)>,
+) -> (LayerEffects, LogProfile, Option<String>) {
+    let local_us = timeline_t_us.saturating_sub(clip.start_us);
+    let mut fx = LayerEffects::default();
+
+    if let Some(ref e) = clip.effects {
+        fx.rotation_rad = e.rotation_deg.to_radians();
+        fx.vignette = e.vignette;
+        fx.film_grain = e.film_grain;
+        fx.grain_seed = ((timeline_t_us / 16_667) % 10_000) as f32;
+        fx.corner_radius = e.corner_radius;
+        fx.chroma_key_enabled = e.chroma_key_enabled;
+        fx.chroma_key_rgb = [
+            e.chroma_key_color.r,
+            e.chroma_key_color.g,
+            e.chroma_key_color.b,
+        ];
+        fx.chroma_key_tolerance = e.chroma_key_tolerance;
+        fx.chroma_key_softness = e.chroma_key_softness;
+    }
+
+    if let Some(ref kf) = clip.keyframes
+        && let Some(rot_deg) = kf.rotation_deg.evaluate(local_us)
+    {
+        fx.rotation_rad = rot_deg.to_radians();
+    }
+
+    if let Some((kind, p)) = active_transition {
+        fx.transition_mode = match kind {
+            TransitionKind::CrossDissolve => 0,
+            TransitionKind::WhipPan => 1,
+            TransitionKind::ZoomBlur => 2,
+        };
+        fx.transition_progress = p;
+    }
+
+    let (log_profile, custom_lut_path) = match clip.color_pipeline.as_ref() {
+        Some(cp) => {
+            fx.lut_intensity = cp.lut_intensity.clamp(0.0, 1.0);
+            (
+                cp.log_profile,
+                cp.custom_lut_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            )
+        }
+        None => (LogProfile::None, None),
+    };
+
+    (fx, log_profile, custom_lut_path)
 }
 
 fn decode_entry_at(
@@ -525,6 +640,9 @@ fn to_render_layers(frame: &ResolvedFrame) -> Vec<RenderLayer<'_>> {
                 grade: layer.grade,
                 transform: layer.transform,
                 apply_aspect_fit: layer.apply_aspect_fit,
+                effects: layer.effects,
+                log_profile: layer.log_profile,
+                custom_lut_path: layer.custom_lut_path.as_deref(),
             }
         })
         .collect()

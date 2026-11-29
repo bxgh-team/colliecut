@@ -1,43 +1,57 @@
-// CollieCut GPU compositor shader:
-// - Computes aspect-fit + scale/pan UV transform with transparent out-of-bounds compositing
-// - Samples NV12 (R8/Rg8), P010 (R16Unorm/Rg16Unorm or portable Rg8/Rgba8 fallback),
-//   or sRGB RGBA8 (still images, solids, rasterized text overlays)
-// - Converts Rec.709 or BT.2020 limited-range YUV to RGB
-// - Tone-maps BT.2020 HLG / BT.2020 PQ into SDR Rec.709 [0.0, 1.0] without NaN or clipping
-// - Applies basic color grading (Exposure, Contrast, Saturation) right before 3D LUT pass
-// - Applies 33x33x33 trilinear 3D film LUT with half-texel inset
-// - Outputs premultiplied RGBA for clean multi-layer compositing with exact preview/export parity
+// CollieCut GPU compositor shader (Phase 7 Pro Pipeline):
+// - Aspect-fit + scale/pan + 2D rotation + WhipPan/ZoomBlur creative transitions
+// - NV12 (R8/Rg8), P010 (R16Unorm/Rg16Unorm or portable Rg8/Rgba8 fallback), or sRGB RGBA8
+// - Rec.709 & BT.2020 HLG/PQ tone-mapping -> SDR Rec.709
+// - Exposure/Contrast/Saturation + 33x33x33 trilinear 3D LUT (built-in / Log IDT / .cube) + intensity blend
+// - Creative GPU FX: Rounded-corner PiP SDF mask, YCbCr Chroma Key + spill suppression, Film Grain, Radial Vignette
+// - Premultiplied RGBA output with exact live preview / hardware export parity
 
 struct LayerUniforms {
     // 0 = Rec709 / Unknown, 1 = Bt2020Hlg, 2 = Bt2020Pq
     color_space: u32,
-    // 0 = NV12 (8-bit R8/Rg8), 1 = P010 native (R16Unorm/Rg16Unorm),
-    // 2 = P010 packed bytes (Rg8/Rgba8), 3 = sRGB RGBA8 (images, solids, text)
+    // 0 = NV12, 1 = P010 native, 2 = P010 packed, 3 = sRGB RGBA8
     pixel_mode: u32,
-    // 0 = direct Rec.709/sRGB-encoded target, 1 = hardware sRGB target (linearize on output)
+    // 0 = direct Rec.709/sRGB-encoded target, 1 = hardware sRGB target
     target_is_srgb: u32,
     // 3D LUT cube edge length (33.0)
     lut_size: f32,
+
     // Layer opacity in [0.0, 1.0]
     opacity: f32,
-    // Exposure adjustment in EV stops (0.0 = identity)
     exposure: f32,
-    // Contrast multiplier around 0.5 (1.0 = identity)
     contrast: f32,
-    // Saturation mix factor against Rec.709 luma (1.0 = identity, 0.0 = grayscale)
     saturation: f32,
-    // Inverse UV scale along X (1.0 / (fit_w * scale))
+
+    // Inverse UV scale along X/Y (1.0 / (fit * scale)) and pan offset
     uv_scale_x: f32,
-    // Inverse UV scale along Y (1.0 / (fit_h * scale))
     uv_scale_y: f32,
-    // Normalized screen-space pan offset X (+ moves layer right)
     offset_x: f32,
-    // Normalized screen-space pan offset Y (+ moves layer down)
     offset_y: f32,
-    // 0 = bypass basic grade (identity), 1 = apply exposure/contrast/saturation
+
     apply_grade: u32,
-    // 0 = bypass 3D LUT (LookId::None), 1 = sample 3D LUT
     apply_lut: u32,
+    rotation_cos: f32,
+    rotation_sin: f32,
+
+    // Phase 7 Creative FX & Transitions
+    vignette: f32,
+    film_grain: f32,
+    grain_seed: f32,
+    corner_radius: f32,
+
+    lut_intensity: f32,
+    chroma_key_enabled: u32,
+    chroma_key_r: f32,
+    chroma_key_g: f32,
+
+    chroma_key_b: f32,
+    chroma_key_tolerance: f32,
+    chroma_key_softness: f32,
+    // 0 = None/CrossDissolve, 1 = WhipPan, 2 = ZoomBlur
+    transition_mode: u32,
+
+    transition_progress: f32,
+    canvas_aspect: f32,
     _pad0: u32,
     _pad1: u32,
 };
@@ -71,13 +85,10 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
     return out;
 }
 
-// Reconstructs a normalized 16-bit little-endian sample from two 8-bit unorm channels.
-// Since 255 * 257 == 65535, (lo/255 + hi/255 * 256) / 257 == (lo + hi * 256) / 65535 exactly.
 fn decode_u16_le(pair: vec2<f32>) -> f32 {
     return (pair.x + pair.y * 256.0) / 257.0;
 }
 
-// Manual bilinear sample for portable P010 luma uploaded as Rg8Unorm.
 fn sample_p010_packed_y(uv: vec2<f32>) -> f32 {
     let dim_u = textureDimensions(y_tex, 0);
     let dims = vec2<f32>(dim_u);
@@ -99,7 +110,6 @@ fn sample_p010_packed_y(uv: vec2<f32>) -> f32 {
     return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
 }
 
-// Manual bilinear sample for portable P010 interleaved UV uploaded as Rgba8Unorm.
 fn sample_p010_packed_uv(uv: vec2<f32>) -> vec2<f32> {
     let dim_u = textureDimensions(uv_tex, 0);
     let dims = vec2<f32>(dim_u);
@@ -126,7 +136,6 @@ fn sample_p010_packed_uv(uv: vec2<f32>) -> vec2<f32> {
     return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
 }
 
-// ITU-R BT.2100 HLG inverse OETF: signal E' in [0, 1] -> scene-referred linear E in [0, 1].
 fn hlg_inverse_oetf_channel(v_in: f32) -> f32 {
     let v = clamp(v_in, 0.0, 1.0);
     let a = 0.17883277;
@@ -138,31 +147,27 @@ fn hlg_inverse_oetf_channel(v_in: f32) -> f32 {
     return (exp((v - c) / a) + b) / 12.0;
 }
 
-// ITU-R BT.2100 HLG EOTF (inverse OETF + system gamma 1.2 OOTF) scaled to SDR-relative linear.
 fn hlg_to_linear_sdr_relative(signal: vec3<f32>) -> vec3<f32> {
     let e = vec3<f32>(
         hlg_inverse_oetf_channel(signal.r),
         hlg_inverse_oetf_channel(signal.g),
         hlg_inverse_oetf_channel(signal.b),
     );
-    // BT.2020 luminance weights for HLG OOTF (gamma = 1.2 -> exponent 0.2).
     let ys = max(dot(e, vec3<f32>(0.2627, 0.6780, 0.0593)), 1e-6);
     let ootf = e * pow(ys, 0.2);
-    // Scale so 75% HLG reference diffuse white maps near SDR ~0.8-1.0 linear before filmic roll-off.
     return ootf * 4.0;
 }
 
-// ITU-R BT.2100 PQ (SMPTE ST 2084) inverse EOTF scaled to SDR-relative linear (203 nits = 1.0).
 fn pq_inverse_eotf_channel(v_in: f32) -> f32 {
     let v = clamp(v_in, 0.0, 1.0);
     if (v <= 0.0) {
         return 0.0;
     }
-    let m1 = 0.1593017578125; // 2610 / 16384
-    let m2 = 78.84375;        // 2523 / 32
-    let c1 = 0.8359375;       // 3424 / 4096
-    let c2 = 18.8515625;      // 2413 / 128
-    let c3 = 18.6875;         // 2392 / 128
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
 
     let vp = pow(v, 1.0 / m2);
     let num = vp - c1;
@@ -179,11 +184,9 @@ fn pq_to_linear_sdr_relative(signal: vec3<f32>) -> vec3<f32> {
         pq_inverse_eotf_channel(signal.g),
         pq_inverse_eotf_channel(signal.b),
     );
-    // Reference SDR diffuse white is 203 nits per ITU-R BT.2408 (10000 / 203 ~= 49.261).
     return abs_10k * 49.261084;
 }
 
-// Exact ITU-R BT.2020 linear RGB -> BT.709 linear RGB gamut conversion matrix.
 fn bt2020_to_bt709(rgb2020: vec3<f32>) -> vec3<f32> {
     let r =  1.6604910 * rgb2020.r - 0.5876411 * rgb2020.g - 0.0728499 * rgb2020.b;
     let g = -0.1245505 * rgb2020.r + 1.1328999 * rgb2020.g - 0.0083494 * rgb2020.b;
@@ -191,7 +194,6 @@ fn bt2020_to_bt709(rgb2020: vec3<f32>) -> vec3<f32> {
     return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
 }
 
-// Narkowicz ACES filmic highlight roll-off curve: maps [0, inf) smoothly into [0, 1].
 fn tonemap_aces_filmic(x_in: vec3<f32>) -> vec3<f32> {
     let x = max(x_in, vec3<f32>(0.0));
     let num = x * (2.51 * x + vec3<f32>(0.03));
@@ -199,7 +201,6 @@ fn tonemap_aces_filmic(x_in: vec3<f32>) -> vec3<f32> {
     return clamp(num / max(den, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// ITU-R BT.709 OETF: linear [0, 1] -> Rec.709 encoded [0, 1].
 fn rec709_oetf_channel(v_in: f32) -> f32 {
     let v = clamp(v_in, 0.0, 1.0);
     if (v < 0.018) {
@@ -228,81 +229,142 @@ fn srgb_to_linear_channel(v_in: f32) -> f32 {
     return pow((v + 0.055) / 1.055, 2.4);
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    // Aspect-fit + user scale & pan around canvas center.
-    // Keep all textureSample calls in uniform control flow; mask out-of-bounds pixels to alpha=0.
-    let sample_uv = (in.uv - vec2<f32>(0.5 + params.offset_x, 0.5 + params.offset_y))
-        * vec2<f32>(params.uv_scale_x, params.uv_scale_y)
-        + vec2<f32>(0.5, 0.5);
-    let in_bounds = sample_uv.x >= 0.0 && sample_uv.x <= 1.0
-        && sample_uv.y >= 0.0 && sample_uv.y <= 1.0;
-    let clamped_uv = clamp(sample_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+fn rgb_to_cbcr(rgb: vec3<f32>) -> vec2<f32> {
+    let cb = -0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b;
+    let cr =  0.5 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b;
+    return vec2<f32>(cb, cr);
+}
 
-    var sdr_rgb: vec3<f32>;
-    var src_alpha: f32 = 1.0;
+fn hash12(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 = p3 + vec3<f32>(dot(p3, p3.yzx + vec3<f32>(33.33)));
+    return fract((p3.x + p3.y) * p3.z);
+}
 
+fn sample_source_sdr(uv_in: vec2<f32>) -> vec4<f32> {
+    let clamped_uv = clamp(uv_in, vec2<f32>(0.0), vec2<f32>(1.0));
     if (params.pixel_mode == 3u) {
-        // Direct sRGB RGBA8 sampling (still images, solids, pre-rasterized text).
-        let rgba_sample = textureSample(y_tex, linear_sampler, clamped_uv);
-        sdr_rgb = rgba_sample.rgb;
-        src_alpha = rgba_sample.a;
-    } else {
-        var y_raw: f32;
-        var uv_raw: vec2<f32>;
-
-        if (params.pixel_mode == 2u) {
-            y_raw = sample_p010_packed_y(clamped_uv);
-            uv_raw = sample_p010_packed_uv(clamped_uv);
-        } else {
-            y_raw = textureSample(y_tex, linear_sampler, clamped_uv).r;
-            uv_raw = textureSample(uv_tex, linear_sampler, clamped_uv).rg;
-        }
-
-        // Limited-range video level expansion (8-bit NV12 vs 10-bit MSB-aligned P010).
-        var y_norm: f32;
-        var cb: f32;
-        var cr: f32;
-        if (params.pixel_mode == 0u) {
-            // 8-bit limited range: Y in [16, 235], Cb/Cr in [16, 240] centered at 128.
-            y_norm = (y_raw - (16.0 / 255.0)) / (219.0 / 255.0);
-            cb = (uv_raw.x - (128.0 / 255.0)) / (224.0 / 255.0);
-            cr = (uv_raw.y - (128.0 / 255.0)) / (224.0 / 255.0);
-        } else {
-            // 10-bit P010 MSB-aligned in u16: Y in [4096, 60160], Cb/Cr in [4096, 61440] centered at 32768.
-            y_norm = (y_raw - (4096.0 / 65535.0)) / (56064.0 / 65535.0);
-            cb = (uv_raw.x - (32768.0 / 65535.0)) / (57344.0 / 65535.0);
-            cr = (uv_raw.y - (32768.0 / 65535.0)) / (57344.0 / 65535.0);
-        }
-
-        // YUV -> encoded RGB using BT.2020 matrix for HLG/PQ or Rec.709 matrix for SDR.
-        if (params.color_space == 1u || params.color_space == 2u) {
-            // BT.2020 YCbCr -> non-linear BT.2020 R'G'B'.
-            let r_nl = y_norm + 1.4746 * cr;
-            let g_nl = y_norm - 0.16455313 * cb - 0.57135313 * cr;
-            let b_nl = y_norm + 1.8814 * cb;
-            let signal_2020 = clamp(vec3<f32>(r_nl, g_nl, b_nl), vec3<f32>(0.0), vec3<f32>(1.0));
-
-            var linear_2020: vec3<f32>;
-            if (params.color_space == 1u) {
-                linear_2020 = hlg_to_linear_sdr_relative(signal_2020);
-            } else {
-                linear_2020 = pq_to_linear_sdr_relative(signal_2020);
-            }
-            let linear_709 = bt2020_to_bt709(linear_2020);
-            let mapped_709 = tonemap_aces_filmic(linear_709);
-            sdr_rgb = rec709_oetf(mapped_709);
-        } else {
-            // Rec.709 YCbCr -> Rec.709 R'G'B'.
-            let r = y_norm + 1.5748 * cr;
-            let g = y_norm - 0.18732427 * cb - 0.46812427 * cr;
-            let b = y_norm + 1.8556 * cb;
-            sdr_rgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
-        }
+        return textureSample(y_tex, linear_sampler, clamped_uv);
     }
 
-    // Basic color grading (Exposure -> Contrast -> Saturation) right before the 3D LUT pass.
-    var graded = sdr_rgb;
+    var y_raw: f32;
+    var uv_raw: vec2<f32>;
+    if (params.pixel_mode == 2u) {
+        y_raw = sample_p010_packed_y(clamped_uv);
+        uv_raw = sample_p010_packed_uv(clamped_uv);
+    } else {
+        y_raw = textureSample(y_tex, linear_sampler, clamped_uv).r;
+        uv_raw = textureSample(uv_tex, linear_sampler, clamped_uv).rg;
+    }
+
+    var y_norm: f32;
+    var cb: f32;
+    var cr: f32;
+    if (params.pixel_mode == 0u) {
+        y_norm = (y_raw - (16.0 / 255.0)) / (219.0 / 255.0);
+        cb = (uv_raw.x - (128.0 / 255.0)) / (224.0 / 255.0);
+        cr = (uv_raw.y - (128.0 / 255.0)) / (224.0 / 255.0);
+    } else {
+        y_norm = (y_raw - (4096.0 / 65535.0)) / (56064.0 / 65535.0);
+        cb = (uv_raw.x - (32768.0 / 65535.0)) / (57344.0 / 65535.0);
+        cr = (uv_raw.y - (32768.0 / 65535.0)) / (57344.0 / 65535.0);
+    }
+
+    var rgb: vec3<f32>;
+    if (params.color_space == 1u || params.color_space == 2u) {
+        let r_nl = y_norm + 1.4746 * cr;
+        let g_nl = y_norm - 0.16455313 * cb - 0.57135313 * cr;
+        let b_nl = y_norm + 1.8814 * cb;
+        let signal_2020 = clamp(vec3<f32>(r_nl, g_nl, b_nl), vec3<f32>(0.0), vec3<f32>(1.0));
+        var linear_2020: vec3<f32>;
+        if (params.color_space == 1u) {
+            linear_2020 = hlg_to_linear_sdr_relative(signal_2020);
+        } else {
+            linear_2020 = pq_to_linear_sdr_relative(signal_2020);
+        }
+        let linear_709 = bt2020_to_bt709(linear_2020);
+        let mapped_709 = tonemap_aces_filmic(linear_709);
+        rgb = rec709_oetf(mapped_709);
+    } else {
+        let r = y_norm + 1.5748 * cr;
+        let g = y_norm - 0.18732427 * cb - 0.46812427 * cr;
+        let b = y_norm + 1.8556 * cb;
+        rgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // Aspect-corrected 2D rotation + pan + scale around canvas center.
+    let centered = in.uv - vec2<f32>(0.5 + params.offset_x, 0.5 + params.offset_y);
+    let aspect = max(params.canvas_aspect, 0.1);
+    let aspect_scaled = vec2<f32>(centered.x * aspect, centered.y);
+    let rotated = vec2<f32>(
+        aspect_scaled.x * params.rotation_cos - aspect_scaled.y * params.rotation_sin,
+        aspect_scaled.x * params.rotation_sin + aspect_scaled.y * params.rotation_cos,
+    );
+    var sample_uv = vec2<f32>(rotated.x / aspect, rotated.y)
+        * vec2<f32>(params.uv_scale_x, params.uv_scale_y)
+        + vec2<f32>(0.5, 0.5);
+
+    // Phase 7 Creative Transitions (WhipPan horizontal motion slide / ZoomBlur radial push)
+    let tr_p = clamp(params.transition_progress, 0.0, 1.0);
+    let tr_blur_amt = sin(tr_p * 3.14159265);
+    if (params.transition_mode == 1u) {
+        // WhipPan: incoming slides in from right with smooth ease-out.
+        let ease = 1.0 - (1.0 - tr_p) * (1.0 - tr_p);
+        sample_uv.x = sample_uv.x - (1.0 - ease) * 0.45;
+    } else if (params.transition_mode == 2u) {
+        // ZoomBlur: dynamic zoom-in punch during transition.
+        let zoom_factor = mix(0.72, 1.0, tr_p);
+        sample_uv = (sample_uv - vec2<f32>(0.5)) * zoom_factor + vec2<f32>(0.5);
+    }
+
+    let in_bounds = sample_uv.x >= 0.0 && sample_uv.x <= 1.0
+        && sample_uv.y >= 0.0 && sample_uv.y <= 1.0;
+
+    // Sample primary source (plus directional/radial 3-tap blur when WhipPan / ZoomBlur active).
+    var sampled = sample_source_sdr(sample_uv);
+    if (params.transition_mode == 1u && tr_blur_amt > 0.02) {
+        let dx = vec2<f32>(0.028 * tr_blur_amt, 0.0);
+        let s_l = sample_source_sdr(sample_uv - dx);
+        let s_r = sample_source_sdr(sample_uv + dx);
+        sampled = sampled * 0.5 + (s_l + s_r) * 0.25;
+    } else if (params.transition_mode == 2u && tr_blur_amt > 0.02) {
+        let radial = (sample_uv - vec2<f32>(0.5)) * (0.08 * tr_blur_amt);
+        let s1 = sample_source_sdr(sample_uv - radial);
+        let s2 = sample_source_sdr(sample_uv + radial);
+        sampled = sampled * 0.5 + (s1 + s2) * 0.25;
+    }
+
+    var graded = sampled.rgb;
+    var src_alpha = sampled.a;
+
+    // Rounded-corner PiP SDF mask in layer UV space [0, 1]^2.
+    if (params.corner_radius > 0.001 && in_bounds) {
+        let r = clamp(params.corner_radius, 0.0, 0.5);
+        let p = abs(sample_uv - vec2<f32>(0.5)) - (vec2<f32>(0.5) - vec2<f32>(r));
+        let dist = length(max(p, vec2<f32>(0.0))) - r;
+        let corner_mask = 1.0 - smoothstep(-0.004, 0.004, dist);
+        src_alpha = src_alpha * corner_mask;
+    }
+
+    // YCbCr Chroma Key green/blue screen matting with gentle spill suppression.
+    if (params.chroma_key_enabled != 0u) {
+        let key_rgb = vec3<f32>(params.chroma_key_r, params.chroma_key_g, params.chroma_key_b);
+        let dist = length(rgb_to_cbcr(graded) - rgb_to_cbcr(key_rgb));
+        let tol = clamp(params.chroma_key_tolerance, 0.02, 0.8);
+        let soft = max(params.chroma_key_softness, 0.01);
+        let key_alpha = smoothstep(tol, tol + soft, dist);
+        src_alpha = src_alpha * key_alpha;
+        // Despill fringe pixels near the key boundary.
+        let spill = 1.0 - smoothstep(tol, tol + soft * 2.2, dist);
+        let luma_k = dot(graded, vec3<f32>(0.2126, 0.7152, 0.0722));
+        graded = mix(graded, vec3<f32>(luma_k), spill * 0.45);
+    }
+
+    // Basic color grading (Exposure -> Contrast -> Saturation).
     if (params.apply_grade != 0u) {
         graded = graded * exp2(params.exposure);
         graded = (graded - vec3<f32>(0.5)) * params.contrast + vec3<f32>(0.5);
@@ -311,11 +373,25 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         graded = clamp(graded, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    // Trilinear 3D LUT lookup with half-texel inset so [0, 1] maps to exact corner texel centers.
+    // Trilinear 3D LUT lookup (built-in / Log IDT / .cube) blended by lut_intensity.
     if (params.apply_lut != 0u) {
         let n = max(params.lut_size, 2.0);
         let lut_coord = (vec3<f32>(0.5) + graded * (n - 1.0)) / n;
-        graded = textureSample(lut_tex, linear_sampler, lut_coord).rgb;
+        let lut_rgb = textureSample(lut_tex, linear_sampler, lut_coord).rgb;
+        graded = mix(graded, lut_rgb, clamp(params.lut_intensity, 0.0, 1.0));
+    }
+
+    // Organic animated Film Grain.
+    if (params.film_grain > 0.001) {
+        let noise = hash12(in.pos.xy + vec2<f32>(params.grain_seed * 137.0, params.grain_seed * 293.0)) - 0.5;
+        graded = clamp(graded + vec3<f32>(noise * params.film_grain * 0.22), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // Smooth Radial Vignette.
+    if (params.vignette > 0.001) {
+        let d = length((sample_uv - vec2<f32>(0.5)) * vec2<f32>(1.414, 1.414));
+        let vig = 1.0 - smoothstep(0.45, 1.25, d) * clamp(params.vignette, 0.0, 1.0) * 0.85;
+        graded = graded * vig;
     }
 
     if (params.target_is_srgb != 0u) {

@@ -20,13 +20,16 @@ use media_analyzer::{
     ClipAnalysis, MusicAnalysis, analyze_clip, analyze_music, file_fingerprint_hash,
     make_contact_sheet, tag_media_file,
 };
-use media_engine::{DecodeBackend, ExportCodec, ExportQuality, probe_media};
+use media_engine::{
+    DecodeBackend, ExportCodec, ExportQuality, generate_720p_proxy, needs_proxy, probe_media,
+};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, CaptionFix, Clip, ClipId, ClipKind, LinkId, MarkerId, MarkerTint,
+    AspectPreset, AssetId, CaptionFix, Clip, ClipEffects, ClipId, ClipKeyframes, ClipKind,
+    ColorPipeline, EasingKind, KeyframeChannel, LinkId, LogProfile, MarkerId, MarkerTint,
     MediaAsset, MediaKind, Project, ProjectHistory, Rgba, SpeedRamp, TrackId, TrackKind,
-    Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_srt,
-    parse_srt, save_project as save_project_file,
+    Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_edl,
+    export_fcpxml, export_srt, parse_srt, save_project as save_project_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1072,6 +1075,95 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
             read_only: false,
         },
+        ToolDefinition {
+            name: "set_keyframes",
+            title: "Set Bezier keyframes",
+            description: "Sets or clears multi-point Bezier keyframe curves on a clip for scale, x, y, rotation_deg, opacity, or volume_db.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Target clip ID." },
+                    "channel": { "type": "string", "enum": ["scale", "x", "y", "rotation_deg", "opacity", "volume_db"], "description": "Animated parameter channel." },
+                    "points": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "time_s": { "type": "number" },
+                                "value": { "type": "number" },
+                                "easing": { "type": "string", "enum": ["linear", "hold", "ease_in", "ease_out", "ease_in_out"] }
+                            },
+                            "required": ["time_s", "value"]
+                        },
+                        "description": "Keyframe points in clip-local seconds."
+                    },
+                    "clear": { "type": "boolean", "description": "Clear the channel (or all channels when channel is omitted)." }
+                }),
+                &["clip_id"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "set_effects",
+            title: "Configure WGSL GPU effects",
+            description: "Configures creative WGSL GPU effects on a visual clip: rotation_deg, vignette, film_grain, corner_radius (rounded PiP), and Chroma Key green/blue screen matting.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Target visual clip ID." },
+                    "rotation_deg": { "type": "number", "description": "Rotation angle in degrees." },
+                    "vignette": { "type": "number", "description": "Vignette strength (0..1)." },
+                    "film_grain": { "type": "number", "description": "Film grain strength (0..1)." },
+                    "corner_radius": { "type": "number", "description": "Rounded PiP corner radius (0..0.5)." },
+                    "chroma_key_enabled": { "type": "boolean", "description": "Enable green/blue screen chroma key." },
+                    "chroma_key_color": { "type": "string", "description": "Key color hex (#RRGGBB, default #00B140)." },
+                    "chroma_key_tolerance": { "type": "number", "description": "Key tolerance (0.02..0.8)." },
+                    "chroma_key_softness": { "type": "number", "description": "Edge softness (0.01..0.4)." },
+                    "clear": { "type": "boolean", "description": "Reset all creative effects on this clip." }
+                }),
+                &["clip_id"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "set_lut",
+            title: "Configure Log IDT & .cube 3D LUT",
+            description: "Sets a camera Log-to-Rec.709 profile (apple_log, sony_slog3, dji_dlog_m) and/or external .cube 3D LUT file with blend intensity on a visual clip.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Target visual clip ID." },
+                    "log_profile": { "type": "string", "enum": ["none", "apple_log", "sony_slog3", "dji_dlog_m"], "description": "Camera Log input profile." },
+                    "custom_lut_path": { "type": "string", "description": "Path to external .cube 3D LUT file (empty to clear)." },
+                    "lut_intensity": { "type": "number", "description": "3D LUT blend intensity (0..1)." },
+                    "clear": { "type": "boolean", "description": "Clear custom LUT and Log profile." }
+                }),
+                &["clip_id"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "export_interchange",
+            title: "Export FCPXML or CMX 3600 EDL",
+            description: "Exports the active timeline as FCPXML v1.10 or CMX 3600 EDL for seamless handoff into DaVinci Resolve, Final Cut Pro, or Premiere Pro.",
+            input_schema: schema_obj(
+                json!({
+                    "format": { "type": "string", "enum": ["fcpxml", "edl"], "description": "Interchange format (fcpxml or edl)." },
+                    "output_path": { "type": "string", "description": "Destination file path (.fcpxml or .edl)." }
+                }),
+                &["format", "output_path"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "generate_proxies",
+            title: "Generate 720p editing proxies",
+            description: "Generates cached 720p H.264 editing proxies for high-resolution (>720p) video assets so live multi-track playback stays 60fps while export always uses original masters.",
+            input_schema: schema_obj(
+                json!({
+                    "asset_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional specific asset IDs (default: all >720p video assets)." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
         // ---- Explicit Draft Session Tools (External MCP Clients) ----
         ToolDefinition {
             name: "begin_draft",
@@ -1212,6 +1304,11 @@ pub fn execute_tool(
         "playback" => tool_playback(host, args),
         "save_project" => tool_save_project(host, draft_token, args),
         "delete_markers" => tool_delete_markers(host, draft_token, args),
+        "set_keyframes" => tool_set_keyframes(host, draft_token, args),
+        "set_effects" => tool_set_effects(host, draft_token, args),
+        "set_lut" => tool_set_lut(host, draft_token, args),
+        "export_interchange" => tool_export_interchange(host, draft_token, args),
+        "generate_proxies" => tool_generate_proxies(host, draft_token, args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),
@@ -1649,6 +1746,8 @@ fn tool_get_project(
                 json!({
                     "kind": match tr.kind {
                         TransitionKind::CrossDissolve => "dissolve",
+                        TransitionKind::WhipPan => "whip_pan",
+                        TransitionKind::ZoomBlur => "zoom_blur",
                     },
                     "duration": us_to_secs(tr.duration_us),
                 })
@@ -3634,6 +3733,14 @@ fn tool_set_transition(
                 kind: TransitionKind::CrossDissolve,
                 duration_us: req_dur.unwrap_or(DEFAULT_TRANSITION_DURATION_US).max(min_dur),
             }),
+            "whip_pan" | "whip" => Some(Transition {
+                kind: TransitionKind::WhipPan,
+                duration_us: req_dur.unwrap_or(400_000).max(min_dur),
+            }),
+            "zoom_blur" | "zoom" => Some(Transition {
+                kind: TransitionKind::ZoomBlur,
+                duration_us: req_dur.unwrap_or(400_000).max(min_dur),
+            }),
             other => {
                 return Err(McpToolError::InvalidArg {
                     name: "kind",
@@ -4969,6 +5076,308 @@ fn parse_hex_rgba(raw: &str) -> Option<Rgba> {
     } else {
         None
     }
+}
+
+// =============================================================================
+// Phase 7 Pro NLE Tools (Keyframes, WGSL Effects, Log/.cube LUT, FCPXML/EDL, Proxy)
+// =============================================================================
+
+fn tool_set_keyframes(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let clear = opt_bool(args, "clear")?.unwrap_or(false);
+    let channel_opt = match opt_str(args, "channel")? {
+        Some(ch) => Some(match ch.trim().to_ascii_lowercase().as_str() {
+            "scale" => KeyframeChannel::Scale,
+            "x" => KeyframeChannel::X,
+            "y" => KeyframeChannel::Y,
+            "rotation" | "rotation_deg" => KeyframeChannel::RotationDeg,
+            "opacity" => KeyframeChannel::Opacity,
+            "volume" | "volume_db" => KeyframeChannel::VolumeDb,
+            other => {
+                return Err(McpToolError::InvalidArg {
+                    name: "channel",
+                    message: format!("unknown keyframe channel '{other}'"),
+                });
+            }
+        }),
+        None => None,
+    };
+
+    let mut parsed_points: Vec<(Micros, f32, EasingKind)> = Vec::new();
+    if let Some(arr) = args.get("points").and_then(Value::as_array) {
+        for item in arr {
+            let t_s = item
+                .get("time_s")
+                .and_then(Value::as_f64)
+                .ok_or(McpToolError::MissingArg("points[].time_s"))?;
+            let val = item
+                .get("value")
+                .and_then(Value::as_f64)
+                .ok_or(McpToolError::MissingArg("points[].value"))? as f32;
+            let easing = match item
+                .get("easing")
+                .and_then(Value::as_str)
+                .unwrap_or("ease_in_out")
+            {
+                "linear" => EasingKind::Linear,
+                "hold" => EasingKind::Hold,
+                "ease_in" => EasingKind::EaseIn,
+                "ease_out" => EasingKind::EaseOut,
+                _ => EasingKind::EaseInOut,
+            };
+            parsed_points.push((secs_to_us("time_s", t_s)?, val, easing));
+        }
+    }
+
+    let count = mutate_active(host, draft_token, "Set keyframes", |project, _| {
+        let Some(clip) = project.clip_mut(&clip_id) else {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        };
+        if clear {
+            if let Some(ch) = channel_opt {
+                if let Some(kf) = clip.keyframes.as_mut() {
+                    kf.track_mut(ch).points.clear();
+                    if kf.is_empty() {
+                        clip.keyframes = None;
+                    }
+                }
+            } else {
+                clip.keyframes = None;
+            }
+            return Ok((true, 0usize));
+        }
+        let ch = channel_opt.ok_or(McpToolError::MissingArg("channel"))?;
+        let kf = clip.keyframes.get_or_insert_with(ClipKeyframes::default);
+        let track = kf.track_mut(ch);
+        for &(t_us, val, easing) in &parsed_points {
+            track.set_point(t_us, val, easing);
+        }
+        Ok((true, track.points.len()))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "point_count": count,
+    })))
+}
+
+fn tool_set_effects(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let clear = opt_bool(args, "clear")?.unwrap_or(false);
+    let rotation_deg = opt_f64(args, "rotation_deg")?.map(|v| v as f32);
+    let vignette = opt_f64(args, "vignette")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let film_grain = opt_f64(args, "film_grain")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let corner_radius = opt_f64(args, "corner_radius")?.map(|v| (v as f32).clamp(0.0, 0.5));
+    let chroma_enabled = opt_bool(args, "chroma_key_enabled")?;
+    let chroma_color = match opt_str(args, "chroma_key_color")? {
+        Some(hex) => Some(parse_hex_rgba(hex).ok_or_else(|| McpToolError::InvalidArg {
+            name: "chroma_key_color",
+            message: format!("invalid hex color '{hex}'"),
+        })?),
+        None => None,
+    };
+    let chroma_tol = opt_f64(args, "chroma_key_tolerance")?.map(|v| (v as f32).clamp(0.02, 0.8));
+    let chroma_soft = opt_f64(args, "chroma_key_softness")?.map(|v| (v as f32).clamp(0.01, 0.4));
+
+    mutate_active(host, draft_token, "Set GPU effects", |project, _| {
+        let Some(clip) = project.clip_mut(&clip_id) else {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        };
+        if clear {
+            clip.effects = None;
+            return Ok((true, ()));
+        }
+        let fx = clip.effects.get_or_insert_with(ClipEffects::default);
+        if let Some(v) = rotation_deg {
+            fx.rotation_deg = v;
+        }
+        if let Some(v) = vignette {
+            fx.vignette = v;
+        }
+        if let Some(v) = film_grain {
+            fx.film_grain = v;
+        }
+        if let Some(v) = corner_radius {
+            fx.corner_radius = v;
+        }
+        if let Some(v) = chroma_enabled {
+            fx.chroma_key_enabled = v;
+        }
+        if let Some(c) = chroma_color {
+            fx.chroma_key_color = c;
+        }
+        if let Some(v) = chroma_tol {
+            fx.chroma_key_tolerance = v;
+        }
+        if let Some(v) = chroma_soft {
+            fx.chroma_key_softness = v;
+        }
+        if fx.is_identity() {
+            clip.effects = None;
+        }
+        Ok((true, ()))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "updated": true,
+    })))
+}
+
+fn tool_set_lut(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let clear = opt_bool(args, "clear")?.unwrap_or(false);
+    let log_profile = opt_str(args, "log_profile")?.map(LogProfile::from_name);
+    let custom_lut_path = opt_str(args, "custom_lut_path")?.map(|s| s.trim().to_string());
+    let lut_intensity = opt_f64(args, "lut_intensity")?.map(|v| (v as f32).clamp(0.0, 1.0));
+
+    if let Some(ref p) = custom_lut_path
+        && !p.is_empty()
+    {
+        gpu_compositor::load_cube_lut_file(Path::new(p)).map_err(|e| {
+            McpToolError::InvalidArg {
+                name: "custom_lut_path",
+                message: e,
+            }
+        })?;
+    }
+
+    mutate_active(host, draft_token, "Set LUT / Log profile", |project, _| {
+        let Some(clip) = project.clip_mut(&clip_id) else {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        };
+        if clear {
+            clip.color_pipeline = None;
+            return Ok((true, ()));
+        }
+        let cp = clip.color_pipeline.get_or_insert_with(ColorPipeline::default);
+        if let Some(lp) = log_profile {
+            cp.log_profile = lp;
+        }
+        if let Some(ref p) = custom_lut_path {
+            cp.custom_lut_path = (!p.is_empty()).then(|| p.clone());
+        }
+        if let Some(intensity) = lut_intensity {
+            cp.lut_intensity = intensity;
+        }
+        if cp.is_identity() {
+            clip.color_pipeline = None;
+        }
+        Ok((true, ()))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "updated": true,
+    })))
+}
+
+fn tool_export_interchange(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let fmt = req_str(args, "format")?.trim().to_ascii_lowercase();
+    let out_raw = req_str(args, "output_path")?.trim();
+    if out_raw.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "output_path",
+            message: "output_path cannot be empty".to_string(),
+        });
+    }
+    let ctx = snapshot_active(host, draft_token)?;
+    let content = match fmt.as_str() {
+        "fcpxml" => export_fcpxml(&ctx.project),
+        "edl" => export_edl(&ctx.project),
+        other => {
+            return Err(McpToolError::InvalidArg {
+                name: "format",
+                message: format!("unsupported interchange format '{other}' (use fcpxml or edl)"),
+            });
+        }
+    };
+    let out_path = PathBuf::from(out_raw);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&out_path, content.as_bytes())
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to write {fmt}: {e}")))?;
+
+    Ok(ToolResult::json(&json!({
+        "format": fmt,
+        "output_path": out_path.to_string_lossy(),
+        "bytes": content.len(),
+    })))
+}
+
+fn tool_generate_proxies(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let ctx = snapshot_active(host, draft_token)?;
+    let filter_ids: Option<HashSet<String>> = args
+        .get("asset_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        });
+
+    let proxy_dir = host.state().cache_dir.as_ref().map(|d| d.join("proxies"));
+    let mut generated = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+
+    for asset in &ctx.project.assets {
+        if asset.kind != MediaKind::Video {
+            continue;
+        }
+        if let Some(ref set) = filter_ids
+            && !set.contains(asset.id.as_str())
+        {
+            continue;
+        }
+        if !needs_proxy(asset.width, asset.height) {
+            skipped.push(json!({
+                "asset_id": asset.id.as_str(),
+                "reason": "already <= 720p",
+            }));
+            continue;
+        }
+        match generate_720p_proxy(Path::new(&asset.path), proxy_dir.as_deref()) {
+            Ok(proxy_path) => generated.push(json!({
+                "asset_id": asset.id.as_str(),
+                "proxy_path": proxy_path.to_string_lossy(),
+            })),
+            Err(e) => errors.push(json!({
+                "asset_id": asset.id.as_str(),
+                "error": e.to_string(),
+            })),
+        }
+    }
+
+    Ok(ToolResult::json(&json!({
+        "generated": generated,
+        "skipped": skipped,
+        "errors": errors,
+    })))
 }
 
 // =============================================================================

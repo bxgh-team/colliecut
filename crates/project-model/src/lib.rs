@@ -1,7 +1,9 @@
 pub mod captions;
 pub mod history;
 pub mod id;
+pub mod interchange;
 pub mod io;
+pub mod keyframes;
 pub mod model;
 pub mod motion;
 pub mod ops;
@@ -15,11 +17,16 @@ pub use captions::{
 };
 pub use history::{DEFAULT_MAX_HISTORY, DraftSession, ProjectHistory};
 pub use id::{AssetId, ClipId, FolderId, LinkId, MarkerId, TrackId};
+pub use interchange::{export_edl, export_fcpxml, import_fcpxml};
 pub use io::{LoadResult, ProjectIoError, load_project, save_project};
+pub use keyframes::{
+    ClipKeyframes, EasingKind, Keyframe, KeyframeChannel, KeyframeTrack, cubic_bezier_y,
+};
 pub use model::{
-    AspectPreset, Clip, ClipKind, ClipTransform, ColorGrade, FadeCurve, Marker, MarkerTint,
-    MediaAsset, MediaFolder, MediaKind, PROJECT_SCHEMA_VERSION, Project, Rgba, TextStyle, Track,
-    TrackKind, Transition, TransitionKind, db_to_linear,
+    AspectPreset, Clip, ClipEffects, ClipKind, ClipTransform, ColorGrade, ColorPipeline,
+    FadeCurve, LogProfile, Marker, MarkerTint, MediaAsset, MediaFolder, MediaKind,
+    PROJECT_SCHEMA_VERSION, Project, Rgba, TextStyle, Track, TrackKind, Transition, TransitionKind,
+    db_to_linear,
 };
 pub use motion::{SpeedRamp, ZoomMode, ZoomMove};
 pub use ops::{ActiveAudioClip, ActiveVideoLayer, TransitionSpan};

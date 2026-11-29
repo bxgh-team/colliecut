@@ -3,18 +3,26 @@
 //! exposure/contrast/saturation grading, Editroom's 8 baked 3D film LUTs,
 //! sRGB RGBA8 image/solid layers, and OS CJK `ab_glyph` text rasterization.
 
+pub mod cube_lut;
 pub mod font;
 pub mod lut;
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 pub use egui_wgpu::wgpu;
 use media_engine::{ColorSpace, DecodedFrame, PixelLayout};
 pub use project_model;
+use project_model::LogProfile;
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
+pub use cube_lut::{
+    ParsedCubeLut, bake_composed_lut3d, load_cube_lut_file, log_channel_to_rec709,
+    parse_cube_lut_str,
+};
 pub use font::{
     MAX_TEXT_CACHE_ENTRIES, RasterizedText, TextRasterizer, find_system_cjk_font_bytes,
     find_system_font_bytes,
@@ -147,7 +155,55 @@ pub enum LayerSource<'a> {
     Solid([f32; 4]),
 }
 
-/// Full Phase 1 compositing layer submitted to [`GpuCompositor`] in bottom-to-top draw order.
+/// Creative GPU effects & transition state evaluated per layer in the WGSL shader.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerEffects {
+    /// Rotation angle in radians (`0.0` = upright).
+    pub rotation_rad: f32,
+    /// Radial corner vignette intensity `[0.0, 1.0]`.
+    pub vignette: f32,
+    /// Animated film grain intensity `[0.0, 1.0]`.
+    pub film_grain: f32,
+    /// Per-frame deterministic seed for animated grain.
+    pub grain_seed: f32,
+    /// Normalized rounded-corner PiP radius `[0.0, 0.5]`.
+    pub corner_radius: f32,
+    /// Blend intensity for active 3D LUT `[0.0, 1.0]`.
+    pub lut_intensity: f32,
+    /// Enables green/blue/custom color Chroma Key matting.
+    pub chroma_key_enabled: bool,
+    /// Chroma key target RGB in `[0.0, 1.0]`.
+    pub chroma_key_rgb: [f32; 3],
+    /// Chroma distance threshold `[0.02, 0.8]`.
+    pub chroma_key_tolerance: f32,
+    /// Chroma key edge feather softness `[0.01, 0.4]`.
+    pub chroma_key_softness: f32,
+    /// 0 = None / CrossDissolve, 1 = WhipPan, 2 = ZoomBlur
+    pub transition_mode: u32,
+    /// Normalized creative transition progress `[0.0, 1.0]`.
+    pub transition_progress: f32,
+}
+
+impl Default for LayerEffects {
+    fn default() -> Self {
+        Self {
+            rotation_rad: 0.0,
+            vignette: 0.0,
+            film_grain: 0.0,
+            grain_seed: 0.0,
+            corner_radius: 0.0,
+            lut_intensity: 1.0,
+            chroma_key_enabled: false,
+            chroma_key_rgb: [0.0, 0.694, 0.251],
+            chroma_key_tolerance: 0.26,
+            chroma_key_softness: 0.10,
+            transition_mode: 0,
+            transition_progress: 1.0,
+        }
+    }
+}
+
+/// Full compositing layer submitted to [`GpuCompositor`] in bottom-to-top draw order.
 #[derive(Debug, Clone, Copy)]
 pub struct RenderLayer<'a> {
     pub source: LayerSource<'a>,
@@ -158,6 +214,12 @@ pub struct RenderLayer<'a> {
     /// When `true`, aspect-fits the source inside the target canvas at `scale == 1.0`
     /// (letterbox/pillarbox) before applying user `scale` and pan.
     pub apply_aspect_fit: bool,
+    /// Creative GPU effects, rotation, chroma key, grain, vignette, and creative transitions.
+    pub effects: LayerEffects,
+    /// Optional camera Log-to-Rec.709 input transfer profile.
+    pub log_profile: LogProfile,
+    /// Optional path to an external `.cube` 3D LUT file.
+    pub custom_lut_path: Option<&'a str>,
 }
 
 impl<'a> RenderLayer<'a> {
@@ -170,6 +232,9 @@ impl<'a> RenderLayer<'a> {
             grade: BasicGrade::default(),
             transform: LayerTransform::default(),
             apply_aspect_fit: true,
+            effects: LayerEffects::default(),
+            log_profile: LogProfile::None,
+            custom_lut_path: None,
         }
     }
 
@@ -186,6 +251,9 @@ impl<'a> RenderLayer<'a> {
             grade: BasicGrade::default(),
             transform: LayerTransform::default(),
             apply_aspect_fit: true,
+            effects: LayerEffects::default(),
+            log_profile: LogProfile::None,
+            custom_lut_path: None,
         }
     }
 
@@ -198,6 +266,9 @@ impl<'a> RenderLayer<'a> {
             grade: BasicGrade::default(),
             transform: LayerTransform::default(),
             apply_aspect_fit: false,
+            effects: LayerEffects::default(),
+            log_profile: LogProfile::None,
+            custom_lut_path: None,
         }
     }
 }
@@ -220,6 +291,9 @@ impl<'a> From<&CompositeLayer<'a>> for RenderLayer<'a> {
             transform: LayerTransform::default(),
             // Preserve exact Phase 0 stretch-to-target behavior for legacy CompositeLayer callers.
             apply_aspect_fit: false,
+            effects: LayerEffects::default(),
+            log_profile: LogProfile::None,
+            custom_lut_path: None,
         }
     }
 }
@@ -231,16 +305,39 @@ struct LayerUniforms {
     pixel_mode: u32,
     target_is_srgb: u32,
     lut_size: f32,
+
     opacity: f32,
     exposure: f32,
     contrast: f32,
     saturation: f32,
+
     uv_scale_x: f32,
     uv_scale_y: f32,
     offset_x: f32,
     offset_y: f32,
+
     apply_grade: u32,
     apply_lut: u32,
+    rotation_cos: f32,
+    rotation_sin: f32,
+
+    vignette: f32,
+    film_grain: f32,
+    grain_seed: f32,
+    corner_radius: f32,
+
+    lut_intensity: f32,
+    chroma_key_enabled: u32,
+    chroma_key_r: f32,
+    chroma_key_g: f32,
+
+    chroma_key_b: f32,
+    chroma_key_tolerance: f32,
+    chroma_key_softness: f32,
+    transition_mode: u32,
+
+    transition_progress: f32,
+    canvas_aspect: f32,
     _pad0: u32,
     _pad1: u32,
 }
@@ -371,6 +468,13 @@ impl OffscreenTarget {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CustomLutKey {
+    log_profile: LogProfile,
+    look: LookId,
+    cube_path: Option<String>,
+}
+
 /// Shared `wgpu` compositor used for both live `egui` preview and exact offscreen export.
 pub struct GpuCompositor {
     device: Arc<wgpu::Device>,
@@ -384,6 +488,8 @@ pub struct GpuCompositor {
     // Keep underlying 3D textures alive alongside their views for all 9 LookId entries.
     _lut_textures: Vec<wgpu::Texture>,
     lut_views: Vec<wgpu::TextureView>,
+    // Cached composed 3D LUTs for Camera Log IDT and/or external `.cube` LUT files.
+    custom_lut_cache: HashMap<CustomLutKey, (wgpu::Texture, wgpu::TextureView)>,
     layer_slots: Vec<LayerGpuSlot>,
     offscreen: Option<OffscreenTarget>,
 }
@@ -603,6 +709,7 @@ impl GpuCompositor {
             linear_sampler,
             _lut_textures: lut_textures,
             lut_views,
+            custom_lut_cache: HashMap::new(),
             layer_slots: Vec::new(),
             offscreen: None,
         })
@@ -1040,6 +1147,88 @@ impl GpuCompositor {
                 saturation,
             };
 
+            let cube_path = layer
+                .custom_lut_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let needs_custom_lut = layer.log_profile != LogProfile::None || cube_path.is_some();
+            let custom_lut_key = if needs_custom_lut {
+                let key = CustomLutKey {
+                    log_profile: layer.log_profile,
+                    look: layer.look,
+                    cube_path: cube_path.map(str::to_string),
+                };
+                if !self.custom_lut_cache.contains_key(&key) {
+                    let parsed_cube = cube_path.and_then(|p| match load_cube_lut_file(Path::new(p)) {
+                        Ok(lut) => Some(lut),
+                        Err(err) => {
+                            warn!(path = %p, error = %err, "failed to load .cube LUT");
+                            None
+                        }
+                    });
+                    let lut_bytes = bake_composed_lut3d(
+                        layer.log_profile,
+                        layer.look,
+                        parsed_cube.as_ref(),
+                        DEFAULT_LUT_SIZE,
+                    );
+                    let size_u32 = DEFAULT_LUT_SIZE as u32;
+                    let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("compositor-custom-composed-lut3d"),
+                        size: wgpu::Extent3d {
+                            width: size_u32,
+                            height: size_u32,
+                            depth_or_array_layers: size_u32,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D3,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &lut_bytes,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(size_u32 * 4),
+                            rows_per_image: Some(size_u32),
+                        },
+                        wgpu::Extent3d {
+                            width: size_u32,
+                            height: size_u32,
+                            depth_or_array_layers: size_u32,
+                        },
+                    );
+                    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D3),
+                        ..Default::default()
+                    });
+                    if self.custom_lut_cache.len() >= 32 {
+                        self.custom_lut_cache.clear();
+                    }
+                    self.custom_lut_cache.insert(key.clone(), (tex, view));
+                }
+                Some(key)
+            } else {
+                None
+            };
+
+            let fx = layer.effects;
+            let rot = if fx.rotation_rad.is_finite() {
+                fx.rotation_rad
+            } else {
+                0.0
+            };
+            let (rotation_sin, rotation_cos) = rot.sin_cos();
+            let apply_lut = layer.look != LookId::None || needs_custom_lut;
+
             let uniforms = LayerUniforms {
                 color_space: color_space_code,
                 pixel_mode,
@@ -1054,7 +1243,27 @@ impl GpuCompositor {
                 offset_x,
                 offset_y,
                 apply_grade: u32::from(!sanitized_grade.is_identity()),
-                apply_lut: u32::from(layer.look != LookId::None),
+                apply_lut: u32::from(apply_lut),
+                rotation_cos,
+                rotation_sin,
+                vignette: fx.vignette.clamp(0.0, 1.0),
+                film_grain: fx.film_grain.clamp(0.0, 1.0),
+                grain_seed: if fx.grain_seed.is_finite() {
+                    fx.grain_seed
+                } else {
+                    0.0
+                },
+                corner_radius: fx.corner_radius.clamp(0.0, 0.5),
+                lut_intensity: fx.lut_intensity.clamp(0.0, 1.0),
+                chroma_key_enabled: u32::from(fx.chroma_key_enabled),
+                chroma_key_r: fx.chroma_key_rgb[0].clamp(0.0, 1.0),
+                chroma_key_g: fx.chroma_key_rgb[1].clamp(0.0, 1.0),
+                chroma_key_b: fx.chroma_key_rgb[2].clamp(0.0, 1.0),
+                chroma_key_tolerance: fx.chroma_key_tolerance.clamp(0.02, 0.8),
+                chroma_key_softness: fx.chroma_key_softness.clamp(0.01, 0.4),
+                transition_mode: fx.transition_mode,
+                transition_progress: fx.transition_progress.clamp(0.0, 1.0),
+                canvas_aspect: (target_w as f32) / (target_h.max(1) as f32),
                 _pad0: 0,
                 _pad1: 0,
             };
@@ -1062,6 +1271,11 @@ impl GpuCompositor {
             let slot = &self.layer_slots[slot_idx];
             self.queue
                 .write_buffer(&slot.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+            let lut_view_ref = custom_lut_key
+                .as_ref()
+                .and_then(|k| self.custom_lut_cache.get(k).map(|(_, v)| v))
+                .unwrap_or(&self.lut_views[layer.look.index()]);
 
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("compositor-layer-bind-group"),
@@ -1077,9 +1291,7 @@ impl GpuCompositor {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.lut_views[layer.look.index()],
-                        ),
+                        resource: wgpu::BindingResource::TextureView(lut_view_ref),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -1188,7 +1400,7 @@ mod tests {
 
     #[test]
     fn layer_uniforms_matches_wgsl_16_byte_alignment() {
-        assert_eq!(std::mem::size_of::<LayerUniforms>(), 64);
+        assert_eq!(std::mem::size_of::<LayerUniforms>(), 128);
         assert_eq!(std::mem::size_of::<LayerUniforms>() % 16, 0);
     }
 }
