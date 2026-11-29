@@ -12,8 +12,8 @@ use media_engine::{
 };
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AssetId, ClipId, MarkerId, MarkerTint, MediaAsset, MediaKind, Project, ProjectHistory,
-    ProjectIoError, Rgba, TrackId,
+    AssetId, ClipId, FolderId, MarkerId, MarkerTint, MediaAsset, MediaKind, Project,
+    ProjectHistory, ProjectIoError, Rgba, TrackId,
 };
 use tracing::warn;
 
@@ -152,6 +152,9 @@ pub struct EditorState {
     pub show_inspector: bool,
     pub show_telemetry_hud: bool,
     pub media_search: String,
+    pub active_media_folder: Option<FolderId>,
+    pub show_new_folder_input: bool,
+    pub new_folder_name: String,
     pub manual_import_path: String,
     pub show_manual_import: bool,
     pub selected_asset: Option<AssetId>,
@@ -223,6 +226,9 @@ impl EditorState {
             show_inspector: false,
             show_telemetry_hud: false,
             media_search: String::new(),
+            active_media_folder: None,
+            show_new_folder_input: false,
+            new_folder_name: String::new(),
             manual_import_path: String::new(),
             show_manual_import: false,
             selected_asset: None,
@@ -654,9 +660,32 @@ impl EditorState {
 
         let count = new_assets.len();
         if count > 0 {
+            let active_folder = self.active_media_folder.clone();
+            let backend = self.decode_backend;
+            // Phase 6: generate local SceneTags for newly imported assets into SQLite FTS5.
+            if let Ok(store) = MediaNotesStore::open_default() {
+                for asset in &new_assets {
+                    if store.get_note(&asset.path).ok().flatten().is_none()
+                        && let Ok(report) = media_analyzer::tag_media_file(
+                            Path::new(&asset.path),
+                            asset.kind,
+                            asset.duration_us,
+                            asset.width,
+                            asset.height,
+                            backend,
+                        )
+                    {
+                        let _ = store.upsert_note(&asset.path, &asset.name, &report.summary_note);
+                    }
+                }
+            }
             self.commit_edit("Import Media", |p| {
                 for asset in new_assets {
+                    let aid = asset.id.clone();
                     p.add_asset(asset);
+                    if let Some(ref fid) = active_folder {
+                        p.assign_asset_to_folder(&aid, Some(fid));
+                    }
                 }
             });
             self.refresh_asset_notes_from_default();
@@ -668,6 +697,38 @@ impl EditorState {
             self.status_message = Some(tr(self.lang, TextKey::StatusImportFailed).to_string());
         }
         count
+    }
+
+    /// Creates a new Media Library folder and selects it.
+    pub fn create_media_folder(&mut self, name: &str) -> Option<FolderId> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let label = trimmed.to_string();
+        let fid = self.commit_project_edit("Create Media Folder", |p| p.create_media_folder(label));
+        self.active_media_folder = Some(fid.clone());
+        Some(fid)
+    }
+
+    /// Deletes a Media Library folder (assets remain in library).
+    pub fn delete_media_folder(&mut self, folder_id: &FolderId) {
+        let fid = folder_id.clone();
+        self.commit_edit("Delete Media Folder", |p| {
+            p.delete_media_folder(&fid);
+        });
+        if self.active_media_folder.as_ref() == Some(folder_id) {
+            self.active_media_folder = None;
+        }
+    }
+
+    /// Assigns an imported asset to `folder_id` (or removes it from any folder when `None`).
+    pub fn assign_asset_to_folder(&mut self, asset_id: &AssetId, folder_id: Option<&FolderId>) {
+        let aid = asset_id.clone();
+        let fid = folder_id.cloned();
+        self.commit_edit("Move Asset to Folder", |p| {
+            p.assign_asset_to_folder(&aid, fid.as_ref());
+        });
     }
 
     pub fn append_asset_to_timeline(&mut self, asset_id: &AssetId) -> Vec<ClipId> {

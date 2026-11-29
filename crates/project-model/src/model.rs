@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::captions::{CaptionFix, CaptionTrack, Transcript};
-use crate::id::{AssetId, ClipId, LinkId, MarkerId, TrackId};
+use crate::id::{AssetId, ClipId, FolderId, LinkId, MarkerId, TrackId};
 use crate::motion::{SpeedRamp, ZoomMove};
 use crate::time::{FrameRate, MICROS_PER_SEC, Micros};
 
@@ -648,6 +648,15 @@ pub struct Marker {
     pub tint: MarkerTint,
 }
 
+/// A named Media Library folder grouping imported assets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaFolder {
+    pub id: FolderId,
+    pub name: String,
+    #[serde(default)]
+    pub asset_ids: Vec<AssetId>,
+}
+
 /// Root CollieCut project document (`schema_version: 1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -686,6 +695,9 @@ pub struct Project {
     /// Per-asset word-level transcripts (populated from local ASR cache or imported SRT).
     #[serde(default)]
     pub asset_transcripts: HashMap<AssetId, Transcript>,
+    /// Optional Media Library folders for grouping imported assets.
+    #[serde(default)]
+    pub media_folders: Vec<MediaFolder>,
 }
 
 impl Default for Project {
@@ -713,6 +725,7 @@ impl Project {
             captions: None,
             caption_fixes: HashMap::new(),
             asset_transcripts: HashMap::new(),
+            media_folders: Vec::new(),
         }
     }
 

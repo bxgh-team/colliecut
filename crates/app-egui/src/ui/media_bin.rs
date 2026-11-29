@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use egui::{Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, Vec2, pos2};
 use project_model::time::{MICROS_PER_SEC, Micros};
-use project_model::{AssetId, MediaAsset, MediaKind, Transcript};
+use project_model::{AssetId, FolderId, MediaAsset, MediaFolder, MediaKind, Transcript};
 
 use crate::file_dialog::parse_user_path;
 use crate::i18n::{Lang, TextKey, tr};
@@ -289,19 +289,137 @@ pub fn show(
     }
 
     ui.add_space(6.0);
+
+    // Phase 6: MediaFolders chip bar (`All` + user folders + `+ Folder`)
+    let folders_snapshot: Vec<MediaFolder> = state.active_project().media_folders.clone();
+    let mut folder_to_delete: Option<FolderId> = None;
+    let mut folder_to_create: Option<String> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        let all_active = state.active_media_folder.is_none();
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(tr(lang, TextKey::AllMediaFolder))
+                        .size(10.5)
+                        .color(if all_active {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                )
+                .fill(if all_active {
+                    theme::ACCENT
+                } else {
+                    theme::BG_SURFACE
+                })
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(10)),
+            )
+            .clicked()
+        {
+            state.active_media_folder = None;
+        }
+        for folder in &folders_snapshot {
+            let active = state.active_media_folder.as_ref() == Some(&folder.id);
+            let label = format!("{} ({})", folder.name, folder.asset_ids.len());
+            let resp = ui.add(
+                egui::Button::new(
+                    RichText::new(label)
+                        .size(10.5)
+                        .color(if active {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT_PRIMARY
+                        }),
+                )
+                .fill(if active {
+                    theme::ACCENT
+                } else {
+                    theme::BG_SURFACE
+                })
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(10)),
+            );
+            if resp.clicked() {
+                state.active_media_folder = Some(folder.id.clone());
+            }
+            resp.context_menu(|ui| {
+                if ui.button(tr(lang, TextKey::DeleteFolder)).clicked() {
+                    folder_to_delete = Some(folder.id.clone());
+                    ui.close_menu();
+                }
+            });
+        }
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(tr(lang, TextKey::NewFolderButton))
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                )
+                .fill(theme::BG_PANEL)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(10)),
+            )
+            .clicked()
+        {
+            state.show_new_folder_input = !state.show_new_folder_input;
+        }
+    });
+    if state.show_new_folder_input {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.new_folder_name)
+                    .desired_width((ui.available_width() - 36.0).max(80.0))
+                    .hint_text(tr(lang, TextKey::NewFolderHint)),
+            );
+            let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ok_click = ui.small_button("✓").clicked();
+            if (submit || ok_click) && !state.new_folder_name.trim().is_empty() {
+                folder_to_create = Some(state.new_folder_name.trim().to_string());
+                state.new_folder_name.clear();
+                state.show_new_folder_input = false;
+            }
+        });
+    }
+    if let Some(name) = folder_to_create {
+        state.create_media_folder(&name);
+    }
+    if let Some(fid) = folder_to_delete {
+        state.delete_media_folder(&fid);
+    }
+
+    ui.add_space(4.0);
     ui.separator();
     ui.add_space(4.0);
 
     // Clone filtered assets to avoid borrowing `state` while mutating `state.selected_asset`.
     let assets_snapshot: Vec<MediaAsset> = state.active_project().assets.clone();
     let transcripts_snapshot = state.active_project().asset_transcripts.clone();
+    let folders_for_filter: Vec<MediaFolder> = state.active_project().media_folders.clone();
+    let active_folder_asset_ids: Option<std::collections::HashSet<AssetId>> =
+        state.active_media_folder.as_ref().and_then(|fid| {
+            folders_for_filter
+                .iter()
+                .find(|f| &f.id == fid)
+                .map(|f| f.asset_ids.iter().cloned().collect())
+        });
     let total_assets = assets_snapshot.len();
     let filtered: Vec<&MediaAsset> = filter_assets_with_notes_and_transcripts(
         &assets_snapshot,
         &state.media_search,
         &state.asset_notes_cache,
         &transcripts_snapshot,
-    );
+    )
+    .into_iter()
+    .filter(|a| {
+        active_folder_asset_ids
+            .as_ref()
+            .is_none_or(|set| set.contains(&a.id))
+    })
+    .collect();
 
     if total_assets == 0 {
         ui.add_space(24.0);
@@ -328,6 +446,8 @@ pub fn show(
     }
 
     let mut newly_selected: Option<AssetId> = None;
+    let mut assign_folder_action: Option<(AssetId, Option<FolderId>)> = None;
+    let mut hover_scrub_popover: Option<(Rect, egui::TextureId, Micros, f32, String)> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("media_bin_scroll")
@@ -336,7 +456,6 @@ pub fn show(
             ui.spacing_mut().item_spacing.y = 6.0;
             for asset in filtered {
                 let is_selected = state.selected_asset.as_ref() == Some(&asset.id);
-                let thumb_tex = renderer.asset_thumbnail(ui.ctx(), asset, &state.asset_cache);
                 let peaks = state.asset_cache.waveforms.get(&asset.id);
 
                 let card_frame = egui::Frame::new()
@@ -361,10 +480,53 @@ pub fn show(
                 let frame_resp = card_frame.show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(160.0));
                     ui.horizontal(|ui| {
-                        // Thumbnail box
-                        let (thumb_rect, _) =
+                        // Thumbnail box with Phase 6 SourcePreview hover-scrubbing
+                        let (thumb_rect, thumb_resp) =
                             ui.allocate_exact_size(Vec2::new(THUMB_W, THUMB_H), Sense::hover());
-                        paint_asset_thumb(ui, thumb_rect, asset, thumb_tex, peaks.map(|v| v.as_slice()), lang);
+                        let mut scrub_frac: Option<f32> = None;
+                        let thumb_tex = if asset.kind == MediaKind::Video
+                            && asset.duration_us > 0
+                            && let Some(pos) = thumb_resp.hover_pos()
+                        {
+                            let frac = ((pos.x - thumb_rect.left()) / thumb_rect.width().max(1.0))
+                                .clamp(0.0, 0.999);
+                            let target_us =
+                                ((asset.duration_us as f64) * (frac as f64)).round() as Micros;
+                            scrub_frac = Some(frac);
+                            let tex = renderer.asset_scrub_thumbnail(
+                                ui.ctx(),
+                                asset,
+                                &state.asset_cache,
+                                target_us,
+                            );
+                            if let Some(tid) = tex {
+                                hover_scrub_popover = Some((
+                                    thumb_rect,
+                                    tid,
+                                    target_us,
+                                    frac,
+                                    asset.name.clone(),
+                                ));
+                            }
+                            tex
+                        } else {
+                            renderer.asset_thumbnail(ui.ctx(), asset, &state.asset_cache)
+                        };
+                        paint_asset_thumb(
+                            ui,
+                            thumb_rect,
+                            asset,
+                            thumb_tex,
+                            peaks.map(|v| v.as_slice()),
+                            lang,
+                        );
+                        if let Some(frac) = scrub_frac {
+                            let sx = thumb_rect.left() + thumb_rect.width() * frac;
+                            ui.painter().line_segment(
+                                [pos2(sx, thumb_rect.top()), pos2(sx, thumb_rect.bottom())],
+                                Stroke::new(1.5, theme::ACCENT),
+                            );
+                        }
 
                         // Name & metadata column
                         let info_w = (ui.available_width() - 28.0).max(60.0);
@@ -464,11 +626,93 @@ pub fn show(
                         },
                     );
                 }
+                if !folders_for_filter.is_empty() {
+                    interact.context_menu(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, TextKey::MoveToFolder))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        for folder in &folders_for_filter {
+                            if ui.button(&folder.name).clicked() {
+                                assign_folder_action =
+                                    Some((asset.id.clone(), Some(folder.id.clone())));
+                                ui.close_menu();
+                            }
+                        }
+                        if ui.button(tr(lang, TextKey::RemoveFromFolder)).clicked() {
+                            assign_folder_action = Some((asset.id.clone(), None));
+                            ui.close_menu();
+                        }
+                    });
+                }
             }
         });
 
+    if let Some((aid, fid)) = assign_folder_action {
+        state.assign_asset_to_folder(&aid, fid.as_ref());
+    }
+
     if let Some(id) = newly_selected {
         state.selected_asset = Some(id);
+    }
+
+    // Floating crisp SourcePreview popover while hover-scrubbing a video thumbnail.
+    if let Some((anchor, tex_id, scrub_us, frac, name)) = hover_scrub_popover {
+        let pop_w = 192.0;
+        let pop_h = 108.0;
+        let screen = ui.ctx().screen_rect();
+        let x = (anchor.right() + 10.0).min(screen.right() - pop_w - 8.0);
+        let y = (anchor.top() - 16.0).clamp(screen.top() + 8.0, screen.bottom() - pop_h - 28.0);
+        egui::Area::new(egui::Id::new("media_source_preview_popover"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(pos2(x, y))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(theme::BG_APP)
+                    .stroke(Stroke::new(1.0, theme::ACCENT))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        let (img_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(pop_w, pop_h), Sense::hover());
+                        let p = ui.painter();
+                        p.image(
+                            tex_id,
+                            img_rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        // Progress track & playhead hairline
+                        let bar_y = img_rect.bottom() - 4.0;
+                        p.line_segment(
+                            [pos2(img_rect.left() + 4.0, bar_y), pos2(img_rect.right() - 4.0, bar_y)],
+                            Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+                        );
+                        let sx = img_rect.left() + 4.0 + (img_rect.width() - 8.0) * frac;
+                        p.line_segment(
+                            [pos2(img_rect.left() + 4.0, bar_y), pos2(sx, bar_y)],
+                            Stroke::new(2.5, theme::ACCENT),
+                        );
+                        let secs = (scrub_us as f64) / (MICROS_PER_SEC as f64);
+                        let tc = format!("{:02}:{:04.1}", (secs as u64) / 60, secs % 60.0);
+                        p.text(
+                            pos2(img_rect.right() - 6.0, img_rect.bottom() - 10.0),
+                            egui::Align2::RIGHT_BOTTOM,
+                            tc,
+                            egui::FontId::monospace(10.0),
+                            Color32::WHITE,
+                        );
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(name).size(10.0).color(theme::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
+            });
     }
 }
 

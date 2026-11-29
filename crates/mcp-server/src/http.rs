@@ -11,7 +11,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use tracing::warn;
 
 use crate::protocol::{
-    JSONRPC_PARSE_ERROR, handle_jsonrpc_message, jsonrpc_error, parse_draft_query,
+    JSONRPC_PARSE_ERROR, handle_jsonrpc_message_with_agent, jsonrpc_error, parse_draft_query,
 };
 use crate::tools::SharedProjectHost;
 
@@ -234,8 +234,23 @@ fn handle_http_request(host: &SharedProjectHost, mut request: Request) {
                 }
             };
 
+            let agent_header = request
+                .headers()
+                .iter()
+                .find(|h| {
+                    let k = h.field.as_str().as_str();
+                    k.eq_ignore_ascii_case("x-agent-name") || k.eq_ignore_ascii_case("x-mcp-client")
+                })
+                .map(|h| h.value.as_str().trim().to_string())
+                .filter(|s| !s.is_empty());
+
             let draft_token = parse_draft_query(&raw_url);
-            match handle_jsonrpc_message(host, draft_token.as_deref(), &body) {
+            match handle_jsonrpc_message_with_agent(
+                host,
+                draft_token.as_deref(),
+                agent_header.as_deref(),
+                &body,
+            ) {
                 Some(reply) => {
                     let payload =
                         serde_json::to_string(&reply).unwrap_or_else(|_| reply.to_string());

@@ -14,12 +14,12 @@ pub use captions::{
     needs_space_between, parse_srt,
 };
 pub use history::{DEFAULT_MAX_HISTORY, DraftSession, ProjectHistory};
-pub use id::{AssetId, ClipId, LinkId, MarkerId, TrackId};
+pub use id::{AssetId, ClipId, FolderId, LinkId, MarkerId, TrackId};
 pub use io::{LoadResult, ProjectIoError, load_project, save_project};
 pub use model::{
     AspectPreset, Clip, ClipKind, ClipTransform, ColorGrade, FadeCurve, Marker, MarkerTint,
-    MediaAsset, MediaKind, PROJECT_SCHEMA_VERSION, Project, Rgba, TextStyle, Track, TrackKind,
-    Transition, TransitionKind, db_to_linear,
+    MediaAsset, MediaFolder, MediaKind, PROJECT_SCHEMA_VERSION, Project, Rgba, TextStyle, Track,
+    TrackKind, Transition, TransitionKind, db_to_linear,
 };
 pub use motion::{SpeedRamp, ZoomMode, ZoomMove};
 pub use ops::{ActiveAudioClip, ActiveVideoLayer, TransitionSpan};

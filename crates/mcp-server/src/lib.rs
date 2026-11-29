@@ -14,10 +14,12 @@ pub use draft::{DraftEntry, DraftStore};
 pub use http::{MAX_REQUEST_BODY_BYTES, McpHttpServer};
 pub use notes::{MediaNotesStore, NoteHit, NotesError, default_notes_db_path};
 pub use protocol::{
-    DEFAULT_MCP_PORT, MCP_PROTOCOL_VERSION, handle_jsonrpc_message, parse_draft_query,
+    DEFAULT_MCP_PORT, MCP_PROTOCOL_VERSION, handle_jsonrpc_message,
+    handle_jsonrpc_message_with_agent, parse_draft_query,
 };
 pub use stdio::{run_stdio_bridge_to_http, run_stdio_cli, run_stdio_with_host};
 pub use tools::{
-    HostState, McpToolError, SERVER_INSTRUCTIONS, SharedProjectHost, ToolContent, ToolDefinition,
-    ToolResult, execute_tool, tool_definitions, tool_definitions_mcp, tool_definitions_openai,
+    AgentPresenceEvent, ExportJobStatus, HostState, McpToolError, PlaybackCommand,
+    SERVER_INSTRUCTIONS, SharedProjectHost, ToolContent, ToolDefinition, ToolResult, execute_tool,
+    tool_definitions, tool_definitions_mcp, tool_definitions_openai,
 };

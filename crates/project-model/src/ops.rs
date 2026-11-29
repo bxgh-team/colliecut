@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::id::{AssetId, ClipId, LinkId, MarkerId, TrackId};
+use crate::id::{AssetId, ClipId, FolderId, LinkId, MarkerId, TrackId};
 use crate::model::{
-    Clip, ClipKind, FadeCurve, Marker, MarkerTint, MediaAsset, MediaKind, Project, Rgba, Track,
-    TrackKind, TransitionKind, db_to_linear,
+    Clip, ClipKind, FadeCurve, Marker, MarkerTint, MediaAsset, MediaFolder, MediaKind, Project,
+    Rgba, Track, TrackKind, TransitionKind, db_to_linear,
 };
 use crate::time::{MICROS_PER_SEC, Micros, snap_to_frame};
 
@@ -1598,5 +1598,217 @@ impl Project {
         let freeze_id = freeze.id.clone();
         self.clips.push(freeze);
         Some(freeze_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 6: Media Folders, Track Controls, Title/Solid Styling & Markers
+    // -------------------------------------------------------------------------
+
+    /// Creates a new Media Library folder with `name` (or returns existing folder ID if identical
+    /// case-insensitive name already exists).
+    pub fn create_media_folder(&mut self, name: impl Into<String>) -> FolderId {
+        let trimmed = name.into().trim().to_string();
+        let final_name = if trimmed.is_empty() {
+            format!("Folder {}", self.media_folders.len() + 1)
+        } else {
+            trimmed
+        };
+        if let Some(existing) = self
+            .media_folders
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&final_name))
+        {
+            return existing.id.clone();
+        }
+        let id = FolderId::new();
+        self.media_folders.push(MediaFolder {
+            id: id.clone(),
+            name: final_name,
+            asset_ids: Vec::new(),
+        });
+        id
+    }
+
+    /// Renames a Media Library folder.
+    pub fn rename_media_folder(&mut self, folder_id: &FolderId, name: impl Into<String>) -> bool {
+        let trimmed = name.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(folder) = self.media_folders.iter_mut().find(|f| &f.id == folder_id) {
+            folder.name = trimmed;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a Media Library folder (assets remain in the library, unassigned to any folder).
+    pub fn delete_media_folder(&mut self, folder_id: &FolderId) -> bool {
+        let before = self.media_folders.len();
+        self.media_folders.retain(|f| &f.id != folder_id);
+        self.media_folders.len() != before
+    }
+
+    /// Assigns `asset_id` to `folder_id` (or removes it from all folders when `folder_id` is `None`).
+    pub fn assign_asset_to_folder(
+        &mut self,
+        asset_id: &AssetId,
+        folder_id: Option<&FolderId>,
+    ) -> bool {
+        if self.asset(asset_id).is_none() {
+            return false;
+        }
+        for folder in &mut self.media_folders {
+            folder.asset_ids.retain(|id| id != asset_id);
+        }
+        if let Some(fid) = folder_id {
+            if let Some(target) = self.media_folders.iter_mut().find(|f| &f.id == fid) {
+                target.asset_ids.push(asset_id.clone());
+                return true;
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Returns the Media Library folder currently containing `asset_id`, if any.
+    pub fn asset_folder(&self, asset_id: &AssetId) -> Option<&MediaFolder> {
+        self.media_folders
+            .iter()
+            .find(|f| f.asset_ids.iter().any(|id| id == asset_id))
+    }
+
+    /// Deletes timeline markers by explicit IDs, inclusive `[start_us, end_us]` range, or all markers
+    /// if both filters are `None`. Returns how many markers were removed.
+    pub fn delete_markers(
+        &mut self,
+        ids: Option<&HashSet<MarkerId>>,
+        range_us: Option<(Micros, Micros)>,
+    ) -> usize {
+        let before = self.markers.len();
+        self.markers.retain(|m| {
+            let match_id = ids.is_some_and(|set| set.contains(&m.id));
+            let match_range =
+                range_us.is_some_and(|(lo, hi)| m.time_us >= lo.min(hi) && m.time_us <= lo.max(hi));
+            if ids.is_none() && range_us.is_none() {
+                false
+            } else {
+                !(match_id || match_range)
+            }
+        });
+        before.saturating_sub(self.markers.len())
+    }
+
+    /// Updates a solid-color clip's fill color.
+    pub fn set_solid_color(&mut self, clip_id: &ClipId, color: Rgba) -> bool {
+        let Some(clip) = self.clip(clip_id) else {
+            return false;
+        };
+        if clip.kind != ClipKind::Solid || self.is_track_locked(&clip.track_id) {
+            return false;
+        }
+        if let Some(clip_mut) = self.clip_mut(clip_id) {
+            clip_mut.color = Rgba::new(
+                color.r.clamp(0.0, 1.0),
+                color.g.clamp(0.0, 1.0),
+                color.b.clamp(0.0, 1.0),
+                color.a.clamp(0.0, 1.0),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates typography/layout properties of a text title clip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_title_style(
+        &mut self,
+        clip_id: &ClipId,
+        text: Option<String>,
+        font_name: Option<String>,
+        bold: Option<bool>,
+        size: Option<f32>,
+        color: Option<Rgba>,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> bool {
+        let Some(clip) = self.clip(clip_id) else {
+            return false;
+        };
+        if clip.kind != ClipKind::Text || self.is_track_locked(&clip.track_id) {
+            return false;
+        }
+        let Some(clip_mut) = self.clip_mut(clip_id) else {
+            return false;
+        };
+        let style = &mut clip_mut.text;
+        if let Some(t) = text {
+            style.text = t;
+        }
+        if let Some(f) = font_name {
+            style.font_name = f;
+        }
+        if let Some(b) = bold {
+            style.bold = b;
+        }
+        if let Some(s) = size
+            && s.is_finite()
+        {
+            style.size = s.clamp(12.0, 400.0);
+        }
+        if let Some(c) = color {
+            style.color = Rgba::new(
+                c.r.clamp(0.0, 1.0),
+                c.g.clamp(0.0, 1.0),
+                c.b.clamp(0.0, 1.0),
+                c.a.clamp(0.0, 1.0),
+            );
+        }
+        if let Some(px) = x
+            && px.is_finite()
+        {
+            style.x = px.clamp(0.0, 1.0);
+        }
+        if let Some(py) = y
+            && py.is_finite()
+        {
+            style.y = py.clamp(0.0, 1.0);
+        }
+        true
+    }
+
+    /// Updates track flags (`hidden`, `muted`, `solo`, `locked`, `gain_db`) on a video or audio track.
+    pub fn set_track_flags(
+        &mut self,
+        track_id: &TrackId,
+        hidden: Option<bool>,
+        muted: Option<bool>,
+        solo: Option<bool>,
+        locked: Option<bool>,
+        gain_db: Option<f32>,
+    ) -> bool {
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        if let Some(v) = hidden {
+            track.hidden = v;
+        }
+        if let Some(v) = muted {
+            track.muted = v;
+        }
+        if let Some(v) = solo {
+            track.solo = v;
+        }
+        if let Some(v) = locked {
+            track.locked = v;
+        }
+        if let Some(g) = gain_db
+            && g.is_finite()
+        {
+            track.gain_db = g.clamp(-60.0, 18.0);
+        }
+        true
     }
 }

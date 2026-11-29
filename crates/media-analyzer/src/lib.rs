@@ -5,6 +5,7 @@ pub mod cache;
 pub mod contact_sheet;
 pub mod fft;
 pub mod music;
+pub mod scene_tags;
 pub mod video;
 
 use project_model::MediaKind;
@@ -18,6 +19,10 @@ pub use contact_sheet::{ContactSheetResult, make_contact_sheet};
 pub use fft::{fft_radix2, hann_window, real_fft_magnitudes};
 pub use music::{
     MusicAnalysis, analyze_music, analyze_music_pcm, downsample_stereo_48k_to_mono_22050,
+};
+pub use scene_tags::{
+    FrameVisualCues, SceneTag, SceneTagReport, build_scene_tags_from_cues, extract_rgba_cues,
+    tag_media_file,
 };
 pub use video::{ClipAnalysis, FrameMeasure, FrameSample, analyze_clip};
 

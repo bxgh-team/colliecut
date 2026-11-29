@@ -92,6 +92,13 @@ pub enum TextKey {
     BadgeAudio,
     BadgeImage,
     BadgeVideo,
+    AllMediaFolder,
+    NewFolderButton,
+    NewFolderHint,
+    MoveToFolder,
+    RemoveFromFolder,
+    DeleteFolder,
+    SourcePreviewHint,
 
     // Monitor & transport
     PreviewMonitor,
@@ -563,6 +570,13 @@ impl TextKey {
         TextKey::ZoomOut,
         TextKey::NormalizeLufs,
         TextKey::AutoDuckBgm,
+        TextKey::AllMediaFolder,
+        TextKey::NewFolderButton,
+        TextKey::NewFolderHint,
+        TextKey::MoveToFolder,
+        TextKey::RemoveFromFolder,
+        TextKey::DeleteFolder,
+        TextKey::SourcePreviewHint,
     ];
 }
 
@@ -1082,6 +1096,22 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::NormalizeLufs) => "Normalize -14 LUFS",
         (Lang::ZhCn, TextKey::AutoDuckBgm) => "BGM 闪避",
         (Lang::En, TextKey::AutoDuckBgm) => "Duck BGM",
+
+        // Media Folders & SourcePreview (Phase 6)
+        (Lang::ZhCn, TextKey::AllMediaFolder) => "全部",
+        (Lang::En, TextKey::AllMediaFolder) => "All",
+        (Lang::ZhCn, TextKey::NewFolderButton) => "+ 分组",
+        (Lang::En, TextKey::NewFolderButton) => "+ Folder",
+        (Lang::ZhCn, TextKey::NewFolderHint) => "输入文件夹名回车…",
+        (Lang::En, TextKey::NewFolderHint) => "Folder name, Enter…",
+        (Lang::ZhCn, TextKey::MoveToFolder) => "移动到分组",
+        (Lang::En, TextKey::MoveToFolder) => "Move to Folder",
+        (Lang::ZhCn, TextKey::RemoveFromFolder) => "移出分组",
+        (Lang::En, TextKey::RemoveFromFolder) => "Remove from Folder",
+        (Lang::ZhCn, TextKey::DeleteFolder) => "删除分组",
+        (Lang::En, TextKey::DeleteFolder) => "Delete Folder",
+        (Lang::ZhCn, TextKey::SourcePreviewHint) => "悬停缩略图可快速刮擦预览",
+        (Lang::En, TextKey::SourcePreviewHint) => "Hover thumbnail to scrub source preview",
     }
 }
 

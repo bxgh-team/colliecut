@@ -160,6 +160,34 @@ fn run_fast_beat_cut(
         return Err(MagicError::Cancelled);
     }
 
+    // Phase 6: 50ms zero-token LocalBrain fast path for atomic editing intents.
+    if !request.trim().is_empty() {
+        let mut draft = project.clone();
+        let brain_ctx = auto_planner::LocalBrainContext {
+            playhead_us: pointers.playhead_us,
+            selected_clips: pointers.selected_clips.clone(),
+        };
+        if let Some(res) = auto_planner::execute_local_brain(&mut draft, request, &brain_ctx)
+            && res.changed
+        {
+            on_progress(MagicProgressEvent::ToolCall {
+                step: 1,
+                name: "local_brain".to_string(),
+            });
+            return Ok(MagicOutcome {
+                updated_project: Some(draft),
+                summary: if lang_is_zh {
+                    res.summary_zh
+                } else {
+                    res.summary_en
+                },
+                tool_calls_used: 1,
+                changed: true,
+                mode: MagicMode::FastBeatCut,
+            });
+        }
+    }
+
     let (host, draft_token) =
         build_isolated_host(project, pointers, notes_db_path, cache_dir, backend)?;
 

@@ -136,3 +136,7 @@ define_id!(
     /// Shared identifier linking paired video and audio clips.
     LinkId
 );
+define_id!(
+    /// Unique identifier for a Media Library folder / bin.
+    FolderId
+);

@@ -36,6 +36,7 @@ pub struct MonitorRenderer {
     compositor: GpuCompositor,
     preview_target: Option<PreviewTexture>,
     asset_thumbnails: HashMap<AssetId, egui::TextureHandle>,
+    scrub_preview_tex: Option<(AssetId, Micros, egui::TextureHandle)>,
     last_rendered_frame: Option<Arc<ResolvedFrame>>,
     rendered_empty: bool,
     last_render_size: (u32, u32),
@@ -57,6 +58,7 @@ impl MonitorRenderer {
             compositor,
             preview_target: None,
             asset_thumbnails: HashMap::new(),
+            scrub_preview_tex: None,
             last_rendered_frame: None,
             rendered_empty: false,
             last_render_size: (0, 0),
@@ -85,6 +87,7 @@ impl MonitorRenderer {
 
     pub fn clear_thumbnails(&mut self) {
         self.asset_thumbnails.clear();
+        self.scrub_preview_tex = None;
     }
 
     /// Prunes cached thumbnail textures whose asset is no longer present in `assets`
@@ -294,6 +297,52 @@ impl MonitorRenderer {
         );
         let id = handle.id();
         self.asset_thumbnails.insert(asset.id.clone(), handle);
+        Some(id)
+    }
+
+    /// Returns a live hover-scrub preview texture (`SourcePreview`) for `asset` at `target_us`
+    /// using the 16-frame background-decoded `ScrubCache`, reusing a single GPU texture handle.
+    pub fn asset_scrub_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        asset: &MediaAsset,
+        cache: &AssetRuntimeCache,
+        target_us: Micros,
+    ) -> Option<egui::TextureId> {
+        if asset.kind != MediaKind::Video {
+            return self.asset_thumbnail(ctx, asset, cache);
+        }
+        let thumb = cache.scrub_caches.get(&asset.id)?.nearest(target_us)?;
+        if thumb.width == 0
+            || thumb.height == 0
+            || thumb.rgba.len() != (thumb.width as usize) * (thumb.height as usize) * 4
+        {
+            return self.asset_thumbnail(ctx, asset, cache);
+        }
+        let snapped_pts = thumb.pts_us;
+        if let Some((ref cur_id, cur_pts, ref handle)) = self.scrub_preview_tex
+            && cur_id == &asset.id
+            && cur_pts == snapped_pts
+        {
+            return Some(handle.id());
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [thumb.width as usize, thumb.height as usize],
+            &thumb.rgba,
+        );
+        if let Some((ref mut cur_id, ref mut cur_pts, ref mut handle)) = self.scrub_preview_tex {
+            handle.set(image, egui::TextureOptions::LINEAR);
+            *cur_id = asset.id.clone();
+            *cur_pts = snapped_pts;
+            return Some(handle.id());
+        }
+        let handle = ctx.load_texture(
+            "media-source-scrub-preview",
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        self.scrub_preview_tex = Some((asset.id.clone(), snapped_pts, handle));
         Some(id)
     }
 }

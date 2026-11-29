@@ -49,6 +49,17 @@ pub fn handle_jsonrpc_message(
     draft_token: Option<&str>,
     raw_body: &str,
 ) -> Option<Value> {
+    handle_jsonrpc_message_with_agent(host, draft_token, None, raw_body)
+}
+
+/// Same as [`handle_jsonrpc_message`], with an optional external agent display-name hint
+/// (e.g. from `X-Agent-Name` HTTP header) for live `AgentPresence` cursor tracking.
+pub fn handle_jsonrpc_message_with_agent(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    agent_hint: Option<&str>,
+    raw_body: &str,
+) -> Option<Value> {
     let parsed: Value = match serde_json::from_str(raw_body) {
         Ok(value) => value,
         Err(err) => {
@@ -109,22 +120,32 @@ pub fn handle_jsonrpc_message(
     let req_id = id.cloned().unwrap_or(Value::Null);
 
     let response = match method {
-        "initialize" => jsonrpc_result(
-            req_id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {
-                        "listChanged": false
-                    }
-                },
-                "serverInfo": {
-                    "name": "colliecut",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "instructions": SERVER_INSTRUCTIONS,
-            }),
-        ),
+        "initialize" => {
+            if let Some(raw_name) = obj
+                .get("params")
+                .and_then(|p| p.get("clientInfo"))
+                .and_then(|ci| ci.get("name"))
+                .and_then(Value::as_str)
+            {
+                host.set_last_client_name(normalize_agent_name(raw_name));
+            }
+            jsonrpc_result(
+                req_id,
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "colliecut",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": SERVER_INSTRUCTIONS,
+                }),
+            )
+        }
         "ping" => jsonrpc_result(req_id, json!({})),
         "tools/list" => jsonrpc_result(
             req_id,
@@ -132,7 +153,9 @@ pub fn handle_jsonrpc_message(
                 "tools": tool_definitions_mcp(),
             }),
         ),
-        "tools/call" => handle_tools_call(host, draft_token, req_id, obj.get("params")),
+        "tools/call" => {
+            handle_tools_call(host, draft_token, agent_hint, req_id, obj.get("params"))
+        }
         _ => jsonrpc_error(
             req_id,
             JSONRPC_METHOD_NOT_FOUND,
@@ -143,9 +166,29 @@ pub fn handle_jsonrpc_message(
     Some(response)
 }
 
+fn normalize_agent_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("claude") {
+        "Claude".to_string()
+    } else if lower.contains("codex") {
+        "Codex".to_string()
+    } else if lower.contains("chatgpt") || lower.contains("openai") {
+        "ChatGPT".to_string()
+    } else if lower.contains("cursor") {
+        "Cursor".to_string()
+    } else if lower.contains("antigravity") || lower.contains("gemini") {
+        "Antigravity".to_string()
+    } else if lower.contains("windsurf") {
+        "Windsurf".to_string()
+    } else {
+        raw.trim().chars().take(24).collect()
+    }
+}
+
 fn handle_tools_call(
     host: &SharedProjectHost,
     draft_token: Option<&str>,
+    agent_hint: Option<&str>,
     req_id: Value,
     params: Option<&Value>,
 ) -> Value {
@@ -189,6 +232,25 @@ fn handle_tools_call(
     let effective_draft = draft_token.or(arg_draft_token);
 
     let tool_result = execute_tool(host, effective_draft, tool_name, &args);
+    if effective_draft.is_none() {
+        let agent_name = agent_hint
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_agent_name)
+            .or_else(|| host.last_client_name())
+            .unwrap_or_else(|| "MCP Agent".to_string());
+        let clip_id = args
+            .get("clip_id")
+            .and_then(Value::as_str)
+            .map(project_model::ClipId::from_string);
+        let time_us = args
+            .get("time")
+            .or_else(|| args.get("start"))
+            .or_else(|| args.get("at"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|s| (s * project_model::time::MICROS_PER_SEC as f64).round() as i64);
+        host.record_agent_presence(agent_name, tool_name, clip_id, time_us);
+    }
     jsonrpc_result(req_id, tool_result.to_mcp_json())
 }
 

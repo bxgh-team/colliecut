@@ -4,8 +4,10 @@
 //! explicit `?draft=` sessions) and the internal `magic-agent` (always draft-isolated).
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use audio_engine::{
     apply_dialogue_ducking, decode_audio_48k_stereo, normalize_project_loudness,
@@ -16,7 +18,7 @@ use image::ColorType;
 use image::codecs::jpeg::JpegEncoder;
 use media_analyzer::{
     ClipAnalysis, MusicAnalysis, analyze_clip, analyze_music, file_fingerprint_hash,
-    make_contact_sheet,
+    make_contact_sheet, tag_media_file,
 };
 use media_engine::{DecodeBackend, ExportCodec, ExportQuality, probe_media};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
@@ -24,7 +26,7 @@ use project_model::{
     AspectPreset, AssetId, CaptionFix, Clip, ClipId, ClipKind, LinkId, MarkerId, MarkerTint,
     MediaAsset, MediaKind, Project, ProjectHistory, Rgba, SpeedRamp, TrackId, TrackKind,
     Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_srt,
-    parse_srt,
+    parse_srt, save_project as save_project_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,6 +91,49 @@ pub enum McpToolError {
     Notes(#[from] NotesError),
 }
 
+/// Live external MCP agent presence event consumed by `app-egui`'s multi-cursor overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPresenceEvent {
+    pub seq: u64,
+    pub agent_name: String,
+    pub tool_name: String,
+    pub clip_id: Option<ClipId>,
+    pub time_us: Option<Micros>,
+    pub timestamp_ms: u64,
+}
+
+/// Playback transport command requested by an external MCP agent (`playback` tool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaybackCommand {
+    Play,
+    Pause,
+    Seek(Micros),
+}
+
+/// Snapshot of the latest or active video/audio export job (`export_status` tool).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportJobStatus {
+    pub state: String,
+    pub progress: f32,
+    pub output_path: Option<String>,
+    pub error: Option<String>,
+    pub frames_written: u64,
+    pub output_bytes: u64,
+}
+
+impl Default for ExportJobStatus {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            progress: 0.0,
+            output_path: None,
+            error: None,
+            frames_written: 0,
+            output_bytes: 0,
+        }
+    }
+}
+
 /// Shared mutable host state synchronized across GUI, MCP server, and Magic agent.
 pub struct HostState {
     pub history: ProjectHistory,
@@ -97,6 +142,12 @@ pub struct HostState {
     pub notes: MediaNotesStore,
     pub drafts: DraftStore,
     pub cache_dir: Option<PathBuf>,
+    pub project_path: Option<PathBuf>,
+    pub playback_commands: Vec<PlaybackCommand>,
+    pub export_status: ExportJobStatus,
+    pub presence_events: Vec<AgentPresenceEvent>,
+    pub next_presence_seq: u64,
+    pub last_client_name: Option<String>,
 }
 
 /// Thread-safe handle to CollieCut's live project, playhead, SQLite visual notes, and draft store.
@@ -121,6 +172,12 @@ impl SharedProjectHost {
                 notes,
                 drafts: DraftStore::new(),
                 cache_dir: None,
+                project_path: None,
+                playback_commands: Vec::new(),
+                export_status: ExportJobStatus::default(),
+                presence_events: Vec::new(),
+                next_presence_seq: 1,
+                last_client_name: None,
             })),
         }
     }
@@ -140,6 +197,92 @@ impl SharedProjectHost {
     /// Overrides the `media-analyzer` disk cache directory (useful for isolated tests).
     pub fn set_cache_dir(&self, dir: Option<PathBuf>) {
         self.state().cache_dir = dir;
+    }
+
+    /// Updates the active on-disk project file path used by `save_project`.
+    pub fn set_project_path(&self, path: Option<PathBuf>) {
+        self.state().project_path = path;
+    }
+
+    /// Returns the active on-disk project file path, if known.
+    pub fn project_path(&self) -> Option<PathBuf> {
+        self.state().project_path.clone()
+    }
+
+    /// Queues a playback transport command from MCP `playback` for the GUI player to execute.
+    pub fn push_playback_command(&self, cmd: PlaybackCommand) {
+        let mut guard = self.state();
+        if let PlaybackCommand::Seek(t) = cmd {
+            guard.playhead_us = t.max(0);
+        }
+        guard.playback_commands.push(cmd);
+    }
+
+    /// Drains all queued MCP playback commands in FIFO order.
+    pub fn drain_playback_commands(&self) -> Vec<PlaybackCommand> {
+        std::mem::take(&mut self.state().playback_commands)
+    }
+
+    /// Returns the latest export job status snapshot.
+    pub fn export_status(&self) -> ExportJobStatus {
+        self.state().export_status.clone()
+    }
+
+    /// Updates the latest export job status snapshot.
+    pub fn set_export_status(&self, status: ExportJobStatus) {
+        self.state().export_status = status;
+    }
+
+    /// Records the most recently connected MCP client's display name (from `initialize`).
+    pub fn set_last_client_name(&self, name: impl Into<String>) {
+        let trimmed = name.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.state().last_client_name = Some(trimmed);
+        }
+    }
+
+    /// Returns the most recently connected MCP client's display name, if any.
+    pub fn last_client_name(&self) -> Option<String> {
+        self.state().last_client_name.clone()
+    }
+
+    /// Appends a live external-agent presence event into a bounded 64-entry ring buffer.
+    pub fn record_agent_presence(
+        &self,
+        agent_name: impl Into<String>,
+        tool_name: impl Into<String>,
+        clip_id: Option<ClipId>,
+        time_us: Option<Micros>,
+    ) {
+        let mut guard = self.state();
+        let seq = guard.next_presence_seq;
+        guard.next_presence_seq = seq.saturating_add(1);
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        guard.presence_events.push(AgentPresenceEvent {
+            seq,
+            agent_name: agent_name.into(),
+            tool_name: tool_name.into(),
+            clip_id,
+            time_us,
+            timestamp_ms,
+        });
+        if guard.presence_events.len() > 64 {
+            let overflow = guard.presence_events.len() - 64;
+            guard.presence_events.drain(0..overflow);
+        }
+    }
+
+    /// Returns all presence events strictly newer than `after_seq`.
+    pub fn presence_events_since(&self, after_seq: u64) -> Vec<AgentPresenceEvent> {
+        self.state()
+            .presence_events
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect()
     }
 
     /// Updates the current playhead position in microseconds.
@@ -805,6 +948,130 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
             read_only: false,
         },
+        ToolDefinition {
+            name: "export_status",
+            title: "Get export status",
+            description: "Returns the state, progress (0..1), output path, and error of the active or most recent export job.",
+            input_schema: schema_obj(json!({}), &[]),
+            read_only: true,
+        },
+        ToolDefinition {
+            name: "download_media",
+            title: "Download media from URL",
+            description: "Downloads a remote media file (HTTP/HTTPS or file://) into the local cache and imports it into the project library with automatic local SceneTags.",
+            input_schema: schema_obj(
+                json!({
+                    "url": { "type": "string", "description": "HTTP/HTTPS URL or file:// URI to download." },
+                    "filename": { "type": "string", "description": "Optional filename override (e.g. \"bgm.mp3\")." },
+                    "folder": { "type": "string", "description": "Optional Media Library folder name to assign the asset into." }
+                }),
+                &["url"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "set_title_style",
+            title: "Style a text title clip",
+            description: "Updates text content, font, bold weight, size, RGBA/hex color, and normalized x/y position on an existing text clip.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Target text clip ID." },
+                    "text": { "type": "string", "description": "Updated title text." },
+                    "font_name": { "type": "string", "description": "Font family name." },
+                    "bold": { "type": "boolean", "description": "Bold weight toggle." },
+                    "size": { "type": "number", "description": "Point size relative to 1080p frame (12..400)." },
+                    "color": { "type": "string", "description": "Hex color (#RRGGBB or #RRGGBBAA)." },
+                    "x": { "type": "number", "description": "Normalized horizontal center (0..1)." },
+                    "y": { "type": "number", "description": "Normalized vertical center (0..1)." }
+                }),
+                &["clip_id"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "duplicate_clip",
+            title: "Duplicate clip(s)",
+            description: "Duplicates one or more clips immediately after their bounding span, preserving linked audio pairs.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Single clip ID to duplicate." },
+                    "clip_ids": { "type": "array", "items": { "type": "string" }, "description": "Multiple clip IDs to duplicate together." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "set_track",
+            title: "Configure track flags",
+            description: "Updates visibility (hidden), mute, solo, lock, or track gain_db on a video or audio track.",
+            input_schema: schema_obj(
+                json!({
+                    "track_id": { "type": "string", "description": "Track UUID (or pass track label like \"V1\" / \"A2\")." },
+                    "track": { "type": "string", "description": "Track label such as \"V1\", \"V2\", \"A1\", \"A2\"." },
+                    "hidden": { "type": "boolean", "description": "Hide video track." },
+                    "muted": { "type": "boolean", "description": "Mute audio track." },
+                    "solo": { "type": "boolean", "description": "Solo audio track." },
+                    "locked": { "type": "boolean", "description": "Lock track against edits." },
+                    "gain_db": { "type": "number", "description": "Track gain in dB (-60..18)." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "set_solid_color",
+            title: "Set solid clip color",
+            description: "Changes the fill color of an existing solid-color clip.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Target solid clip ID." },
+                    "color": { "type": "string", "description": "Hex color (#RRGGBB or #RRGGBBAA)." }
+                }),
+                &["clip_id", "color"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "playback",
+            title: "Control playback transport",
+            description: "Controls CollieCut's live player: play, pause, or seek to a timestamp in seconds.",
+            input_schema: schema_obj(
+                json!({
+                    "action": { "type": "string", "enum": ["play", "pause", "seek"], "description": "Transport command." },
+                    "time": { "type": "number", "description": "Target timestamp in seconds (required when action is \"seek\")." }
+                }),
+                &["action"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "save_project",
+            title: "Save project file",
+            description: "Saves the project to disk as a .colliecut JSON file at the given path (or the currently active project path).",
+            input_schema: schema_obj(
+                json!({
+                    "path": { "type": "string", "description": "Optional target .colliecut file path." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "delete_markers",
+            title: "Delete timeline markers",
+            description: "Deletes timeline markers by explicit IDs, time range (start_s..end_s), or all markers when all=true.",
+            input_schema: schema_obj(
+                json!({
+                    "marker_ids": { "type": "array", "items": { "type": "string" }, "description": "Specific marker IDs to delete." },
+                    "start_s": { "type": "number", "description": "Inclusive range start in seconds." },
+                    "end_s": { "type": "number", "description": "Inclusive range end in seconds." },
+                    "all": { "type": "boolean", "description": "Delete all markers when true." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
         // ---- Explicit Draft Session Tools (External MCP Clients) ----
         ToolDefinition {
             name: "begin_draft",
@@ -935,7 +1202,16 @@ pub fn execute_tool(
         "get_transcript" => tool_get_transcript(host, draft_token, args),
         "set_captions" => tool_set_captions(host, draft_token, args),
         "cut_silences" => tool_cut_silences(host, draft_token, args),
-        "export_video" => tool_export_video(host, draft_token, args),
+        "export_video" | "export" => tool_export_video(host, draft_token, args),
+        "export_status" => tool_export_status(host),
+        "download_media" => tool_download_media(host, draft_token, args),
+        "set_title_style" => tool_set_title_style(host, draft_token, args),
+        "duplicate_clip" => tool_duplicate_clip(host, draft_token, args),
+        "set_track" => tool_set_track(host, draft_token, args),
+        "set_solid_color" => tool_set_solid_color(host, draft_token, args),
+        "playback" => tool_playback(host, args),
+        "save_project" => tool_save_project(host, draft_token, args),
+        "delete_markers" => tool_delete_markers(host, draft_token, args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),
@@ -2150,36 +2426,78 @@ fn tool_import_media(
         )));
     }
 
-    let (imported_json, concurrent_existing): (Vec<Value>, Vec<Value>) =
+    let folder_opt = opt_str(args, "folder")?.map(str::to_string);
+    let decode_backend = host.state().decode_backend;
+    let auto_tags: Vec<(MediaAsset, Option<String>)> = probed_new
+        .into_iter()
+        .map(|asset| {
+            let note = tag_media_file(
+                Path::new(&asset.path),
+                asset.kind,
+                asset.duration_us,
+                asset.width,
+                asset.height,
+                decode_backend,
+            )
+            .ok()
+            .map(|r| r.summary_note);
+            (asset, note)
+        })
+        .collect();
+
+    type ImportBatchResult = (Vec<Value>, Vec<Value>, Vec<(String, String, String)>);
+    let (imported_json, concurrent_existing, notes_to_save): ImportBatchResult =
         mutate_active(host, draft_token, "Import media", |project, _| {
-            let mut current_keys: HashMap<String, AssetId> = project
-                .assets
-                .iter()
-                .map(|a| (normalized_path_key(Path::new(&a.path)), a.id.clone()))
-                .collect();
-            let mut added = Vec::new();
-            let mut concurrent_dups = Vec::new();
-            for asset in probed_new {
-                let key = normalized_path_key(Path::new(&asset.path));
-                if let Some(existing_id) = current_keys.get(&key) {
-                    concurrent_dups.push(json!({
-                        "asset_id": existing_id.as_str(),
-                        "path": asset.path,
-                    }));
-                    continue;
-                }
-                current_keys.insert(key, asset.id.clone());
-                added.push(json!({
-                    "asset_id": asset.id.as_str(),
-                    "name": asset.name,
-                    "kind": media_kind_str(asset.kind),
-                    "duration_s": us_to_secs(asset.duration_us),
+        let mut current_keys: HashMap<String, AssetId> = project
+            .assets
+            .iter()
+            .map(|a| (normalized_path_key(Path::new(&a.path)), a.id.clone()))
+            .collect();
+        let target_folder = folder_opt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|name| project.create_media_folder(name));
+        let mut added = Vec::new();
+        let mut concurrent_dups = Vec::new();
+        let mut new_notes = Vec::new();
+        for (asset, tag_note) in auto_tags {
+            let key = normalized_path_key(Path::new(&asset.path));
+            if let Some(existing_id) = current_keys.get(&key) {
+                concurrent_dups.push(json!({
+                    "asset_id": existing_id.as_str(),
+                    "path": asset.path,
                 }));
-                project.add_asset(asset);
+                continue;
             }
-            Ok((!added.is_empty(), (added, concurrent_dups)))
-        })?;
+            current_keys.insert(key, asset.id.clone());
+            if let Some(note) = tag_note {
+                new_notes.push((asset.path.clone(), asset.name.clone(), note));
+            }
+            let asset_id = asset.id.clone();
+            added.push(json!({
+                "asset_id": asset.id.as_str(),
+                "name": asset.name,
+                "kind": media_kind_str(asset.kind),
+                "duration_s": us_to_secs(asset.duration_us),
+            }));
+            project.add_asset(asset);
+            if let Some(ref fid) = target_folder {
+                project.assign_asset_to_folder(&asset_id, Some(fid));
+            }
+        }
+        Ok((!added.is_empty(), (added, concurrent_dups, new_notes)))
+    })?;
     already_present.extend(concurrent_existing);
+
+    // Persist automatic local SceneTags into SQLite FTS5 when no user note exists yet.
+    if !notes_to_save.is_empty() {
+        let guard = host.state();
+        for (path_str, name, note) in notes_to_save {
+            if guard.notes.get_note(&path_str).ok().flatten().is_none() {
+                let _ = guard.notes.upsert_note(&path_str, &name, &note);
+            }
+        }
+    }
 
     Ok(ToolResult::json(&json!({
         "imported": imported_json,
@@ -4193,8 +4511,42 @@ fn tool_export_video(
         backend: ctx.decode_backend,
     };
 
-    let report = export_project(&ctx.project, &cfg, |_| {})
-        .map_err(|e| McpToolError::OperationFailed(format!("export failed: {e}")))?;
+    host.set_export_status(ExportJobStatus {
+        state: "running".to_string(),
+        progress: 0.0,
+        output_path: Some(output_path.to_string_lossy().into_owned()),
+        error: None,
+        frames_written: 0,
+        output_bytes: 0,
+    });
+
+    let report = match export_project(&ctx.project, &cfg, |p| {
+        let mut guard = host.state();
+        guard.export_status.progress = p.clamp(0.0, 1.0);
+    }) {
+        Ok(report) => {
+            host.set_export_status(ExportJobStatus {
+                state: "done".to_string(),
+                progress: 1.0,
+                output_path: Some(output_path.to_string_lossy().into_owned()),
+                error: None,
+                frames_written: report.frames_written,
+                output_bytes: report.output_bytes,
+            });
+            report
+        }
+        Err(e) => {
+            host.set_export_status(ExportJobStatus {
+                state: "error".to_string(),
+                progress: 0.0,
+                output_path: Some(output_path.to_string_lossy().into_owned()),
+                error: Some(e.to_string()),
+                frames_written: 0,
+                output_bytes: 0,
+            });
+            return Err(McpToolError::OperationFailed(format!("export failed: {e}")));
+        }
+    };
 
     Ok(ToolResult::json(&json!({
         "output_path": output_path.to_string_lossy(),
@@ -4204,6 +4556,419 @@ fn tool_export_video(
         "codec": codec_str,
         "quality": quality_str,
     })))
+}
+
+// =============================================================================
+// Phase 6 Parity Tools (48/48 Total — 100% Editroom Parity + CollieCut Extras)
+// =============================================================================
+
+fn tool_export_status(host: &SharedProjectHost) -> Result<ToolResult, McpToolError> {
+    let status = host.export_status();
+    Ok(ToolResult::json(&json!({
+        "state": status.state,
+        "progress": status.progress,
+        "output_path": status.output_path,
+        "error": status.error,
+        "frames_written": status.frames_written,
+        "output_bytes": status.output_bytes,
+    })))
+}
+
+fn tool_download_media(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    const MAX_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
+    let url = req_str(args, "url")?.trim();
+    if url.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "url",
+            message: "url cannot be empty".to_string(),
+        });
+    }
+    let folder_opt = opt_str(args, "folder")?.map(str::to_string);
+
+    let local_path: PathBuf = if let Some(file_path) = url.strip_prefix("file://") {
+        let decoded = file_path.replace("%20", " ");
+        let p = PathBuf::from(decoded);
+        if !p.exists() {
+            return Err(McpToolError::OperationFailed(format!(
+                "local file '{}' does not exist",
+                p.display()
+            )));
+        }
+        p
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        let base_dir = host
+            .state()
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_downloads"))
+            .join("downloads");
+        std::fs::create_dir_all(&base_dir).map_err(|e| {
+            McpToolError::OperationFailed(format!("failed to create download dir: {e}"))
+        })?;
+        let raw_name = opt_str(args, "filename")?
+            .map(str::to_string)
+            .or_else(|| {
+                url.split('?')
+                    .next()
+                    .and_then(|u| u.rsplit('/').next())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "downloaded_media.mp4".to_string());
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dest = base_dir.join(if safe_name.is_empty() {
+            "downloaded_media.mp4".to_string()
+        } else {
+            safe_name
+        });
+
+        let resp = ureq::get(url)
+            .call()
+            .map_err(|e| McpToolError::OperationFailed(format!("download failed: {e}")))?;
+        let mut reader = resp.into_reader().take(MAX_DOWNLOAD_BYTES + 1);
+        let mut bytes = Vec::new();
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|e| McpToolError::OperationFailed(format!("read download failed: {e}")))?;
+        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+            return Err(McpToolError::OperationFailed(
+                "downloaded file exceeds 250 MiB limit".to_string(),
+            ));
+        }
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| McpToolError::OperationFailed(format!("failed to save download: {e}")))?;
+        dest
+    } else {
+        return Err(McpToolError::InvalidArg {
+            name: "url",
+            message: "url must start with http://, https://, or file://".to_string(),
+        });
+    };
+
+    let mut import_args = json!({
+        "paths": [local_path.to_string_lossy()],
+    });
+    if let Some(folder) = folder_opt {
+        import_args["folder"] = json!(folder);
+    }
+    tool_import_media(host, draft_token, &import_args)
+}
+
+fn tool_set_title_style(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let text = opt_str(args, "text")?.map(str::to_string);
+    let font_name = opt_str(args, "font_name")?.map(str::to_string);
+    let bold = opt_bool(args, "bold")?;
+    let size = opt_f64(args, "size")?.map(|v| v as f32);
+    let color = match opt_str(args, "color")? {
+        Some(hex) => Some(parse_hex_rgba(hex).ok_or_else(|| McpToolError::InvalidArg {
+            name: "color",
+            message: format!("invalid hex color '{hex}'"),
+        })?),
+        None => None,
+    };
+    let x = opt_f64(args, "x")?.map(|v| v as f32);
+    let y = opt_f64(args, "y")?.map(|v| v as f32);
+
+    let updated = mutate_active(host, draft_token, "Style title", |project, _| {
+        let ok = project.set_title_style(
+            &clip_id,
+            text.clone(),
+            font_name.clone(),
+            bold,
+            size,
+            color,
+            x,
+            y,
+        );
+        if !ok {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        }
+        Ok((true, ok))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "updated": updated,
+    })))
+}
+
+fn tool_duplicate_clip(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let mut ids = HashSet::new();
+    if let Some(single) = opt_str(args, "clip_id")? {
+        ids.insert(ClipId::from_string(single));
+    }
+    if let Some(arr) = args.get("clip_ids").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                ids.insert(ClipId::from_string(s));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err(McpToolError::MissingArg("clip_id"));
+    }
+
+    let created = mutate_active(host, draft_token, "Duplicate clip", |project, _| {
+        let linked = project.linked_clip_ids(&ids);
+        let new_ids = project.duplicate_clips(&linked);
+        if new_ids.is_empty() {
+            return Err(McpToolError::OperationFailed(
+                "no unlocked matching clips to duplicate".to_string(),
+            ));
+        }
+        Ok((true, new_ids))
+    })?;
+
+    let id_strings: Vec<&str> = created.iter().map(ClipId::as_str).collect();
+    Ok(ToolResult::json(&json!({
+        "created_clip_ids": id_strings,
+        "count": id_strings.len(),
+    })))
+}
+
+fn tool_set_track(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let hidden = opt_bool(args, "hidden")?;
+    let muted = opt_bool(args, "muted")?;
+    let solo = opt_bool(args, "solo")?;
+    let locked = opt_bool(args, "locked")?;
+    let gain_db = opt_f64(args, "gain_db")?.map(|v| v as f32);
+
+    let raw_id = opt_str(args, "track_id")?;
+    let raw_label = opt_str(args, "track")?;
+    if raw_id.is_none() && raw_label.is_none() {
+        return Err(McpToolError::MissingArg("track_id"));
+    }
+
+    let resolved_id = mutate_active(host, draft_token, "Configure track", |project, _| {
+        let tid = if let Some(id_str) = raw_id {
+            let candidate = TrackId::from_string(id_str);
+            if project.track(&candidate).is_some() {
+                candidate
+            } else {
+                resolve_track_label_id(project, id_str)?
+            }
+        } else {
+            resolve_track_label_id(project, raw_label.unwrap_or_default())?
+        };
+        if !project.set_track_flags(&tid, hidden, muted, solo, locked, gain_db) {
+            return Err(McpToolError::OperationFailed(format!(
+                "track '{}' not found",
+                tid.as_str()
+            )));
+        }
+        Ok((true, tid))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "track_id": resolved_id.as_str(),
+        "updated": true,
+    })))
+}
+
+fn resolve_track_label_id(project: &Project, label: &str) -> Result<TrackId, McpToolError> {
+    let trimmed = label.trim().to_ascii_uppercase();
+    if let Some(rest) = trimmed.strip_prefix('V')
+        && let Ok(n) = rest.parse::<usize>()
+        && n >= 1
+        && n <= project.video_tracks.len()
+    {
+        return Ok(project.video_tracks[n - 1].id.clone());
+    }
+    if let Some(rest) = trimmed.strip_prefix('A')
+        && let Ok(n) = rest.parse::<usize>()
+        && n >= 1
+        && n <= project.audio_tracks.len()
+    {
+        return Ok(project.audio_tracks[n - 1].id.clone());
+    }
+    Err(McpToolError::InvalidArg {
+        name: "track",
+        message: format!("unknown track '{label}' (expected V1..Vn, A1..An, or track UUID)"),
+    })
+}
+
+fn tool_set_solid_color(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let hex = req_str(args, "color")?;
+    let color = parse_hex_rgba(hex).ok_or_else(|| McpToolError::InvalidArg {
+        name: "color",
+        message: format!("invalid hex color '{hex}' (use #RRGGBB or #RRGGBBAA)"),
+    })?;
+
+    mutate_active(host, draft_token, "Set solid color", |project, _| {
+        if !project.set_solid_color(&clip_id, color) {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        }
+        Ok((true, ()))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "color": hex,
+    })))
+}
+
+fn tool_playback(host: &SharedProjectHost, args: &Value) -> Result<ToolResult, McpToolError> {
+    let action = req_str(args, "action")?.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "play" => {
+            host.push_playback_command(PlaybackCommand::Play);
+            Ok(ToolResult::json(&json!({
+                "action": "play",
+                "playhead_s": us_to_secs(host.playhead_us()),
+            })))
+        }
+        "pause" => {
+            host.push_playback_command(PlaybackCommand::Pause);
+            Ok(ToolResult::json(&json!({
+                "action": "pause",
+                "playhead_s": us_to_secs(host.playhead_us()),
+            })))
+        }
+        "seek" => {
+            let secs = opt_f64(args, "time")?
+                .ok_or(McpToolError::MissingArg("time"))?
+                .max(0.0);
+            let t_us = secs_to_us("time", secs)?;
+            host.push_playback_command(PlaybackCommand::Seek(t_us));
+            Ok(ToolResult::json(&json!({
+                "action": "seek",
+                "playhead_s": us_to_secs(t_us),
+            })))
+        }
+        other => Err(McpToolError::InvalidArg {
+            name: "action",
+            message: format!("unsupported playback action '{other}' (use play, pause, or seek)"),
+        }),
+    }
+}
+
+fn tool_save_project(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let ctx = snapshot_active(host, draft_token)?;
+    let target_path = match opt_str(args, "path")? {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+        _ => host.project_path().ok_or_else(|| {
+            McpToolError::OperationFailed(
+                "no active project path; pass 'path' argument to save_project".to_string(),
+            )
+        })?,
+    };
+    save_project_file(&ctx.project, &target_path)
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to save project: {e}")))?;
+    if draft_token.is_none() {
+        host.set_project_path(Some(target_path.clone()));
+    }
+    Ok(ToolResult::json(&json!({
+        "saved": true,
+        "path": target_path.to_string_lossy(),
+    })))
+}
+
+fn tool_delete_markers(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let delete_all = opt_bool(args, "all")?.unwrap_or(false);
+    let mut id_set = HashSet::new();
+    if let Some(arr) = args.get("marker_ids").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                id_set.insert(MarkerId::from_string(s));
+            }
+        }
+    }
+    let start_opt = opt_f64(args, "start_s")?;
+    let end_opt = opt_f64(args, "end_s")?;
+    let range_us = match (start_opt, end_opt) {
+        (Some(s), Some(e)) => Some((secs_to_us("start_s", s)?, secs_to_us("end_s", e)?)),
+        (Some(s), None) => Some((secs_to_us("start_s", s)?, Micros::MAX / 4)),
+        (None, Some(e)) => Some((0, secs_to_us("end_s", e)?)),
+        (None, None) => None,
+    };
+
+    if !delete_all && id_set.is_empty() && range_us.is_none() {
+        return Err(McpToolError::InvalidArg {
+            name: "marker_ids",
+            message: "specify marker_ids, start_s/end_s range, or all=true".to_string(),
+        });
+    }
+
+    let removed = mutate_active(host, draft_token, "Delete markers", |project, _| {
+        let count = if delete_all {
+            project.delete_markers(None, None)
+        } else {
+            let ids_arg = (!id_set.is_empty()).then_some(&id_set);
+            project.delete_markers(ids_arg, range_us)
+        };
+        Ok((count > 0, count))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "deleted_count": removed,
+    })))
+}
+
+fn parse_hex_rgba(raw: &str) -> Option<Rgba> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some(Rgba::new(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            1.0,
+        ))
+    } else if hex.len() == 8 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+        Some(Rgba::new(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(a) / 255.0,
+        ))
+    } else {
+        None
+    }
 }
 
 // =============================================================================

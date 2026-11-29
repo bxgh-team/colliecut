@@ -11,6 +11,7 @@ use magic_agent::{
 use crate::i18n::{Lang, TextKey, tr};
 use crate::state::EditorState;
 use crate::theme;
+use crate::ui::agent_presence::AgentClientKind;
 use crate::ui::UiActions;
 
 const STATUS_OK_GREEN: Color32 = Color32::from_rgb(0x6C, 0xC0, 0x8B);
@@ -469,6 +470,40 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                         );
                     } else {
                         state.settings_copied_until = None;
+                    }
+                }
+            });
+
+            // Phase 6: AgentConnect 1-click config copy pills (Claude Code, Cursor, Codex, Antigravity)
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(if is_zh {
+                        "一键连接 Agent："
+                    } else {
+                        "AgentConnect:"
+                    })
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                for client in AgentClientKind::ALL {
+                    let snippet = client.config_snippet(port);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(client.label()).size(10.5))
+                                .fill(theme::BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text(if is_zh {
+                            format!("复制 {} MCP 配置：\n{snippet}", client.label())
+                        } else {
+                            format!("Copy {} MCP config:\n{snippet}", client.label())
+                        })
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(snippet);
+                        state.settings_copied_until = Some(Instant::now() + Duration::from_secs(2));
                     }
                 }
             });

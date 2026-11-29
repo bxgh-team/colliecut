@@ -19,6 +19,7 @@ use app_egui::ui::export_modal::{
     ExportJob, codec_extension, update_export_path_extension,
 };
 use app_egui::ui::magic_panel::MagicJob;
+use app_egui::ui::agent_presence::AgentPresenceOverlay;
 use app_egui::ui::magic_show::{MagicCompletionToast, MagicShow, UiLayoutAnchors};
 use app_egui::ui::monitor::{
     MonitorRenderer, compute_preview_render_size, next_edit_point, prev_edit_point,
@@ -30,7 +31,7 @@ use app_egui::ui::{self, UiActions};
 use clap::Parser;
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use magic_agent::{MagicMode, MagicOutcome, MagicProgressEvent};
-use mcp_server::{McpHttpServer, MediaNotesStore, SharedProjectHost};
+use mcp_server::{McpHttpServer, MediaNotesStore, PlaybackCommand, SharedProjectHost};
 use media_engine::{ExportCodec, ExportError};
 use project_model::time::Micros;
 use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
@@ -114,6 +115,7 @@ struct CollieCutApp {
     magic_started_at: Option<Instant>,
     magic_show: Option<MagicShow>,
     magic_completion_toast: Option<MagicCompletionToast>,
+    agent_presence: AgentPresenceOverlay,
     ui_anchors: UiLayoutAnchors,
     playback_showing_magic_preview: bool,
     probe_job: Option<ProbeJob>,
@@ -178,6 +180,7 @@ impl CollieCutApp {
             magic_started_at: None,
             magic_show: None,
             magic_completion_toast: None,
+            agent_presence: AgentPresenceOverlay::new(),
             ui_anchors: UiLayoutAnchors::default(),
             playback_showing_magic_preview: false,
             probe_job: None,
@@ -279,12 +282,40 @@ impl CollieCutApp {
                 guard.history = self.state.history.clone();
                 guard.playhead_us = self.state.playhead_us;
                 guard.decode_backend = self.state.decode_backend;
+                guard.project_path = self.state.project_path.clone();
                 self.mcp_last_host_rev = guard.history.current_revision();
                 self.mcp_last_ui_live_rev = ui_live_rev;
             } else {
                 guard.playhead_us = self.state.playhead_us;
                 guard.decode_backend = self.state.decode_backend;
+                guard.project_path = self.state.project_path.clone();
             }
+        }
+
+        // Phase 6: Execute external MCP playback transport commands & ingest AgentPresence events.
+        for cmd in host.drain_playback_commands() {
+            match cmd {
+                PlaybackCommand::Play => {
+                    self.start_playback();
+                }
+                PlaybackCommand::Pause => {
+                    self.pause_playback();
+                }
+                PlaybackCommand::Seek(t_us) => {
+                    self.seek_to(t_us);
+                }
+            }
+        }
+        let presence_events = host.presence_events_since(self.agent_presence.last_seq());
+        if !presence_events.is_empty() {
+            let fallback = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            let screen = self
+                .ui_anchors
+                .timeline_lanes_rect
+                .or(self.ui_anchors.inspector_rect)
+                .unwrap_or(fallback);
+            self.agent_presence
+                .ingest(&presence_events, &self.ui_anchors, screen);
         }
 
         if let Some((next_history, host_rev)) = pulled_history {
@@ -1214,6 +1245,7 @@ impl eframe::App for CollieCutApp {
                 || self.export_job.is_some()
                 || self.magic_job.is_some()
                 || self.magic_show.is_some()
+                || self.agent_presence.has_active()
                 || self.state.magic_running
                 || self.probe_job.is_some()
                 || waiting_for_frame
@@ -1344,10 +1376,11 @@ impl eframe::App for CollieCutApp {
         ui::export_modal::show(ctx, &mut self.state, &mut actions);
         self.show_confirm_new_project_modal(ctx);
 
-        // 6b. MagicShow 60fps Multi-Cursor Overlay & Floating Completion Toast
+        // 6b. MagicShow 60fps Multi-Cursor Overlay, Live External AgentPresence & Completion Toast
         if let Some(ref show) = self.magic_show {
             ui::magic_show::paint_overlay(ctx, show, &self.ui_anchors, self.state.lang);
         }
+        self.agent_presence.paint(ctx);
         if let Some(ref toast) = self.magic_completion_toast {
             let keep = ui::magic_show::paint_completion_toast(
                 ctx,
@@ -1418,6 +1451,7 @@ impl eframe::App for CollieCutApp {
                 || self.export_job.is_some()
                 || self.magic_job.is_some()
                 || self.magic_show.is_some()
+                || self.agent_presence.has_active()
                 || self.state.magic_running
                 || self.probe_job.is_some()
                 || self.has_pending_preview()
