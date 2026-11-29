@@ -17,8 +17,8 @@ use gpu_compositor::{GpuCompositor, LookId};
 use image::ColorType;
 use image::codecs::jpeg::JpegEncoder;
 use media_analyzer::{
-    ClipAnalysis, MusicAnalysis, analyze_clip, analyze_music, file_fingerprint_hash,
-    make_contact_sheet, tag_media_file,
+    ClipAnalysis, MusicAnalysis, analyze_clip, analyze_music, auto_reframe_project,
+    file_fingerprint_hash, make_contact_sheet, tag_media_file,
 };
 use media_engine::{
     DecodeBackend, ExportCodec, ExportQuality, generate_720p_proxy, needs_proxy, probe_media,
@@ -39,7 +39,8 @@ use speech_engine::{
 };
 use thiserror::Error;
 use timeline_engine::{
-    ProjectExportConfig, TimelineDecoderPool, export_project, render_resolved_offscreen_rgba,
+    ProjectExportConfig, TimelineDecoderPool, apply_self_critique_fixes,
+    audit_project_visual_and_audio, export_project, render_resolved_offscreen_rgba,
 };
 use tracing::warn;
 
@@ -1164,6 +1165,46 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
             read_only: false,
         },
+        ToolDefinition {
+            name: "visual_critique",
+            title: "Visual & Audio Self-Critique Loop",
+            description: "Renders sampled GPU frames across the timeline to audit black frames, exposure extremes, timeline gaps, vertical title/caption overflow, and LUFS loudness; optionally auto-fixes detected issues.",
+            input_schema: schema_obj(
+                json!({
+                    "auto_fix": { "type": "boolean", "description": "Automatically repair fixable visual/audio issues (default false)." },
+                    "samples": { "type": "integer", "description": "Number of timeline frames to audit (1..16, default 6)." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "auto_reframe",
+            title: "Smart Subject-Tracking Auto-Reframe",
+            description: "Reframes the timeline to 9:16, 16:9, 1:1, or 4:5 by tracking visual subject saliency and generating smooth Bezier X/Y pan keyframes plus safe-zone title & caption sizing.",
+            input_schema: schema_obj(
+                json!({
+                    "aspect": { "type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"], "description": "Target aspect ratio preset." },
+                    "track_subject": { "type": "boolean", "description": "Track visual subject saliency into smooth Bezier keyframes (default true)." }
+                }),
+                &["aspect"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "multi_agent_studio",
+            title: "Multi-Agent Studio 5-Role Pipeline",
+            description: "Runs CollieCut's 5-specialist Multi-Agent Studio (Director, Colorist, Captionist, Mixer, VisualCritic) with live AgentPresence cursors and before/after Visual Self-Critique scoring.",
+            input_schema: schema_obj(
+                json!({
+                    "brief": { "type": "string", "description": "Creative direction / editing brief (bilingual ZH/EN)." },
+                    "aspect": { "type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"], "description": "Optional target aspect ratio for Smart Auto-Reframe." },
+                    "auto_fix": { "type": "boolean", "description": "Let VisualCritic automatically repair detected issues (default true)." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
         // ---- Explicit Draft Session Tools (External MCP Clients) ----
         ToolDefinition {
             name: "begin_draft",
@@ -1309,6 +1350,9 @@ pub fn execute_tool(
         "set_lut" => tool_set_lut(host, draft_token, args),
         "export_interchange" => tool_export_interchange(host, draft_token, args),
         "generate_proxies" => tool_generate_proxies(host, draft_token, args),
+        "visual_critique" => tool_visual_critique(host, draft_token, args),
+        "auto_reframe" => tool_auto_reframe(host, draft_token, args),
+        "multi_agent_studio" => tool_multi_agent_studio(host, draft_token, args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),
@@ -5377,6 +5421,146 @@ fn tool_generate_proxies(
         "generated": generated,
         "skipped": skipped,
         "errors": errors,
+    })))
+}
+
+// =============================================================================
+// Phase 8 AI-Native Platform Tools (Visual Critique, Auto-Reframe, Multi-Agent Studio)
+// =============================================================================
+
+fn parse_aspect_arg(raw: &str) -> Result<AspectPreset, McpToolError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "9:16" | "vertical" | "portrait" => Ok(AspectPreset::Vertical9x16),
+        "16:9" | "widescreen" | "landscape" | "horizontal" => Ok(AspectPreset::Widescreen16x9),
+        "1:1" | "square" => Ok(AspectPreset::Square1x1),
+        "4:5" => Ok(AspectPreset::Portrait4x5),
+        other => Err(McpToolError::InvalidArg {
+            name: "aspect",
+            message: format!("unsupported aspect '{other}' (use 9:16, 16:9, 1:1, or 4:5)"),
+        }),
+    }
+}
+
+fn tool_visual_critique(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let auto_fix = opt_bool(args, "auto_fix")?.unwrap_or(false);
+    let samples = args
+        .get("samples")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(6)
+        .clamp(1, 16);
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let mut pcm_map: HashMap<AssetId, Arc<Vec<f32>>> = HashMap::new();
+    for ac in ctx.project.audible_audio_clips() {
+        if pcm_map.contains_key(&ac.asset_id) {
+            continue;
+        }
+        if let Some(asset) = ctx.project.asset(&ac.asset_id)
+            && let Ok(pcm) = decode_audio_48k_stereo(Path::new(&asset.path))
+        {
+            pcm_map.insert(ac.asset_id.clone(), Arc::new(pcm));
+        }
+    }
+    let pcm_opt = (!pcm_map.is_empty()).then_some(&pcm_map);
+    let before = audit_project_visual_and_audio(&ctx.project, pcm_opt, ctx.decode_backend, samples)
+        .map_err(|e| McpToolError::OperationFailed(format!("visual critique failed: {e}")))?;
+
+    if !auto_fix || before.issues.is_empty() {
+        return Ok(ToolResult::json(&json!({
+            "score": before.score,
+            "sampled_frames": before.sampled_frames,
+            "integrated_lufs": before.integrated_lufs,
+            "issues": before.issues,
+            "summary": before.summary,
+            "auto_fixed": false,
+        })));
+    }
+
+    let repairs = mutate_active(host, draft_token, "Visual self-critique repair", |project, _| {
+        let actions = apply_self_critique_fixes(project, &before, pcm_opt);
+        Ok((!actions.is_empty(), actions))
+    })?;
+
+    let after_ctx = snapshot_active(host, draft_token)?;
+    let after =
+        audit_project_visual_and_audio(&after_ctx.project, pcm_opt, after_ctx.decode_backend, samples)
+            .unwrap_or_else(|_| before.clone());
+
+    Ok(ToolResult::json(&json!({
+        "score_before": before.score,
+        "score_after": after.score,
+        "repairs": repairs,
+        "issues_remaining": after.issues,
+        "summary": after.summary,
+        "auto_fixed": !repairs.is_empty(),
+    })))
+}
+
+fn tool_auto_reframe(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let aspect = parse_aspect_arg(req_str(args, "aspect")?)?;
+    let track_subject = opt_bool(args, "track_subject")?.unwrap_or(true);
+    let backend = host.state().decode_backend;
+
+    let report = mutate_active(host, draft_token, "Smart Auto-Reframe", |project, _| {
+        let rep = auto_reframe_project(project, aspect, track_subject, backend);
+        Ok((true, rep))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "target_width": report.target_width,
+        "target_height": report.target_height,
+        "reframed_clip_count": report.reframed_clips.len(),
+        "total_keyframes_created": report.total_keyframes_created,
+        "titles_adjusted": report.titles_adjusted,
+        "captions_adjusted": report.captions_adjusted,
+    })))
+}
+
+fn tool_multi_agent_studio(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let brief = opt_str(args, "brief")?.unwrap_or("").to_string();
+    let target_aspect = opt_str(args, "aspect")?.map(parse_aspect_arg).transpose()?;
+    let auto_fix = opt_bool(args, "auto_fix")?.unwrap_or(true);
+    let ctx = snapshot_active(host, draft_token)?;
+    let presence_host = draft_token.is_none().then_some(host);
+
+    // Run outside the host mutex so each specialist emits live AgentPresence cursors without deadlock.
+    let mut working = (*ctx.project).clone();
+    let report = crate::studio::run_multi_agent_studio(
+        &mut working,
+        &brief,
+        target_aspect,
+        auto_fix,
+        ctx.decode_backend,
+        presence_host,
+    );
+
+    if report.changed {
+        mutate_active(host, draft_token, "Multi-Agent Studio", |project, _| {
+            *project = working.clone();
+            Ok((true, ()))
+        })?;
+    }
+
+    Ok(ToolResult::json(&json!({
+        "changed": report.changed,
+        "critique_before": report.critique_before,
+        "critique_after": report.critique_after,
+        "steps": report.steps,
+        "summary_en": report.summary_en,
+        "summary_zh": report.summary_zh,
     })))
 }
 

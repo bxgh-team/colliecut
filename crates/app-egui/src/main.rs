@@ -11,6 +11,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use app_egui::file_dialog;
+use app_egui::headless::{
+    HeadlessRenderOptions, parse_aspect_flag, parse_codec_flag, parse_quality_flag,
+    run_headless_pipeline,
+};
 use app_egui::i18n::{Lang, TextKey, tr};
 use app_egui::shortcuts;
 use app_egui::state::{EditorState, ExportUiState};
@@ -103,6 +107,50 @@ struct Cli {
     /// Optional Streamable HTTP MCP endpoint URL override for `--mcp` bridge mode.
     #[arg(long, value_name = "URL")]
     mcp_endpoint: Option<String>,
+
+    /// Headless batch render output file (`.mp4` / `.wav`) without opening any GUI window.
+    #[arg(long, value_name = "FILE")]
+    render: Option<PathBuf>,
+
+    /// Headless auto-cut directory: import all media in DIR and auto-assemble before rendering.
+    #[arg(long, value_name = "DIR")]
+    auto_cut: Option<PathBuf>,
+
+    /// Creative prompt / brief for headless `--auto-cut` or `--studio`.
+    #[arg(long, default_value = "")]
+    prompt: String,
+
+    /// Run 5-specialist Multi-Agent Studio pipeline in headless mode.
+    #[arg(long)]
+    studio: bool,
+
+    /// Apply Smart Subject-Tracking Auto-Reframe in headless mode (`9:16`, `16:9`, `1:1`, `4:5`).
+    #[arg(long, value_name = "ASPECT")]
+    reframe: Option<String>,
+
+    /// Run Visual & Audio Self-Critique Loop and auto-repair before rendering.
+    #[arg(long)]
+    critique_fix: bool,
+
+    /// Headless render codec (`h264`, `hevc`, `wav`).
+    #[arg(long, default_value = "h264")]
+    codec: String,
+
+    /// Headless render quality (`high`, `web`).
+    #[arg(long, default_value = "high")]
+    quality: String,
+
+    /// Optional headless FCPXML v1.10 export output path.
+    #[arg(long, value_name = "FILE")]
+    fcpxml: Option<PathBuf>,
+
+    /// Optional headless CMX 3600 EDL export output path.
+    #[arg(long, value_name = "FILE")]
+    edl: Option<PathBuf>,
+
+    /// Optional output path to save the modified `.ccut.json` project in headless mode.
+    #[arg(long, value_name = "FILE")]
+    save_out: Option<PathBuf>,
 }
 
 struct CollieCutApp {
@@ -1479,6 +1527,69 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
+    }
+
+    // Phase 8: Headless batch render / programmatic AI-cut CLI (zero GUI required).
+    let is_headless = cli.render.is_some()
+        || cli.auto_cut.is_some()
+        || cli.studio
+        || cli.fcpxml.is_some()
+        || cli.edl.is_some();
+    if is_headless {
+        let reframe = match cli.reframe.as_deref().map(parse_aspect_flag).transpose() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("CollieCut CLI error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let codec = match parse_codec_flag(&cli.codec) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("CollieCut CLI error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let quality = match parse_quality_flag(&cli.quality) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("CollieCut CLI error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let opts = HeadlessRenderOptions {
+            project_path: cli.project,
+            auto_cut_dir: cli.auto_cut,
+            prompt: cli.prompt,
+            studio: cli.studio,
+            reframe,
+            critique_fix: cli.critique_fix,
+            render_output: cli.render,
+            codec,
+            quality,
+            fcpxml_output: cli.fcpxml,
+            edl_output: cli.edl,
+            save_project_output: cli.save_out,
+            backend: media_engine::DecodeBackend::Auto,
+        };
+        match run_headless_pipeline(&opts) {
+            Ok(summary) => {
+                eprintln!(
+                    "CollieCut headless complete: clips={}, duration={:.2}s, critique={:?}, bytes={:?}, fcpxml={}, edl={}",
+                    summary.clip_count,
+                    summary.duration_secs,
+                    summary.critique_score,
+                    summary.rendered_bytes,
+                    summary.fcpxml_written,
+                    summary.edl_written
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut headless error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let mut viewport = egui::ViewportBuilder::default()

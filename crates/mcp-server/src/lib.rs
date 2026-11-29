@@ -7,6 +7,7 @@ pub mod http;
 pub mod notes;
 pub mod protocol;
 pub mod stdio;
+pub mod studio;
 pub mod tools;
 
 pub use base64::encode_base64;
@@ -18,6 +19,9 @@ pub use protocol::{
     handle_jsonrpc_message_with_agent, parse_draft_query,
 };
 pub use stdio::{run_stdio_bridge_to_http, run_stdio_cli, run_stdio_with_host};
+pub use studio::{
+    MultiAgentStudioReport, StudioRole, StudioStepReport, run_multi_agent_studio,
+};
 pub use tools::{
     AgentPresenceEvent, ExportJobStatus, HostState, McpToolError, PlaybackCommand,
     SERVER_INSTRUCTIONS, SharedProjectHost, ToolContent, ToolDefinition, ToolResult, execute_tool,

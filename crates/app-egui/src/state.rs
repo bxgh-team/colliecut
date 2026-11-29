@@ -789,7 +789,7 @@ impl EditorState {
         created
     }
 
-    fn commit_project_edit<R>(
+    pub fn commit_project_edit<R>(
         &mut self,
         label: impl Into<String>,
         f: impl FnOnce(&mut Project) -> R,

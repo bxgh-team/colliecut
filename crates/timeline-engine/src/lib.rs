@@ -1,3 +1,4 @@
+pub mod critique;
 pub mod export;
 pub mod player;
 
@@ -21,6 +22,10 @@ use project_model::{AssetId, Clip, ClipKind, LogProfile, Project, TransitionKind
 pub use project_model;
 use tracing::warn;
 
+pub use critique::{
+    CritiqueIssue, CritiqueIssueKind, CritiqueReport, CritiqueSeverity, apply_self_critique_fixes,
+    audit_project_visual_and_audio,
+};
 pub use export::{ProjectExportConfig, export_project};
 pub use player::{PlaybackTelemetry, TimelinePlaybackController, build_audio_tracks_from_project};
 

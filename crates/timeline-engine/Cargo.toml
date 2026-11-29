@@ -9,6 +9,7 @@ audio-engine = { path = "../audio-engine" }
 gpu-compositor = { path = "../gpu-compositor" }
 media-engine = { path = "../media-engine" }
 project-model = { path = "../project-model" }
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

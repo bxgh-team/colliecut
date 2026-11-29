@@ -304,6 +304,133 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 }
             });
 
+            // Phase 8: Next-Gen AI-Native Studio Quick Actions (Auto-Reframe, Self-Critique, Multi-Agent Studio)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                let has_clips = !state.active_project().clips.is_empty();
+                let has_any = has_clips || !state.active_project().assets.is_empty();
+
+                if ui
+                    .add_enabled(
+                        !is_running && has_clips,
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::StudioAutoReframe9x16))
+                                .size(10.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .clicked()
+                {
+                    let backend = state.decode_backend;
+                    let rep = state.commit_project_edit("Smart Auto-Reframe 9:16", |p| {
+                        media_analyzer::auto_reframe_project(
+                            p,
+                            project_model::AspectPreset::Vertical9x16,
+                            true,
+                            backend,
+                        )
+                    });
+                    state.magic_last_summary = Some(if is_zh {
+                        format!(
+                            "智能竖屏重构图完成：{} 个片段，{} 个主体跟踪关键帧",
+                            rep.reframed_clips.len(),
+                            rep.total_keyframes_created
+                        )
+                    } else {
+                        format!(
+                            "Auto-Reframe 9:16: {} clip(s), {} tracking keyframe(s)",
+                            rep.reframed_clips.len(),
+                            rep.total_keyframes_created
+                        )
+                    });
+                    state.magic_last_changed = true;
+                }
+
+                if ui
+                    .add_enabled(
+                        !is_running && has_clips,
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::StudioSelfCritique))
+                                .size(10.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .clicked()
+                {
+                    let backend = state.decode_backend;
+                    let pcm_map = state.asset_cache.audio_pcm.clone();
+                    let pcm_opt = (!pcm_map.is_empty()).then_some(&pcm_map);
+                    if let Ok(before) = timeline_engine::audit_project_visual_and_audio(
+                        state.active_project(),
+                        pcm_opt,
+                        backend,
+                        6,
+                    ) {
+                        let repairs = state.commit_project_edit("Visual Self-Critique Repair", |p| {
+                            timeline_engine::apply_self_critique_fixes(p, &before, pcm_opt)
+                        });
+                        let after_score = timeline_engine::audit_project_visual_and_audio(
+                            state.active_project(),
+                            pcm_opt,
+                            backend,
+                            6,
+                        )
+                        .map(|r| r.score)
+                        .unwrap_or(before.score);
+                        state.magic_last_summary = Some(if is_zh {
+                            format!(
+                                "视觉自检精修：{} -> {}/100（自动修复 {} 项）",
+                                before.score,
+                                after_score,
+                                repairs.len()
+                            )
+                        } else {
+                            format!(
+                                "Self-Critique: {} -> {}/100 ({} auto-repair(s))",
+                                before.score,
+                                after_score,
+                                repairs.len()
+                            )
+                        });
+                        state.magic_last_changed = !repairs.is_empty();
+                    }
+                }
+
+                if ui
+                    .add_enabled(
+                        !is_running && has_any,
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::StudioMultiAgentRun))
+                                .size(10.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(theme::MAGIC_ACCENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .clicked()
+                {
+                    let brief = state.magic_prompt.clone();
+                    let backend = state.decode_backend;
+                    let rep = state.commit_project_edit("Multi-Agent Studio", |p| {
+                        mcp_server::run_multi_agent_studio(p, &brief, None, true, backend, None)
+                    });
+                    state.magic_last_summary = Some(if is_zh {
+                        rep.summary_zh
+                    } else {
+                        rep.summary_en
+                    });
+                    state.magic_last_changed = rep.changed;
+                }
+            });
+
             // Multiline prompt TextEdit (Cmd/Ctrl+Enter submits; plain Enter inserts newline)
             let prompt_resp = ui.add_enabled(
                 !is_running,

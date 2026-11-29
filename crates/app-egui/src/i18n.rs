@@ -118,6 +118,10 @@ pub enum TextKey {
     TransitionZoomBlur,
     ExportFcpxmlButton,
     ExportEdlButton,
+    // Phase 8 AI-Native Studio Quick Actions
+    StudioAutoReframe9x16,
+    StudioSelfCritique,
+    StudioMultiAgentRun,
 
     // Monitor & transport
     PreviewMonitor,
@@ -614,6 +618,9 @@ impl TextKey {
         TextKey::TransitionZoomBlur,
         TextKey::ExportFcpxmlButton,
         TextKey::ExportEdlButton,
+        TextKey::StudioAutoReframe9x16,
+        TextKey::StudioSelfCritique,
+        TextKey::StudioMultiAgentRun,
     ];
 }
 
@@ -1187,6 +1194,14 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::ExportFcpxmlButton) => "Export FCPXML",
         (Lang::ZhCn, TextKey::ExportEdlButton) => "导出 EDL",
         (Lang::En, TextKey::ExportEdlButton) => "Export EDL",
+
+        // Phase 8 AI-Native Studio Quick Actions
+        (Lang::ZhCn, TextKey::StudioAutoReframe9x16) => "智能竖屏 9:16",
+        (Lang::En, TextKey::StudioAutoReframe9x16) => "Auto-Reframe 9:16",
+        (Lang::ZhCn, TextKey::StudioSelfCritique) => "AI 视觉自检精修",
+        (Lang::En, TextKey::StudioSelfCritique) => "Visual Self-Critique",
+        (Lang::ZhCn, TextKey::StudioMultiAgentRun) => "✦ 多 Agent 协同",
+        (Lang::En, TextKey::StudioMultiAgentRun) => "✦ Multi-Agent Studio",
     }
 }
 
