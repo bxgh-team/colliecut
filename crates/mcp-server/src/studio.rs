@@ -21,8 +21,9 @@ use audio_engine::{
 use auto_planner::{LocalBrainContext, execute_local_brain, parse_recipe};
 use media_analyzer::auto_reframe_project;
 use media_engine::DecodeBackend;
-use project_model::{AspectPreset, AssetId, ClipEffects, ClipKind, ColorGrade, Project};
+use project_model::{AspectPreset, AssetId, MediaKind, ClipEffects, ClipKind, ColorGrade, Project};
 use serde::{Deserialize, Serialize};
+use speech_engine::{TranscriptCache, load_cached_or_sidecar_transcript};
 use timeline_engine::{apply_self_critique_fixes, audit_project_visual_and_audio};
 
 use crate::tools::SharedProjectHost;
@@ -103,17 +104,72 @@ pub fn run_multi_agent_studio(
         let before_step = project.clone();
         emit_presence(StudioRole::RoughCutDirector, "studio_direct", project);
 
-        // If timeline is empty but assets exist, assemble clips cleanly in order.
+        // If timeline is empty but assets exist, assemble visual clips first, then trim any
+        // standalone BGM/audio assets to the visual timeline end with a clean fade-out so the
+        // export never ends in an unintended trailing black screen.
         if project.clips.is_empty() && !project.assets.is_empty() {
-            let asset_ids: Vec<AssetId> = project.assets.iter().map(|a| a.id.clone()).collect();
+            let visual_ids: Vec<AssetId> = project
+                .assets
+                .iter()
+                .filter(|a| !matches!(a.kind, MediaKind::Audio))
+                .map(|a| a.id.clone())
+                .collect();
+            let audio_ids: Vec<AssetId> = project
+                .assets
+                .iter()
+                .filter(|a| matches!(a.kind, MediaKind::Audio))
+                .map(|a| a.id.clone())
+                .collect();
+
             let mut appended = 0usize;
-            for aid in asset_ids {
+            for aid in visual_ids {
                 if !project.append_asset(&aid).is_empty() {
                     appended += 1;
                 }
             }
+            let visual_end_us = project
+                .clips
+                .iter()
+                .filter(|c| c.kind != ClipKind::Audio)
+                .map(|c| c.end_us())
+                .max()
+                .unwrap_or(0);
+
+            let min_dur = project.min_clip_duration_us();
+            let mut trimmed_bgm = 0usize;
+            for aid in audio_ids {
+                let inserted = project.append_asset(&aid);
+                if !inserted.is_empty() {
+                    appended += 1;
+                    if visual_end_us > 0 {
+                        for cid in inserted {
+                            if let Some(clip) = project.clip_mut(&cid)
+                                && clip.kind == ClipKind::Audio
+                                && clip.end_us() > visual_end_us
+                            {
+                                if clip.start_us >= visual_end_us {
+                                    clip.duration_us = 0;
+                                } else {
+                                    clip.duration_us =
+                                        (visual_end_us - clip.start_us).max(min_dur);
+                                    clip.fade_out_us = clip.fade_out_us.max(500_000);
+                                    clip.clamp_fades();
+                                }
+                                trimmed_bgm += 1;
+                            }
+                        }
+                        project.clips.retain(|c| c.duration_us > 0);
+                    }
+                }
+            }
             if appended > 0 {
                 actions.push(format!("Assembled {appended} library asset(s) onto timeline"));
+            }
+            if trimmed_bgm > 0 {
+                actions.push(format!(
+                    "Trimmed {trimmed_bgm} standalone audio clip(s) to visual end ({:.2}s) with fade-out",
+                    visual_end_us as f64 / 1_000_000.0
+                ));
             }
         }
 
@@ -232,20 +288,59 @@ pub fn run_multi_agent_studio(
         let before_step = project.clone();
         emit_presence(StudioRole::Captionist, "set_captions", project);
 
-        let wants_captions = lower.contains("字幕")
+        let wants_captions = (lower.contains("字幕")
             || lower.contains("caption")
             || lower.contains("subtitle")
-            || !project.asset_transcripts.is_empty();
-        if wants_captions && project.captions.is_none() && !lower.contains("不要字幕") && !lower.contains("no captions") {
-            project.enable_captions(None);
-            if let Some(cap) = project.captions.as_mut() {
-                cap.style.y = if project.width < project.height {
-                    0.76
-                } else {
-                    0.84
-                };
+            || !project.asset_transcripts.is_empty()
+            || project.captions.is_some())
+            && !lower.contains("不要字幕")
+            && !lower.contains("no captions");
+        if wants_captions {
+            // Hydrate missing transcripts from sidecar .srt / .transcript.json, disk cache, or
+            // local Whisper/WhisperKit CLI before enabling/styling dynamic captions.
+            let cache = TranscriptCache::default_location();
+            let pending_assets: Vec<(AssetId, String)> = project
+                .assets
+                .iter()
+                .filter(|a| {
+                    matches!(a.kind, MediaKind::Video | MediaKind::Audio)
+                        && !project.asset_transcripts.contains_key(&a.id)
+                })
+                .map(|a| (a.id.clone(), a.path.clone()))
+                .collect();
+            let mut hydrated = 0usize;
+            for (aid, path) in pending_assets {
+                if let Ok(Some(tr)) =
+                    load_cached_or_sidecar_transcript(Path::new(&path), None, &cache)
+                    && !tr.words.is_empty()
+                {
+                    project.set_asset_transcript(aid, tr);
+                    hydrated += 1;
+                }
             }
-            actions.push("Enabled transcript-derived dynamic karaoke captions".to_string());
+            if hydrated > 0 {
+                actions.push(format!("Loaded transcript/sidecar .srt for {hydrated} asset(s)"));
+            }
+
+            let was_none = project.captions.is_none();
+            if was_none {
+                project.enable_captions(None);
+            }
+            let safe_y = if project.width < project.height {
+                0.76
+            } else {
+                0.84
+            };
+            if let Some(cap) = project.captions.as_mut() {
+                cap.style.y = safe_y;
+            }
+            if was_none {
+                actions.push("Enabled transcript-derived dynamic karaoke captions".to_string());
+            } else if hydrated > 0 {
+                actions.push(format!(
+                    "Aligned dynamic karaoke captions to safe zone (y={safe_y:.2})"
+                ));
+            }
         }
 
         steps.push(StudioStepReport {

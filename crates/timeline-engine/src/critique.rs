@@ -319,6 +319,7 @@ pub fn apply_self_critique_fixes(
     let mut actions = Vec::new();
     let mut closed_gaps = false;
     let mut fixed_audio = false;
+    let mut trimmed_trailing_audio = false;
     let mut exposure_touched: std::collections::HashSet<ClipId> = std::collections::HashSet::new();
 
     for issue in &report.issues {
@@ -373,6 +374,45 @@ pub fn apply_self_critique_fixes(
                     g.exposure = (g.exposure + 0.45).clamp(-2.0, 2.0);
                     clip.grade = Some(g);
                     actions.push(format!("Lifted exposure (+0.45 EV) on clip {}", cid.as_str()));
+                } else if issue.kind == CritiqueIssueKind::BlackFrame
+                    && issue.clip_id.is_none()
+                    && !trimmed_trailing_audio
+                {
+                    trimmed_trailing_audio = true;
+                    let visual_end_us = project
+                        .clips
+                        .iter()
+                        .filter(|c| c.kind != ClipKind::Audio)
+                        .map(|c| c.end_us())
+                        .max()
+                        .unwrap_or(0);
+                    if visual_end_us > 0 {
+                        let min_dur = project.min_clip_duration_us();
+                        let mut trimmed = 0usize;
+                        for clip in &mut project.clips {
+                            if clip.kind == ClipKind::Audio
+                                && clip.link_id.is_none()
+                                && clip.end_us() > visual_end_us
+                            {
+                                if clip.start_us >= visual_end_us {
+                                    clip.duration_us = 0;
+                                } else {
+                                    clip.duration_us =
+                                        (visual_end_us - clip.start_us).max(min_dur);
+                                    clip.fade_out_us = clip.fade_out_us.max(500_000);
+                                    clip.clamp_fades();
+                                }
+                                trimmed += 1;
+                            }
+                        }
+                        if trimmed > 0 {
+                            project.clips.retain(|c| c.duration_us > 0);
+                            actions.push(format!(
+                                "Trimmed {trimmed} trailing audio clip(s) past visual end ({:.2}s)",
+                                visual_end_us as f64 / MICROS_PER_SEC as f64
+                            ));
+                        }
+                    }
                 }
             }
             CritiqueIssueKind::OverExposed => {

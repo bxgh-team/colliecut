@@ -112,6 +112,42 @@ pub fn download_ggml_model(
     Ok(target)
 }
 
+/// Loads a transcript from zero-latency local sources only:
+/// (1) on-disk fingerprint cache, (2) sidecar `.transcript.json`, or (3) sidecar `.srt`.
+/// Never spawns an external ASR subprocess or downloads models.
+pub fn load_cached_or_sidecar_transcript(
+    media_path: &Path,
+    language: Option<&str>,
+    cache: &TranscriptCache,
+) -> Result<Option<Transcript>, SpeechError> {
+    if !media_path.is_file() {
+        return Err(SpeechError::MissingFile(media_path.display().to_string()));
+    }
+
+    if let Some(hit) = cache.get_for_file(media_path) {
+        return Ok(Some(hit));
+    }
+
+    // Sidecar `.transcript.json` or `.srt` next to the media file (instant zero-latency import).
+    let sidecar_json = media_path.with_extension("transcript.json");
+    if sidecar_json.is_file() {
+        let raw = fs::read_to_string(&sidecar_json)?;
+        let tr: Transcript =
+            serde_json::from_str(&raw).map_err(|e| SpeechError::Parse(e.to_string()))?;
+        let _ = cache.put_for_file(media_path, &tr);
+        return Ok(Some(tr));
+    }
+    let sidecar_srt = media_path.with_extension("srt");
+    if sidecar_srt.is_file() {
+        let raw = fs::read_to_string(&sidecar_srt)?;
+        let tr = parse_srt(&raw, language.unwrap_or("auto"));
+        let _ = cache.put_for_file(media_path, &tr);
+        return Ok(Some(tr));
+    }
+
+    Ok(None)
+}
+
 /// Transcribes `media_path` using (1) disk cache, (2) sidecar `.transcript.json` / `.srt`,
 /// (3) local `whisper-cli` with GGML model, or (4) macOS `whisperkit-cli`.
 pub fn transcribe_file(
@@ -120,28 +156,7 @@ pub fn transcribe_file(
     cache: &TranscriptCache,
     preferred_model: Option<&Path>,
 ) -> Result<Transcript, SpeechError> {
-    if !media_path.is_file() {
-        return Err(SpeechError::MissingFile(media_path.display().to_string()));
-    }
-
-    if let Some(hit) = cache.get_for_file(media_path) {
-        return Ok(hit);
-    }
-
-    // 1. Sidecar `.transcript.json` or `.srt` next to the media file (instant zero-latency import).
-    let sidecar_json = media_path.with_extension("transcript.json");
-    if sidecar_json.is_file() {
-        let raw = fs::read_to_string(&sidecar_json)?;
-        let tr: Transcript =
-            serde_json::from_str(&raw).map_err(|e| SpeechError::Parse(e.to_string()))?;
-        let _ = cache.put_for_file(media_path, &tr);
-        return Ok(tr);
-    }
-    let sidecar_srt = media_path.with_extension("srt");
-    if sidecar_srt.is_file() {
-        let raw = fs::read_to_string(&sidecar_srt)?;
-        let tr = parse_srt(&raw, language.unwrap_or("auto"));
-        let _ = cache.put_for_file(media_path, &tr);
+    if let Some(tr) = load_cached_or_sidecar_transcript(media_path, language, cache)? {
         return Ok(tr);
     }
 

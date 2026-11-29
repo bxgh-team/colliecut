@@ -756,20 +756,67 @@ fn parse_explicit_speed(lower: &str) -> Option<f64> {
     if contains_any(lower, &["慢动作", "慢放", "慢一倍", "half speed", "slow motion", "slow-mo", "slowmo"]) {
         return Some(0.5);
     }
-    if contains_any(lower, &["二倍速", "两倍速", "2倍速", "2倍", "double speed", "2x"]) {
+    if contains_any(lower, &["二倍速", "两倍速", "double speed"]) {
         return Some(2.0);
     }
-    if contains_any(lower, &["1.5倍", "1.5x"]) {
-        return Some(1.5);
-    }
-    if contains_any(lower, &["四倍速", "4倍速", "4倍", "4x"]) {
+    if contains_any(lower, &["四倍速"]) {
         return Some(4.0);
     }
-    if contains_any(lower, &["三倍速", "3倍速", "3倍", "3x"]) {
+    if contains_any(lower, &["三倍速"]) {
         return Some(3.0);
     }
-    if contains_any(lower, &["0.5倍", "0.5x", "50%"]) {
-        return Some(0.5);
+
+    // Boundary-aware numeric speed scanner so "12x", "10.5x", "-2x", "99992x" never false-match
+    // "2x" or "0.5x".
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                } else if bytes[i] == b'.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            // Reject numbers immediately preceded by sign, dot, or ASCII letter (e.g. "-2x", "v2x").
+            let left_ok = start == 0
+                || !matches!(bytes[start - 1], b'-' | b'+' | b'.' | b'a'..=b'z' | b'A'..=b'Z');
+            if !left_ok {
+                continue;
+            }
+            let num_str = &lower[start..i];
+            let tail = &lower[i..];
+            let Ok(v) = num_str.parse::<f64>() else {
+                continue;
+            };
+            if !v.is_finite() {
+                continue;
+            }
+
+            let is_x_suffix = tail.starts_with('x')
+                && tail
+                    .as_bytes()
+                    .get(1)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric());
+            let is_bei_suffix = tail.starts_with("倍速") || tail.starts_with("倍");
+            if is_x_suffix || is_bei_suffix {
+                for preset in [0.25_f64, 0.5, 1.5, 2.0, 3.0, 4.0] {
+                    if (v - preset).abs() < 1e-6 {
+                        return Some(preset);
+                    }
+                }
+            } else if tail.starts_with('%') && (v - 50.0).abs() < 1e-6 {
+                return Some(0.5);
+            }
+        } else {
+            i += 1;
+        }
     }
     None
 }

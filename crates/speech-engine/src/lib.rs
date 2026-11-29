@@ -13,8 +13,9 @@ pub use cutter::{
 use thiserror::Error;
 pub use vad::{VadConfig, VadReport, analyze_file_vad, analyze_pcm_vad};
 pub use whisper::{
-    AsrBackendKind, WhisperModelSpec, detect_asr_backend, download_ggml_model, models_dir,
-    parse_whisper_cpp_json, parse_whisperkit_json, transcribe_file,
+    AsrBackendKind, WhisperModelSpec, detect_asr_backend, download_ggml_model,
+    load_cached_or_sidecar_transcript, models_dir, parse_whisper_cpp_json, parse_whisperkit_json,
+    transcribe_file,
 };
 
 #[derive(Debug, Error)]

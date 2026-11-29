@@ -526,6 +526,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Absolute paths to media files or folders."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Optional Media Library folder name to assign imported assets into."
                     }
                 }),
                 &["paths"],
@@ -784,7 +788,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             input_schema: schema_obj(
                 json!({
                     "clip_id": { "type": "string", "description": "Incoming visual clip ID." },
-                    "kind": { "type": "string", "enum": ["dissolve", "none"], "description": "Transition type." },
+                    "kind": { "type": "string", "enum": ["dissolve", "whip_pan", "zoom_blur", "none"], "description": "Transition type." },
                     "duration": { "type": "number", "description": "Transition duration in seconds (default 0.5)." }
                 }),
                 &["clip_id", "kind"],
@@ -3788,7 +3792,9 @@ fn tool_set_transition(
             other => {
                 return Err(McpToolError::InvalidArg {
                     name: "kind",
-                    message: format!("unsupported transition kind '{other}' (use dissolve or none)"),
+                    message: format!(
+                        "unsupported transition kind '{other}' (use dissolve, whip_pan, zoom_blur, or none)"
+                    ),
                 });
             }
         };
@@ -3797,8 +3803,13 @@ fn tool_set_transition(
         clip.transition_in = new_transition;
 
         let tr_json = clip.transition_in.map(|tr| {
+            let kind_str = match tr.kind {
+                TransitionKind::CrossDissolve => "dissolve",
+                TransitionKind::WhipPan => "whip_pan",
+                TransitionKind::ZoomBlur => "zoom_blur",
+            };
             json!({
-                "kind": "dissolve",
+                "kind": kind_str,
                 "duration": us_to_secs(tr.duration_us),
             })
         });

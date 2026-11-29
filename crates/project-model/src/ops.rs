@@ -1531,7 +1531,8 @@ impl Project {
         if self.is_track_locked(&target.track_id) || !target.kind.uses_source() {
             return false;
         }
-        let ids = self.linked_clip_ids(&HashSet::from([clip_id.clone()]));
+        let linked = self.linked_clip_ids(&HashSet::from([clip_id.clone()]));
+        let ids = self.unlocked_clip_ids(&linked);
         let min_dur = self.min_clip_duration_us();
         let mut changed = false;
         for c in &mut self.clips {
@@ -1594,8 +1595,16 @@ impl Project {
                 }
             }
         }
+        let locked_tracks: HashSet<TrackId> = self
+            .video_tracks
+            .iter()
+            .chain(self.audio_tracks.iter())
+            .filter(|t| t.locked)
+            .map(|t| t.id.clone())
+            .collect();
         for c in &mut self.clips {
             if c.track_id != orig.track_id
+                && !locked_tracks.contains(&c.track_id)
                 && let Some(ref lid) = c.link_id
                 && shifted_links.contains(lid)
             {

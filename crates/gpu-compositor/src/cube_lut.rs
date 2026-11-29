@@ -104,7 +104,12 @@ pub fn parse_cube_lut_str(content: &str) -> Result<ParsedCubeLut, String> {
             if let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next())
                 && let (Ok(x), Ok(y), Ok(z)) = (a.parse::<f32>(), b.parse::<f32>(), c.parse::<f32>())
             {
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("non-finite DOMAIN_MIN value in .cube LUT".to_string());
+                }
                 domain_min = [x, y, z];
+            } else {
+                return Err("invalid DOMAIN_MIN directive in .cube LUT".to_string());
             }
             continue;
         }
@@ -112,7 +117,12 @@ pub fn parse_cube_lut_str(content: &str) -> Result<ParsedCubeLut, String> {
             if let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next())
                 && let (Ok(x), Ok(y), Ok(z)) = (a.parse::<f32>(), b.parse::<f32>(), c.parse::<f32>())
             {
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("non-finite DOMAIN_MAX value in .cube LUT".to_string());
+                }
                 domain_max = [x, y, z];
+            } else {
+                return Err("invalid DOMAIN_MAX directive in .cube LUT".to_string());
             }
             continue;
         }
@@ -123,6 +133,9 @@ pub fn parse_cube_lut_str(content: &str) -> Result<ParsedCubeLut, String> {
         if let (Ok(r), Some(gs), Some(bs)) = (first.parse::<f32>(), parts.next(), parts.next())
             && let (Ok(g), Ok(b)) = (gs.parse::<f32>(), bs.parse::<f32>())
         {
+            if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                return Err("non-finite RGB triplet (NaN/Inf) in .cube LUT".to_string());
+            }
             table.push([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
         }
     }
