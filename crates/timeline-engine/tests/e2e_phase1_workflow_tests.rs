@@ -283,6 +283,7 @@ fn phase1_manual_nle_end_to_end_edit_relocate_and_exports() {
             scale: 1.2,
             x: 0.05,
             y: -0.05,
+            zoom: None,
         });
 
         let clip_b = p.clip_mut(&vid_b).unwrap();

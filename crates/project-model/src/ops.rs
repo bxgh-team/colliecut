@@ -47,6 +47,8 @@ pub struct ActiveAudioClip {
     pub fade_out_us: Micros,
     pub fade_in_curve: FadeCurve,
     pub fade_out_curve: FadeCurve,
+    pub speed_ramp: Option<crate::SpeedRamp>,
+    pub reversed: bool,
 }
 
 impl Project {
@@ -959,7 +961,7 @@ impl Project {
         }
 
         // No linked audio partner: create one if this is a video clip whose asset has audio.
-        if clip.kind != ClipKind::Video {
+        if clip.kind != ClipKind::Video || clip.freeze_frame_us.is_some() {
             return None;
         }
         let asset_id = clip.asset_id.as_ref()?;
@@ -981,6 +983,8 @@ impl Project {
         );
         audio_clip.source_start_us = clip.source_start_us;
         audio_clip.speed = clip.speed;
+        audio_clip.speed_ramp = clip.speed_ramp;
+        audio_clip.reversed = clip.reversed;
         audio_clip.fade_in_us = clip.fade_in_us;
         audio_clip.fade_out_us = clip.fade_out_us;
         audio_clip.fade_in_curve = clip.fade_in_curve;
@@ -1356,6 +1360,9 @@ impl Project {
             track_clips.sort_by_key(|c| c.start_us);
 
             for clip in track_clips {
+                if clip.freeze_frame_us.is_some() {
+                    continue;
+                }
                 let Some(asset_id) = clip.asset_id.as_ref() else {
                     continue;
                 };
@@ -1377,6 +1384,8 @@ impl Project {
                     fade_out_us: clip.fade_out_us,
                     fade_in_curve: clip.fade_in_curve,
                     fade_out_curve: clip.fade_out_curve,
+                    speed_ramp: clip.speed_ramp,
+                    reversed: clip.reversed,
                 });
             }
         }
@@ -1464,5 +1473,130 @@ impl Project {
     /// Evaluates the active [`crate::ActiveCaption`] at `timeline_t_us`.
     pub fn active_caption_at(&self, timeline_t_us: Micros) -> Option<crate::ActiveCaption> {
         crate::active_caption_at(self, timeline_t_us)
+    }
+
+    /// Toggles `reversed` playback on `clip_id` (and any linked partner clip).
+    pub fn reverse_clip(&mut self, clip_id: &ClipId) -> bool {
+        let Some(target) = self.clip(clip_id).cloned() else {
+            return false;
+        };
+        if self.is_track_locked(&target.track_id) || !target.kind.uses_source() {
+            return false;
+        }
+        let ids = self.linked_clip_ids(&HashSet::from([clip_id.clone()]));
+        let unlocked = self.unlocked_clip_ids(&ids);
+        let new_state = !target.reversed;
+        let mut changed = false;
+        for c in &mut self.clips {
+            if unlocked.contains(&c.id) && c.kind.uses_source() {
+                c.reversed = new_state;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Applies or clears a source-time [`crate::SpeedRamp`] (and optional base `mid_speed`) on
+    /// `clip_id` and its linked partner, recalculating timeline duration to preserve source footage.
+    pub fn set_clip_speed_ramp(
+        &mut self,
+        clip_id: &ClipId,
+        ramp: Option<crate::SpeedRamp>,
+        mid_speed: Option<f64>,
+    ) -> bool {
+        let Some(target) = self.clip(clip_id).cloned() else {
+            return false;
+        };
+        if self.is_track_locked(&target.track_id) || !target.kind.uses_source() {
+            return false;
+        }
+        let ids = self.linked_clip_ids(&HashSet::from([clip_id.clone()]));
+        let min_dur = self.min_clip_duration_us();
+        let mut changed = false;
+        for c in &mut self.clips {
+            if !ids.contains(&c.id) || !c.kind.uses_source() {
+                continue;
+            }
+            let src_span = c.source_span_us().max(min_dur);
+            if let Some(ms) = mid_speed
+                && ms.is_finite()
+            {
+                c.speed = ms.clamp(Clip::MIN_SPEED, Clip::MAX_SPEED);
+            }
+            c.speed_ramp = ramp;
+            let new_dur = c.timeline_span_for_source_us(src_span).max(min_dur);
+            c.duration_us = new_dur;
+            c.clamp_fades();
+            changed = true;
+        }
+        if changed {
+            self.resolve_overlaps(&ids);
+        }
+        changed
+    }
+
+    /// Inserts a frozen-frame hold clip of `hold_duration_us` at timeline timestamp `at_us` inside
+    /// `clip_id`, shifting the trailing half and subsequent clips on the same track right cleanly.
+    pub fn insert_freeze_frame(
+        &mut self,
+        clip_id: &ClipId,
+        at_us: Micros,
+        hold_duration_us: Micros,
+    ) -> Option<ClipId> {
+        let hold = hold_duration_us.max(self.min_clip_duration_us());
+        let orig = self.clip(clip_id)?.clone();
+        if orig.kind != ClipKind::Video || self.is_track_locked(&orig.track_id) {
+            return None;
+        }
+        let clamped_at = at_us.clamp(orig.start_us, orig.end_us());
+        let frozen_src_us = orig.source_time_at_us(clamped_at);
+
+        // Split clip if freezing strictly inside it; otherwise insert at the boundary.
+        let min_piece = (self.fps.frame_duration_us() / 2).max(1);
+        let split_created = if clamped_at > orig.start_us + min_piece
+            && clamped_at < orig.end_us() - min_piece
+        {
+            self.split_clips_at(&HashSet::from([clip_id.clone()]), clamped_at)
+        } else {
+            Vec::new()
+        };
+
+        // Shift clips starting at/after `clamped_at` on the video track (and linked audio clips).
+        let mut shifted_links: HashSet<LinkId> = HashSet::new();
+        for c in &mut self.clips {
+            let is_after_on_track = c.track_id == orig.track_id
+                && (c.start_us >= clamped_at - 1 || split_created.contains(&c.id));
+            if is_after_on_track {
+                c.start_us = c.start_us.saturating_add(hold);
+                if let Some(lid) = c.link_id.clone() {
+                    shifted_links.insert(lid);
+                }
+            }
+        }
+        for c in &mut self.clips {
+            if c.track_id != orig.track_id
+                && let Some(ref lid) = c.link_id
+                && shifted_links.contains(lid)
+            {
+                c.start_us = c.start_us.saturating_add(hold);
+            }
+        }
+
+        let mut freeze = orig.clone();
+        freeze.id = ClipId::new();
+        freeze.start_us = clamped_at;
+        freeze.duration_us = hold;
+        freeze.source_start_us = frozen_src_us;
+        freeze.freeze_frame_us = Some(frozen_src_us);
+        freeze.speed = 1.0;
+        freeze.speed_ramp = None;
+        freeze.reversed = false;
+        freeze.link_id = None;
+        freeze.fade_in_us = 0;
+        freeze.fade_out_us = 0;
+        freeze.transition_in = None;
+        let freeze_id = freeze.id.clone();
+        self.clips.push(freeze);
+        Some(freeze_id)
     }
 }

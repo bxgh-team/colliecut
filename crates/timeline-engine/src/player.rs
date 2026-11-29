@@ -4,7 +4,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use audio_engine::{AudioEngine, AudioTrackSource, MasterClock};
+use audio_engine::{
+    AudioEngine, AudioMeters, AudioTrackSource, MasterClock, StereoLevels, render_clip_pcm_48k,
+};
 use media_engine::DecodeBackend;
 use project_model::{AssetId, Project, time::Micros};
 use tracing::warn;
@@ -18,6 +20,7 @@ pub struct PlaybackTelemetry {
     pub dropped_frames: u64,
     pub av_drift_ms: f64,
     pub last_scrub_ms: f64,
+    pub stereo_levels: StereoLevels,
 }
 
 impl Default for PlaybackTelemetry {
@@ -27,11 +30,13 @@ impl Default for PlaybackTelemetry {
             dropped_frames: 0,
             av_drift_ms: 0.0,
             last_scrub_ms: 0.0,
+            stereo_levels: StereoLevels::default(),
         }
     }
 }
 
-/// Builds `audio-engine` mix tracks from a [`Project`]'s audible audio clips and pre-decoded PCM buffers.
+/// Builds `audio-engine` mix tracks from a [`Project`]'s audible audio clips and pre-decoded PCM buffers,
+/// pre-rendering reversed and speed-ramped clips off the RT audio thread for glitch-free playback.
 pub fn build_audio_tracks_from_project(
     project: &Project,
     audio_pcm_map: &HashMap<AssetId, Arc<Vec<f32>>>,
@@ -44,16 +49,40 @@ pub fn build_audio_tracks_from_project(
         if pcm.is_empty() || clip.duration_us <= 0 || clip.gain_linear <= 0.0 {
             continue;
         }
-        tracks.push(AudioTrackSource {
-            samples_48k_stereo: Arc::clone(pcm),
-            offset_us: clip.start_us,
-            source_start_us: clip.source_start_us,
-            duration_us: Some(clip.duration_us),
-            speed: clip.speed,
-            gain: clip.gain_linear,
-            fade_in_us: clip.fade_in_us,
-            fade_out_us: clip.fade_out_us,
-        });
+        if clip.reversed || clip.speed_ramp.is_some() {
+            let warped = render_clip_pcm_48k(
+                pcm,
+                clip.source_start_us,
+                clip.duration_us,
+                clip.speed,
+                clip.speed_ramp,
+                clip.reversed,
+            );
+            if warped.is_empty() {
+                continue;
+            }
+            tracks.push(AudioTrackSource {
+                samples_48k_stereo: Arc::new(warped),
+                offset_us: clip.start_us,
+                source_start_us: 0,
+                duration_us: Some(clip.duration_us),
+                speed: 1.0,
+                gain: clip.gain_linear,
+                fade_in_us: clip.fade_in_us,
+                fade_out_us: clip.fade_out_us,
+            });
+        } else {
+            tracks.push(AudioTrackSource {
+                samples_48k_stereo: Arc::clone(pcm),
+                offset_us: clip.start_us,
+                source_start_us: clip.source_start_us,
+                duration_us: Some(clip.duration_us),
+                speed: clip.speed,
+                gain: clip.gain_linear,
+                fade_in_us: clip.fade_in_us,
+                fade_out_us: clip.fade_out_us,
+            });
+        }
     }
     tracks
 }
@@ -182,16 +211,25 @@ impl TimelinePlaybackController {
         self.shared.notify();
     }
 
-    /// Seeks immediately to `t_us`, superseding any unstarted prior scrub request.
+    /// Seeks immediately to `t_us`, superseding any unstarted prior scrub request, and triggers
+    /// a click-free audio scrub grain when scrubbing while paused.
     pub fn seek(&self, t_us: Micros) {
         let clamped = t_us.max(0);
         self.clock.seek(clamped);
+        if !self.shared.playing.load(Ordering::Acquire) {
+            self.audio_engine.trigger_scrub_grain(clamped);
+        }
         {
             let mut ctrl = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
             ctrl.scrub_requested_at = Instant::now();
         }
         self.shared.seek_gen.fetch_add(1, Ordering::AcqRel);
         self.shared.notify();
+    }
+
+    /// Returns a cloneable handle to the real-time stereo VU [`AudioMeters`].
+    pub fn meters(&self) -> AudioMeters {
+        self.audio_engine.meters()
     }
 
     /// Updates target canvas size used for text rasterization and layout resolution.
@@ -247,10 +285,14 @@ impl TimelinePlaybackController {
         out.frame.clone()
     }
 
-    /// Latest telemetry snapshot (active backend, dropped frames, A/V drift, scrub latency).
+    /// Latest telemetry snapshot (active backend, dropped frames, A/V drift, scrub latency, VU levels).
     pub fn telemetry(&self) -> PlaybackTelemetry {
-        let out = self.shared.output.lock().unwrap_or_else(|e| e.into_inner());
-        out.telemetry
+        let mut tel = {
+            let out = self.shared.output.lock().unwrap_or_else(|e| e.into_inner());
+            out.telemetry
+        };
+        tel.stereo_levels = self.audio_engine.meters().snapshot_db();
+        tel
     }
 }
 

@@ -308,6 +308,20 @@ pub enum TextKey {
     CaptionOutline,
     ExportSrtButton,
     ExportSrtDone,
+
+    // Motion, Speed Ramp, Time FX & Pro Audio (Phase 5)
+    SpeedRampLabel,
+    SpeedRampNone,
+    SpeedRampHero,
+    ReverseClip,
+    FreezeFrame,
+    ZoomMotion,
+    ZoomNone,
+    ZoomIn,
+    ZoomInOut,
+    ZoomOut,
+    NormalizeLufs,
+    AutoDuckBgm,
 }
 
 impl TextKey {
@@ -537,6 +551,18 @@ impl TextKey {
         TextKey::CaptionOutline,
         TextKey::ExportSrtButton,
         TextKey::ExportSrtDone,
+        TextKey::SpeedRampLabel,
+        TextKey::SpeedRampNone,
+        TextKey::SpeedRampHero,
+        TextKey::ReverseClip,
+        TextKey::FreezeFrame,
+        TextKey::ZoomMotion,
+        TextKey::ZoomNone,
+        TextKey::ZoomIn,
+        TextKey::ZoomInOut,
+        TextKey::ZoomOut,
+        TextKey::NormalizeLufs,
+        TextKey::AutoDuckBgm,
     ];
 }
 
@@ -1030,6 +1056,32 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::ExportSrtButton) => "Export SRT",
         (Lang::ZhCn, TextKey::ExportSrtDone) => "已导出 SRT 字幕",
         (Lang::En, TextKey::ExportSrtDone) => "Exported SRT captions",
+
+        // Motion, Speed Ramp, Time FX & Pro Audio (Phase 5)
+        (Lang::ZhCn, TextKey::SpeedRampLabel) => "曲线变速",
+        (Lang::En, TextKey::SpeedRampLabel) => "Speed Ramp",
+        (Lang::ZhCn, TextKey::SpeedRampNone) => "匀速",
+        (Lang::En, TextKey::SpeedRampNone) => "Linear",
+        (Lang::ZhCn, TextKey::SpeedRampHero) => "慢放曲线",
+        (Lang::En, TextKey::SpeedRampHero) => "Hero Ramp",
+        (Lang::ZhCn, TextKey::ReverseClip) => "倒放",
+        (Lang::En, TextKey::ReverseClip) => "Reverse",
+        (Lang::ZhCn, TextKey::FreezeFrame) => "定格 2s",
+        (Lang::En, TextKey::FreezeFrame) => "Freeze 2s",
+        (Lang::ZhCn, TextKey::ZoomMotion) => "动态运镜",
+        (Lang::En, TextKey::ZoomMotion) => "Zoom Move",
+        (Lang::ZhCn, TextKey::ZoomNone) => "静止",
+        (Lang::En, TextKey::ZoomNone) => "Static",
+        (Lang::ZhCn, TextKey::ZoomIn) => "推近",
+        (Lang::En, TextKey::ZoomIn) => "Zoom In",
+        (Lang::ZhCn, TextKey::ZoomInOut) => "推进拉回",
+        (Lang::En, TextKey::ZoomInOut) => "In & Out",
+        (Lang::ZhCn, TextKey::ZoomOut) => "拉远",
+        (Lang::En, TextKey::ZoomOut) => "Zoom Out",
+        (Lang::ZhCn, TextKey::NormalizeLufs) => "-14 LUFS 标准化",
+        (Lang::En, TextKey::NormalizeLufs) => "Normalize -14 LUFS",
+        (Lang::ZhCn, TextKey::AutoDuckBgm) => "BGM 闪避",
+        (Lang::En, TextKey::AutoDuckBgm) => "Duck BGM",
     }
 }
 

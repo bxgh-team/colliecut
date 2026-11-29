@@ -201,6 +201,7 @@ fn inspector_coalesced_edit_helper_produces_exactly_one_undo_step_per_drag() {
                 scale: 1.2,
                 x: 0.0,
                 y: 0.0,
+                zoom: None,
             });
         },
     );
@@ -223,6 +224,7 @@ fn inspector_coalesced_edit_helper_produces_exactly_one_undo_step_per_drag() {
                 scale: 1.8,
                 x: 0.0,
                 y: 0.0,
+                zoom: None,
             });
         },
     );
@@ -273,6 +275,7 @@ fn inspector_coalesced_edit_helper_produces_exactly_one_undo_step_per_drag() {
                 scale: 2.0,
                 x: 0.0,
                 y: 0.0,
+                zoom: None,
             });
         },
     );

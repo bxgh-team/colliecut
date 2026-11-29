@@ -480,6 +480,11 @@ pub fn show(
         paint_telemetry_hud(ui, viewport_rect, renderer, telemetry, lang);
     }
 
+    // Live stereo dB VU meter along the right edge of the monitor when timeline has clips
+    if !is_empty && viewport_rect.width() > 200.0 && viewport_rect.height() > 100.0 {
+        paint_stereo_vu_meter(ui, viewport_rect, telemetry.stereo_levels);
+    }
+
     // Bottom area: Editroom-style transport strip
     let transport_rect = Rect::from_min_size(
         pos2(viewport_rect.min.x, viewport_rect.max.y),
@@ -878,6 +883,77 @@ fn paint_filmstrip_import_icon(painter: &egui::Painter, center: Pos2, color: Col
         [pos2(arrow_x + 4.5, arrow_tip - 4.5), pos2(arrow_x, arrow_tip)],
         stroke,
     );
+}
+
+fn paint_stereo_vu_meter(
+    ui: &egui::Ui,
+    viewport_rect: Rect,
+    levels: timeline_engine::audio_engine::StereoLevels,
+) {
+    let meter_w = 18.0;
+    let meter_h = (viewport_rect.height() * 0.56).clamp(80.0, 220.0);
+    let rect = Rect::from_min_size(
+        pos2(
+            viewport_rect.max.x - meter_w - 8.0,
+            viewport_rect.center().y - meter_h * 0.5,
+        ),
+        vec2(meter_w, meter_h),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(16, 16, 20, 210),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(vec2(3.0, 4.0));
+    let bar_w = ((inner.width() - 2.0) * 0.5).max(3.0);
+    let channels = [
+        (inner.min.x, levels.left_rms_db, levels.left_peak_db),
+        (inner.min.x + bar_w + 2.0, levels.right_rms_db, levels.right_peak_db),
+    ];
+
+    for (x, rms_db, peak_db) in channels {
+        let track = Rect::from_min_max(pos2(x, inner.min.y), pos2(x + bar_w, inner.max.y));
+        painter.rect_filled(track, CornerRadius::same(1), Color32::from_rgb(0x1C, 0x1C, 0x22));
+
+        let rms_frac = ((rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        if rms_frac > 0.005 {
+            let fill_h = track.height() * rms_frac;
+            let fill = Rect::from_min_max(
+                pos2(track.min.x, track.max.y - fill_h),
+                track.max,
+            );
+            let col = if rms_db > -3.0 {
+                Color32::from_rgb(0xEF, 0x44, 0x44)
+            } else if rms_db > -12.0 {
+                Color32::from_rgb(0xFB, 0xBF, 0x24)
+            } else {
+                Color32::from_rgb(0x34, 0xD3, 0x99)
+            };
+            painter.rect_filled(fill, CornerRadius::same(1), col);
+        }
+
+        let peak_frac = ((peak_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        if peak_frac > 0.01 {
+            let py = track.max.y - track.height() * peak_frac;
+            let pcol = if peak_db > -1.0 {
+                Color32::from_rgb(0xFF, 0x4D, 0x4D)
+            } else {
+                Color32::from_rgb(0xE8, 0xE8, 0xF0)
+            };
+            painter.line_segment(
+                [pos2(track.min.x, py), pos2(track.max.x, py)],
+                Stroke::new(1.5, pcol),
+            );
+        }
+    }
 }
 
 fn paint_dashed_rounded_rect(

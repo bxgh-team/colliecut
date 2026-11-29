@@ -7,6 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use audio_engine::{
+    apply_dialogue_ducking, decode_audio_48k_stereo, normalize_project_loudness,
+};
 use auto_planner::{AutoPlanner, MusicPref, apply_decision_to_project, build_scorer, parse_recipe};
 use gpu_compositor::{GpuCompositor, LookId};
 use image::ColorType;
@@ -19,8 +22,9 @@ use media_engine::{DecodeBackend, ExportCodec, ExportQuality, probe_media};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
     AspectPreset, AssetId, CaptionFix, Clip, ClipId, ClipKind, LinkId, MarkerId, MarkerTint,
-    MediaAsset, MediaKind, Project, ProjectHistory, Rgba, TrackId, TrackKind, Transition,
-    TransitionKind, derive_caption_blocks, export_ass, export_srt, parse_srt,
+    MediaAsset, MediaKind, Project, ProjectHistory, Rgba, SpeedRamp, TrackId, TrackKind,
+    Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_srt,
+    parse_srt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -519,17 +523,74 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "set_transform",
-            title: "Set transform",
-            description: "Adjusts scale and normalized pan (x, y) on a video, image, or solid clip, or resets transform to identity.",
+            title: "Set transform and zoom motion",
+            description: "Adjusts scale, normalized pan (x, y), and optional animated zoom motion (in, in_out, out, or none) on a visual clip, or resets transform to identity.",
             input_schema: schema_obj(
                 json!({
                     "clip_id": { "type": "string", "description": "Visual clip ID." },
                     "scale": { "type": "number", "description": "Uniform scale multiplier 0.1..10.0 (default 1.0)." },
                     "x": { "type": "number", "description": "Normalized horizontal offset -2..2 (default 0.0)." },
                     "y": { "type": "number", "description": "Normalized vertical offset -2..2 (default 0.0)." },
-                    "reset": { "type": "boolean", "description": "Reset transform to identity." }
+                    "zoom_mode": { "type": "string", "enum": ["in", "in_out", "out", "none"], "description": "Optional animated Ken Burns / push-in zoom mode." },
+                    "zoom_smooth": { "type": "boolean", "description": "Use smoothstep easing for zoom motion (default true)." },
+                    "reset": { "type": "boolean", "description": "Reset transform & zoom to identity." }
                 }),
                 &["clip_id"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "set_speed_ramp",
+            title: "Set clip speed ramp",
+            description: "Applies or clears a log-eased source-time speed ramp curve (hero_slowmo, ramp_in, or none) on a video/audio clip and its linked partner.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Video or audio clip ID." },
+                    "preset": { "type": "string", "enum": ["hero_slowmo", "ramp_in", "none"], "description": "Preset curve or \"none\" to clear." },
+                    "start_speed": { "type": "number", "description": "Starting speed multiplier (0.25..8.0)." },
+                    "mid_speed": { "type": "number", "description": "Middle hold speed multiplier (0.25..4.0)." },
+                    "end_speed": { "type": "number", "description": "Ending speed multiplier (0.25..8.0)." }
+                }),
+                &["clip_id"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "reverse_clip",
+            title: "Reverse clip playback",
+            description: "Toggles reverse playback on a video/audio clip (and any linked A/V partner).",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Video or audio clip ID." }
+                }),
+                &["clip_id"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "freeze_frame",
+            title: "Insert freeze frame",
+            description: "Splits a video clip at a timestamp and inserts a frozen-frame hold clip, shifting trailing clips cleanly.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Video clip ID." },
+                    "at": { "type": "number", "description": "Timeline timestamp in seconds where the frame should freeze." },
+                    "duration": { "type": "number", "description": "Freeze hold duration in seconds (default 2.0)." }
+                }),
+                &["clip_id", "at"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "normalize_loudness",
+            title: "Normalize audio loudness (LUFS)",
+            description: "Measures ITU-R BS.1770 integrated loudness (LUFS) on audio clips and normalizes them to target_lufs (default -14.0 LUFS), with optional BGM auto-ducking.",
+            input_schema: schema_obj(
+                json!({
+                    "target_lufs": { "type": "number", "description": "Target integrated loudness in LUFS (default -14.0)." },
+                    "duck_bgm_db": { "type": "number", "description": "Optional attenuation in dB (e.g. -14.0) to duck secondary BGM tracks under A1 dialogue." }
+                }),
+                &[],
             ),
             read_only: false,
         },
@@ -857,6 +918,10 @@ pub fn execute_tool(
         "delete_clips" => tool_delete_clips(host, draft_token, args),
         "detach_audio" => tool_detach_audio(host, draft_token, args),
         "set_speed" => tool_set_speed(host, draft_token, args),
+        "set_speed_ramp" => tool_set_speed_ramp(host, draft_token, args),
+        "reverse_clip" => tool_reverse_clip(host, draft_token, args),
+        "freeze_frame" => tool_freeze_frame(host, draft_token, args),
+        "normalize_loudness" => tool_normalize_loudness(host, draft_token, args),
         "set_transform" => tool_set_transform(host, draft_token, args),
         "set_grade" => tool_set_grade(host, draft_token, args),
         "set_audio" => tool_set_audio(host, draft_token, args),
@@ -1294,6 +1359,14 @@ fn tool_get_project(
                     "scale": t.scale,
                     "x": t.x,
                     "y": t.y,
+                    "zoom": t.zoom.map(|z| json!({
+                        "mode": z.mode.as_str(),
+                        "p1": z.p1,
+                        "p2": z.p2,
+                        "p3": z.p3,
+                        "p4": z.p4,
+                        "smooth": z.smooth,
+                    })),
                 })
             });
             let transition_in = c.transition_in.as_ref().map(|tr| {
@@ -1344,6 +1417,9 @@ fn tool_get_project(
                 "text": text,
                 "color": color,
                 "captioned": c.captioned,
+                "reversed": c.reversed,
+                "has_speed_ramp": c.speed_ramp.is_some(),
+                "freeze_frame_s": c.freeze_frame_us.map(us_to_secs),
             })
         })
         .collect();
@@ -2728,11 +2804,13 @@ fn tool_set_transform(
     let scale = opt_f64(args, "scale")?;
     let x = opt_f64(args, "x")?;
     let y = opt_f64(args, "y")?;
+    let zoom_mode_str = opt_str(args, "zoom_mode")?.map(str::to_string);
+    let zoom_smooth = opt_bool(args, "zoom_smooth")?;
 
-    if !reset && scale.is_none() && x.is_none() && y.is_none() {
+    if !reset && scale.is_none() && x.is_none() && y.is_none() && zoom_mode_str.is_none() {
         return Err(McpToolError::InvalidArg {
             name: "scale",
-            message: "provide at least one of scale, x, y, or reset=true".to_string(),
+            message: "provide at least one of scale, x, y, zoom_mode, or reset=true".to_string(),
         });
     }
     if let Some(s) = scale
@@ -2765,6 +2843,7 @@ fn tool_set_transform(
 
         let clip = project.clip_mut(&clip_id).expect("clip exists");
         let prev = clip.transform;
+        let clip_len_s = us_to_secs(clip.duration_us);
         if reset {
             clip.transform = None;
         } else {
@@ -2778,7 +2857,29 @@ fn tool_set_transform(
             if let Some(ny) = y {
                 t.y = (ny as f32).clamp(-2.0, 2.0);
             }
-            clip.transform = (!t.is_identity()).then_some(t);
+            if let Some(ref zm_str) = zoom_mode_str {
+                if zm_str.eq_ignore_ascii_case("none") {
+                    t.zoom = None;
+                } else {
+                    let mode = ZoomMode::from_name(zm_str).ok_or_else(|| McpToolError::InvalidArg {
+                        name: "zoom_mode",
+                        message: format!("unknown zoom_mode '{zm_str}' (use in, in_out, out, or none)"),
+                    })?;
+                    let mut zm = ZoomMove::starter(mode, clip_len_s);
+                    if let Some(sm) = zoom_smooth {
+                        zm.smooth = sm;
+                    }
+                    if (t.scale - 1.0).abs() < 1e-4 {
+                        t.scale = 1.25;
+                    }
+                    t.zoom = Some(zm);
+                }
+            } else if let Some(sm) = zoom_smooth
+                && let Some(ref mut zm) = t.zoom
+            {
+                zm.smooth = sm;
+            }
+            clip.transform = (!t.is_identity() || t.zoom.is_some()).then_some(t);
         }
 
         let changed = clip.transform != prev;
@@ -2792,11 +2893,169 @@ fn tool_set_transform(
                     "scale": final_t.scale,
                     "x": final_t.x,
                     "y": final_t.y,
+                    "zoom": final_t.zoom.map(|z| z.mode.as_str()),
                 }
             }),
         ))
     })?;
 
+    Ok(ToolResult::json(&out))
+}
+
+fn tool_set_speed_ramp(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let preset = opt_str(args, "preset")?.unwrap_or("hero_slowmo").to_ascii_lowercase();
+    let start_speed = opt_f64(args, "start_speed")?;
+    let mid_speed = opt_f64(args, "mid_speed")?;
+    let end_speed = opt_f64(args, "end_speed")?;
+
+    let out = mutate_active(host, draft_token, "Set speed ramp", |project, _| {
+        let clip = project
+            .clip(&clip_id)
+            .ok_or_else(|| McpToolError::ClipNotFound(clip_id.to_string()))?
+            .clone();
+        if !clip.kind.uses_source() {
+            return Err(McpToolError::OperationFailed(
+                "speed_ramp applies only to video and audio clips".to_string(),
+            ));
+        }
+        let s0 = us_to_secs(clip.source_start_us);
+        let s1 = us_to_secs(clip.source_start_us.saturating_add(clip.source_span_us()));
+        let (ramp, mid) = match preset.as_str() {
+            "none" | "off" | "clear" => (None, mid_speed.or(Some(1.0))),
+            "ramp_in" => {
+                let mut r = SpeedRamp::ramp_in(s0, s1, start_speed.unwrap_or(2.5));
+                if let Some(es) = end_speed {
+                    r.end_speed = es.clamp(SpeedRamp::MIN_SPEED, SpeedRamp::MAX_SPEED);
+                }
+                (Some(r), mid_speed.or(Some(1.0)))
+            }
+            _ => {
+                let mut r = SpeedRamp::hero_slowmo(s0, s1);
+                if let Some(ss) = start_speed {
+                    r.start_speed = ss.clamp(SpeedRamp::MIN_SPEED, SpeedRamp::MAX_SPEED);
+                }
+                if let Some(es) = end_speed {
+                    r.end_speed = es.clamp(SpeedRamp::MIN_SPEED, SpeedRamp::MAX_SPEED);
+                }
+                (Some(r), mid_speed.or(Some(0.5)))
+            }
+        };
+        let changed = project.set_clip_speed_ramp(&clip_id, ramp, mid);
+        let updated = project
+            .clip(&clip_id)
+            .ok_or_else(|| McpToolError::ClipNotFound(clip_id.to_string()))?;
+        Ok((
+            changed,
+            json!({
+                "clip_id": updated.id.as_str(),
+                "has_speed_ramp": updated.speed_ramp.is_some(),
+                "mid_speed": updated.clamped_speed(),
+                "duration": us_to_secs(updated.duration_us),
+            }),
+        ))
+    })?;
+
+    Ok(ToolResult::json(&out))
+}
+
+fn tool_reverse_clip(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let out = mutate_active(host, draft_token, "Reverse clip", |project, _| {
+        let exists = project.clip(&clip_id).is_some();
+        if !exists {
+            return Err(McpToolError::ClipNotFound(clip_id.to_string()));
+        }
+        let changed = project.reverse_clip(&clip_id);
+        let updated = project.clip(&clip_id).expect("clip exists");
+        Ok((
+            changed,
+            json!({
+                "clip_id": updated.id.as_str(),
+                "reversed": updated.reversed,
+            }),
+        ))
+    })?;
+    Ok(ToolResult::json(&out))
+}
+
+fn tool_freeze_frame(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let at_s = req_f64(args, "at")?;
+    let dur_s = opt_f64(args, "duration")?.unwrap_or(2.0);
+    let at_us = non_neg_secs_to_us("at", at_s)?;
+    let dur_us = non_neg_secs_to_us("duration", dur_s)?;
+
+    let out = mutate_active(host, draft_token, "Insert freeze frame", |project, _| {
+        let freeze_id = project
+            .insert_freeze_frame(&clip_id, at_us, dur_us)
+            .ok_or_else(|| {
+                McpToolError::OperationFailed(
+                    "freeze_frame failed (clip not found, locked, or not a video clip)".into(),
+                )
+            })?;
+        let fc = project.clip(&freeze_id).expect("freeze clip exists");
+        Ok((
+            true,
+            json!({
+                "freeze_clip_id": fc.id.as_str(),
+                "start": us_to_secs(fc.start_us),
+                "duration": us_to_secs(fc.duration_us),
+                "frozen_source_s": fc.freeze_frame_us.map(us_to_secs),
+                "timeline_duration_s": us_to_secs(project.duration_us()),
+            }),
+        ))
+    })?;
+    Ok(ToolResult::json(&out))
+}
+
+fn tool_normalize_loudness(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let target_lufs = opt_f64(args, "target_lufs")?.unwrap_or(-14.0) as f32;
+    let duck_bgm_db = opt_f64(args, "duck_bgm_db")?.map(|v| v as f32);
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let mut pcm_map: HashMap<AssetId, Arc<Vec<f32>>> = HashMap::new();
+    for asset in &ctx.project.assets {
+        if (asset.has_audio || asset.kind == MediaKind::Audio)
+            && Path::new(&asset.path).is_file()
+            && let Ok(pcm) = decode_audio_48k_stereo(Path::new(&asset.path))
+        {
+            pcm_map.insert(asset.id.clone(), Arc::new(pcm));
+        }
+    }
+
+    let out = mutate_active(host, draft_token, "Normalize loudness", |project, _| {
+        let report = normalize_project_loudness(project, &pcm_map, target_lufs);
+        let ducked = duck_bgm_db
+            .map(|db| apply_dialogue_ducking(project, db))
+            .unwrap_or(0);
+        let changed = !report.adjusted_clips.is_empty() || ducked > 0;
+        Ok((
+            changed,
+            json!({
+                "target_lufs": report.target_lufs,
+                "adjusted_count": report.adjusted_clips.len(),
+                "silent_count": report.silent_clips,
+                "ducked_bgm_count": ducked,
+            }),
+        ))
+    })?;
     Ok(ToolResult::json(&out))
 }
 

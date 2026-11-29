@@ -69,6 +69,7 @@ fn basic_grade_and_transform_conversions_match_project_model() {
         scale: 1.5,
         x: -0.2,
         y: 0.35,
+        zoom: None,
     };
     let converted_xform = LayerTransform::from(&pm_xform);
     assert_eq!(converted_xform.scale, 1.5);

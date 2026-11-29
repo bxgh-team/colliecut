@@ -197,6 +197,7 @@ impl TimelineDecoderPool {
             key: DecoderKey,
             path: PathBuf,
             source_time_us: Micros,
+            allow_sequential: bool,
             existing: Option<DecoderEntry>,
         }
 
@@ -231,6 +232,10 @@ impl TimelineDecoderPool {
                 key,
                 path,
                 source_time_us: active.source_time_us,
+                allow_sequential: sequential
+                    && !clip.reversed
+                    && clip.speed_ramp.is_none()
+                    && clip.freeze_frame_us.is_none(),
                 existing,
             });
         }
@@ -259,7 +264,7 @@ impl TimelineDecoderPool {
                 }
             };
             let active_backend = entry.decoder.active_backend();
-            let frame = decode_entry_at(&mut entry, job.source_time_us, sequential)?;
+            let frame = decode_entry_at(&mut entry, job.source_time_us, job.allow_sequential)?;
             Ok(DecodedVideoResult {
                 layer_idx: job.layer_idx,
                 key: job.key,
@@ -332,7 +337,7 @@ impl TimelineDecoderPool {
                 continue;
             };
             let (look, grade) = resolve_clip_color(clip);
-            let transform = resolve_clip_transform(clip);
+            let transform = resolve_clip_transform(clip, timeline_t_us);
 
             match active.kind {
                 ClipKind::Video => {
@@ -433,9 +438,9 @@ fn resolve_clip_color(clip: &Clip) -> (LookId, BasicGrade) {
     }
 }
 
-fn resolve_clip_transform(clip: &Clip) -> LayerTransform {
+fn resolve_clip_transform(clip: &Clip, timeline_t_us: Micros) -> LayerTransform {
     match clip.transform.as_ref() {
-        Some(t) => LayerTransform::from(t),
+        Some(t) => LayerTransform::from(&t.evaluate_at_us(timeline_t_us.saturating_sub(clip.start_us))),
         None => LayerTransform::default(),
     }
 }

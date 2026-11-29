@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
+use audio_engine::{apply_dialogue_ducking, normalize_project_loudness};
 use egui::{Align, Color32, CornerRadius, Layout, RichText, SliderClamping, Stroke, Vec2};
 use gpu_compositor::LookId;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
-    CaptionStyle, ClipId, ClipKind, ClipTransform, ColorGrade, FadeCurve, Project, Rgba, TrackId,
-    Transition, TransitionKind, derive_caption_blocks, export_srt,
+    CaptionStyle, ClipId, ClipKind, ClipTransform, ColorGrade, FadeCurve, Project, Rgba, SpeedRamp,
+    TrackId, Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_srt,
 };
 
 use crate::i18n::{Lang, TextKey, tr};
@@ -551,6 +552,89 @@ fn render_playback_section(
         }
     });
 
+    // Speed Ramp, Reverse & Freeze Frame controls (Phase 5)
+    let (has_ramp, is_reversed, is_video) = state
+        .active_project()
+        .clip(clip_id)
+        .map(|c| (c.speed_ramp.is_some(), c.reversed, c.kind == ClipKind::Video))
+        .unwrap_or((false, false, false));
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let ramp_btn = egui::Button::new(
+            RichText::new(tr(lang, TextKey::SpeedRampHero))
+                .size(10.5)
+                .color(if has_ramp {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_PRIMARY
+                }),
+        )
+        .fill(if has_ramp {
+            theme::BG_ELEVATED
+        } else {
+            theme::BG_SURFACE
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if has_ramp { theme::ACCENT } else { theme::BORDER },
+        ));
+        if ui.add(ramp_btn).clicked() {
+            let cid_r = clip_id.clone();
+            state.commit_edit("Toggle Speed Ramp", |p| {
+                if has_ramp {
+                    p.set_clip_speed_ramp(&cid_r, None, Some(1.0));
+                } else if let Some(c) = p.clip(&cid_r).cloned() {
+                    let s0 = (c.source_start_us as f64) / (MICROS_PER_SEC as f64);
+                    let s1 = ((c.source_start_us + c.source_span_us()) as f64) / (MICROS_PER_SEC as f64);
+                    p.set_clip_speed_ramp(&cid_r, Some(SpeedRamp::hero_slowmo(s0, s1)), Some(0.5));
+                }
+            });
+        }
+
+        let rev_btn = egui::Button::new(
+            RichText::new(tr(lang, TextKey::ReverseClip))
+                .size(10.5)
+                .color(if is_reversed {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_PRIMARY
+                }),
+        )
+        .fill(if is_reversed {
+            theme::BG_ELEVATED
+        } else {
+            theme::BG_SURFACE
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if is_reversed { theme::ACCENT } else { theme::BORDER },
+        ));
+        if ui.add(rev_btn).clicked() {
+            let cid_rev = clip_id.clone();
+            state.commit_edit("Reverse Clip", |p| {
+                p.reverse_clip(&cid_rev);
+            });
+        }
+
+        if is_video {
+            let frz_btn = egui::Button::new(
+                RichText::new(tr(lang, TextKey::FreezeFrame))
+                    .size(10.5)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER));
+            if ui.add(frz_btn).clicked() {
+                let cid_frz = clip_id.clone();
+                let at_us = state.playhead_us;
+                state.commit_edit("Insert Freeze Frame", |p| {
+                    let _ = p.insert_freeze_frame(&cid_frz, at_us, 2 * MICROS_PER_SEC);
+                });
+            }
+        }
+    });
+
     if let Some(aid) = audio_clip_id {
         let mut gain = current_gain_db;
         let aid_owned = aid.clone();
@@ -568,6 +652,35 @@ fn render_playback_section(
                 }
             },
         );
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(tr(lang, TextKey::NormalizeLufs)).size(10.5))
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                )
+                .clicked()
+            {
+                let pcm_map = state.asset_cache.audio_pcm.clone();
+                state.commit_edit("Normalize -14 LUFS", |p| {
+                    let _ = normalize_project_loudness(p, &pcm_map, -14.0);
+                });
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(tr(lang, TextKey::AutoDuckBgm)).size(10.5))
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                )
+                .clicked()
+            {
+                state.commit_edit("Auto Duck BGM", |p| {
+                    let _ = apply_dialogue_ducking(p, -14.0);
+                });
+            }
+        });
     }
 }
 
@@ -591,7 +704,7 @@ fn render_transform_section(
             if let Some(c) = p.clip_mut(&cid) {
                 let mut t = c.transform.unwrap_or_default();
                 t.scale = v;
-                c.transform = (!t.is_identity()).then_some(t);
+                c.transform = (!t.is_identity() || t.zoom.is_some()).then_some(t);
             }
         },
     );
@@ -609,7 +722,7 @@ fn render_transform_section(
             if let Some(c) = p.clip_mut(&cid) {
                 let mut t = c.transform.unwrap_or_default();
                 t.x = v;
-                c.transform = (!t.is_identity()).then_some(t);
+                c.transform = (!t.is_identity() || t.zoom.is_some()).then_some(t);
             }
         },
     );
@@ -627,10 +740,69 @@ fn render_transform_section(
             if let Some(c) = p.clip_mut(&cid) {
                 let mut t = c.transform.unwrap_or_default();
                 t.y = v;
-                c.transform = (!t.is_identity()).then_some(t);
+                c.transform = (!t.is_identity() || t.zoom.is_some()).then_some(t);
             }
         },
     );
+
+    // Animated Zoom Motion selector (Static / Zoom In / In & Out / Zoom Out)
+    let active_mode = transform.zoom.map(|z| z.mode);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::ZoomMotion))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let opts: [(Option<ZoomMode>, TextKey); 4] = [
+            (None, TextKey::ZoomNone),
+            (Some(ZoomMode::ZoomIn), TextKey::ZoomIn),
+            (Some(ZoomMode::InOut), TextKey::ZoomInOut),
+            (Some(ZoomMode::ZoomOut), TextKey::ZoomOut),
+        ];
+        for (mode_opt, lbl_key) in opts {
+            let active = active_mode == mode_opt;
+            let btn = egui::Button::new(
+                RichText::new(tr(lang, lbl_key))
+                    .size(10.5)
+                    .color(if active {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+            )
+            .fill(if active {
+                theme::BG_ELEVATED
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if active { theme::ACCENT } else { theme::BORDER },
+            ));
+            if ui.add(btn).clicked() {
+                let cid_z = clip_id.clone();
+                state.commit_edit("Set Zoom Motion", |p| {
+                    if let Some(c) = p.clip_mut(&cid_z) {
+                        let len_s = (c.duration_us as f64) / (MICROS_PER_SEC as f64);
+                        let mut t = c.transform.unwrap_or_default();
+                        match mode_opt {
+                            None => t.zoom = None,
+                            Some(m) => {
+                                if (t.scale - 1.0).abs() < 1e-4 {
+                                    t.scale = 1.25;
+                                }
+                                t.zoom = Some(ZoomMove::starter(m, len_s));
+                            }
+                        }
+                        c.transform = (!t.is_identity() || t.zoom.is_some()).then_some(t);
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn render_color_section(

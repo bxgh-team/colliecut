@@ -457,12 +457,14 @@ fn main() -> anyhow::Result<()> {
                     scale: 1.26,
                     x: 0.0,
                     y: 0.02,
+                    zoom: None,
                 }
             } else {
                 ClipTransform {
                     scale: 1.18,
                     x: 0.0,
                     y: -0.015,
+                    zoom: None,
                 }
             });
         } else if clip.kind == ClipKind::Audio {

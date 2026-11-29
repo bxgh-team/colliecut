@@ -3,6 +3,7 @@ pub mod history;
 pub mod id;
 pub mod io;
 pub mod model;
+pub mod motion;
 pub mod ops;
 pub mod time;
 
@@ -20,4 +21,5 @@ pub use model::{
     MediaAsset, MediaKind, PROJECT_SCHEMA_VERSION, Project, Rgba, TextStyle, Track, TrackKind,
     Transition, TransitionKind, db_to_linear,
 };
+pub use motion::{SpeedRamp, ZoomMode, ZoomMove};
 pub use ops::{ActiveAudioClip, ActiveVideoLayer, TransitionSpan};

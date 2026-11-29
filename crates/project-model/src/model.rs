@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::captions::{CaptionFix, CaptionTrack, Transcript};
 use crate::id::{AssetId, ClipId, LinkId, MarkerId, TrackId};
-use crate::time::{FrameRate, Micros};
+use crate::motion::{SpeedRamp, ZoomMove};
+use crate::time::{FrameRate, MICROS_PER_SEC, Micros};
 
 /// Current persisted JSON project schema version.
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
@@ -278,7 +279,7 @@ impl ColorGrade {
     }
 }
 
-/// Scale and normalized pan offset for visual clips.
+/// Scale, normalized pan offset, and optional animated [`ZoomMove`] for visual clips.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClipTransform {
     #[serde(default = "default_one_f32")]
@@ -287,6 +288,9 @@ pub struct ClipTransform {
     pub x: f32,
     #[serde(default)]
     pub y: f32,
+    /// Optional smooth push-in / pull-out / in-and-out animation between full frame and this framing.
+    #[serde(default)]
+    pub zoom: Option<ZoomMove>,
 }
 
 impl Default for ClipTransform {
@@ -295,6 +299,7 @@ impl Default for ClipTransform {
             scale: 1.0,
             x: 0.0,
             y: 0.0,
+            zoom: None,
         }
     }
 }
@@ -302,6 +307,22 @@ impl Default for ClipTransform {
 impl ClipTransform {
     pub fn is_identity(&self) -> bool {
         (self.scale - 1.0).abs() < 1e-6 && self.x.abs() < 1e-6 && self.y.abs() < 1e-6
+    }
+
+    /// Evaluates the effective static transform at `clip_offset_us` from clip start, applying any
+    /// active [`ZoomMove`] animation.
+    pub fn evaluate_at_us(&self, clip_offset_us: Micros) -> Self {
+        let Some(zoom) = self.zoom else {
+            return *self;
+        };
+        let u_secs = (clip_offset_us.max(0) as f64) / (MICROS_PER_SEC as f64);
+        let amt = zoom.amount_at(u_secs) as f32;
+        Self {
+            scale: 1.0 + (self.scale - 1.0) * amt,
+            x: self.x * amt,
+            y: self.y * amt,
+            zoom: None,
+        }
     }
 }
 
@@ -405,6 +426,15 @@ pub struct Clip {
     /// Whether transcript-derived captions are enabled for this clip.
     #[serde(default)]
     pub captioned: bool,
+    /// Optional source-time log-eased speed ramp curve.
+    #[serde(default)]
+    pub speed_ramp: Option<SpeedRamp>,
+    /// When `true`, plays the clip's source window in reverse.
+    #[serde(default)]
+    pub reversed: bool,
+    /// When `Some(src_us)`, holds a single frozen source video frame across the clip's duration.
+    #[serde(default)]
+    pub freeze_frame_us: Option<Micros>,
 }
 
 impl Clip {
@@ -440,6 +470,9 @@ impl Clip {
             transform: None,
             transition_in: None,
             captioned: false,
+            speed_ramp: None,
+            reversed: false,
+            freeze_frame_us: None,
         }
     }
 
@@ -457,22 +490,59 @@ impl Clip {
         }
     }
 
-    /// Amount of source media consumed across this clip's duration.
+    /// Amount of source media consumed across this clip's duration (honoring `speed_ramp` and `freeze_frame_us`).
     pub fn source_span_us(&self) -> Micros {
+        if self.freeze_frame_us.is_some() {
+            return 0;
+        }
+        if let Some(ramp) = self.speed_ramp {
+            let s0 = (self.source_start_us.max(0) as f64) / (MICROS_PER_SEC as f64);
+            let dt = (self.duration_us.max(0) as f64) / (MICROS_PER_SEC as f64);
+            let s1 = ramp.source_after(s0, dt, self.clamped_speed());
+            return ((s1 - s0) * (MICROS_PER_SEC as f64)).round().max(0.0) as Micros;
+        }
         ((self.duration_us as f64) * self.clamped_speed())
             .round()
             .max(0.0) as Micros
     }
 
-    /// Source media timestamp corresponding to `timeline_us`.
+    /// Source media timestamp corresponding to `timeline_us` (honoring `freeze_frame_us`,
+    /// `speed_ramp`, and `reversed`).
     pub fn source_time_at_us(&self, timeline_us: Micros) -> Micros {
+        if let Some(frozen) = self.freeze_frame_us {
+            return frozen.max(0);
+        }
         let offset_us = timeline_us.saturating_sub(self.start_us);
-        let source_offset = ((offset_us as f64) * self.clamped_speed()).round() as Micros;
-        self.source_start_us.saturating_add(source_offset).max(0)
+        let forward_src = if let Some(ramp) = self.speed_ramp {
+            let s0 = (self.source_start_us.max(0) as f64) / (MICROS_PER_SEC as f64);
+            let dt = (offset_us as f64) / (MICROS_PER_SEC as f64);
+            (ramp.source_after(s0, dt, self.clamped_speed()) * (MICROS_PER_SEC as f64))
+                .round()
+                .max(0.0) as Micros
+        } else {
+            let source_offset = ((offset_us as f64) * self.clamped_speed()).round() as Micros;
+            self.source_start_us.saturating_add(source_offset).max(0)
+        };
+
+        if self.reversed {
+            let span = self.source_span_us();
+            let src_end = self.source_start_us.saturating_add(span);
+            let progress = forward_src.saturating_sub(self.source_start_us);
+            src_end.saturating_sub(progress).max(self.source_start_us)
+        } else {
+            forward_src
+        }
     }
 
-    /// Converts a source-media span to timeline microseconds at this clip's speed.
+    /// Converts a source-media span to timeline microseconds at this clip's speed / speed ramp.
     pub fn timeline_span_for_source_us(&self, source_span_us: Micros) -> Micros {
+        if let Some(ramp) = self.speed_ramp {
+            let s0 = (self.source_start_us.max(0) as f64) / (MICROS_PER_SEC as f64);
+            let s1 = s0 + (source_span_us.max(0) as f64) / (MICROS_PER_SEC as f64);
+            return (ramp.timeline_span(s0, s1, self.clamped_speed()) * (MICROS_PER_SEC as f64))
+                .round()
+                .max(0.0) as Micros;
+        }
         ((source_span_us as f64) / self.clamped_speed()).round() as Micros
     }
 
@@ -497,21 +567,38 @@ impl Clip {
         self.fade_out_us = self.fade_out_us.clamp(0, max_dur - self.fade_in_us);
     }
 
-    /// Internal head trim helper updating start, duration, source_start, and fades.
+    /// Internal head trim helper updating start, duration, source_start, zoom, and fades.
     pub(crate) fn trim_head_unchecked(&mut self, new_start_us: Micros) {
         let delta = new_start_us.saturating_sub(self.start_us);
-        let new_source = self.source_time_at_us(new_start_us);
+        let new_source = if self.reversed {
+            self.source_start_us
+        } else {
+            self.source_time_at_us(new_start_us)
+        };
         self.start_us = new_start_us.max(0);
         self.duration_us = self.duration_us.saturating_sub(delta).max(0);
-        if self.kind.uses_source() {
+        if self.kind.uses_source() && self.freeze_frame_us.is_none() && !self.reversed {
             self.source_start_us = new_source.max(0);
+        }
+        if let Some(ref mut xform) = self.transform
+            && let Some(ref mut zoom) = xform.zoom
+        {
+            zoom.shift(
+                (delta as f64) / (MICROS_PER_SEC as f64),
+                (self.duration_us as f64) / (MICROS_PER_SEC as f64),
+            );
         }
         self.clamp_fades();
     }
 
-    /// Internal tail trim helper updating duration and fades.
+    /// Internal tail trim helper updating duration, zoom, and fades.
     pub(crate) fn trim_tail_unchecked(&mut self, new_end_us: Micros) {
         self.duration_us = new_end_us.saturating_sub(self.start_us).max(0);
+        if let Some(ref mut xform) = self.transform
+            && let Some(ref mut zoom) = xform.zoom
+        {
+            zoom.fit((self.duration_us as f64) / (MICROS_PER_SEC as f64));
+        }
         self.clamp_fades();
     }
 }
