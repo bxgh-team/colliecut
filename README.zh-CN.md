@@ -5,32 +5,69 @@
 <h1 align="center">CollieCut</h1>
 
 <p align="center">
-  <strong>极简跨平台 Rust AI 视频剪辑器 · 原生支持 DeepSeek V4.1 多模态与 MCP</strong>
+  <strong>AI-Agent 原生可编程视频剪辑引擎 —— <em>实拍素材与多轨剪辑领域的 Remotion</em></strong><br>
+  声明式 <code>storyboard.json</code> 编译器 · 59 个 MCP 工具 · 4 大场景 Agent Skills · 16 款配音/去水印插件 · 60fps 实时审片 GUI
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/USER_GUIDE.zh-CN.md">完整使用手册</a> · <a href="docs/AI_AGENT_GUIDE.zh-CN.md">AI Agent 接入指南（57 工具 MCP）</a> · <a href="LICENSE">MIT 协议</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ FFmpeg 合规声明</a>
-</p>
-
-<p align="center">
-  <sub>深色应用图标预览：<a href="assets/colliecut-icon.png"><code>assets/colliecut-icon.png</code></a></sub>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/USER_GUIDE.zh-CN.md">完整使用手册</a> · <a href="docs/AI_AGENT_GUIDE.zh-CN.md">AI Agent 接入指南（59 工具 MCP）</a> · <a href="examples/declarative_promo.storyboard.json">声明式分镜示例</a> · <a href="LICENSE">MIT 协议</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ 合规声明</a>
 </p>
 
 ---
 
-## 核心特性
+## 为什么选择 CollieCut？
 
-- **零代理 4K 硬件编解码**：跨平台原生硬解与硬编（macOS VideoToolbox、Windows MediaFoundation / NVENC / QSV / AMF、Linux VAAPI / NVENC），H.264 软件回退采用 BSD-2-Clause 的 `libopenh264`，HEVC 仅使用硬件编码。
-- **8 款内置 3D 胶片 LUT**：基于 `wgpu` 的实时 GPU 调色与合成引擎，内置 8 款电影感预设（`Warm film`、`Golden hour`、`Film print`、`Teal and orange`、`Pastel`、`Bleach bypass`、`Mono`、`Cool night`），支持曝光、对比度、饱和度、色温、暗角与文字叠加。
-- **磁性时间线体验**：非破坏性 `.ccut.json` 工程文件、磁性吸附参考线、剃刀/分割、波纹删除、拖动播放头实时时间码胶囊、视频胶片缩略图与对称音频波形。
-- **原生 DeepSeek V4.1 与 OpenAI 兼容 Magic AI（`✦ Magic`）**：多模态智能剪辑助手，内置 **Draft 隔离草稿预览**、SQLite FTS5 视觉画面笔记索引、`@` 片段引用，以及 **一键应用 / 撤销**。
-- **离线 FFT 卡点自动剪辑**：纯本地节拍检测与能量分析（`media-analyzer` + `auto-planner`），无需上传素材即可一键按音乐节拍自动卡点成片。
-- **内置本地 MCP 服务（`Streamable HTTP` + `--mcp` Stdio 桥接）**：内置本地 HTTP MCP 服务（`http://127.0.0.1:17865/mcp`），并支持通过 `colliecut --mcp` 接入 Claude Desktop、Cursor 等外部 AI Agent。
-- **清晰的开源协议边界**：CollieCut 主体采用 **MIT 协议**，以动态链接方式调用 **LGPL-2.1+ FFmpeg** 共享库，运行时与发行包严格禁止 `libx264` / `libx265` 等 GPL 依赖。
+代码动效框架（如 Remotion）擅长用前端代码画图表和动态字幕，而传统 GUI 剪辑软件（剪映、Premiere、达芬奇）强依赖人工逐帧拖拽。**CollieCut 用单个 MIT 开源的 Rust + `wgpu` 引擎，直接打通实拍视频素材与 AI 编程智能体（Claude Code、Cursor、Codex、Antigravity）**：
+
+- **声明式 `storyboard.json` 编译器（`--build` 与 MCP `apply_storyboard`）**：用一份可纳入 Git 版本管理的 JSON 声明旁白文案与情感指令、镜头起止点、GPU 去水印坐标、3D 胶片 LUT、转场、标题、BGM 自动闪避与卡拉 OK 字幕，确定性编译成片，**工程级保证配音零重叠**并自动完成 `-14 LUFS` 响度母带。
+- **`0.1` 归一化 UV 网格接触表（`--contact-sheet --grid` 与 `look_at_media`）**：直接给视觉大模型输出带 `.2/.4/.6/.8` 琥珀网格与 `.5` 中心十字线的抽帧图，一次看图即可精准读出水印 `[x, y, w, h]` 与标题位置，告别盲猜坐标。
+- **59 个原子 MCP 工具 + 4 大场景 Skills 矩阵**：一条命令完成环境诊断、Skills 安装与 MCP 接入（`--doctor` / `--install-skills` / `--install-mcp`），内置商业宣传片、口播/播客竖屏切片、通用成片剪辑以及 Remotion 动效混剪 4 套专业工作流。
+- **16 款开放 TTS 与 GPU 去水印插件生态**：原生支持本地 SOTA 开源语音模型（**Qwen3-TTS 1.7B MLX** 自然语言情感控制、**Kokoro-82M MLX**、**Chatterbox Turbo**、**CosyVoice**、**IndexTTS2**、**Fish Speech**）、**Edge Neural**、**阿里云百炼**，以及 **60fps WGSL GPU 边缘修复 / 柔化模糊 / 马赛克去水印**。
+- **60fps 伴随审片 GUI（`--watch` 热重载 + 监视器画布 Gizmo）**：在 Claude Code / Cursor 旁边开一个 `colliecut --project edit.ccut.json --watch` 窗口，AI 每次重新编译或调用 MCP 都会实时热重载；审核时可直接在 60fps 预览画面上拖拽移动/缩放去水印框和标题位置，松手即 1 步原子撤销。
+- **零代理 4K 硬解硬编 & 严格 MIT + LGPL-2.1+ 边界**：跨平台原生硬件加速（VideoToolbox / MediaFoundation / NVENC / VAAPI），动态链接 LGPL FFmpeg 8.1+（零 `libx264`/`libx265` GPL 依赖），支持导出 FCPXML v1.10、CMX 3600 EDL、SRT 与 ASS。
 
 ---
 
-## 快速开始
+## 30 秒 AI Agent & 开发者极速上手
+
+```bash
+# 1. 输出 JSON 格式环境诊断（GPU、ASR、MLX 运行时、16 款插件就绪状态与推荐配音引擎）
+colliecut --doctor
+
+# 2. 一键安装全部 4 套官方剪辑 Skills 到 ~/.agents/skills/（以及 ~/.claude/skills/）
+colliecut --install-skills
+
+# 3. 一键注册 CollieCut 59 工具 MCP 到 Claude Code / Cursor / Codex / Antigravity
+colliecut --install-mcp all
+
+# 4. 抽帧并叠加 0.1 归一化 UV 坐标网格（精准读出水印 Delogo [x, y, w, h]）
+colliecut --contact-sheet raw_clip.mp4 --count 6 --grid --out audit_grid.jpg
+
+# 5. 一条命令编译声明式分镜 -> .ccut.json + .srt + 视觉自检修复 + 硬件编码 1080p MP4
+colliecut --build examples/declarative_promo.storyboard.json \
+  --critique-fix \
+  --save-out promo.ccut.json \
+  --srt promo.srt \
+  --render promo.mp4
+
+# 6. 启动 60fps 伴随审片 GUI（监听文件热重载 + 画布直接拖拽去水印框与标题）
+colliecut --project promo.ccut.json --watch
+```
+
+---
+
+## 4 大场景 AI Skills 矩阵（`skills/`）
+
+| Skill | 适用场景 | 核心工作流 |
+| --- | --- | --- |
+| [`colliecut-video-editor`](skills/colliecut-video-editor/SKILL.md) | 通用商业短片、纪录片、Vlog 与社媒成片 | `--doctor` 预检 -> `--contact-sheet --grid` 网格审片 -> 关键决策确认 -> `storyboard.json` 声明式编译 -> 视觉与音频质检 |
+| [`colliecut-product-promo`](skills/colliecut-product-promo/SKILL.md) | SaaS / App / 开源项目 30–50 秒发布宣传片 | 三幕式商业节奏（Hook / 产品实证 / 品牌尾板）、录屏去死寂帧、Qwen3-TTS 情感指令、`-14 LUFS` 混音 |
+| [`colliecut-talking-head`](skills/colliecut-talking-head/SKILL.md) | 口播、播客、访谈、教程与 9:16 竖屏短视频 | WhisperKit/Whisper 语音转写、`cut_silences` 剪静音与语气词、主体追踪 `auto_reframe(9:16)`、逐字高亮卡拉 OK 字幕 |
+| [`colliecut-remotion-bridge`](skills/colliecut-remotion-bridge/SKILL.md) | Remotion / HTML 数据动效 + 实拍镜头混剪 | 动效卡与实拍镜头混编、`V2` 圆角画中画 / WGSL 绿幕抠像，实拍独立挂载 LUT 不污染品牌色 |
+
+---
+
+## 从源码构建
 
 ### 环境要求
 
@@ -40,147 +77,67 @@
 ### macOS（Apple Silicon / Intel）
 
 ```bash
-# 1. 安装 FFmpeg（本地开发；正式发版请使用严格 LGPL 编译的 FFmpeg）
 brew install ffmpeg pkg-config
-
-# 2. 编译并启动 CollieCut
 cargo run --release -p app-egui --bin colliecut
-```
-
-直接打开已有工程：
-
-```bash
-./target/release/colliecut --project /path/to/project.ccut.json
 ```
 
 ### Windows（x64）
 
 ```powershell
-# 1. 自动下载并校验严格 LGPL 版 FFmpeg 8.x 动态库至 vendor\ffmpeg-win64-lgpl
 .\scripts\setup-windows-ffmpeg-lgpl.ps1
-
-# 2. 设置编译与运行环境变量
 $env:FFMPEG_DIR = "$PWD\vendor\ffmpeg-win64-lgpl"
 $env:PATH = "$PWD\vendor\ffmpeg-win64-lgpl\bin;$env:PATH"
-
-# 3. 编译并启动 CollieCut
 cargo run --release -p app-egui --bin colliecut
 ```
 
 ### Linux（x64）
 
 ```bash
-# 1. 安装 FFmpeg 动态开发库与依赖（以 Debian/Ubuntu 为例）
 sudo apt-get update && sudo apt-get install -y \
   pkg-config libavcodec-dev libavformat-dev libavutil-dev \
   libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev \
   libasound2-dev libxkbcommon-dev libwayland-dev
-
-# 2. 编译并启动 CollieCut
 cargo run --release -p app-egui --bin colliecut
 ```
 
 ---
 
-## DeepSeek V4.1 与 MCP 配置
+## 伴随审片 GUI 快捷键速查
 
-### Magic AI（`✦ Magic`）设置
-
-在应用内按 `⌘,`（Windows/Linux 为 `Ctrl+,`）打开设置，或在环境变量中配置 `DEEPSEEK_API_KEY`：
-
-- **服务商预设**：`DeepSeek V4.1`（也兼容任意 OpenAI 格式接口）
-- **Base URL**：`https://api.deepseek.com/v1`
-- **默认模型**：`deepseek-flash`
-- **密钥环境变量**：`DEEPSEEK_API_KEY`
-
-### MCP 客户端接入（Claude Desktop / Cursor）
-
-CollieCut 运行时会在 `http://127.0.0.1:17865/mcp` 启动本地 Streamable HTTP MCP 服务。
-对于 **Claude Desktop** 或 **Cursor** 等 stdio MCP 客户端，可直接配置 `colliecut --mcp`（自动桥接到正在运行的窗口，或通过 `--project` 独立操作工程文件）：
-
-```json
-{
-  "mcpServers": {
-    "colliecut": {
-      "command": "/path/to/colliecut",
-      "args": ["--mcp"]
-    }
-  }
-}
-```
-
-`--mcp` 可选参数：
-- `--project /path/to/edit.ccut.json` — 无界面独立打开并编辑指定工程
-- `--mcp-endpoint http://127.0.0.1:17865/mcp` — 自定义本地 HTTP 桥接地址
-
----
-
-## 快捷键速查
-
-在 CollieCut 中随时按 `?`、`F1` 或 `⌘/`（`Ctrl+/`）可打开交互式快捷键速查表。
+在 CollieCut 窗口内随时按 `?`、`F1` 或 `⌘/`（Windows/Linux 为 `Ctrl+/`）可打开交互式快捷键速查表。
 
 | 分类 | 快捷键（macOS / Win & Linux） | 功能 |
 | --- | --- | --- |
-| **播放与导航** | `Space` | 播放 / 暂停 |
-| | `J` / `K` / `L` | 倒放 / 暂停 / 快进穿梭 |
-| | `←` / `→` | 后退 / 前进一帧 |
-| | `↑` / `↓` | 跳转到上一个 / 下一个剪辑点 |
-| | `Home` / `End` | 跳转到时间线开头 / 结尾 |
-| **剪辑工具** | `V` / `B` | 选择工具 / 剃刀工具 |
-| | `S` / `N` | 播放头处分割 / 开关磁性吸附 |
-| | `Del` / `⇧Del`（`Shift+Del`） | 删除 / 波纹删除 |
-| | `⌘D`（`Ctrl+D`） | 复制选中片段 |
-| | `I` / `O` / `⌥X`（`Alt+X`） | 设为入点 / 设为出点 / 清除区间 |
-| | `M` | 添加时间线标记 |
-| **时间线缩放** | `⌘+` / `⌘-`（`Ctrl+=` / `Ctrl+-`） | 放大 / 缩小时间线 |
-| | `⌘0`（`Ctrl+0`） | 缩放至适配全片 |
-| | `⌘ + 滚轮`（`Ctrl + 滚轮`） | 滚轮平滑缩放 |
-| **工程与 AI** | `⌘N` / `⌘O` / `⌘I`（`Ctrl+N/O/I`） | 新建工程 / 打开工程 / 导入素材 |
-| | `⌘S` / `⌘⇧S` / `⌘E`（`Ctrl+S/Shift+S/E`） | 保存 / 另存为 / 导出视频 |
-| | `⌘Z` / `⌘⇧Z`（`Ctrl+Z/Shift+Z`） | 撤销 / 重做 |
-| | `⌘K`（`Ctrl+K`） | 打开/关闭 `✦ Magic` AI 面板 |
-| | `⌘,`（`Ctrl+,`） | 打开设置 |
-| | `?` / `F1` / `⌘/`（`Ctrl+/`） | 打开快捷键帮助窗口 |
+| **播放与导航** | `Space` / `J` `K` `L` | 播放/暂停 · 倒放/暂停/快进穿梭 |
+| | `←` / `→` · `↑` / `↓` | 逐帧步进 · 跳转上/下一个剪辑点 |
+| **剪辑工具** | `V` / `B` / `S` / `N` | 选择 · 剃刀 · 播放头分割 · 磁性吸附 |
+| | `Del` / `⇧Del` · `⌘D` | 删除 / 波纹删除 · 复制选中片段 |
+| | `I` / `O` / `⌥X` · `M` | 入/出点区间 · 清除区间 · 添加标记 |
+| **工程与 AI** | `⌘N` / `⌘O` / `⌘I` / `⌘S` / `⌘E` | 新建 · 打开 · 导入 · 保存 · 导出 |
+| | `⌘Z` / `⌘⇧Z` · `⌘K` · `⌘,` | 撤销/重做 · 打开/关闭 `✦ Magic` 面板 · 设置 |
 
 ---
 
 ## LGPL 合规校验与跨平台打包
 
-CollieCut 严格遵循 **MIT 主程序 + LGPL-2.1+ FFmpeg 动态库** 边界（详见 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)）。
-
-### 运行 LGPL 合规检查
+CollieCut 严格遵循 **MIT 主程序 + LGPL-2.1+ FFmpeg 动态库** 边界（详见 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)）：
 
 ```bash
-# macOS / Linux：扫描运行时 Rust 源码，确保无 GPL 编码器候选
+# 校验源码与发行包不含 GPL 编码器（libx264/libx265）
 ./scripts/verify-lgpl.sh --source-only
-
-# 校验已打包的二进制/应用包与 FFmpeg 配置
 ./scripts/verify-lgpl.sh --binary target/dist/CollieCut.app --ffmpeg "$(which ffmpeg)"
+
+# macOS：构建自包含 CollieCut.app（含 LGPL Frameworks 与 skills/）与 .dmg
+./scripts/package-macos.sh --strict-lgpl
 ```
 
 ```powershell
-# Windows：校验运行时源码、FFmpeg -buildconf 及打包目录中的 DLL
-.\scripts\verify-lgpl.ps1 -FfmpegExe vendor\ffmpeg-win64-lgpl\bin\ffmpeg.exe -DistDir target\dist\CollieCut-win64-portable
-```
-
-### 构建跨平台发行包
-
-```bash
-# macOS：构建自包含 CollieCut.app（自动打包 Frameworks、install_name_tool 重写路径并签名）与 .dmg
-./scripts/package-macos.sh                 # 生成 target/dist/CollieCut.app 与 CollieCut-macos-arm64.dmg
-./scripts/package-macos.sh --no-dmg        # 仅生成 .app 应用包
-./scripts/package-macos.sh --strict-lgpl   # 若链接了 libx264/libx265 则直接报错
-```
-
-```powershell
-# Windows：生成绿色免安装便携 ZIP，并可选调用 Inno Setup 生成安装程序
-.\scripts\package-windows.ps1
+# Windows：生成便携 ZIP 与安装程序
 .\scripts\package-windows.ps1 -BuildInstaller
 ```
 
 ```bash
-# Linux：生成含启动脚本、LGPL .so 动态库、图标与 .desktop 菜单项的发行压缩包
-./scripts/package-linux.sh
+# Linux：生成自包含发行压缩包
 ./scripts/package-linux.sh --strict-lgpl
 ```
 

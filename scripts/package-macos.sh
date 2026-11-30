@@ -96,6 +96,12 @@ chmod 755 "${MACOS_DIR}/colliecut"
 cp "${ICNS_PATH}" "${RESOURCES_DIR}/colliecut.icns"
 cp "${REPO_ROOT}/LICENSE" "${RESOURCES_DIR}/LICENSE"
 cp "${REPO_ROOT}/THIRD_PARTY_LICENSES.md" "${RESOURCES_DIR}/THIRD_PARTY_LICENSES.md"
+if [[ -d "${REPO_ROOT}/skills" ]]; then
+    cp -R "${REPO_ROOT}/skills" "${RESOURCES_DIR}/skills"
+fi
+if [[ -d "${REPO_ROOT}/examples" ]]; then
+    cp -R "${REPO_ROOT}/examples" "${RESOURCES_DIR}/examples"
+fi
 
 cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
