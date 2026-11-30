@@ -1,107 +1,139 @@
 ---
 name: colliecut-video-editor
-description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, or producing promo/story/social videos using CollieCut (via MCP tools or CLI), from raw footage and creative brief to verified final render.
+description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, or producing promo/story/social videos using CollieCut (declarative storyboard.json, CLI, or 59 MCP tools), from raw footage and creative brief to verified final render.
 ---
 
-# CollieCut Film Editor Workflow
+# CollieCut AI-Native Video Editing Workflow
 
 ## Overview
 
-Think and work like a senior commercial film editor, not a blind script runner. Never drop raw footage straight onto a timeline without seeing every frame, never guess creative forks the user cares about, and never deliver a render without visually auditing the output frames.
+Think and work like a senior commercial film editor wielding a programmable Rust + GPU video compiler. Never drop raw footage blindly onto a timeline without seeing every frame, never guess watermark coordinates without the `0.1` UV grid, and never deliver a render without visually auditing the output.
 
-**Core principle:** Visual Audit -> Ask User on Ambiguous Creative Forks -> Voiceover-First Pacing -> Draft-Isolated Assembly -> Visual & Audio QC -> Delivery.
+**Core Loop:**
+`Preflight (--doctor)` -> `Visual Audit (--contact-sheet --grid)` -> `Decision Gates` -> `Declarative Storyboard (storyboard.json -> --build / apply_storyboard)` -> `Visual & Audio QC` -> `Delivery`
 
 ## When to Use
 
 - Turning raw clips, photos, or screen recordings into a promo, documentary, tutorial, vlog, or social reel in CollieCut.
-- Re-cutting, re-pacing, dubbing (TTS voiceover), removing watermarks (Delogo), or reframing (16:9 / 9:16 / 1:1) an existing `.ccut.json` project.
-- Driving CollieCut via its 58 MCP tools (`colliecut --mcp` or Streamable HTTP `http://127.0.0.1:<port>/mcp`).
+- Re-cutting, dubbing (TTS voiceover), removing watermarks (GPU Delogo), or reframing (16:9 / 9:16 / 1:1 / 4:5) an existing `.ccut.json` project.
+- Driving CollieCut headlessly via CLI (`colliecut --build`, `--contact-sheet`, `--doctor`) or live via its 59 MCP tools (`colliecut --mcp`).
 
-## Phase 1: Visual & Technical Footage Audit (Mandatory Before Planning)
+For specialized formats, also check sibling skills:
+- `colliecut-product-promo` — SaaS/app launch trailers & feature showcases.
+- `colliecut-talking-head` — podcast/interview silence removal, 9:16 auto-reframe & karaoke shorts.
+- `colliecut-remotion-bridge` — compositing Remotion/HTML motion graphics with real footage in CollieCut.
 
-Never pick timestamps from filenames or duration alone.
+## Phase 1: Preflight & Visual Footage Audit (Mandatory)
 
-1. Call `get_project`, `list_media`, and `list_plugins` first so you know the active sequence, imported assets, and which TTS / Delogo plugins are available on this machine.
-2. Import missing footage with `import_media`.
-3. Inspect **every candidate video and image** with `look_at_media` (requesting contact sheets) and `analyze_media` (motion peaks, scene cuts, BGM BPM beats).
-4. Record concise visual notes via `note_media` for each asset:
-   - Best hero timestamp windows (`start`–`end`) and camera motion.
-   - Technical defects: **burned-in subtitles**, **floating creator watermarks** (exact normalized `[x, y, w, h]` location), **letterbox bars**, **shaky frames**, or **duplicate files**.
-   - Audio usability: clean dialogue vs noisy wind/background chatter (mark noisy source audio to mute).
+Never pick timestamps or Delogo boxes from filenames alone.
+
+1. **Preflight environment & plugins:**
+   - CLI: run `colliecut --doctor` (returns JSON with GPU status, ASR backend, MLX runtime, `recommended_tts_plugin`, and all 16+ TTS/Delogo plugins).
+   - MCP: call `get_project`, `list_media`, and `list_plugins`.
+2. **Inspect every candidate clip with the `0.1` UV Coordinate Grid:**
+   - CLI:
+     ```bash
+     colliecut --contact-sheet <video.mp4> --count 6 --grid --out /tmp/clip_grid.jpg
+     ```
+     Then inspect `/tmp/clip_grid.jpg` directly with your image-reading tool.
+   - MCP: call `look_at_media(asset_id="<id>", frames=6, grid=true)` and `analyze_media(asset_id="<id>")`.
+3. **Read exact visual metadata from the gridded sheet:**
+   - Best hero timestamp windows (`source_start` / duration) and camera motion.
+   - **Exact normalized `[x, y, w, h]` Delogo coordinates** directly off the `.2/.4/.6/.8` amber grid & `.5` cyan centerlines (e.g., top-right corner logo = `x: 0.80, y: 0.02, w: 0.19, h: 0.10`).
+   - Burned-in bottom subtitles (note whether to overscan crop with `scale: 1.18..1.35, y: 0.04`).
+   - Record notes via `note_media` when working in an MCP session.
 
 ## Phase 2: Interactive Decision Gates (Ask Before Deciding)
 
-Whenever a creative, aesthetic, or provider choice cannot be inferred unambiguously from the user's request, **stop and ask the user** (using structured multiple-choice options with a clear recommendation) before editing.
+Whenever a creative or provider fork is unspecified by the user, **combine all open gates into one concise multiple-choice round** before compiling:
 
-**Mandatory Decision Gates:**
-
-| Gate | Ask the user when unspecified | Recommended default |
+| Gate | Ask when unspecified | Recommended default |
 |---|---|---|
-| **Narrative & Structure** | Promo vs documentary vs tutorial? Include live editing UI / screen demo or pure footage? Target length? | 3-Act structure (Hook / Body / Brand Endcard), 30–45s |
-| **Aspect Ratio & Platform** | 16:9 landscape (YouTube/Bilibili) vs 9:16 vertical (Douyin/Reels/Shorts) vs 1:1? | 16:9 1080p for product promos; 9:16 for vertical feeds |
-| **Voiceover Engine & Persona** | Inspect `list_plugins(category="tts")` and offer available options: **`qwen3_tts_mlx`** (local Apache 2.0 Qwen3-TTS 1.7B with natural-language `instruct` emotion control — #1 local SOTA on Apple Silicon), **`kokoro_tts_mlx`** (ultra-fast 82M local neural), **`cosyvoice_local`** / **`indextts2_local`** / **`fish_speech_local`** (local open-source servers), **`chatterbox_mlx`**, `edge_neural`, `aliyun_dashscope` (CosyVoice v2), or `local_system`. | `custom_plugin` (`plugin_id="qwen3_tts_mlx"`, `voice="Uncle_Fu"` or `"Vivian"`, with tailored `instruct` emotion prompt) when installed; otherwise `aliyun_dashscope` or `edge_neural` |
-| **Watermark & Subtitle Policy** | If footage has floating watermarks or burned-in bottom captions: apply GPU Delogo (`edge_inpaint` / `soft_blur` / `mosaic`), subtle overscan crop (`scale: 1.15–1.38`), or external AI plugin? | `gpu_delogo` (`edge_inpaint`) for floating logos + clean overscan crop for bottom text |
-| **Visual Look & Pacing** | Film Look preset (`kodak2383`, `cinematic`, `warm_golden`, `fuji_velvia`, etc.), caption style (`word_highlight` karaoke vs clean lower-third), and BGM energy? | `kodak2383` or `warm_golden`, karaoke captions, upbeat ducked BGM |
+| **Narrative & Length** | Promo vs documentary vs tutorial? Target duration? | 3-Act structure (Hook / Body / Endcard), 30–45s |
+| **Aspect Ratio** | 16:9 landscape vs 9:16 vertical vs 1:1 square? | 16:9 1080p for promos/demos; 9:16 for vertical feeds |
+| **Voiceover Engine** | Offer currently `ready: true` TTS plugins from `--doctor` / `list_plugins` (`qwen3_tts_mlx`, `kokoro_tts_mlx`, `edge_neural`, `aliyun_dashscope`, `cosyvoice_local`, `indextts2_local`, `fish_speech_local`). | `recommended_tts_plugin` from `--doctor` (prefer `qwen3_tts_mlx` with tailored `instruct` emotion prompt on Apple Silicon) |
+| **Watermark & Subtitle Cleanup** | GPU Delogo (`edge_inpaint` / `soft_blur` / `mosaic`) vs subtle overscan crop? | `edge_inpaint` for corner/floating logos + gentle crop for burned-in subtitles |
+| **Color Look & Captions** | Film look (`golden_hour`, `kodak_2383`, `cinematic`, `fuji_velvia`, etc.) & karaoke captions? | `golden_hour` or `kodak_2383`, karaoke captions on, `-14 LUFS` + `-10 dB` ducked BGM |
 
-Skip any gate the user already answered explicitly. Combine remaining open gates into **one concise round of questions** rather than interrogating turn by turn.
+Skip any gate the user already answered explicitly.
 
-## Phase 3: Storyboard & Voiceover-First Pacing
+## Phase 3: Declarative Storyboard-First Assembly (Preferred)
 
-1. Draft a beat sheet mapping **Act -> Visual Shot (exact source in/out) -> On-Screen Text / Karaoke Line -> Voiceover Script -> Duration**.
-2. **Audio leads picture:** When producing narrated videos, generate all voiceover segments FIRST with `generate_tts` (recording exact `duration` of each WAV), then size and cut visual shots to breathe around the real narration duration!
-   - Never let two voiceover clips overlap on `A1`/`A2`. Leave `0.25s–0.50s` of rhythmic breathing room between narrative beats.
-   - Keep each voiceover sentence punchy (8–18 Chinese characters or 6–14 English words per shot) so captions stay readable on a single line.
+Instead of issuing 40+ error-prone imperative timeline tool calls, author a single Git-versionable **`storyboard.json`** and compile it deterministically with **guaranteed zero voiceover overlap**:
 
-## Phase 4: Draft-Isolated Assembly (58 MCP Tools)
+```json
+{
+  "name": "My Film",
+  "aspect": "16:9",
+  "fps": 60,
+  "look": "golden_hour",
+  "tts": {
+    "provider": "custom_plugin",
+    "plugin_id": "qwen3_tts_mlx",
+    "voice": "Vivian",
+    "speed": 1.05,
+    "instruct": "温暖克制的商业宣传片解说女声，吐字清晰"
+  },
+  "bgm": { "path": "./bgm.mp3", "gain_db": -12.0, "fade_in": 0.4, "fade_out": 1.2 },
+  "captions": { "enabled": true, "size": 48, "y": 0.86, "highlight": true },
+  "normalize_lufs": -14.0,
+  "duck_bgm_db": -10.0,
+  "beats": [
+    {
+      "marker": "Act 1 Hook",
+      "lead_pad": 0.18,
+      "tail_breath": 0.35,
+      "voiceover": "一份 JSON 分镜，直接编译出 60 帧电影感成片。",
+      "title": { "text": "CollieCut", "size": 68, "x": 0.5, "y": 0.16, "bold": true },
+      "shots": [
+        {
+          "path": "./hero.mp4",
+          "source_start": 12.0,
+          "scale": 1.08,
+          "zoom": "in",
+          "delogo": { "x": 0.80, "y": 0.02, "w": 0.19, "h": 0.10, "mode": "edge_inpaint" }
+        }
+      ]
+    }
+  ]
+}
+```
 
-1. Wrap major edits in an isolated draft: `begin_draft` -> pass `?draft=<token>` on every edit -> `commit_draft` (1 atomic Undo step for the user).
-2. **Track discipline:**
-   - `V1`: Primary visual montage (exact `source_start` / `duration`, zero accidental black gaps).
-   - `V2`: Picture-in-Picture, graphic overlays, lower-third title cards, or endcard overlays.
-   - `A1`: Original dialogue or muted source audio (`set_track(track="A1", muted=true)` when raw camera audio conflicts with narration).
-   - `A2`: Clean voiceover narration (`generate_tts` with `enable_captions: true`, `duck_bgm: true`).
-   - `A3`: BGM music bed (aligned to BPM beats via `analyze_media` + `set_marker`, fade in/out via `set_audio`).
-3. **Framing & Watermark Cleanup:**
-   - Remove floating corner/mid-frame logos with `set_effects`:
-     ```json
-     {
-       "clip_id": "<id>",
-       "delogo": { "enabled": true, "x": 0.62, "y": 0.14, "w": 0.16, "h": 0.08, "feather": 0.014, "mode": "edge_inpaint" }
-     }
-     ```
-   - Crop burned-in bottom subtitles cleanly via `set_transform(scale=1.24..1.38, y=0.04..0.05)` while keeping subjects centered.
-4. **Transitions, Color & Mastering:**
-   - Apply cohesive color look (`set_grade`) across clips so cut-to-cut exposure and warmth match.
-   - Use motivated transitions (`cross_dissolve`, `whip_pan`, `zoom_blur`) sparingly on act boundaries — keep intra-act cuts crisp on the beat.
-   - Run `normalize_loudness(target_lufs=-14.0, duck_bgm_db=-10.0)` so dialogue sits forward and BGM ducks smoothly.
-   - Save project (`save_project`) before exporting.
+**Compile & Render in one step:**
+- **CLI:**
+  ```bash
+  colliecut --build storyboard.json \
+    --critique-fix \
+    --save-out project.ccut.json \
+    --srt subtitles.srt \
+    --render output.mp4
+  ```
+- **MCP (Live GUI or Draft-Isolated):**
+  Call `begin_draft` -> `apply_storyboard(storyboard_path="...")` -> fine-tune individual clips if needed (`set_keyframes`, `set_effects`, `set_title_style`) -> `commit_draft` (1 atomic Undo step!).
 
-## Phase 5: Mandatory Visual & Audio QC (Never Skip)
+**Pacing discipline:**
+- Voiceover leads picture automatically in `storyboard.json` (`beat_duration = lead_pad + actual_vo_duration + tail_breath`).
+- Keep each beat's line concise (8–22 Chinese characters or 6–15 English words) so captions remain crisp and readable.
+- Use `whip_pan` / `zoom_blur` only on Act transitions; use crisp cuts or `dissolve` inside an Act.
 
-Before claiming the edit is complete:
+## Phase 4: Mandatory Visual & Audio QC (Never Skip)
 
-1. Run `visual_critique(auto_fix=false)` to catch black gaps, clipping audio, overlapping narration, or unreadable caption contrast.
-2. Call `get_frame` (or inspect extracted frames from the rendered MP4) at **every act transition and every Delogo-treated shot** to visually verify:
-   - Watermarks and burned-in subtitles are genuinely gone (no misaligned delogo boxes or ghosting).
-   - Captions are crisp, legible, inside title-safe margins, and never colliding with on-screen titles.
-   - Transitions, UI demos, and endcards render cleanly with zero corrupted or blank frames.
-3. Verify exported media properties (`duration`, resolution, FPS, video/audio streams, `-14 LUFS` loudness) via `export_status` / probe.
+Before claiming completion:
 
-If any frame fails QC, fix the exact clip/coordinate/timing, re-render, and visually re-verify before delivering.
+1. Check the JSON report from `--build --critique-fix` (or call `visual_critique`) — ensure `critique_score >= 95` with zero gaps or clipping.
+2. Extract an audit contact sheet from the rendered `.mp4`:
+   ```bash
+   colliecut --contact-sheet output.mp4 --count 6 --out /tmp/final_audit.jpg
+   ```
+   Inspect `/tmp/final_audit.jpg` (or call `get_frame` at every act boundary & Delogo shot) and verify:
+   - Watermarks are genuinely erased (no ghost edges or shifted boxes).
+   - Titles and karaoke captions never collide and stay within safe margins.
+   - No blank/corrupted frames or awkward crop cutoffs.
+3. If anything is off, tweak the exact beat/coordinate in `storyboard.json`, re-run `--build`, and visually re-verify.
 
-## Phase 6: Delivery
+## Phase 5: Delivery
 
-Deliver cleanly with:
-- Final `.mp4` path + duration, resolution, FPS, audio mix summary.
-- Editable `.ccut.json` project path (and optional `.fcpxml` / `.srt` / `.ass` if requested).
-- Brief creative summary noting which TTS & Delogo plugins were used and what was verified in QC.
-
-## Common Mistakes to Avoid
-
-| Mistake | Fix |
-|---|---|
-| Using robotic OS `say` voice for a commercial promo | Check `list_plugins(category="tts")` and prefer `edge_neural`, `aliyun_dashscope`, or `local_neural` |
-| Guessing watermark box `[x, y, w, h]` without checking rendered output | Inspect the rendered frame via `get_frame` and refine `[x, y, w, h]` + `feather` |
-| Estimating narration duration before generating TTS | Generate TTS first, read actual `duration`, then lay out video clips |
-| Leaving raw camera chatter unmuted under voiceover | Mute source audio track (`set_track`) or set clip gain cleanly |
-| Assuming all shots in a folder are unique or subtitle-free | Visually inspect every asset via `look_at_media` first |
+Return cleanly to the user:
+- Final `.mp4` path + verified duration, resolution, FPS, loudness (`-14 LUFS`), and `critique_score`.
+- Editable `.ccut.json` + `storyboard.json` (so the user can tweak in the GUI or re-compile anytime) plus `.srt`/`.ass`/`.fcpxml` if generated.
+- Summary of which TTS/Delogo plugins were used and what was confirmed in visual QC.
