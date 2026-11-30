@@ -1,7 +1,7 @@
 # CollieCut v2.0 Complete User Guide
 
 > Minimalist, cross-platform Rust AI Video Editor (macOS / Windows / Linux) · MIT License + strict LGPL-2.1+ FFmpeg  
-> See also: [中文使用手册](USER_GUIDE.zh-CN.md) · [AI Agent Integration & 57-Tool MCP Guide](AI_AGENT_GUIDE.md)
+> See also: [中文使用手册](USER_GUIDE.zh-CN.md) · [AI Agent Integration & 58-Tool MCP Guide](AI_AGENT_GUIDE.md) · [Film Editor Skill](../skills/colliecut-video-editor/SKILL.md)
 
 ---
 
@@ -24,7 +24,7 @@
 
 ## 2. Workspace Overview
 
-- **Top Bar**: Project New / Open / Save, Undo / Redo, Canvas Aspect Presets (`16:9 1080p`, `16:9 4K`, `9:16 Vertical`, `1:1 Square`, `4:5 Portrait`), Language Toggle (`ZH` / `EN`), `✦ Magic` Drawer, Settings, Shortcut Help (`?`), and `Export`.
+- **Top Bar**: Project New / Open / Save, Undo / Redo, Canvas Aspect Presets (`16:9 1080p`, `16:9 4K`, `9:16 Vertical`, `1:1 Square`, `4:5 Portrait`), Language Toggle (`ZH` / `EN`), Telemetry HUD, **`Voice` (Pluggable TTS)**, **`Delogo` (One-Click GPU Watermark Removal)**, **`Plugins (N)` (Visual Plugin Center)**, `✦ Magic` Drawer, Shortcut Help (`?`), Settings (`⚙`), and `Export`.
 - **Media Bin (Left)**: `+ Import`, **`720p Proxy`** batch generator, quick-create buttons (**`Aa Text`** / **`■ Solid`** / **`♪ Voice` TTS**), full-text search (filenames + visual tags/manual notes + spoken transcripts), **`/`** paste bar for local paths or `http(s)://` URL downloads, Media Folders, and hover Source Preview.
 - **Monitor (Center)**: Real-time `wgpu` GPU preview (Metal / DirectX 12 / Vulkan), transport controls (`J/K/L`, frame step, In/Out `I/O`, Marker `M`), preview scale (`Auto` / `Half` / `Full`), live **Stereo L/R VU Meters**, and Telemetry HUD.
 - **Inspector (Right)**: Auto-opens for the selected clip — Playback (Speed, Hero Speed Ramp, Reverse, 2s Freeze Frame), Audio (`-14 LUFS` Normalize, Auto-Duck BGM), Transform (Scale, Pan, Zoom Move, **Opacity**, **6-Channel Bezier Keyframes** with easing curve selector), Color (8 built-in 3D Film LUTs, **Apple Log / S-Log3 / D-Log M IDT**, custom `.cube` 3D LUTs), Creative FX (Rotation, Vignette, Film Grain, Rounded PiP, Chroma Key), Transitions (`Dissolve`, `Whip Pan`, `Zoom Blur`), and Captions (ASR Transcribe, Import SRT, Whisper Model Download, CaptionFix Typo Editor, Export SRT / ASS).
@@ -41,15 +41,25 @@
 
 ---
 
-## 4. Built-In Text-to-Speech (Voiceover / TTS)
+## 4. Plugin Center, Open-Source TTS Voiceover & 60fps GPU Delogo
 
-1. Click **`♪ Voice`** in the Media Bin quick-create bar to open the **Text-to-Speech (Voiceover)** modal.
-2. Enter your script (English, Chinese, or mixed).
-3. Choose your engine:
-   - **Local Free Offline**: Zero-config OS voices (macOS `say`, Windows `System.Speech`, Linux `espeak-ng`/`espeak`) with automatic EN/ZH voice selection (`Auto`).
-   - **Cloud AI (OpenAI Compat)**: Reuses your Settings Base URL & API Key via `POST /audio/speech` (works with OpenAI TTS, CosyVoice, FishAudio, SiliconFlow, and local Edge-TTS / Kokoro proxies).
-4. Adjust speaking rate (`0.5x–2.0x`) and click **`▶ Preview`** to audition without blocking the UI.
-5. Keep **`Auto karaoke captions`** and **`Auto-duck BGM (-9 dB)`** checked and click **`Generate & Insert`** — in **1 atomic Undo step**, CollieCut writes a canonical 48 kHz stereo `.wav`, inserts it on a free audio track at the playhead, aligns word-level karaoke captions to the true speech envelope, and ducks overlapping background music.
+### 4.1 Visual Plugin Center
+- Click **`Plugins (16)`** in the Top Bar to open the **Plugin Center**, categorized into **All**, **Voice (TTS)**, and **Delogo**.
+- Each card shows live availability (**`● Ready`** / **`○ Setup`**), capability pills (`Local GPU (MLX)`, `Emotion Instruct`, `Voice Clone`, `Cloud API`), and a one-click **`Use Voice`** or **`Apply Delogo`** action.
+- Use **`+ Import Plugin (.json)`**, **`Open Folder`**, or **`Refresh`** to manage custom CLI/HTTP plugins in `~/Library/Application Support/CollieCut/plugins/` (macOS) or `%LOCALAPPDATA%\CollieCut\plugins\` (Windows).
+
+### 4.2 Pluggable Open-Source & Cloud Text-to-Speech (Voiceover / TTS)
+1. Click **`Voice`** in the Top Bar (or **`♪ Voice`** in the Media Bin) to open the **Voiceover (TTS)** modal.
+2. Choose from **6 pre-bundled open-source SOTA TTS plugins** plus built-in engines:
+   - ★ **Qwen3-TTS 1.7B CustomVoice (Apache 2.0 · Local Apple Silicon MLX)**: 9 expressive speakers (`Uncle_Fu`, `Dylan`, `Eric`, `Vivian`, `Serena`, `Ryan`, etc.) + **Style/Tone (`instruct`)** prompt with 4 one-click presets (`Commercial`, `Documentary`, `Upbeat Tech`, `Warm Story`).
+   - ★ **Kokoro-82M (Apache 2.0 · Local MLX)** & **Chatterbox Turbo (MIT · Local MLX)**.
+   - **CosyVoice 2/3**, **IndexTTS2** (Bilibili video dubbing), and **Fish Speech 1.5** local HTTP server plugins.
+   - Built-in **Edge Free Neural**, **Aliyun Bailian CosyVoice**, **OpenAI-Compatible API**, and **System Offline** voices.
+3. For voice-cloning plugins (`supports_voice_clone`), click **`Browse Audio...`** to attach a 3–10s reference voice clip.
+4. Click **`▶ Preview`** to audition, then **`Generate & Insert`** to emit canonical 48 kHz WAV + speech-aligned karaoke captions + `-9 dB` BGM ducking in 1 atomic Undo step.
+
+### 4.3 60fps GPU Watermark Removal (Delogo)
+- Click **`Delogo`** in the Top Bar (or open **Inspector → Effects → Watermark Removal (Delogo)**) to erase watermarks on videos or images in real time using **`GPU Edge Inpaint`** (Coons-patch), **`GPU Soft Blur`**, or **`GPU Mosaic`**, with 4-corner presets and `X / Y / W / H / Feather` sliders.
 
 ---
 
