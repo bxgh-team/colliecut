@@ -16,6 +16,7 @@ use crate::video::{downscale_decoded_to_rgb, downscale_rgba_to_rgb};
 
 const IMAGE_MAX_SIDE: u32 = 768;
 const CELL_MAX_SIDE: u32 = 360;
+const CELL_MAX_SIDE_GRID: u32 = 480;
 const GRID_GAP_PX: u32 = 4;
 const BG_RGB: [u8; 3] = [0x1A, 0x1A, 0x1A];
 const JPEG_QUALITY: u8 = 80;
@@ -55,9 +56,24 @@ pub fn make_contact_sheet(
     explicit_times_us: Option<&[Micros]>,
     backend: DecodeBackend,
 ) -> Result<ContactSheetResult, AnalyzerError> {
+    make_contact_sheet_with_grid(path, kind, max_frames, explicit_times_us, backend, false)
+}
+
+/// Builds a JPEG contact sheet with an optional `0.1`-step normalized UV coordinate grid overlay
+/// (`[0.0 .. 1.0]` along X and Y) so vision agents can read exact Delogo and title coordinates.
+pub fn make_contact_sheet_with_grid(
+    path: &Path,
+    kind: MediaKind,
+    max_frames: usize,
+    explicit_times_us: Option<&[Micros]>,
+    backend: DecodeBackend,
+    draw_grid: bool,
+) -> Result<ContactSheetResult, AnalyzerError> {
     match kind {
-        MediaKind::Image => make_image_sheet(path),
-        MediaKind::Video => make_video_sheet(path, max_frames, explicit_times_us, backend),
+        MediaKind::Image => make_image_sheet(path, draw_grid),
+        MediaKind::Video => {
+            make_video_sheet(path, max_frames, explicit_times_us, backend, draw_grid)
+        }
         MediaKind::Audio => Err(AnalyzerError::UnsupportedMediaKind(kind)),
     }
 }
@@ -80,10 +96,13 @@ fn encode_jpeg_rgb8(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Anal
     Ok(jpeg)
 }
 
-fn make_image_sheet(path: &Path) -> Result<ContactSheetResult, AnalyzerError> {
+fn make_image_sheet(path: &Path, draw_grid: bool) -> Result<ContactSheetResult, AnalyzerError> {
     let frame = load_image_rgba(path)?;
     let (w, h) = fit_dimensions(frame.width, frame.height, IMAGE_MAX_SIDE);
-    let rgb = downscale_rgba_to_rgb(&frame, w, h);
+    let mut rgb = downscale_rgba_to_rgb(&frame, w, h);
+    if draw_grid {
+        draw_uv_grid(&mut rgb, w, h, 0, 0, w, h, badge_font());
+    }
     let jpeg = encode_jpeg_rgb8(&rgb, w, h)?;
     Ok(ContactSheetResult {
         jpeg,
@@ -98,6 +117,7 @@ fn make_video_sheet(
     max_frames: usize,
     explicit_times_us: Option<&[Micros]>,
     backend: DecodeBackend,
+    draw_grid: bool,
 ) -> Result<ContactSheetResult, AnalyzerError> {
     let mut decoder = VideoDecoder::open(path, backend)?;
     let duration_us = decoder.probe_info().duration_us;
@@ -127,10 +147,15 @@ fn make_video_sheet(
         }
     };
 
+    let cell_max_side = if draw_grid {
+        CELL_MAX_SIDE_GRID
+    } else {
+        CELL_MAX_SIDE
+    };
     let mut decoded_cells: Vec<(Micros, u32, u32, Vec<u8>)> = Vec::with_capacity(wanted.len());
     for t_us in wanted {
         if let Some(frame) = decoder.seek_exact(t_us)? {
-            let (fw, fh) = fit_dimensions(frame.width, frame.height, CELL_MAX_SIDE);
+            let (fw, fh) = fit_dimensions(frame.width, frame.height, cell_max_side);
             if let Some(rgb) = downscale_decoded_to_rgb(&frame, fw, fh) {
                 decoded_cells.push((t_us, fw, fh, rgb));
             }
@@ -171,7 +196,7 @@ fn make_video_sheet(
         let cell_x = col * (cell_w + GRID_GAP_PX);
         let cell_y = row * (cell_h + GRID_GAP_PX);
 
-        blit_centered_fit(
+        let (fit_x, fit_y, fit_w, fit_h) = blit_centered_fit(
             &mut canvas,
             sheet_w,
             sheet_h,
@@ -183,6 +208,19 @@ fn make_video_sheet(
             fw,
             fh,
         );
+
+        if draw_grid {
+            draw_uv_grid(
+                &mut canvas,
+                sheet_w,
+                sheet_h,
+                fit_x,
+                fit_y,
+                fit_w,
+                fit_h,
+                font,
+            );
+        }
 
         let label = format!("{:.1}s", (t_us as f64) / (MICROS_PER_SEC as f64));
         draw_timestamp_badge(
@@ -221,7 +259,7 @@ fn blit_centered_fit(
     src: &[u8],
     src_w: u32,
     src_h: u32,
-) {
+) -> (u32, u32, u32, u32) {
     if src_w == cell_w && src_h == cell_h {
         let row_bytes = (src_w as usize) * 3;
         for y in 0..src_h {
@@ -233,7 +271,7 @@ fn blit_centered_fit(
             let dst_off = ((dst_y as usize) * (canvas_w as usize) + (cell_x as usize)) * 3;
             canvas[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
         }
-        return;
+        return (cell_x, cell_y, cell_w, cell_h);
     }
 
     let scale = ((cell_w as f64) / (src_w as f64)).min((cell_h as f64) / (src_h as f64));
@@ -260,6 +298,7 @@ fn blit_centered_fit(
             canvas[d_off..d_off + 3].copy_from_slice(&src[s_off..s_off + 3]);
         }
     }
+    (off_x, off_y, draw_w, draw_h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,5 +406,196 @@ fn draw_timestamp_badge(
                 }
             });
         }
+    }
+}
+
+#[inline]
+fn blend_pixel(canvas: &mut [u8], canvas_w: u32, canvas_h: u32, x: u32, y: u32, rgb: [u8; 3], a: f32) {
+    if x >= canvas_w || y >= canvas_h {
+        return;
+    }
+    let off = ((y as usize) * (canvas_w as usize) + (x as usize)) * 3;
+    let inv = 1.0 - a;
+    canvas[off] = (f32::from(canvas[off]) * inv + f32::from(rgb[0]) * a).round() as u8;
+    canvas[off + 1] = (f32::from(canvas[off + 1]) * inv + f32::from(rgb[1]) * a).round() as u8;
+    canvas[off + 2] = (f32::from(canvas[off + 2]) * inv + f32::from(rgb[2]) * a).round() as u8;
+}
+
+/// Overlays a `0.1`-step normalized `[0.0 .. 1.0]` UV coordinate grid onto a single fitted cell
+/// (with cyan `0.5` centerlines, amber `0.2/0.4/0.6/0.8` major ticks, subtle odd-tenth lines,
+/// and readable `.2`/`.4`/`.6`/`.8` edge labels) so vision agents can read exact Delogo / title
+/// boxes without trial-and-error.
+#[allow(clippy::too_many_arguments)]
+fn draw_uv_grid(
+    canvas: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    font: Option<&FontArc>,
+) {
+    if rect_w < 20 || rect_h < 20 {
+        return;
+    }
+    for step in 1..10u32 {
+        let frac = (step as f64) * 0.1;
+        let is_center = step == 5;
+        let is_major = step % 2 == 0;
+        let (color, alpha) = if is_center {
+            ([64u8, 240u8, 255u8], 0.62_f32)
+        } else if is_major {
+            ([255u8, 224u8, 64u8], 0.58_f32)
+        } else {
+            ([255u8, 224u8, 64u8], 0.30_f32)
+        };
+
+        // Vertical line at u = step * 0.1
+        let vx = rect_x + ((rect_w as f64) * frac).round() as u32;
+        if vx < rect_x + rect_w {
+            for dy in 0..rect_h {
+                let py = rect_y + dy;
+                if !is_major && !is_center && (dy / 4) % 2 == 1 {
+                    continue;
+                }
+                if vx > rect_x {
+                    blend_pixel(canvas, canvas_w, canvas_h, vx - 1, py, [0, 0, 0], alpha * 0.5);
+                }
+                blend_pixel(canvas, canvas_w, canvas_h, vx, py, color, alpha);
+            }
+        }
+
+        // Horizontal line at v = step * 0.1
+        let hy = rect_y + ((rect_h as f64) * frac).round() as u32;
+        if hy < rect_y + rect_h {
+            for dx in 0..rect_w {
+                let px = rect_x + dx;
+                if !is_major && !is_center && (dx / 4) % 2 == 1 {
+                    continue;
+                }
+                if hy > rect_y {
+                    blend_pixel(canvas, canvas_w, canvas_h, px, hy - 1, [0, 0, 0], alpha * 0.5);
+                }
+                blend_pixel(canvas, canvas_w, canvas_h, px, hy, color, alpha);
+            }
+        }
+    }
+
+    // Draw compact .2 / .4 / .6 / .8 labels along the top (X) and left (Y) edges.
+    for step in [2u32, 4, 6, 8] {
+        let label = format!(".{step}");
+        let frac = (step as f64) * 0.1;
+        let vx = rect_x + ((rect_w as f64) * frac).round() as u32;
+        let hy = rect_y + ((rect_h as f64) * frac).round() as u32;
+        draw_mini_tick_label(
+            canvas,
+            canvas_w,
+            canvas_h,
+            vx.saturating_sub(9).clamp(rect_x + 2, rect_x + rect_w.saturating_sub(22)),
+            rect_y + 2,
+            &label,
+            font,
+        );
+        draw_mini_tick_label(
+            canvas,
+            canvas_w,
+            canvas_h,
+            rect_x + 2,
+            hy.saturating_sub(7).clamp(rect_y + 14, rect_y + rect_h.saturating_sub(18)),
+            &label,
+            font,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mini_tick_label(
+    canvas: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    x: u32,
+    y: u32,
+    label: &str,
+    font: Option<&FontArc>,
+) {
+    let font_px = 11.0_f32;
+    let pad_x = 3u32;
+    let pad_y = 1u32;
+    let Some(font) = font else {
+        return;
+    };
+    let scale = PxScale::from(font_px);
+    let scaled = font.as_scaled(scale);
+    let mut cursor_x = 0.0_f32;
+    let mut positioned = Vec::with_capacity(label.len());
+    for ch in label.chars() {
+        let gid = scaled.glyph_id(ch);
+        positioned.push((gid, cursor_x));
+        cursor_x += scaled.h_advance(gid);
+    }
+    let ascent = scaled.ascent().max(font_px * 0.75);
+    let descent = scaled.descent().min(0.0);
+    let text_w = cursor_x.ceil().max(8.0) as u32;
+    let text_h = (ascent - descent).ceil().max(8.0) as u32;
+    let pill_w = text_w + pad_x * 2;
+    let pill_h = text_h + pad_y * 2;
+
+    for dy in 0..pill_h {
+        for dx in 0..pill_w {
+            blend_pixel(canvas, canvas_w, canvas_h, x + dx, y + dy, [0, 0, 0], 0.72);
+        }
+    }
+
+    let origin_x = (x + pad_x) as f32;
+    let baseline_y = (y + pad_y) as f32 + ascent;
+    for (gid, x_off) in positioned {
+        let glyph = gid.with_scale_and_position(scale, point(origin_x + x_off, baseline_y));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bb = outlined.px_bounds();
+            let gx0 = bb.min.x.floor() as i32;
+            let gy0 = bb.min.y.floor() as i32;
+            outlined.draw(|rx, ry, cov| {
+                let a = cov.clamp(0.0, 1.0);
+                if a <= 1e-3 {
+                    return;
+                }
+                let px = gx0 + rx as i32;
+                let py = gy0 + ry as i32;
+                if px >= 0 && py >= 0 {
+                    blend_pixel(
+                        canvas,
+                        canvas_w,
+                        canvas_h,
+                        px as u32,
+                        py as u32,
+                        [255, 232, 96],
+                        a,
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_uv_grid_overlays_centerlines_and_major_ticks() {
+        let w = 200u32;
+        let h = 100u32;
+        let mut canvas = vec![40u8; (w * h * 3) as usize];
+        draw_uv_grid(&mut canvas, w, h, 0, 0, w, h, badge_font());
+
+        // Center pixel (u=0.5, v=0.5) => (100, 50) should be cyan-tinted (B > R).
+        let center_off = ((50 * w + 100) * 3) as usize;
+        assert!(canvas[center_off + 2] > 150, "expected cyan center grid line");
+
+        // Major vertical line at u=0.2 (x=40, y=55) should be amber-tinted (R > B).
+        let major_off = ((55 * w + 40) * 3) as usize;
+        assert!(canvas[major_off] > 140, "expected amber 0.2 grid line");
+        assert!(canvas[major_off] > canvas[major_off + 2]);
     }
 }

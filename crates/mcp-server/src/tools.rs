@@ -18,7 +18,7 @@ use image::ColorType;
 use image::codecs::jpeg::JpegEncoder;
 use media_analyzer::{
     ClipAnalysis, MusicAnalysis, analyze_clip, analyze_music, auto_reframe_project,
-    file_fingerprint_hash, make_contact_sheet, tag_media_file,
+    file_fingerprint_hash, make_contact_sheet_with_grid, tag_media_file,
 };
 use media_engine::{
     DecodeBackend, ExportCodec, ExportQuality, generate_720p_proxy, needs_proxy, probe_media,
@@ -48,6 +48,7 @@ use tracing::warn;
 use crate::base64::encode_base64;
 use crate::draft::DraftStore;
 use crate::notes::{MediaNotesStore, NotesError};
+use crate::storyboard::{StoryboardSpec, compile_storyboard_into_project};
 
 const DEFAULT_IMAGE_DURATION_US: Micros = 5 * MICROS_PER_SEC;
 const DEFAULT_TITLE_DURATION_US: Micros = 3 * MICROS_PER_SEC;
@@ -60,16 +61,16 @@ const MAX_IMPORT_WALK_DEPTH: usize = 8;
 const MAX_TIMELINE_SECS: f64 = 86_400.0 * 365.0;
 
 /// High-level editor instructions returned during MCP `initialize` and shared with `magic-agent`.
-pub const SERVER_INSTRUCTIONS: &str = "CollieCut is a video editor. Times are in seconds. \
-Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) and audio tracks \
-are A1, A2, .... A video with sound is placed as a linked pair: moving, trimming, or deleting \
-either affects both. Placing, moving, or trimming a clip, title, or solid over another on the \
-same track overwrites what is underneath. Start with get_project and list_media; analyze_media \
-finds a clip's best moments or a song's beats; look_at_media shows a clip or photo contact sheet, \
-and get_frame shows the rendered timeline; search_media finds shots by filename or saved visual \
-notes. After looking at a clip, save concise visual notes with note_media so list_media returns \
-them later without re-inspecting. auto_edit builds a complete rough cut, and export_video \
-delivers MP4 or WAV.";
+pub const SERVER_INSTRUCTIONS: &str = "CollieCut is an AI-native programmable video editing engine. \
+Times are in seconds. Video tracks are V1, V2, ... (V1 is the bottom; higher tracks cover lower ones) \
+and audio tracks are A1, A2, .... A video with sound is placed as a linked pair: moving, trimming, or \
+deleting either affects both. Placing, moving, or trimming a clip, title, or solid over another on the \
+same track overwrites what is underneath. For full multi-track edits with voiceover, GPU delogo, \
+transitions, color grading, BGM ducking, and karaoke captions, prefer apply_storyboard (declarative \
+storyboard.json compiler with guaranteed zero voiceover overlap). Use look_at_media with grid=true \
+to inspect clips with a 0.1 normalized UV coordinate grid for exact Delogo and title placement, \
+get_frame to inspect the rendered timeline, visual_critique to verify quality, and export_video \
+to deliver MP4 or WAV.";
 
 /// Errors returned internally by tool handlers and [`DraftStore`].
 #[derive(Debug, Error)]
@@ -469,7 +470,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "look_at_media",
             title: "Look at media",
-            description: "Returns a JPEG preview of a photo or a timestamped 1-12 frame contact sheet of a video so you can inspect its visual content before editing.",
+            description: "Returns a JPEG preview of a photo or a timestamped 1-12 frame contact sheet of a video so you can inspect its visual content before editing. Pass grid=true to overlay a 0.1 normalized UV coordinate grid for exact Delogo/title placement.",
             input_schema: schema_obj(
                 json!({
                     "asset_id": { "type": "string", "description": "Video or image asset ID." },
@@ -478,6 +479,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": { "type": "number" },
                         "description": "Optional explicit timestamps in seconds inside the video (max 12)."
+                    },
+                    "grid": {
+                        "type": "boolean",
+                        "description": "Overlay a 0.1-step normalized [0..1] UV coordinate grid with .2/.4/.6/.8 ticks for exact Delogo and title placement (default false)."
                     }
                 }),
                 &["asset_id"],
@@ -1267,6 +1272,25 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
             read_only: true,
         },
+        ToolDefinition {
+            name: "apply_storyboard",
+            title: "Compile declarative storyboard.json into timeline",
+            description: "Compiles a declarative storyboard JSON (either inline via 'storyboard' or on disk via 'storyboard_path') into a complete multi-track timeline with voiceover-first zero-overlap timing, GPU Delogo, color grading, transitions, titles, BGM ducking, karaoke captions, and -14 LUFS loudness normalization in 1 atomic Undo step.",
+            input_schema: schema_obj(
+                json!({
+                    "storyboard": {
+                        "type": "object",
+                        "description": "Inline StoryboardSpec JSON object with name, aspect, fps, look, tts, bgm, captions, normalize_lufs, duck_bgm_db, and beats[]."
+                    },
+                    "storyboard_path": {
+                        "type": "string",
+                        "description": "Absolute path to a storyboard.json file on disk (relative media paths inside the JSON resolve against this file's directory)."
+                    }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
         // ---- Explicit Draft Session Tools (External MCP Clients) ----
         ToolDefinition {
             name: "begin_draft",
@@ -1417,6 +1441,7 @@ pub fn execute_tool(
         "multi_agent_studio" => tool_multi_agent_studio(host, draft_token, args),
         "generate_tts" => tool_generate_tts(host, draft_token, args),
         "list_plugins" => tool_list_plugins(args),
+        "apply_storyboard" => tool_apply_storyboard(host, draft_token, args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),
@@ -2324,6 +2349,7 @@ fn tool_look_at_media(
 ) -> Result<ToolResult, McpToolError> {
     let asset_id = AssetId::from_string(req_str(args, "asset_id")?);
     let frames = opt_u64(args, "frames")?.unwrap_or(6).clamp(1, 12) as usize;
+    let grid = opt_bool(args, "grid")?.unwrap_or(false);
     let explicit_times_us: Option<Vec<Micros>> = match args.get("times") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -2357,12 +2383,13 @@ fn tool_look_at_media(
         });
     }
 
-    let sheet = make_contact_sheet(
+    let sheet = make_contact_sheet_with_grid(
         Path::new(&asset.path),
         asset.kind,
         frames,
         explicit_times_us.as_deref(),
         ctx.decode_backend,
+        grid,
     )
     .map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
 
@@ -2373,6 +2400,7 @@ fn tool_look_at_media(
         "kind": media_kind_str(asset.kind),
         "width": sheet.width,
         "height": sheet.height,
+        "grid": grid,
         "times": times_s,
     });
     let base64 = encode_base64(&sheet.jpeg);
@@ -5949,4 +5977,57 @@ fn tool_list_plugins(args: &Value) -> Result<ToolResult, McpToolError> {
         "count": plugins.len(),
         "plugins": plugins,
     })))
+}
+
+fn tool_apply_storyboard(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let (spec, base_dir): (StoryboardSpec, Option<PathBuf>) =
+        if let Some(path_str) = opt_str(args, "storyboard_path")? {
+            let p = PathBuf::from(path_str);
+            let raw = std::fs::read_to_string(&p).map_err(|e| {
+                McpToolError::OperationFailed(format!(
+                    "failed to read storyboard '{}': {e}",
+                    p.display()
+                ))
+            })?;
+            let parsed: StoryboardSpec = serde_json::from_str(&raw).map_err(|e| {
+                McpToolError::InvalidArg {
+                    name: "storyboard_path",
+                    message: format!("invalid storyboard JSON in '{}': {e}", p.display()),
+                }
+            })?;
+            let dir = p.parent().map(Path::to_path_buf);
+            (parsed, dir)
+        } else if let Some(obj) = args.get("storyboard").filter(|v| !v.is_null()) {
+            let parsed: StoryboardSpec = serde_json::from_value(obj.clone()).map_err(|e| {
+                McpToolError::InvalidArg {
+                    name: "storyboard",
+                    message: format!("invalid storyboard JSON: {e}"),
+                }
+            })?;
+            (parsed, None)
+        } else {
+            return Err(McpToolError::MissingArg("storyboard or storyboard_path"));
+        };
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let tts_cache_dir = ctx.cache_dir.map(|d| d.join("tts"));
+
+    let report = mutate_active(host, draft_token, "Apply storyboard", |project, _| {
+        let rep = compile_storyboard_into_project(
+            project,
+            &spec,
+            base_dir.as_deref(),
+            tts_cache_dir.as_deref(),
+        )
+        .map_err(McpToolError::OperationFailed)?;
+        Ok((true, rep))
+    })?;
+
+    let report_val = serde_json::to_value(&report)
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to serialize report: {e}")))?;
+    Ok(ToolResult::json(&report_val))
 }

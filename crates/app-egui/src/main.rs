@@ -10,6 +10,10 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use app_egui::agent_cli::{
+    BuildStoryboardOptions, run_build_storyboard, run_contact_sheet, run_doctor, run_install_mcp,
+    run_install_skills,
+};
 use app_egui::file_dialog;
 use app_egui::headless::{
     HeadlessRenderOptions, parse_aspect_flag, parse_codec_flag, parse_quality_flag,
@@ -194,6 +198,50 @@ struct Cli {
     /// Optional output path to save the modified `.ccut.json` project in headless mode.
     #[arg(long, value_name = "FILE")]
     save_out: Option<PathBuf>,
+
+    /// Print structured JSON diagnostics (GPU, ASR, MLX runtime, TTS/Delogo plugins, skills) and exit.
+    #[arg(long)]
+    doctor: bool,
+
+    /// Compile a declarative `storyboard.json` into a multi-track timeline (optionally combine with `--render`, `--save-out`, `--srt`, `--ass`, `--fcpxml`, `--edl`, `--critique-fix`).
+    #[arg(long, value_name = "STORYBOARD_JSON")]
+    build: Option<PathBuf>,
+
+    /// Extract a timestamped JPEG contact sheet from a video or image (combine with `--count`, `--grid`, `--out`).
+    #[arg(long, value_name = "MEDIA")]
+    contact_sheet: Option<PathBuf>,
+
+    /// Number of sampled frames for `--contact-sheet` (1..12, default 6).
+    #[arg(long, default_value_t = 6)]
+    count: usize,
+
+    /// Overlay a `0.1`-step normalized UV coordinate grid on `--contact-sheet` for exact Delogo/title placement.
+    #[arg(long)]
+    grid: bool,
+
+    /// Output file path for `--contact-sheet` (defaults to `<media>.sheet.jpg`).
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+
+    /// Optional `.srt` subtitle export path for `--build`.
+    #[arg(long, value_name = "FILE")]
+    srt: Option<PathBuf>,
+
+    /// Optional `.ass` styled subtitle export path for `--build`.
+    #[arg(long, value_name = "FILE")]
+    ass: Option<PathBuf>,
+
+    /// Install bundled CollieCut agent skills into `~/.agents/skills/` (and `~/.claude/skills/` if present).
+    #[arg(long)]
+    install_skills: bool,
+
+    /// Optional custom target directory for `--install-skills`.
+    #[arg(long, value_name = "DIR")]
+    skills_dir: Option<PathBuf>,
+
+    /// Register CollieCut's MCP server into coding agent config (`claude`, `cursor`, `codex`, `antigravity`, or `all`).
+    #[arg(long, value_name = "CLIENT")]
+    install_mcp: Option<String>,
 }
 
 struct CollieCutApp {
@@ -2132,6 +2180,122 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
+    }
+
+    if cli.doctor {
+        let report = run_doctor();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    if cli.install_skills {
+        match run_install_skills(cli.skills_dir.as_deref()) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --install-skills error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(ref client) = cli.install_mcp {
+        match run_install_mcp(client) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --install-mcp error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(ref media_path) = cli.contact_sheet {
+        let out_path = cli.out.clone().unwrap_or_else(|| {
+            let stem = media_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "contact".to_string());
+            media_path.with_file_name(format!("{stem}.sheet.jpg"))
+        });
+        match run_contact_sheet(media_path, cli.count, cli.grid, &out_path) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --contact-sheet error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(storyboard_path) = cli.build {
+        let reframe = match cli.reframe.as_deref().map(parse_aspect_flag).transpose() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("CollieCut CLI error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let codec = match parse_codec_flag(&cli.codec) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("CollieCut CLI error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let quality = match parse_quality_flag(&cli.quality) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("CollieCut CLI error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let opts = BuildStoryboardOptions {
+            storyboard_path,
+            base_project_path: cli.project,
+            reframe,
+            critique_fix: cli.critique_fix,
+            render_output: cli.render,
+            codec,
+            quality,
+            save_project_output: cli.save_out,
+            srt_output: cli.srt,
+            ass_output: cli.ass,
+            fcpxml_output: cli.fcpxml,
+            edl_output: cli.edl,
+            backend: media_engine::DecodeBackend::Auto,
+        };
+        match run_build_storyboard(&opts) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --build error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     // Phase 8: Headless batch render / programmatic AI-cut CLI (zero GUI required).

@@ -399,15 +399,16 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         json!({ "asset_id": asset_bgm }),
     );
 
-    // 10. look_at_media (returns JPEG contact sheet)
+    // 10. look_at_media (returns JPEG contact sheet, plus 0.1 UV grid overlay)
     let (look_meta, look_content) = call_tool(
         &mcp_url,
         &mut req_id,
         &mut called_tools,
         "look_at_media",
-        json!({ "asset_id": asset_a, "frames": 3 }),
+        json!({ "asset_id": asset_a, "frames": 3, "grid": true }),
     );
     assert_eq!(look_meta["times"].as_array().unwrap().len(), 3);
+    assert_eq!(look_meta["grid"], true);
     assert!(
         look_content
             .iter()
@@ -1094,6 +1095,55 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
     assert_eq!(es_res["state"], "done");
     assert!((es_res["progress"].as_f64().unwrap() - 1.0).abs() < 1e-6);
 
+    // 59. apply_storyboard (declarative storyboard.json -> full zero-overlap timeline)
+    let (sb_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "apply_storyboard",
+        json!({
+            "storyboard": {
+                "name": "QA Declarative Storyboard",
+                "aspect": "16:9",
+                "fps": 30,
+                "look": "golden_hour",
+                "tts": { "provider": "local_system", "voice": "auto", "speed": 1.15 },
+                "bgm": { "path": bgm_path.to_string_lossy(), "gain_db": -18.0 },
+                "captions": { "enabled": true, "y": 0.85 },
+                "beats": [
+                    {
+                        "marker": "Hook",
+                        "voiceover": { "text": "Declarative storyboard one." },
+                        "shots": [
+                            {
+                                "path": clip_a_path.to_string_lossy(),
+                                "source_start": 0.0,
+                                "delogo": { "x": 0.80, "y": 0.04, "w": 0.16, "h": 0.08 }
+                            }
+                        ],
+                        "title": { "text": "CollieCut Storyboard", "y": 0.14 }
+                    },
+                    {
+                        "marker": "Payoff",
+                        "voiceover": { "text": "Zero overlap beat two." },
+                        "shots": [
+                            {
+                                "path": clip_b_path.to_string_lossy(),
+                                "source_start": 0.0,
+                                "transition": { "kind": "whip_pan", "duration": 0.3 }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }),
+    );
+    assert_eq!(sb_res["beat_count"], 2);
+    assert_eq!(sb_res["shot_count"], 2);
+    assert_eq!(sb_res["voiceover_count"], 2);
+    assert_eq!(sb_res["delogo_count"], 1);
+    assert_eq!(sb_res["title_count"], 1);
+
     // Final check: every single tool in tools/list was exercised cleanly!
     let missing: Vec<String> = catalog_names.difference(&called_tools).cloned().collect();
     assert!(
@@ -1104,8 +1154,8 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         missing
     );
     assert!(
-        called_tools.len() >= 56,
-        "expected >= 56 covered tools, got {}",
+        called_tools.len() >= 59,
+        "expected >= 59 covered tools, got {}",
         called_tools.len()
     );
 

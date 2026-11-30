@@ -16,7 +16,7 @@ pub use cache::{
     ANALYSIS_CACHE_VERSION, cache_file_path, default_cache_dir, file_fingerprint_hash, load_cached,
     store_cached,
 };
-pub use contact_sheet::{ContactSheetResult, make_contact_sheet};
+pub use contact_sheet::{ContactSheetResult, make_contact_sheet, make_contact_sheet_with_grid};
 pub use fft::{fft_radix2, hann_window, real_fft_magnitudes};
 pub use music::{
     MusicAnalysis, analyze_music, analyze_music_pcm, downsample_stereo_48k_to_mono_22050,

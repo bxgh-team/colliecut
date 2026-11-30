@@ -7,6 +7,7 @@ pub mod http;
 pub mod notes;
 pub mod protocol;
 pub mod stdio;
+pub mod storyboard;
 pub mod studio;
 pub mod tools;
 
@@ -19,6 +20,11 @@ pub use protocol::{
     handle_jsonrpc_message_with_agent, parse_draft_query,
 };
 pub use stdio::{run_stdio_bridge_to_http, run_stdio_cli, run_stdio_with_host};
+pub use storyboard::{
+    CompiledBeatSummary, StoryboardBeat, StoryboardBgm, StoryboardCaptions,
+    StoryboardCompileReport, StoryboardDelogo, StoryboardShot, StoryboardSpec, StoryboardTitle,
+    StoryboardTransition, StoryboardTtsConfig, compile_storyboard_into_project,
+};
 pub use studio::{
     MultiAgentStudioReport, StudioRole, StudioStepReport, run_multi_agent_studio,
 };

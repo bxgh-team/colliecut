@@ -1,0 +1,95 @@
+{
+  "name": "CollieCut Declarative Storyboard Example",
+  "aspect": "16:9",
+  "fps": 60,
+  "look": "golden_hour",
+  "exposure": 0.04,
+  "contrast": 1.06,
+  "saturation": 1.08,
+  "tts": {
+    "provider": "custom_plugin",
+    "plugin_id": "qwen3_tts_mlx",
+    "voice": "Vivian",
+    "speed": 1.05,
+    "instruct": "热情明快的现代科技宣传片女声，咬字清晰，富有感染力"
+  },
+  "bgm": {
+    "path": "./bgm.mp3",
+    "source_start": 0.0,
+    "gain_db": -12.0,
+    "fade_in": 0.4,
+    "fade_out": 1.2,
+    "tail_pad": 0.5
+  },
+  "captions": {
+    "enabled": true,
+    "size": 48,
+    "y": 0.86,
+    "highlight": true,
+    "outline": true
+  },
+  "normalize_lufs": -14.0,
+  "duck_bgm_db": -10.0,
+  "beats": [
+    {
+      "marker": "Hook",
+      "lead_pad": 0.18,
+      "tail_breath": 0.35,
+      "voiceover": "One declarative JSON storyboard. Zero audio overlap. 60fps GPU-rendered video.",
+      "title": {
+        "text": "CollieCut",
+        "size": 72,
+        "x": 0.5,
+        "y": 0.18,
+        "bold": true,
+        "color": "#FFFFFF"
+      },
+      "shots": [
+        {
+          "path": "./clip_01.mp4",
+          "source_start": 2.0,
+          "scale": 1.08,
+          "zoom": "in",
+          "vignette": 0.18,
+          "delogo": {
+            "x": 0.80,
+            "y": 0.02,
+            "w": 0.19,
+            "h": 0.10,
+            "feather": 0.016,
+            "mode": "edge_inpaint"
+          }
+        }
+      ]
+    },
+    {
+      "marker": "Payoff",
+      "lead_pad": 0.18,
+      "tail_breath": 0.45,
+      "voiceover": {
+        "text": "Built for AI agents and developers who treat video like code.",
+        "speed": 1.0
+      },
+      "shots": [
+        {
+          "path": "./clip_02.mp4",
+          "source_start": 0.5,
+          "fraction": 0.5,
+          "transition": {
+            "kind": "whip_pan",
+            "duration": 0.32
+          }
+        },
+        {
+          "path": "./clip_03.mp4",
+          "source_start": 1.0,
+          "fraction": 0.5,
+          "transition": {
+            "kind": "dissolve",
+            "duration": 0.35
+          }
+        }
+      ]
+    }
+  ]
+}

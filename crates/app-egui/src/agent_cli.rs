@@ -1,0 +1,708 @@
+//! Zero-friction Agent & Developer CLI commands for CollieCut:
+//!
+//! - `--doctor` — structured JSON environment, GPU, ASR, MLX runtime, plugin, and skills diagnostics.
+//! - `--build <STORYBOARD.JSON>` — compiles a declarative storyboard into `.ccut.json` / `.mp4` / `.srt` / `.ass` / `.fcpxml` / `.edl`.
+//! - `--contact-sheet <MEDIA> [--count N] [--grid] --out <FILE.JPG>` — extracts a contact sheet with an optional `0.1` UV coordinate grid.
+//! - `--install-skills [--skills-dir DIR]` — installs bundled CollieCut agent skills into `~/.agents/skills/` (and `~/.claude/skills/`).
+//! - `--install-mcp <claude|cursor|codex|antigravity|all>` — registers CollieCut's `--mcp` stdio server non-destructively.
+
+use std::path::{Path, PathBuf};
+
+use gpu_compositor::GpuCompositor;
+use mcp_server::{StoryboardSpec, compile_storyboard_into_project};
+use media_analyzer::{auto_reframe_project, make_contact_sheet_with_grid};
+use media_engine::{DecodeBackend, ExportCodec, ExportQuality, probe_media};
+use project_model::{
+    AspectPreset, MediaKind, Project, derive_caption_blocks, export_ass, export_edl,
+    export_fcpxml, export_srt, load_project, save_project,
+};
+use serde_json::{Value, json};
+use speech_engine::{
+    AsrBackendKind, all_plugins, default_plugins_dir, detect_asr_backend, models_dir,
+};
+use timeline_engine::{
+    ProjectExportConfig, apply_self_critique_fixes, audit_project_visual_and_audio, export_project,
+};
+
+/// Options for [`run_build_storyboard`].
+#[derive(Debug, Clone)]
+pub struct BuildStoryboardOptions {
+    pub storyboard_path: PathBuf,
+    pub base_project_path: Option<PathBuf>,
+    pub reframe: Option<AspectPreset>,
+    pub critique_fix: bool,
+    pub render_output: Option<PathBuf>,
+    pub codec: ExportCodec,
+    pub quality: ExportQuality,
+    pub save_project_output: Option<PathBuf>,
+    pub srt_output: Option<PathBuf>,
+    pub ass_output: Option<PathBuf>,
+    pub fcpxml_output: Option<PathBuf>,
+    pub edl_output: Option<PathBuf>,
+    pub backend: DecodeBackend,
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+fn mlx_venv_python_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("CollieCut")
+                .join("runtimes")
+                .join("mlx-audio-venv")
+                .join("bin")
+                .join("python")
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|a| {
+            PathBuf::from(a)
+                .join("CollieCut")
+                .join("runtimes")
+                .join("mlx-audio-venv")
+                .join("Scripts")
+                .join("python.exe")
+        })
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join(".local").join("share")))?;
+        Some(
+            base.join("colliecut")
+                .join("runtimes")
+                .join("mlx-audio-venv")
+                .join("bin")
+                .join("python"),
+        )
+    }
+}
+
+fn discover_bundled_skills_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        // macOS .app/Contents/MacOS/colliecut -> ../Resources/skills
+        candidates.push(exe_dir.join("../Resources/skills"));
+        // Windows portable / Linux dist -> ./skills
+        candidates.push(exe_dir.join("skills"));
+        // Cargo target/release or target/debug -> ../../skills
+        candidates.push(exe_dir.join("../../skills"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("skills"));
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills"));
+
+    for c in candidates {
+        if c.is_dir()
+            && let Ok(rd) = std::fs::read_dir(&c)
+        {
+            let has_skill = rd
+                .flatten()
+                .any(|e| e.path().is_dir() && e.path().join("SKILL.md").is_file());
+            if has_skill {
+                return Some(std::fs::canonicalize(&c).unwrap_or(c));
+            }
+        }
+    }
+    None
+}
+
+fn list_installed_skills_in(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir() && e.path().join("SKILL.md").is_file())
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("colliecut") {
+                Some(n)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Runs `colliecut --doctor`: probes GPU, ASR, MLX runtime, plugins, and installed skills.
+pub fn run_doctor() -> Value {
+    let exe_str = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let gpu_status = match GpuCompositor::new_headless() {
+        Ok(_) => json!({ "ready": true }),
+        Err(e) => json!({ "ready": false, "error": e.to_string() }),
+    };
+
+    let asr_backend = detect_asr_backend(None);
+    let (asr_str, asr_ready) = match &asr_backend {
+        AsrBackendKind::WhisperCppCli { binary, model } => (
+            format!("whisper.cpp ({}, {})", binary.display(), model.display()),
+            true,
+        ),
+        AsrBackendKind::WhisperKitCli { binary } => {
+            (format!("whisperkit ({})", binary.display()), true)
+        }
+        AsrBackendKind::SidecarOnly => ("sidecar_only".to_string(), false),
+    };
+
+    let mlx_python = mlx_venv_python_path();
+    let mlx_ready = mlx_python.as_deref().is_some_and(Path::is_file);
+
+    let plugins = all_plugins();
+    let plugin_rows: Vec<Value> = plugins
+        .iter()
+        .map(|p| {
+            let is_mlx_plugin = p.id.ends_with("_mlx");
+            let effective_ready = p.available || (is_mlx_plugin && mlx_ready);
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "category": format!("{:?}", p.category).to_ascii_lowercase(),
+                "runtime": format!("{:?}", p.runtime).to_ascii_lowercase(),
+                "ready": effective_ready,
+                "builtin": p.source_path.is_none(),
+                "supports_instruct": p.supports_instruct,
+                "supports_voice_clone": p.supports_voice_clone,
+                "voices": p.voices.len(),
+            })
+        })
+        .collect();
+
+    let recommended_tts = [
+        "qwen3_tts_mlx",
+        "kokoro_tts_mlx",
+        "edge_neural",
+        "aliyun_dashscope",
+        "local_system",
+    ]
+    .iter()
+    .find(|&&id| {
+        plugin_rows
+            .iter()
+            .any(|row| row["id"] == id && row["ready"] == true)
+    })
+    .copied()
+    .unwrap_or("local_system");
+
+    let agents_skills_dir = home_dir().map(|h| h.join(".agents").join("skills"));
+    let claude_skills_dir = home_dir().map(|h| h.join(".claude").join("skills"));
+    let installed_agents_skills = agents_skills_dir
+        .as_deref()
+        .map(list_installed_skills_in)
+        .unwrap_or_default();
+    let installed_claude_skills = claude_skills_dir
+        .as_deref()
+        .map(list_installed_skills_in)
+        .unwrap_or_default();
+
+    json!({
+        "name": "CollieCut",
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "executable": exe_str,
+        "gpu": gpu_status,
+        "asr": {
+            "backend": asr_str,
+            "ready": asr_ready,
+            "models_dir": models_dir().to_string_lossy(),
+        },
+        "mlx_runtime": {
+            "ready": mlx_ready,
+            "python_path": mlx_python.map(|p| p.to_string_lossy().into_owned()),
+        },
+        "plugins_dir": default_plugins_dir().to_string_lossy(),
+        "plugin_count": plugin_rows.len(),
+        "recommended_tts_plugin": recommended_tts,
+        "plugins": plugin_rows,
+        "skills": {
+            "bundled_dir": discover_bundled_skills_dir().map(|p| p.to_string_lossy().into_owned()),
+            "agents_installed": installed_agents_skills,
+            "claude_installed": installed_claude_skills,
+        }
+    })
+}
+
+/// Runs `colliecut --contact-sheet <MEDIA> [--count N] [--grid] --out <FILE.JPG>`.
+pub fn run_contact_sheet(
+    media_path: &Path,
+    count: usize,
+    draw_grid: bool,
+    out_path: &Path,
+) -> Result<Value, String> {
+    if !media_path.is_file() {
+        return Err(format!("media file not found: '{}'", media_path.display()));
+    }
+    let probed = probe_media(media_path)
+        .map_err(|e| format!("failed to probe '{}': {e}", media_path.display()))?;
+    if probed.kind == MediaKind::Audio {
+        return Err(format!(
+            "'{}' is an audio file; contact sheets require video or image media",
+            media_path.display()
+        ));
+    }
+    let sheet = make_contact_sheet_with_grid(
+        media_path,
+        probed.kind,
+        count.clamp(1, 12),
+        None,
+        DecodeBackend::Auto,
+        draw_grid,
+    )
+    .map_err(|e| format!("failed to render contact sheet: {e}"))?;
+
+    ensure_parent_dir(out_path)?;
+    std::fs::write(out_path, &sheet.jpeg)
+        .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+
+    let times_s: Vec<f64> = sheet
+        .times_us
+        .iter()
+        .map(|&us| ((us as f64) / 1_000_000.0 * 1000.0).round() / 1000.0)
+        .collect();
+
+    Ok(json!({
+        "media_path": media_path.to_string_lossy(),
+        "kind": format!("{:?}", probed.kind).to_ascii_lowercase(),
+        "source_width": probed.width,
+        "source_height": probed.height,
+        "duration_s": ((probed.duration_us as f64) / 1_000_000.0 * 1000.0).round() / 1000.0,
+        "output_path": out_path.to_string_lossy(),
+        "sheet_width": sheet.width,
+        "sheet_height": sheet.height,
+        "grid": draw_grid,
+        "frames": times_s.len(),
+        "times_s": times_s,
+        "bytes": sheet.jpeg.len(),
+    }))
+}
+
+/// Runs `colliecut --build <STORYBOARD.JSON>` end-to-end without opening a GUI window.
+pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(&opts.storyboard_path).map_err(|e| {
+        format!(
+            "failed to read storyboard '{}': {e}",
+            opts.storyboard_path.display()
+        )
+    })?;
+    let spec: StoryboardSpec = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "invalid storyboard JSON in '{}': {e}",
+            opts.storyboard_path.display()
+        )
+    })?;
+    let base_dir = opts.storyboard_path.parent();
+
+    let mut project = if let Some(ref base_proj) = opts.base_project_path {
+        load_project(base_proj)
+            .map_err(|e| format!("failed to load base project '{}': {e}", base_proj.display()))?
+            .project
+    } else {
+        Project::new("CollieCut Storyboard")
+    };
+
+    let tts_cache = std::env::temp_dir().join("colliecut_storyboard_tts");
+    let compile_report =
+        compile_storyboard_into_project(&mut project, &spec, base_dir, Some(&tts_cache))?;
+
+    if let Some(aspect) = opts.reframe {
+        let _ = auto_reframe_project(&mut project, aspect, true, opts.backend);
+    }
+
+    let mut critique_score: Option<u32> = None;
+    if opts.critique_fix
+        && let Ok(before) = audit_project_visual_and_audio(&project, None, opts.backend, 6)
+    {
+        let _ = apply_self_critique_fixes(&mut project, &before, None);
+        critique_score = audit_project_visual_and_audio(&project, None, opts.backend, 6)
+            .ok()
+            .map(|r| r.score)
+            .or(Some(before.score));
+    }
+
+    let mut saved_project = None;
+    if let Some(ref save_path) = opts.save_project_output {
+        ensure_parent_dir(save_path)?;
+        save_project(&project, save_path)
+            .map_err(|e| format!("failed to save project '{}': {e}", save_path.display()))?;
+        saved_project = Some(save_path.to_string_lossy().into_owned());
+    }
+
+    let blocks = derive_caption_blocks(&project);
+    let mut srt_path_out = None;
+    if let Some(ref srt_path) = opts.srt_output {
+        ensure_parent_dir(srt_path)?;
+        std::fs::write(srt_path, export_srt(&blocks).as_bytes())
+            .map_err(|e| format!("failed to write SRT '{}': {e}", srt_path.display()))?;
+        srt_path_out = Some(srt_path.to_string_lossy().into_owned());
+    }
+
+    let mut ass_path_out = None;
+    if let Some(ref ass_path) = opts.ass_output {
+        ensure_parent_dir(ass_path)?;
+        let style = project
+            .captions
+            .as_ref()
+            .map(|c| c.style.clone())
+            .unwrap_or_default();
+        let ass = export_ass(&blocks, &style, project.width, project.height);
+        std::fs::write(ass_path, ass.as_bytes())
+            .map_err(|e| format!("failed to write ASS '{}': {e}", ass_path.display()))?;
+        ass_path_out = Some(ass_path.to_string_lossy().into_owned());
+    }
+
+    let mut fcpxml_path_out = None;
+    if let Some(ref xml_path) = opts.fcpxml_output {
+        ensure_parent_dir(xml_path)?;
+        std::fs::write(xml_path, export_fcpxml(&project).as_bytes())
+            .map_err(|e| format!("failed to write FCPXML '{}': {e}", xml_path.display()))?;
+        fcpxml_path_out = Some(xml_path.to_string_lossy().into_owned());
+    }
+
+    let mut edl_path_out = None;
+    if let Some(ref edl_path) = opts.edl_output {
+        ensure_parent_dir(edl_path)?;
+        std::fs::write(edl_path, export_edl(&project).as_bytes())
+            .map_err(|e| format!("failed to write EDL '{}': {e}", edl_path.display()))?;
+        edl_path_out = Some(edl_path.to_string_lossy().into_owned());
+    }
+
+    let mut rendered_output = None;
+    let mut rendered_bytes = None;
+    let mut rendered_frames = None;
+    if let Some(ref out_path) = opts.render_output {
+        ensure_parent_dir(out_path)?;
+        let cfg = ProjectExportConfig {
+            output_path: out_path.clone(),
+            codec: opts.codec,
+            quality: opts.quality,
+            use_in_out: false,
+            backend: opts.backend,
+        };
+        let rep = export_project(&project, &cfg, |_| {})
+            .map_err(|e| format!("storyboard render failed: {e}"))?;
+        rendered_output = Some(out_path.to_string_lossy().into_owned());
+        rendered_bytes = Some(rep.output_bytes);
+        rendered_frames = Some(rep.frames_written);
+    }
+
+    Ok(json!({
+        "storyboard": opts.storyboard_path.to_string_lossy(),
+        "compile": compile_report,
+        "caption_blocks": blocks.len(),
+        "critique_score": critique_score,
+        "saved_project": saved_project,
+        "rendered_output": rendered_output,
+        "rendered_bytes": rendered_bytes,
+        "rendered_frames": rendered_frames,
+        "srt_path": srt_path_out,
+        "ass_path": ass_path_out,
+        "fcpxml_path": fcpxml_path_out,
+        "edl_path": edl_path_out,
+    }))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("failed to create '{}': {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("failed to read '{}': {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| {
+                format!("failed to copy '{}' -> '{}': {e}", from.display(), to.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs `colliecut --install-skills [--skills-dir DIR]`.
+pub fn run_install_skills(custom_target_dir: Option<&Path>) -> Result<Value, String> {
+    let source_dir = discover_bundled_skills_dir().ok_or_else(|| {
+        "could not locate bundled skills/ directory next to CollieCut binary or working directory"
+            .to_string()
+    })?;
+
+    let mut skill_dirs: Vec<(String, PathBuf)> = std::fs::read_dir(&source_dir)
+        .map_err(|e| format!("failed to list '{}': {e}", source_dir.display()))?
+        .flatten()
+        .filter(|e| e.path().is_dir() && e.path().join("SKILL.md").is_file())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    skill_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if skill_dirs.is_empty() {
+        return Err(format!(
+            "no skill folders containing SKILL.md found in '{}'",
+            source_dir.display()
+        ));
+    }
+
+    let mut targets: Vec<PathBuf> = Vec::new();
+    if let Some(custom) = custom_target_dir {
+        targets.push(custom.to_path_buf());
+    } else {
+        let home = home_dir().ok_or_else(|| "could not determine home directory".to_string())?;
+        targets.push(home.join(".agents").join("skills"));
+        let claude_root = home.join(".claude");
+        if claude_root.is_dir() {
+            targets.push(claude_root.join("skills"));
+        }
+    }
+
+    for target_root in &targets {
+        for (name, src_path) in &skill_dirs {
+            let dst_path = target_root.join(name);
+            copy_dir_recursive(src_path, &dst_path)?;
+        }
+    }
+
+    let installed_names: Vec<String> = skill_dirs.into_iter().map(|(n, _)| n).collect();
+    let target_strs: Vec<String> = targets
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+
+    Ok(json!({
+        "source_dir": source_dir.to_string_lossy(),
+        "installed_skills": installed_names,
+        "targets": target_strs,
+    }))
+}
+
+fn upsert_json_mcp_server(config_path: &Path, exe_path: &str) -> Result<String, String> {
+    let mut root: Value = if config_path.is_file() {
+        let raw = std::fs::read_to_string(config_path)
+            .map_err(|e| format!("failed to read '{}': {e}", config_path.display()))?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse JSON '{}': {e}", config_path.display()))?
+        }
+    } else {
+        json!({})
+    };
+
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("'{}' top-level JSON must be an object", config_path.display()))?;
+    let servers = obj
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("'mcpServers' in '{}' must be an object", config_path.display()))?;
+
+    servers.insert(
+        "colliecut".to_string(),
+        json!({
+            "command": exe_path,
+            "args": ["--mcp"],
+        }),
+    );
+
+    ensure_parent_dir(config_path)?;
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("failed to serialize JSON: {e}"))?;
+    std::fs::write(config_path, format!("{pretty}\n"))
+        .map_err(|e| format!("failed to write '{}': {e}", config_path.display()))?;
+    Ok(config_path.to_string_lossy().into_owned())
+}
+
+fn upsert_codex_toml_mcp_server(config_path: &Path, exe_path: &str) -> Result<String, String> {
+    let escaped = exe_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let block = format!(
+        "\n[mcp_servers.colliecut]\ncommand = \"{escaped}\"\nargs = [\"--mcp\"]\n"
+    );
+    let existing = if config_path.is_file() {
+        std::fs::read_to_string(config_path)
+            .map_err(|e| format!("failed to read '{}': {e}", config_path.display()))?
+    } else {
+        String::new()
+    };
+
+    let updated = if existing.contains("[mcp_servers.colliecut]") {
+        // Replace existing [mcp_servers.colliecut] section up to the next [section] header.
+        let mut out = String::with_capacity(existing.len() + block.len());
+        let mut skipping = false;
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed == "[mcp_servers.colliecut]" {
+                skipping = true;
+                out.push_str(block.trim_start());
+                continue;
+            }
+            if skipping && trimmed.starts_with('[') && trimmed.ends_with(']') {
+                skipping = false;
+            }
+            if !skipping {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    } else {
+        format!("{}{}", existing.trim_end(), block)
+    };
+
+    ensure_parent_dir(config_path)?;
+    std::fs::write(config_path, updated)
+        .map_err(|e| format!("failed to write '{}': {e}", config_path.display()))?;
+    Ok(config_path.to_string_lossy().into_owned())
+}
+
+/// Runs `colliecut --install-mcp <claude|cursor|codex|antigravity|all>`.
+pub fn run_install_mcp(client: &str) -> Result<Value, String> {
+    let home = home_dir().ok_or_else(|| "could not determine home directory".to_string())?;
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("failed to locate colliecut binary: {e}"))?
+        .to_string_lossy()
+        .into_owned();
+
+    let requested: Vec<&str> = match client.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => vec!["claude"],
+        "cursor" => vec!["cursor"],
+        "codex" => vec!["codex"],
+        "antigravity" | "agy" | "gemini" => vec!["antigravity"],
+        "all" => vec!["claude", "cursor", "codex", "antigravity"],
+        other => {
+            return Err(format!(
+                "unsupported --install-mcp target '{other}' (use claude, cursor, codex, antigravity, or all)"
+            ));
+        }
+    };
+
+    let mut configured = Vec::new();
+    for target in requested {
+        let written_path = match target {
+            "claude" => upsert_json_mcp_server(&home.join(".claude.json"), &exe_path)?,
+            "cursor" => upsert_json_mcp_server(&home.join(".cursor").join("mcp.json"), &exe_path)?,
+            "antigravity" => upsert_json_mcp_server(
+                &home.join(".gemini").join("config").join("mcp_config.json"),
+                &exe_path,
+            )?,
+            "codex" => {
+                upsert_codex_toml_mcp_server(&home.join(".codex").join("config.toml"), &exe_path)?
+            }
+            _ => unreachable!(),
+        };
+        configured.push(json!({
+            "client": target,
+            "config_path": written_path,
+        }));
+    }
+
+    Ok(json!({
+        "server_name": "colliecut",
+        "command": exe_path,
+        "args": ["--mcp"],
+        "configured": configured,
+        "claude_cli_hint": format!("claude mcp add colliecut -- \"{exe_path}\" --mcp"),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_returns_structured_json_with_plugins() {
+        let doc = run_doctor();
+        assert_eq!(doc["name"], "CollieCut");
+        assert!(doc["plugin_count"].as_u64().unwrap() >= 8);
+        assert!(doc["recommended_tts_plugin"].as_str().is_some());
+    }
+
+    #[test]
+    fn install_skills_copies_bundled_skills_into_custom_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "colliecut_install_skills_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let res = run_install_skills(Some(&tmp)).expect("install skills into temp dir");
+        let installed = res["installed_skills"].as_array().unwrap();
+        assert!(
+            installed
+                .iter()
+                .any(|v| v.as_str() == Some("colliecut-video-editor")),
+            "expected colliecut-video-editor in {installed:?}"
+        );
+        assert!(tmp.join("colliecut-video-editor").join("SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upsert_json_and_codex_mcp_configs_are_non_destructive() {
+        let tmp = std::env::temp_dir().join(format!(
+            "colliecut_install_mcp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let json_cfg = tmp.join("mcp.json");
+        std::fs::write(
+            &json_cfg,
+            r#"{"theme":"dark","mcpServers":{"other":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+        upsert_json_mcp_server(&json_cfg, "/usr/local/bin/colliecut").unwrap();
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_cfg).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "echo");
+        assert_eq!(
+            parsed["mcpServers"]["colliecut"]["command"],
+            "/usr/local/bin/colliecut"
+        );
+
+        let toml_cfg = tmp.join("config.toml");
+        std::fs::write(&toml_cfg, "model = \"gpt-5\"\n").unwrap();
+        upsert_codex_toml_mcp_server(&toml_cfg, "/usr/local/bin/colliecut").unwrap();
+        upsert_codex_toml_mcp_server(&toml_cfg, "/opt/colliecut").unwrap();
+        let toml_txt = std::fs::read_to_string(&toml_cfg).unwrap();
+        assert!(toml_txt.contains("model = \"gpt-5\""));
+        assert!(toml_txt.contains("command = \"/opt/colliecut\""));
+        assert_eq!(toml_txt.matches("[mcp_servers.colliecut]").count(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
