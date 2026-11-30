@@ -446,6 +446,66 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
     }
 }
 
+/// Opens a native file picker for selecting a 3-10s reference voice clip (`.wav`/`.mp3`/`.m4a`)
+/// for zero-shot voice cloning TTS plugins.
+pub fn pick_audio_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set p to choose file with prompt "Select Reference Voice Audio (.wav / .mp3 / .m4a)" of type {"wav", "mp3", "m4a", "aiff", "flac", "public.audio"}
+return POSIX path of p
+"#;
+        run_dialog_command("osascript", &["-e", script]).map(PathBuf::from)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = wrap_windows_ps_utf8(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Select Reference Voice Audio'
+$d.Filter = 'Audio Files|*.wav;*.mp3;*.m4a;*.flac;*.ogg|All Files|*.*'
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#,
+        );
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps]).map(PathBuf::from)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--title=Select Reference Voice Audio",
+                "--file-filter=Audio | *.wav *.mp3 *.m4a *.flac",
+            ],
+        ) {
+            return Some(PathBuf::from(stdout));
+        }
+        run_dialog_command("kdialog", &["--getopenfilename", ".", "*.wav *.mp3 *.m4a"])
+            .map(PathBuf::from)
+    }
+}
+
+/// Reveals a directory in the host OS file manager (Finder / Explorer / xdg-open).
+pub fn open_folder_in_os(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
 /// Opens a native save-file dialog for choosing an export destination with extension `ext`.
 pub fn pick_export_path(default_name: &str, ext: &str) -> Option<PathBuf> {
     let clean_ext = ext.trim_start_matches('.');

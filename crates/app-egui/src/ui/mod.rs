@@ -6,6 +6,7 @@ pub mod magic_panel;
 pub mod magic_show;
 pub mod media_bin;
 pub mod monitor;
+pub mod plugins_modal;
 pub mod settings_modal;
 pub mod timeline;
 pub mod top_bar;
@@ -33,7 +34,11 @@ pub struct UiActions {
     pub tts_preview: bool,
     pub tts_stop_preview: bool,
     pub tts_generate_insert: bool,
+    pub pick_tts_ref_audio: bool,
+    pub open_plugins_modal: bool,
+    pub open_plugins_folder: bool,
     pub import_plugin_dialog: bool,
+    pub quick_delogo: bool,
     pub transcribe_selected_clip: bool,
     pub import_srt_for_selected: bool,
     pub download_whisper_model: bool,

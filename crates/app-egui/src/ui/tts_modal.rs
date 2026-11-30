@@ -166,6 +166,12 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 {
                     actions.import_plugin_dialog = true;
                 }
+                if ui
+                    .small_button(tr(lang, TextKey::ManagePluginsBtn))
+                    .clicked()
+                {
+                    actions.open_plugins_modal = true;
+                }
             });
 
             // Reset sensible defaults when user switches provider/plugin
@@ -329,6 +335,48 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                         .is_none_or(|p| p.supports_instruct);
                     if show_instruct {
                         render_instruct_field(ui, lang, &mut state.tts_instruct);
+                    }
+                    if active_custom_plugin
+                        .as_ref()
+                        .is_some_and(|p| p.supports_voice_clone)
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, TextKey::TtsRefAudioLabel))
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            let ref_name = state
+                                .tts_reference_audio
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| {
+                                    if lang == Lang::ZhCn {
+                                        "未选择（可选 3–10 秒人声）".to_string()
+                                    } else {
+                                        "None (optional 3-10s voice clip)".to_string()
+                                    }
+                                });
+                            ui.label(
+                                RichText::new(ref_name)
+                                    .size(11.5)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            if ui
+                                .small_button(tr(lang, TextKey::TtsPickRefAudioBtn))
+                                .clicked()
+                            {
+                                actions.pick_tts_ref_audio = true;
+                            }
+                            if state.tts_reference_audio.is_some()
+                                && ui
+                                    .small_button(tr(lang, TextKey::TtsClearRefAudioBtn))
+                                    .clicked()
+                            {
+                                state.tts_reference_audio = None;
+                            }
+                        });
                     }
                     if active_custom_plugin
                         .as_ref()

@@ -42,8 +42,8 @@ use project_model::time::Micros;
 use project_model::{AssetId, Transcript, parse_srt};
 use speech_engine::{
     PluginCategory, TranscriptCache, TtsProvider, TtsRequest, WhisperModelSpec,
-    default_tts_output_path, download_ggml_model, install_plugin_manifest, models_dir,
-    spawn_wav_preview, transcribe_file,
+    default_plugins_dir, default_tts_output_path, download_ggml_model, install_plugin_manifest,
+    models_dir, spawn_wav_preview, transcribe_file,
 };
 use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
 use tracing::warn;
@@ -59,6 +59,7 @@ enum PendingDialogResult {
     BrowseExport(Option<PathBuf>),
     ImportSrt(AssetId, Option<PathBuf>),
     ImportPlugin(Option<PathBuf>),
+    PickTtsRefAudio(Option<PathBuf>),
 }
 
 enum BgUtilityOutcome {
@@ -954,6 +955,10 @@ impl CollieCutApp {
                 }
             },
             PendingDialogResult::ImportPlugin(None) => {}
+            PendingDialogResult::PickTtsRefAudio(Some(path)) => {
+                self.state.tts_reference_audio = Some(path);
+            }
+            PendingDialogResult::PickTtsRefAudio(None) => {}
         }
         ctx.request_repaint();
     }
@@ -1152,6 +1157,28 @@ impl CollieCutApp {
             self.pending_dialog = PendingFileDialog::spawn(|| {
                 PendingDialogResult::ImportPlugin(file_dialog::pick_plugin_json_file())
             });
+        }
+        if actions.pick_tts_ref_audio && self.pending_dialog.is_none() {
+            self.pending_dialog = PendingFileDialog::spawn(|| {
+                PendingDialogResult::PickTtsRefAudio(file_dialog::pick_audio_file())
+            });
+        }
+        if actions.open_plugins_modal {
+            self.state.open_plugins_modal();
+        }
+        if actions.open_plugins_folder {
+            file_dialog::open_folder_in_os(&default_plugins_dir());
+        }
+        if actions.quick_delogo {
+            if !ui::plugins_modal::enable_delogo_on_best_visual_clip(
+                &mut self.state,
+                project_model::DelogoMode::EdgeInpaint,
+            ) {
+                self.state.plugins_filter_tab = ui::plugins_modal::PluginFilterTab::Delogo;
+                self.state.open_plugins_modal();
+            } else {
+                self.mark_preview_pending();
+            }
         }
         if actions.transcribe_selected_clip {
             self.start_transcribe_selected();
@@ -1450,7 +1477,7 @@ impl CollieCutApp {
             cloud_model,
             plugin_id,
             instruct,
-            reference_audio: None,
+            reference_audio: self.state.tts_reference_audio.clone(),
         };
         self.state.tts_running = true;
         self.state.tts_error = None;
@@ -1992,6 +2019,7 @@ impl eframe::App for CollieCutApp {
         ui::help_modal::show(ctx, &mut self.state);
         ui::export_modal::show(ctx, &mut self.state, &mut actions);
         ui::tts_modal::show(ctx, &mut self.state, &mut actions);
+        ui::plugins_modal::show(ctx, &mut self.state, &mut actions);
         self.show_confirm_new_project_modal(ctx);
 
         // 6b. MagicShow 60fps Multi-Cursor Overlay, Live External AgentPresence & Completion Toast
@@ -2046,6 +2074,7 @@ impl eframe::App for CollieCutApp {
         if self.pending_dialog.is_none()
             && !self.confirm_new_project_open
             && !self.state.tts_modal_open
+            && !self.state.plugins_modal_open
         {
             shortcuts::handle_shortcuts(
                 ctx,

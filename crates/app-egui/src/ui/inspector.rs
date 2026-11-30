@@ -1543,6 +1543,12 @@ fn render_effects_section(
         {
             actions.import_plugin_dialog = true;
         }
+        if ui
+            .small_button(tr(lang, TextKey::ManagePluginsBtn))
+            .clicked()
+        {
+            actions.open_plugins_modal = true;
+        }
     });
 
     if let Some(mut d) = fx.delogo {
@@ -1552,6 +1558,21 @@ fn render_effects_section(
             DelogoMode::Mosaic => tr(lang, TextKey::DelogoModeMosaic),
         };
         let mut chosen_mode = d.mode;
+        let extra_delogo_plugins: Vec<String> = state
+            .installed_plugins
+            .iter()
+            .filter(|p| {
+                p.category == speech_engine::PluginCategory::Delogo
+                    && !matches!(p.id.as_str(), "gpu_delogo" | "gpu_blur" | "gpu_mosaic")
+            })
+            .map(|p| {
+                if lang == Lang::ZhCn {
+                    p.name_zh.clone().unwrap_or_else(|| p.name.clone())
+                } else {
+                    p.name.clone()
+                }
+            })
+            .collect();
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr(lang, TextKey::DelogoPluginLabel))
@@ -1568,6 +1589,14 @@ fn render_effects_section(
                         DelogoMode::Mosaic,
                     ] {
                         ui.selectable_value(&mut chosen_mode, m, mode_label(m));
+                    }
+                    if !extra_delogo_plugins.is_empty() {
+                        ui.separator();
+                        for pname in &extra_delogo_plugins {
+                            if ui.selectable_label(false, format!("+ {pname}")).clicked() {
+                                actions.open_plugins_modal = true;
+                            }
+                        }
                     }
                 });
         });

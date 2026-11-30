@@ -22,6 +22,7 @@ use speech_engine::{
 use tracing::warn;
 
 use crate::i18n::{Lang, TextKey, tr};
+use crate::ui::plugins_modal::PluginFilterTab;
 
 const DEFAULT_OVERLAY_DURATION_US: Micros = 3_000_000;
 const DEFAULT_SCRUB_THUMBS: usize = 16;
@@ -214,6 +215,7 @@ pub struct EditorState {
     pub tts_base_url_override: String,
     pub tts_plugin_id: String,
     pub tts_instruct: String,
+    pub tts_reference_audio: Option<PathBuf>,
     pub tts_speed: f32,
     pub tts_auto_captions: bool,
     pub tts_auto_duck_bgm: bool,
@@ -223,6 +225,8 @@ pub struct EditorState {
     pub tts_error: Option<String>,
     pub tts_local_voices: Vec<TtsVoiceInfo>,
     pub installed_plugins: Vec<ColliePluginManifest>,
+    pub plugins_modal_open: bool,
+    pub plugins_filter_tab: PluginFilterTab,
 
     // Full GUI Parity state (CaptionFix, Notes, Reframe Aspect, Keyframe Easing, Markers, BG Jobs)
     pub caption_fix_word_idx: usize,
@@ -321,6 +325,7 @@ impl EditorState {
             tts_base_url_override: String::new(),
             tts_plugin_id: String::new(),
             tts_instruct: String::new(),
+            tts_reference_audio: None,
             tts_speed: 1.0,
             tts_auto_captions: true,
             tts_auto_duck_bgm: true,
@@ -329,7 +334,9 @@ impl EditorState {
             tts_status: None,
             tts_error: None,
             tts_local_voices: Vec::new(),
-            installed_plugins: Vec::new(),
+            installed_plugins: all_plugins(),
+            plugins_modal_open: false,
+            plugins_filter_tab: PluginFilterTab::All,
             caption_fix_word_idx: 0,
             caption_fix_replace: String::new(),
             editing_note_asset: None,
@@ -395,6 +402,12 @@ impl EditorState {
     /// Refreshes the cached built-in + user-imported TTS and Delogo plugin registry.
     pub fn refresh_plugins(&mut self) {
         self.installed_plugins = all_plugins();
+    }
+
+    /// Opens the visual Plugin Center modal and refreshes plugin discovery.
+    pub fn open_plugins_modal(&mut self) {
+        self.refresh_plugins();
+        self.plugins_modal_open = true;
     }
 
     /// Inserts a synthesized TTS voiceover clip at `self.playhead_us` as 1 atomic Undo step,

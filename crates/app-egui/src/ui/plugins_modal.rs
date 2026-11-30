@@ -1,0 +1,541 @@
+use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke, Vec2};
+use project_model::{ClipKind, DelogoMode};
+use speech_engine::{
+    ColliePluginManifest, PluginCategory, PluginRuntime, TtsProvider, default_plugins_dir,
+};
+
+use crate::i18n::{Lang, TextKey, tr};
+use crate::state::EditorState;
+use crate::theme;
+use crate::ui::UiActions;
+
+/// Category filter tab inside the Plugin Center modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginFilterTab {
+    #[default]
+    All,
+    Tts,
+    Delogo,
+}
+
+const BADGE_READY_BG: Color32 = Color32::from_rgb(20, 56, 38);
+const BADGE_READY_FG: Color32 = Color32::from_rgb(108, 224, 158);
+const BADGE_PENDING_BG: Color32 = Color32::from_rgb(58, 44, 20);
+const BADGE_PENDING_FG: Color32 = Color32::from_rgb(245, 198, 102);
+const TAG_BG: Color32 = Color32::from_rgb(36, 36, 46);
+const TAG_ACCENT_BG: Color32 = Color32::from_rgb(48, 32, 72);
+const TAG_ACCENT_FG: Color32 = Color32::from_rgb(205, 170, 255);
+
+fn mlx_runtime_installed() -> bool {
+    std::env::var_os("HOME").is_some_and(|h| {
+        std::path::PathBuf::from(h)
+            .join("Library/Application Support/CollieCut/runtimes/mlx-audio-venv/bin/python")
+            .is_file()
+    })
+}
+
+fn is_plugin_ready(p: &ColliePluginManifest) -> bool {
+    if p.id.ends_with("_mlx") {
+        return mlx_runtime_installed();
+    }
+    if matches!(
+        p.id.as_str(),
+        "cosyvoice_local" | "indextts2_local" | "fish_speech_local"
+    ) {
+        // Local HTTP server plugins are ready as soon as user starts their local daemon.
+        return false;
+    }
+    p.available
+}
+
+fn runtime_tag(lang: Lang, p: &ColliePluginManifest) -> &'static str {
+    if p.id.ends_with("_mlx") {
+        return if lang == Lang::ZhCn {
+            "本地 GPU (MLX)"
+        } else {
+            "Local GPU (MLX)"
+        };
+    }
+    match p.runtime {
+        PluginRuntime::Builtin => {
+            if lang == Lang::ZhCn {
+                "内置 60fps"
+            } else {
+                "Built-in"
+            }
+        }
+        PluginRuntime::LocalCli => {
+            if lang == Lang::ZhCn {
+                "本地开源 CLI"
+            } else {
+                "Local CLI"
+            }
+        }
+        PluginRuntime::CloudHttp => {
+            if p.default_base_url
+                .as_deref()
+                .is_some_and(|u| u.contains("127.0.0.1") || u.contains("localhost"))
+            {
+                if lang == Lang::ZhCn {
+                    "本地 HTTP 服务"
+                } else {
+                    "Local Server"
+                }
+            } else if lang == Lang::ZhCn {
+                "云端 API"
+            } else {
+                "Cloud API"
+            }
+        }
+        PluginRuntime::Custom => {
+            if lang == Lang::ZhCn {
+                "自定义插件"
+            } else {
+                "Custom"
+            }
+        }
+    }
+}
+
+/// Renders the visual Plugin Center modal displaying all built-in and open-source TTS & Delogo plugins.
+pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiActions) {
+    if !state.plugins_modal_open {
+        return;
+    }
+
+    let lang = state.lang;
+    let mut open = state.plugins_modal_open;
+    let plugins = state.installed_plugins.clone();
+    let total_count = plugins.len();
+    let tts_count = plugins
+        .iter()
+        .filter(|p| p.category == PluginCategory::Tts)
+        .count();
+    let delogo_count = plugins
+        .iter()
+        .filter(|p| p.category == PluginCategory::Delogo)
+        .count();
+
+    let mut activate_tts: Option<ColliePluginManifest> = None;
+    let mut activate_delogo: Option<ColliePluginManifest> = None;
+    let mut do_refresh = false;
+
+    egui::Window::new(tr(lang, TextKey::PluginsCenterTitle))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_size(Vec2::new(660.0, 540.0))
+        .min_size(Vec2::new(560.0, 420.0))
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // Header bar: Category tabs + Import / Open Folder / Refresh
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut state.plugins_filter_tab,
+                    PluginFilterTab::All,
+                    format!("{} ({total_count})", tr(lang, TextKey::PluginsTabAll)),
+                );
+                ui.selectable_value(
+                    &mut state.plugins_filter_tab,
+                    PluginFilterTab::Tts,
+                    format!("{} ({tts_count})", tr(lang, TextKey::PluginsTabTts)),
+                );
+                ui.selectable_value(
+                    &mut state.plugins_filter_tab,
+                    PluginFilterTab::Delogo,
+                    format!("{} ({delogo_count})", tr(lang, TextKey::PluginsTabDelogo)),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(tr(lang, TextKey::ImportPluginBtn))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme::ACCENT),
+                        )
+                        .clicked()
+                    {
+                        actions.import_plugin_dialog = true;
+                    }
+                    if ui
+                        .small_button(tr(lang, TextKey::PluginsOpenDirBtn))
+                        .clicked()
+                    {
+                        actions.open_plugins_folder = true;
+                    }
+                    if ui
+                        .small_button(tr(lang, TextKey::PluginsRefreshBtn))
+                        .clicked()
+                    {
+                        do_refresh = true;
+                    }
+                });
+            });
+
+            ui.separator();
+
+            // Filtered plugin list (SOTA custom plugins sorted first within each category)
+            let mut filtered: Vec<&ColliePluginManifest> = plugins
+                .iter()
+                .filter(|p| match state.plugins_filter_tab {
+                    PluginFilterTab::All => true,
+                    PluginFilterTab::Tts => p.category == PluginCategory::Tts,
+                    PluginFilterTab::Delogo => p.category == PluginCategory::Delogo,
+                })
+                .collect();
+            filtered.sort_by_key(|p| {
+                let cat_rank = if p.category == PluginCategory::Tts {
+                    0u8
+                } else {
+                    1u8
+                };
+                let priority = match p.id.as_str() {
+                    "qwen3_tts_mlx" => 0,
+                    "kokoro_tts_mlx" => 1,
+                    "chatterbox_mlx" => 2,
+                    "cosyvoice_local" => 3,
+                    "indextts2_local" => 4,
+                    "fish_speech_local" => 5,
+                    "edge_neural" => 6,
+                    "aliyun_dashscope" => 7,
+                    "gpu_delogo" => 0,
+                    "gpu_blur" => 1,
+                    "gpu_mosaic" => 2,
+                    "local_ai_lama" => 3,
+                    "aliyun_viapi" => 4,
+                    _ => 9,
+                };
+                (cat_rank, priority, p.id.clone())
+            });
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(415.0)
+                .show(ui, |ui| {
+                    for p in filtered {
+                        let ready = is_plugin_ready(p);
+                        let title = if lang == Lang::ZhCn {
+                            p.name_zh.as_deref().unwrap_or(p.name.as_str())
+                        } else {
+                            p.name.as_str()
+                        };
+                        let desc = if lang == Lang::ZhCn {
+                            p.description_zh.as_deref().unwrap_or(p.description.as_str())
+                        } else {
+                            p.description.as_str()
+                        };
+
+                        egui::Frame::NONE
+                            .fill(theme::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+
+                                // Row 1: Title + Status Badge + Primary Action Button
+                                ui.horizontal(|ui| {
+                                    let star = if p.transport.is_some()
+                                        || p.id == "gpu_delogo"
+                                        || p.id == "edge_neural"
+                                    {
+                                        "★ "
+                                    } else {
+                                        ""
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{star}{title}"))
+                                            .size(13.0)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+
+                                    let (badge_bg, badge_fg, badge_txt) = if ready {
+                                        (
+                                            BADGE_READY_BG,
+                                            BADGE_READY_FG,
+                                            tr(lang, TextKey::PluginStatusReady),
+                                        )
+                                    } else {
+                                        (
+                                            BADGE_PENDING_BG,
+                                            BADGE_PENDING_FG,
+                                            tr(lang, TextKey::PluginStatusSetup),
+                                        )
+                                    };
+                                    paint_pill(ui, badge_txt, badge_bg, badge_fg);
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let btn_label = match p.category {
+                                            PluginCategory::Tts => {
+                                                tr(lang, TextKey::PluginUseTtsBtn)
+                                            }
+                                            PluginCategory::Delogo => {
+                                                tr(lang, TextKey::PluginUseDelogoBtn)
+                                            }
+                                        };
+                                        let btn = egui::Button::new(
+                                            RichText::new(btn_label)
+                                                .size(11.5)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(if ready {
+                                            theme::ACCENT
+                                        } else {
+                                            theme::BG_ELEVATED
+                                        })
+                                        .stroke(Stroke::new(1.0, theme::BORDER));
+                                        if ui.add(btn).clicked() {
+                                            match p.category {
+                                                PluginCategory::Tts => {
+                                                    activate_tts = Some(p.clone());
+                                                }
+                                                PluginCategory::Delogo => {
+                                                    activate_delogo = Some(p.clone());
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+
+                                // Row 2: Capability & Runtime tags
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let cat_txt = match p.category {
+                                        PluginCategory::Tts => "TTS",
+                                        PluginCategory::Delogo => "Delogo",
+                                    };
+                                    paint_pill(ui, cat_txt, TAG_BG, theme::TEXT_MUTED);
+                                    paint_pill(
+                                        ui,
+                                        runtime_tag(lang, p),
+                                        TAG_BG,
+                                        theme::TEXT_PRIMARY,
+                                    );
+                                    if p.supports_instruct {
+                                        paint_pill(
+                                            ui,
+                                            tr(lang, TextKey::PluginTagInstruct),
+                                            TAG_ACCENT_BG,
+                                            TAG_ACCENT_FG,
+                                        );
+                                    }
+                                    if p.supports_voice_clone {
+                                        paint_pill(
+                                            ui,
+                                            tr(lang, TextKey::PluginTagVoiceClone),
+                                            TAG_ACCENT_BG,
+                                            TAG_ACCENT_FG,
+                                        );
+                                    }
+                                    if !p.voices.is_empty() {
+                                        let v_lbl = if lang == Lang::ZhCn {
+                                            format!("{} 款音色", p.voices.len())
+                                        } else {
+                                            format!("{} voices", p.voices.len())
+                                        };
+                                        paint_pill(ui, &v_lbl, TAG_BG, theme::TEXT_MUTED);
+                                    }
+                                    if p.requires_api_key {
+                                        paint_pill(ui, "API Key", TAG_BG, BADGE_PENDING_FG);
+                                    }
+                                });
+
+                                // Row 3: Description
+                                if !desc.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(desc)
+                                            .size(11.5)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+
+            ui.separator();
+            let dir_str = default_plugins_dir().display().to_string();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{}: {dir_str}", tr(lang, TextKey::PluginsDirLabel)))
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        });
+
+    if do_refresh {
+        state.refresh_plugins();
+    }
+
+    if let Some(p) = activate_tts {
+        select_tts_plugin(state, &p);
+        state.open_tts_modal();
+        open = false;
+    }
+
+    if let Some(p) = activate_delogo {
+        apply_delogo_plugin_to_active_clip(state, &p, actions);
+        open = false;
+    }
+
+    state.plugins_modal_open = open;
+}
+
+fn paint_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
+    egui::Frame::NONE
+        .fill(bg)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.5).color(fg));
+        });
+}
+
+fn select_tts_plugin(state: &mut EditorState, p: &ColliePluginManifest) {
+    if p.transport.is_some() {
+        state.tts_provider = TtsProvider::CustomPlugin;
+        state.tts_plugin_id = p.id.clone();
+        state.tts_voice = p
+            .voices
+            .first()
+            .map(|v| v.id.clone())
+            .unwrap_or_else(|| "auto".to_string());
+        if let Some(ref inst) = p.default_instruct {
+            state.tts_instruct = inst.clone();
+        }
+    } else {
+        state.tts_plugin_id.clear();
+        state.tts_provider = match p.id.as_str() {
+            "edge_neural" => {
+                state.tts_voice = "zh-CN-YunjianNeural".to_string();
+                TtsProvider::EdgeNeural
+            }
+            "aliyun_dashscope" => {
+                state.tts_voice = "longxiaochun".to_string();
+                state.tts_cloud_model = "cosyvoice-v2".to_string();
+                TtsProvider::AliyunDashScope
+            }
+            "local_neural" => {
+                state.tts_voice = "auto".to_string();
+                TtsProvider::LocalNeural
+            }
+            "openai_compat" => {
+                state.tts_cloud_voice = "nova".to_string();
+                state.tts_cloud_model = "tts-1".to_string();
+                TtsProvider::OpenAiCompat
+            }
+            _ => {
+                state.tts_voice = "auto".to_string();
+                TtsProvider::LocalSystem
+            }
+        };
+    }
+}
+
+/// Applies the chosen GPU Delogo mode to the currently selected (or playhead/first) visual clip
+/// and opens the Right Inspector so the user can fine-tune the box immediately.
+pub fn apply_delogo_plugin_to_active_clip(
+    state: &mut EditorState,
+    p: &ColliePluginManifest,
+    actions: &mut UiActions,
+) {
+    let mode = match p.id.as_str() {
+        "gpu_blur" => DelogoMode::SoftBlur,
+        "gpu_mosaic" => DelogoMode::Mosaic,
+        "gpu_delogo" => DelogoMode::EdgeInpaint,
+        _ => {
+            if p.transport.is_none() {
+                actions.import_plugin_dialog = true;
+                return;
+            }
+            DelogoMode::EdgeInpaint
+        }
+    };
+    enable_delogo_on_best_visual_clip(state, mode);
+}
+
+/// Ensures a visual clip is selected, enables GPU Delogo with `mode`, and opens the Inspector.
+pub fn enable_delogo_on_best_visual_clip(state: &mut EditorState, mode: DelogoMode) -> bool {
+    let target_cid = {
+        let proj = state.active_project();
+        let selected_visual = state.selected_clips.iter().find(|id| {
+            proj.clip(id)
+                .is_some_and(|c| matches!(c.kind, ClipKind::Video | ClipKind::Image))
+        });
+        selected_visual.cloned().or_else(|| {
+            let ph = state.playhead_us;
+            proj.clips
+                .iter()
+                .find(|c| {
+                    matches!(c.kind, ClipKind::Video | ClipKind::Image)
+                        && c.start_us <= ph
+                        && ph < c.end_us()
+                })
+                .or_else(|| {
+                    proj.clips
+                        .iter()
+                        .find(|c| matches!(c.kind, ClipKind::Video | ClipKind::Image))
+                })
+                .map(|c| c.id.clone())
+        })
+    };
+
+    let Some(cid) = target_cid else {
+        state.status_message = Some(
+            if state.lang == Lang::ZhCn {
+                "请先将视频或图片添加到时间线，再启用区域去水印"
+            } else {
+                "Add a video or image clip to the timeline before enabling Delogo"
+            }
+            .to_string(),
+        );
+        return false;
+    };
+
+    state.select_clip(&cid, false, false);
+    state.show_inspector = true;
+    state.commit_edit("Enable GPU Delogo", |p| {
+        if let Some(c) = p.clip_mut(&cid) {
+            let mut e = c.effects.unwrap_or_default();
+            let mut r = e.delogo.unwrap_or_default();
+            r.mode = mode;
+            e.delogo = Some(r);
+            c.effects = Some(e);
+        }
+    });
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_center_and_top_bar_render_cleanly_in_both_languages() {
+        let ctx = egui::Context::default();
+        for lang in [Lang::ZhCn, Lang::En] {
+            let mut state = EditorState::new();
+            state.lang = lang;
+            state.open_plugins_modal();
+            assert!(!state.installed_plugins.is_empty());
+
+            let mut actions = UiActions::default();
+            let mut anchors = crate::ui::magic_show::UiLayoutAnchors::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::TopBottomPanel::top("test_top").show(ctx, |ui| {
+                    crate::ui::top_bar::show(ui, &mut state, &mut actions, &mut anchors);
+                });
+                show(ctx, &mut state, &mut actions);
+            });
+            assert!(state.plugins_modal_open);
+        }
+    }
+}

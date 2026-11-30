@@ -304,6 +304,118 @@ pub fn show(
                 state.magic_panel_open = !state.magic_panel_open;
             }
 
+            // Plugin Center button with live installed plugin count badge
+            let plugins_active = state.plugins_modal_open;
+            let plugin_count = state.installed_plugins.len();
+            let plugins_label = if plugin_count > 0 {
+                format!("{} ({plugin_count})", tr(lang, TextKey::TopBarPluginsBtn))
+            } else {
+                tr(lang, TextKey::TopBarPluginsBtn).to_string()
+            };
+            let plugins_btn = egui::Button::new(
+                RichText::new(plugins_label)
+                    .size(11.5)
+                    .strong()
+                    .color(if plugins_active {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+            )
+            .fill(if plugins_active {
+                theme::ACCENT
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if plugins_active {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(13))
+            .min_size(Vec2::new(66.0, 26.0));
+            if ui
+                .add(plugins_btn)
+                .on_hover_text(tr(lang, TextKey::PluginsCenterTitle))
+                .clicked()
+            {
+                actions.open_plugins_modal = true;
+            }
+
+            // Quick GPU Delogo (Watermark Removal) toggle button
+            let delogo_active = crate::ui::inspector::inspected_clip_id(state)
+                .and_then(|cid| state.active_project().clip(&cid))
+                .and_then(|c| c.effects)
+                .is_some_and(|e| e.delogo.is_some());
+            let delogo_btn = egui::Button::new(
+                RichText::new(tr(lang, TextKey::TopBarDelogoBtn))
+                    .size(11.5)
+                    .color(if delogo_active {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+            )
+            .fill(if delogo_active {
+                Color32::from_rgb(0x2B, 0x6F, 0x5B)
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if delogo_active {
+                    Color32::from_rgb(0x34, 0xD3, 0x99)
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(13))
+            .min_size(Vec2::new(56.0, 26.0));
+            if ui
+                .add(delogo_btn)
+                .on_hover_text(tr(lang, TextKey::DelogoToggle))
+                .clicked()
+            {
+                actions.quick_delogo = true;
+            }
+
+            // Quick Voiceover (Pluggable TTS) button
+            let tts_active = state.tts_modal_open;
+            let tts_btn = egui::Button::new(
+                RichText::new(tr(lang, TextKey::TopBarTtsBtn))
+                    .size(11.5)
+                    .color(if tts_active {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+            )
+            .fill(if tts_active {
+                theme::ACCENT
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if tts_active {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(13))
+            .min_size(Vec2::new(48.0, 26.0));
+            if ui
+                .add(tts_btn)
+                .on_hover_text(tr(lang, TextKey::TtsTitle))
+                .clicked()
+            {
+                actions.open_tts_modal = true;
+            }
+
             let hud_active = state.show_telemetry_hud;
             let hud_btn = egui::Button::new(
                 RichText::new(tr(lang, TextKey::TelemetryHud))
