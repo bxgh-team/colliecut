@@ -213,6 +213,7 @@ pub struct EditorState {
     pub tts_api_key_override: String,
     pub tts_base_url_override: String,
     pub tts_plugin_id: String,
+    pub tts_instruct: String,
     pub tts_speed: f32,
     pub tts_auto_captions: bool,
     pub tts_auto_duck_bgm: bool,
@@ -319,6 +320,7 @@ impl EditorState {
             tts_api_key_override: String::new(),
             tts_base_url_override: String::new(),
             tts_plugin_id: String::new(),
+            tts_instruct: String::new(),
             tts_speed: 1.0,
             tts_auto_captions: true,
             tts_auto_duck_bgm: true,
@@ -363,6 +365,29 @@ impl EditorState {
             self.tts_local_voices = list_local_voices();
         }
         self.refresh_plugins();
+        // Auto-prefer installed Qwen3-TTS local SOTA plugin on first open if runtime is ready.
+        if self.tts_plugin_id.is_empty()
+            && let Some(qwen) = self
+                .installed_plugins
+                .iter()
+                .find(|p| p.id == "qwen3_tts_mlx" && p.transport.is_some())
+            && std::env::var_os("HOME").is_some_and(|h| {
+                PathBuf::from(h)
+                    .join("Library/Application Support/CollieCut/runtimes/mlx-audio-venv/bin/python")
+                    .is_file()
+            })
+        {
+            self.tts_provider = TtsProvider::CustomPlugin;
+            self.tts_plugin_id = qwen.id.clone();
+            if let Some(first) = qwen.voices.first() {
+                self.tts_voice = first.id.clone();
+            }
+            if self.tts_instruct.is_empty()
+                && let Some(ref inst) = qwen.default_instruct
+            {
+                self.tts_instruct = inst.clone();
+            }
+        }
         self.tts_error = None;
         self.tts_modal_open = true;
     }

@@ -82,6 +82,12 @@ pub struct TtsRequest {
     /// Plugin manifest `id` when `provider == TtsProvider::CustomPlugin`.
     #[serde(default)]
     pub plugin_id: Option<String>,
+    /// Optional natural-language style / emotion prompt (e.g. for Qwen3-TTS, CosyVoice, IndexTTS2).
+    #[serde(default)]
+    pub instruct: Option<String>,
+    /// Optional 3-10s reference voice clip for zero-shot voice cloning plugins.
+    #[serde(default)]
+    pub reference_audio: Option<PathBuf>,
 }
 
 /// Result of a completed TTS synthesis pass.
@@ -788,13 +794,22 @@ fn synthesize_aliyun_dashscope(
         }
     };
 
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "input": text,
         "voice": voice,
         "response_format": "wav",
         "speed": speed,
     });
+    if let Some(inst) = req
+        .instruct
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("instructions".to_string(), json!(inst));
+    }
 
     let resp = ureq::post(&endpoint)
         .timeout(std::time::Duration::from_secs(60))
@@ -967,17 +982,48 @@ fn synthesize_custom_plugin(
         })
         .unwrap_or_default();
 
+    let is_cjk = contains_cjk(text);
+    let instruct = req
+        .instruct
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| manifest.default_instruct.clone())
+        .unwrap_or_default();
+    let ref_audio = req
+        .reference_audio
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let plugin_dir = manifest
+        .source_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+    let instruct_json = serde_json::to_string(&instruct).unwrap_or_else(|_| "\"\"".to_string());
+
     let mut vars = BTreeMap::new();
     vars.insert("text", text.to_string());
+    vars.insert("text_json", text_json);
     vars.insert("voice", voice.to_string());
     vars.insert("speed", format!("{speed:.2}"));
     vars.insert("rate_pct", format_edge_rate_pct(speed));
     vars.insert("out", raw_out.display().to_string());
     vars.insert("api_key", api_key);
+    vars.insert("instruct", instruct);
+    vars.insert("instruct_json", instruct_json);
+    vars.insert("ref_audio", ref_audio);
+    vars.insert("lang", if is_cjk { "Chinese" } else { "English" }.to_string());
+    vars.insert("lang_code", if is_cjk { "z" } else { "a" }.to_string());
+    vars.insert("plugin_dir", plugin_dir);
     vars.insert(
         "model",
         req.cloud_model
             .clone()
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| manifest.default_model.clone())
             .unwrap_or_default(),
     );
@@ -1102,13 +1148,22 @@ fn synthesize_openai_compat(
         }
     };
 
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "input": text,
         "voice": voice,
         "response_format": "wav",
         "speed": speed,
     });
+    if let Some(inst) = req
+        .instruct
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("instructions".to_string(), json!(inst));
+    }
 
     let mut http = ureq::post(&endpoint)
         .timeout(std::time::Duration::from_secs(60))

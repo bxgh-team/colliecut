@@ -110,6 +110,15 @@ pub struct ColliePluginManifest {
     pub default_model: Option<String>,
     #[serde(default)]
     pub default_base_url: Option<String>,
+    /// Whether this TTS plugin supports natural-language style / emotion instructions (`instruct`).
+    #[serde(default)]
+    pub supports_instruct: bool,
+    /// Optional default emotion / style instruction prompt (e.g. for Qwen3-TTS / CosyVoice).
+    #[serde(default)]
+    pub default_instruct: Option<String>,
+    /// Whether this TTS plugin supports zero-shot voice cloning via a reference audio clip.
+    #[serde(default)]
+    pub supports_voice_clone: bool,
     #[serde(default)]
     pub voices: Vec<PluginVoiceSpec>,
     #[serde(default)]
@@ -153,7 +162,7 @@ pub fn default_plugins_dir() -> PathBuf {
     std::env::temp_dir().join("colliecut-plugins")
 }
 
-/// Returns all search directories for user-installed plugin manifests.
+/// Returns all search directories for user-installed and bundled plugin manifests.
 pub fn plugin_search_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![default_plugins_dir()];
     if let Some(home) = std::env::var_os("HOME") {
@@ -163,6 +172,28 @@ pub fn plugin_search_dirs() -> Vec<PathBuf> {
             .join("plugins");
         if !dirs.contains(&xdg_fallback) {
             dirs.push(xdg_fallback);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        // macOS CollieCut.app/Contents/Resources/plugins
+        if let Some(contents_dir) = exe_dir.parent() {
+            let mac_res = contents_dir.join("Resources").join("plugins");
+            if mac_res.is_dir() && !dirs.contains(&mac_res) {
+                dirs.push(mac_res);
+            }
+        }
+        // Windows / portable <exe_dir>/plugins
+        let sibling = exe_dir.join("plugins");
+        if sibling.is_dir() && !dirs.contains(&sibling) {
+            dirs.push(sibling);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let repo_plugins = cwd.join("plugins");
+        if repo_plugins.is_dir() && !dirs.contains(&repo_plugins) {
+            dirs.push(repo_plugins);
         }
     }
     dirs
@@ -379,6 +410,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: None,
             default_model: None,
             default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![
                 PluginVoiceSpec { id: "zh-CN-YunjianNeural".into(), label: "云健 · 磁性广告男声 (zh-CN)".into(), locale: "zh-CN".into() },
                 PluginVoiceSpec { id: "zh-CN-YunxiNeural".into(), label: "云希 · 阳光叙事男声 (zh-CN)".into(), locale: "zh-CN".into() },
@@ -406,6 +440,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: Some("DASHSCOPE_API_KEY".to_string()),
             default_model: Some("cosyvoice-v2".to_string()),
             default_base_url: Some("https://dashscope.aliyuncs.com/compatible-mode/v1".to_string()),
+            supports_instruct: true,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![
                 PluginVoiceSpec { id: "longxiaochun".into(), label: "龙小淳 · 知性广告女声 (zh-CN)".into(), locale: "zh-CN".into() },
                 PluginVoiceSpec { id: "longxiaoxia".into(), label: "龙小夏 · 沉稳纪录片女声 (zh-CN)".into(), locale: "zh-CN".into() },
@@ -431,6 +468,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: None,
             default_model: None,
             default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![
                 PluginVoiceSpec { id: "auto".into(), label: "Auto · 默认开源音色".into(), locale: "auto".into() },
                 PluginVoiceSpec { id: "zf_xiaoxiao".into(), label: "Kokoro · zf_xiaoxiao (zh-CN)".into(), locale: "zh-CN".into() },
@@ -454,6 +494,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             default_model: Some("tts-1".to_string()),
             default_base_url: Some("https://api.openai.com/v1".to_string()),
+            supports_instruct: true,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![
                 PluginVoiceSpec { id: "nova".into(), label: "Nova (Warm / Natural)".into(), locale: "multi".into() },
                 PluginVoiceSpec { id: "onyx".into(), label: "Onyx (Deep Male)".into(), locale: "multi".into() },
@@ -477,6 +520,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: None,
             default_model: None,
             default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![],
             transport: None,
             available: true,
@@ -496,6 +542,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: None,
             default_model: None,
             default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![],
             transport: None,
             available: true,
@@ -514,6 +563,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: None,
             default_model: None,
             default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![],
             transport: None,
             available: true,
@@ -532,6 +584,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: None,
             default_model: None,
             default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![],
             transport: None,
             available: true,
@@ -550,6 +605,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: None,
             default_model: Some("lama".to_string()),
             default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![],
             transport: None,
             available: resolve_tool_binary(&["iopaint", "lama-cleaner"]).is_some(),
@@ -568,6 +626,9 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             api_key_env: Some("ALIYUN_VIAPI_KEY".to_string()),
             default_model: Some("EraseVideoLogo".to_string()),
             default_base_url: Some("https://videoenhan.cn-shanghai.aliyuncs.com".to_string()),
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
             voices: vec![],
             transport: None,
             available: false,

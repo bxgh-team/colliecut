@@ -1,0 +1,30 @@
+{
+  "id": "cosyvoice_local",
+  "name": "CosyVoice 2 / 3 (Local Open-Source Server)",
+  "name_zh": "CosyVoice 2/3 开源本地服务（方言/跨语种/情绪）",
+  "category": "tts",
+  "version": "1.0.0",
+  "runtime": "cloud_http",
+  "description": "Connects to a locally hosted Alibaba FunAudioLLM CosyVoice 2 / 3 OpenAI-compatible server (http://127.0.0.1:9996).",
+  "description_zh": "连接本地部署的阿里 FunAudioLLM CosyVoice 2/3 开源服务端（默认 http://127.0.0.1:9996），支持指令情绪控制与中英方言。",
+  "requires_api_key": false,
+  "default_model": "cosyvoice2-0.5b",
+  "default_base_url": "http://127.0.0.1:9996/v1",
+  "supports_instruct": true,
+  "default_instruct": "用自然饱满的商业宣传片语气播报",
+  "supports_voice_clone": true,
+  "voices": [
+    { "id": "中文男", "label": "中文男 · CosyVoice 标准男声", "locale": "zh-CN" },
+    { "id": "中文女", "label": "中文女 · CosyVoice 标准女声", "locale": "zh-CN" },
+    { "id": "粤语女", "label": "粤语女 · CosyVoice 粤语", "locale": "zh-HK" },
+    { "id": "英文男", "label": "英文男 · CosyVoice English Male", "locale": "en-US" }
+  ],
+  "transport": {
+    "kind": "http",
+    "url": "http://127.0.0.1:9996/v1/audio/speech",
+    "method": "POST",
+    "headers": {},
+    "body_template": "{\"model\":\"{{model}}\",\"input\":{{text_json}},\"voice\":\"{{voice}}\",\"instructions\":{{instruct_json}},\"speed\":{{speed}},\"response_format\":\"wav\"}",
+    "response_format": "wav"
+  }
+}

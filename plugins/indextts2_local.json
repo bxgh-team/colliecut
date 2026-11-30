@@ -1,0 +1,29 @@
+{
+  "id": "indextts2_local",
+  "name": "IndexTTS2 (Bilibili Video Dubbing Server)",
+  "name_zh": "IndexTTS2 开源影视配音服务（B站 · 精准控时/情感解耦）",
+  "category": "tts",
+  "version": "1.0.0",
+  "runtime": "cloud_http",
+  "description": "Connects to a local IndexTTS2 OpenAI-compatible API server (http://127.0.0.1:7860/v1/audio/speech), purpose-built for video dubbing & emotion control.",
+  "description_zh": "连接本地 IndexTTS2 开源影视配音服务（默认 http://127.0.0.1:7860），专为视频配音打造，支持情感解耦与时长控制。",
+  "requires_api_key": false,
+  "default_model": "indextts2",
+  "default_base_url": "http://127.0.0.1:7860/v1",
+  "supports_instruct": true,
+  "default_instruct": "富有感染力的影视预告片旁白语气",
+  "supports_voice_clone": true,
+  "voices": [
+    { "id": "default", "label": "Default · 默认参考音色", "locale": "zh-CN" },
+    { "id": "narrator_male", "label": "Narrator Male · 影视男声", "locale": "zh-CN" },
+    { "id": "narrator_female", "label": "Narrator Female · 影视女声", "locale": "zh-CN" }
+  ],
+  "transport": {
+    "kind": "http",
+    "url": "http://127.0.0.1:7860/v1/audio/speech",
+    "method": "POST",
+    "headers": {},
+    "body_template": "{\"model\":\"{{model}}\",\"input\":{{text_json}},\"voice\":\"{{voice}}\",\"instructions\":{{instruct_json}},\"speed\":{{speed}},\"response_format\":\"wav\"}",
+    "response_format": "wav"
+  }
+}

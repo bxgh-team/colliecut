@@ -123,7 +123,7 @@ url = "http://127.0.0.1:17865/mcp"
 | :--- | :--- | :--- |
 | `set_audio` | `clip_id`, `gain_db?`, `muted?`, `fade_in?`, `fade_out?` | 调节音量增益、静音与淡入淡出 |
 | `normalize_loudness` | `target_lufs?`, `duck_bgm_db?` | 全工程 ITU-R BS.1770 `-14 LUFS` 响度标准化 + 对白自动闪避 BGM |
-| `generate_tts` | `text`, `voice?`, `speed?`, `provider?`, `plugin_id?`, `start?`, `track?`, `enable_captions?`, `duck_bgm?`, `base_url?`, `api_key?`, `model?` | **插件化文字转语音**：支持 `edge_neural`（免费微软神经语音）、`aliyun_dashscope`（阿里云百炼 CosyVoice）、`local_neural`（Kokoro/Sherpa/Piper）、`openai_compat`、`local_system` 及 `custom_plugin` 自定义 JSON 插件，生成 48kHz WAV 并自动对齐字幕、闪避 BGM |
+| `generate_tts` | `text`, `voice?`, `speed?`, `provider?`, `plugin_id?`, `instruct?`, `reference_audio?`, `start?`, `track?`, `enable_captions?`, `duck_bgm?`, `base_url?`, `api_key?`, `model?` | **插件化文字转语音（支持情绪指令与声纹克隆）**：优先支持预置开源顶流插件（`provider: "custom_plugin"`，`plugin_id`: `qwen3_tts_mlx` / `kokoro_tts_mlx` / `cosyvoice_local` / `indextts2_local` / `fish_speech_local` / `chatterbox_mlx`），以及 `edge_neural` / `aliyun_dashscope` / `local_neural` / `openai_compat` / `local_system`，生成 48kHz WAV 并自动对齐字幕、闪避 BGM |
 | `get_transcript` | `asset_id`, `language?`, `srt_text?`, `include_vad?` | 语音识别或注入 SRT 字幕并返回词级时间戳与 VAD 静音段 |
 | `set_captions` | `enabled?`, `size?`, `y?`, `highlight?`, `outline?`, `fixes?`, `export_srt_path?`, `export_ass_path?` | 开关/样式化动态字幕、词级错字修复（`CaptionFix`）及导出 `.srt`/`.ass` |
 | `cut_silences` | `min_silence_s?`, `padding_s?`, `remove_fillers?`, `keep_phrase?` | 口播一键去静音、去气口、去语气词或只保留指定词句 |

@@ -418,6 +418,8 @@ pub enum TextKey {
     DelogoW,
     DelogoH,
     DelogoFeather,
+    TtsInstructLabel,
+    TtsInstructHint,
 }
 
 impl TextKey {
@@ -749,6 +751,8 @@ impl TextKey {
         TextKey::DelogoW,
         TextKey::DelogoH,
         TextKey::DelogoFeather,
+        TextKey::TtsInstructLabel,
+        TextKey::TtsInstructHint,
     ];
 }
 
@@ -1460,6 +1464,10 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::DelogoH) => "Height H",
         (Lang::ZhCn, TextKey::DelogoFeather) => "边缘羽化",
         (Lang::En, TextKey::DelogoFeather) => "Feather",
+        (Lang::ZhCn, TextKey::TtsInstructLabel) => "情绪/语气",
+        (Lang::En, TextKey::TtsInstructLabel) => "Style/Tone",
+        (Lang::ZhCn, TextKey::TtsInstructHint) => "可选：如「充满活力的商业广告男声，节奏明快，富有感染力」",
+        (Lang::En, TextKey::TtsInstructHint) => "Optional: e.g. 'Warm energetic commercial voice, natural cadence'",
     }
 }
 

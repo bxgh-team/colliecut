@@ -1,0 +1,29 @@
+{
+  "id": "chatterbox_mlx",
+  "name": "Chatterbox Turbo (Local MLX · MIT)",
+  "name_zh": "Chatterbox Turbo 开源表现力语音（本地 MLX · MIT）",
+  "category": "tts",
+  "version": "1.0.0",
+  "runtime": "local_cli",
+  "description": "Resemble AI Chatterbox Turbo (MIT) running locally on Apple Silicon MLX with natural paralinguistic cues ([laugh], [sigh]).",
+  "description_zh": "Resemble AI Chatterbox Turbo（MIT 开源），Apple Silicon 本地推理，支持 [laugh]/[sigh] 等自然拟人副语言表现力。",
+  "requires_api_key": false,
+  "default_model": "mlx-community/chatterbox-turbo-fp16",
+  "supports_instruct": false,
+  "supports_voice_clone": true,
+  "voices": [
+    { "id": "default", "label": "Default · Chatterbox Expressive", "locale": "en-US" }
+  ],
+  "transport": {
+    "kind": "cli",
+    "command": "python3",
+    "args": [
+      "{{plugin_dir}}/scripts/mlx_tts_runner.py",
+      "--engine", "chatterbox",
+      "--model", "{{model}}",
+      "--text", "{{text}}",
+      "--ref-audio", "{{ref_audio}}",
+      "--out", "{{out}}"
+    ]
+  }
+}

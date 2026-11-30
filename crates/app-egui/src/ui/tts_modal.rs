@@ -93,24 +93,24 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
             );
 
             // 2. Pluggable TTS Engine selector + "+ Import Plugin (.json)" button
-            let custom_tts_plugins: Vec<(String, String)> = state
+            let custom_tts_plugins: Vec<_> = state
                 .installed_plugins
                 .iter()
                 .filter(|p| p.category == PluginCategory::Tts && p.transport.is_some())
-                .map(|p| {
-                    let display = if lang == Lang::ZhCn {
-                        p.name_zh.clone().unwrap_or_else(|| p.name.clone())
-                    } else {
-                        p.name.clone()
-                    };
-                    (p.id.clone(), display)
-                })
+                .cloned()
                 .collect();
 
-            let active_custom_name = custom_tts_plugins
+            let active_custom_plugin = custom_tts_plugins
                 .iter()
-                .find(|(id, _)| id == &state.tts_plugin_id)
-                .map(|(_, n)| n.as_str());
+                .find(|p| p.id == state.tts_plugin_id)
+                .cloned();
+            let active_custom_name = active_custom_plugin.as_ref().map(|p| {
+                if lang == Lang::ZhCn {
+                    p.name_zh.as_deref().unwrap_or(p.name.as_str())
+                } else {
+                    p.name.as_str()
+                }
+            });
 
             let prev_provider = state.tts_provider;
             let prev_plugin_id = state.tts_plugin_id.clone();
@@ -124,9 +124,26 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 let selected_engine_text =
                     provider_label(lang, state.tts_provider, active_custom_name);
                 egui::ComboBox::from_id_salt("tts_engine_plugin_combo")
-                    .width(265.0)
+                    .width(275.0)
                     .selected_text(selected_engine_text)
                     .show_ui(ui, |ui| {
+                        // Show installed SOTA open-source TTS plugins first!
+                        if !custom_tts_plugins.is_empty() {
+                            for p in &custom_tts_plugins {
+                                let pname = if lang == Lang::ZhCn {
+                                    p.name_zh.as_deref().unwrap_or(p.name.as_str())
+                                } else {
+                                    p.name.as_str()
+                                };
+                                let selected = state.tts_provider == TtsProvider::CustomPlugin
+                                    && state.tts_plugin_id == p.id;
+                                if ui.selectable_label(selected, format!("★ {pname}")).clicked() {
+                                    state.tts_provider = TtsProvider::CustomPlugin;
+                                    state.tts_plugin_id = p.id.clone();
+                                }
+                            }
+                            ui.separator();
+                        }
                         for prov in [
                             TtsProvider::EdgeNeural,
                             TtsProvider::AliyunDashScope,
@@ -139,21 +156,6 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                             if ui.selectable_label(selected, label).clicked() {
                                 state.tts_provider = prov;
                                 state.tts_plugin_id.clear();
-                            }
-                        }
-                        if !custom_tts_plugins.is_empty() {
-                            ui.separator();
-                            for (pid, pname) in &custom_tts_plugins {
-                                let selected = state.tts_provider == TtsProvider::CustomPlugin
-                                    && state.tts_plugin_id == *pid;
-                                let label = format!(
-                                    "{}: {pname}",
-                                    tr(lang, TextKey::TtsEngineCustomPlugin)
-                                );
-                                if ui.selectable_label(selected, label).clicked() {
-                                    state.tts_provider = TtsProvider::CustomPlugin;
-                                    state.tts_plugin_id = pid.clone();
-                                }
                             }
                         }
                     });
@@ -187,9 +189,24 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                             state.tts_cloud_model = "tts-1".to_string();
                         }
                     }
-                    TtsProvider::LocalNeural
-                    | TtsProvider::LocalSystem
-                    | TtsProvider::CustomPlugin => {
+                    TtsProvider::CustomPlugin => {
+                        if let Some(p) = custom_tts_plugins
+                            .iter()
+                            .find(|p| p.id == state.tts_plugin_id)
+                        {
+                            state.tts_voice = p
+                                .voices
+                                .first()
+                                .map(|v| v.id.clone())
+                                .unwrap_or_else(|| "auto".to_string());
+                            if let Some(ref inst) = p.default_instruct {
+                                state.tts_instruct = inst.clone();
+                            }
+                        } else {
+                            state.tts_voice = "auto".to_string();
+                        }
+                    }
+                    TtsProvider::LocalNeural | TtsProvider::LocalSystem => {
                         state.tts_voice = "auto".to_string();
                     }
                 }
@@ -307,19 +324,40 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                         &voices,
                         &mut state.tts_voice,
                     );
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr(lang, TextKey::TtsApiKeyLabel))
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.tts_api_key_override)
-                                .password(true)
-                                .desired_width(240.0)
-                                .hint_text("Optional API Key"),
-                        );
-                    });
+                    let show_instruct = active_custom_plugin
+                        .as_ref()
+                        .is_none_or(|p| p.supports_instruct);
+                    if show_instruct {
+                        render_instruct_field(ui, lang, &mut state.tts_instruct);
+                    }
+                    if active_custom_plugin
+                        .as_ref()
+                        .is_some_and(|p| p.requires_api_key)
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, TextKey::TtsApiKeyLabel))
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.tts_api_key_override)
+                                    .password(true)
+                                    .desired_width(240.0)
+                                    .hint_text("Optional API Key"),
+                            );
+                        });
+                    }
+                    if let Some(ref p) = active_custom_plugin {
+                        let desc = if lang == Lang::ZhCn {
+                            p.description_zh.as_deref().unwrap_or(p.description.as_str())
+                        } else {
+                            p.description.as_str()
+                        };
+                        if !desc.trim().is_empty() {
+                            ui.label(RichText::new(desc).size(11.0).color(theme::TEXT_MUTED));
+                        }
+                    }
                 }
             }
 
@@ -468,5 +506,42 @@ fn render_voice_combo(
                     ui.selectable_value(current_voice, v.id.clone(), v.label.as_str());
                 }
             });
+    });
+}
+
+fn render_instruct_field(ui: &mut egui::Ui, lang: Lang, instruct: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::TtsInstructLabel))
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.add(
+            egui::TextEdit::singleline(instruct)
+                .desired_width(365.0)
+                .hint_text(tr(lang, TextKey::TtsInstructHint)),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        let presets: &[(&str, &str)] = if lang == Lang::ZhCn {
+            &[
+                ("磁性广告", "用沉稳富有磁性的商业广告语气，节奏明快，重音清晰有感染力"),
+                ("温暖纪录片", "用温暖沉静的纪录片旁白语气，娓娓道来，自然松弛"),
+                ("活力解说", "用充满活力与热情的科技产品解说语气，语调上扬"),
+                ("温柔故事", "用温柔亲切、略带微笑的讲述语气，自然停顿"),
+            ]
+        } else {
+            &[
+                ("Commercial", "Speak with a confident, warm, energetic commercial narrator tone"),
+                ("Documentary", "Speak in a calm, rich, thoughtful documentary narrator voice"),
+                ("Upbeat Tech", "Speak enthusiastically like an Apple keynote product presenter"),
+                ("Warm Story", "Speak gently and naturally with a friendly smile"),
+            ]
+        };
+        for &(chip, prompt) in presets {
+            if ui.small_button(chip).clicked() {
+                *instruct = prompt.to_string();
+            }
+        }
     });
 }

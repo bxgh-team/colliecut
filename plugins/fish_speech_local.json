@@ -1,0 +1,26 @@
+{
+  "id": "fish_speech_local",
+  "name": "Fish Speech 1.5 / OpenAudio S1 (Local Server)",
+  "name_zh": "Fish Speech 1.5 开源本地服务（百万小时拟真叙事）",
+  "category": "tts",
+  "version": "1.0.0",
+  "runtime": "cloud_http",
+  "description": "Connects to a locally running Fish Speech 1.5 / OpenAudio S1 API server (http://127.0.0.1:8080/v1/tts) for ultra-realistic dramatic voiceover.",
+  "description_zh": "连接本地 Fish Speech 1.5 / OpenAudio S1 服务（默认 http://127.0.0.1:8080/v1/tts），超强语调起伏与拟真叙事。",
+  "requires_api_key": false,
+  "default_model": "fish-speech-1.5",
+  "default_base_url": "http://127.0.0.1:8080",
+  "supports_instruct": false,
+  "supports_voice_clone": true,
+  "voices": [
+    { "id": "default", "label": "Default · 默认声纹", "locale": "multi" }
+  ],
+  "transport": {
+    "kind": "http",
+    "url": "http://127.0.0.1:8080/v1/tts",
+    "method": "POST",
+    "headers": {},
+    "body_template": "{\"text\":{{text_json}},\"format\":\"wav\",\"reference_id\":\"{{voice}}\"}",
+    "response_format": "wav"
+  }
+}

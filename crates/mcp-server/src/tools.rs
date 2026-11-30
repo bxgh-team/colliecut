@@ -1239,8 +1239,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "text": { "type": "string", "description": "Voiceover script text (Chinese, English, or mixed)." },
                     "voice": { "type": "string", "description": "Voice name (e.g. 'auto', 'Tingting', 'Samantha', 'nova'). Defaults to 'auto'." },
                     "speed": { "type": "number", "description": "Speaking rate multiplier in [0.5, 2.0] (default 1.0)." },
-                    "provider": { "type": "string", "enum": ["edge_neural", "aliyun_dashscope", "local_neural", "openai_compat", "local_system", "local", "custom_plugin"], "description": "TTS engine plugin ('edge_neural' free Microsoft neural voices, 'aliyun_dashscope' CosyVoice, 'local_neural' Kokoro/Sherpa/Piper, 'openai_compat', 'local_system'/'local' offline OS voice, or 'custom_plugin')." },
-                    "plugin_id": { "type": "string", "description": "Custom plugin ID from list_plugins when provider='custom_plugin'." },
+                    "provider": { "type": "string", "enum": ["edge_neural", "aliyun_dashscope", "local_neural", "openai_compat", "local_system", "local", "custom_plugin"], "description": "TTS engine plugin ('custom_plugin' for installed SOTA open-source plugins like qwen3_tts_mlx / kokoro_tts_mlx / cosyvoice_local / indextts2_local / fish_speech_local, or built-in 'edge_neural' / 'aliyun_dashscope' / 'local_neural' / 'openai_compat' / 'local_system')." },
+                    "plugin_id": { "type": "string", "description": "Plugin ID from list_plugins when provider='custom_plugin' (e.g. 'qwen3_tts_mlx', 'kokoro_tts_mlx', 'cosyvoice_local', 'indextts2_local', 'fish_speech_local')." },
+                    "instruct": { "type": "string", "description": "Optional natural-language emotion/style prompt (e.g. '充满活力的商业广告男声，节奏明快') for expressive models like Qwen3-TTS / CosyVoice / IndexTTS2." },
+                    "reference_audio": { "type": "string", "description": "Optional path to a 3-10s reference audio clip for zero-shot voice cloning plugins." },
                     "start": { "type": "number", "description": "Timeline insertion time in seconds (defaults to current playhead)." },
                     "track": { "type": "string", "description": "Optional audio track label (e.g. A1, A2)." },
                     "enable_captions": { "type": "boolean", "description": "Enable dynamic karaoke captions from generated voiceover (default true)." },
@@ -5787,6 +5789,11 @@ fn tool_generate_tts(
         }
     };
     let plugin_id = opt_str(args, "plugin_id")?.map(str::to_string);
+    let instruct = opt_str(args, "instruct")?.map(str::to_string);
+    let reference_audio = opt_str(args, "reference_audio")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let start_override_us = match opt_f64(args, "start")? {
         Some(s) => Some(non_neg_secs_to_us("start", s)?),
         None => None,
@@ -5820,6 +5827,8 @@ fn tool_generate_tts(
         cloud_api_key,
         cloud_model,
         plugin_id,
+        instruct,
+        reference_audio,
     };
     let tts_out =
         synthesize_tts(&req).map_err(|e| McpToolError::OperationFailed(e.to_string()))?;

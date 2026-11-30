@@ -1435,6 +1435,10 @@ impl CollieCutApp {
                 }
             };
 
+        let instruct = {
+            let trimmed = self.state.tts_instruct.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
         let req = TtsRequest {
             text,
             provider: self.state.tts_provider,
@@ -1445,6 +1449,8 @@ impl CollieCutApp {
             cloud_api_key,
             cloud_model,
             plugin_id,
+            instruct,
+            reference_audio: None,
         };
         self.state.tts_running = true;
         self.state.tts_error = None;

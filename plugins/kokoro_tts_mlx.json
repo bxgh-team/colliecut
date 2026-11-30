@@ -1,0 +1,36 @@
+{
+  "id": "kokoro_tts_mlx",
+  "name": "Kokoro-82M (Local MLX · Ultra Fast)",
+  "name_zh": "Kokoro-82M 轻量开源神经语音（本地 GPU 极速）",
+  "category": "tts",
+  "version": "1.0.0",
+  "runtime": "local_cli",
+  "description": "Kokoro-82M (Apache 2.0) lightweight open-weights neural TTS on Apple Silicon MLX: sub-second latency, crisp Chinese & English voices.",
+  "description_zh": "Kokoro-82M（Apache 2.0 开源），仅 82M 参数秒级生成，中英文自然清晰，超低内存占用。",
+  "requires_api_key": false,
+  "default_model": "mlx-community/Kokoro-82M-bf16",
+  "supports_instruct": false,
+  "supports_voice_clone": false,
+  "voices": [
+    { "id": "zm_yunjian", "label": "云健 · Kokoro 磁性男声 (zh-CN)", "locale": "zh-CN" },
+    { "id": "zm_yunxi", "label": "云希 · Kokoro 清朗男声 (zh-CN)", "locale": "zh-CN" },
+    { "id": "zf_xiaoxiao", "label": "晓晓 · Kokoro 自然女声 (zh-CN)", "locale": "zh-CN" },
+    { "id": "zf_xiaoni", "label": "晓妮 · Kokoro 温柔女声 (zh-CN)", "locale": "zh-CN" },
+    { "id": "af_heart", "label": "Heart · Warm Natural (en-US)", "locale": "en-US" },
+    { "id": "am_michael", "label": "Michael · Deep Narrator (en-US)", "locale": "en-US" }
+  ],
+  "transport": {
+    "kind": "cli",
+    "command": "python3",
+    "args": [
+      "{{plugin_dir}}/scripts/mlx_tts_runner.py",
+      "--engine", "kokoro",
+      "--model", "{{model}}",
+      "--text", "{{text}}",
+      "--voice", "{{voice}}",
+      "--lang-code", "{{lang_code}}",
+      "--speed", "{{speed}}",
+      "--out", "{{out}}"
+    ]
+  }
+}
