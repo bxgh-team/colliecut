@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use app_egui::agent_cli::{
     BuildStoryboardOptions, run_build_storyboard, run_contact_sheet, run_doctor, run_install_mcp,
@@ -147,6 +147,10 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     project: Option<PathBuf>,
 
+    /// Watch the open `.ccut.json` file on disk and hot-reload the live 60fps Companion Review GUI whenever an AI agent or `--build` updates it.
+    #[arg(long)]
+    watch: bool,
+
     /// Run CollieCut as a stdio MCP server (bridges to running app or opens `--project` standalone).
     #[arg(long)]
     mcp: bool,
@@ -275,12 +279,17 @@ struct CollieCutApp {
     pending_preview_until: Option<Instant>,
     thumbs_poll_until: Option<Instant>,
     was_scrubbing: bool,
+    watch_enabled: bool,
+    last_watch_poll: Instant,
+    last_watched_path: Option<PathBuf>,
+    last_watched_mtime: Option<SystemTime>,
 }
 
 impl CollieCutApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         initial_project: Option<PathBuf>,
+        watch_enabled: bool,
     ) -> anyhow::Result<Self> {
         theme::configure_fonts_and_style(&cc.egui_ctx);
         let render_state = cc
@@ -313,6 +322,12 @@ impl CollieCutApp {
         );
         let last_synced_live_rev = state.live_revision();
 
+        let initial_watched_path = state.project_path.clone();
+        let initial_watched_mtime = initial_watched_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+
         let mut app = Self {
             state,
             renderer,
@@ -344,9 +359,69 @@ impl CollieCutApp {
             pending_preview_until: Some(Instant::now() + PREVIEW_SETTLE_TIMEOUT),
             thumbs_poll_until: opened_any.then(|| Instant::now() + THUMB_POLL_TIMEOUT),
             was_scrubbing: false,
+            watch_enabled,
+            last_watch_poll: Instant::now(),
+            last_watched_path: initial_watched_path,
+            last_watched_mtime: initial_watched_mtime,
         };
         app.reconcile_mcp_server();
         Ok(app)
+    }
+
+    fn poll_watched_project(&mut self) {
+        if !self.watch_enabled || self.state.is_dragging_edit() {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_watch_poll) < Duration::from_millis(350) {
+            return;
+        }
+        self.last_watch_poll = now;
+
+        let Some(path) = self.state.project_path.clone() else {
+            return;
+        };
+        if self.last_watched_path.as_ref() != Some(&path) {
+            self.last_watched_path = Some(path.clone());
+            self.last_watched_mtime = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        let Ok(mtime) = meta.modified() else {
+            return;
+        };
+        if self.last_watched_mtime.is_some_and(|prev| mtime <= prev) {
+            return;
+        }
+        self.last_watched_mtime = Some(mtime);
+
+        match project_model::load_project(&path) {
+            Ok(loaded) => {
+                let prev_playhead = self.state.playhead_us;
+                self.state
+                    .sync_from_external_history(project_model::ProjectHistory::new(loaded.project));
+                let dur = self.state.active_project().duration_us().max(0);
+                self.state.playhead_us = prev_playhead.clamp(0, dur);
+                self.playback.seek(self.state.playhead_us);
+                self.mark_preview_pending();
+                self.mark_thumbs_pending();
+                let fname = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.state.status_message = Some(match self.state.lang {
+                    Lang::ZhCn => format!("已热重载最新工程：{fname}"),
+                    Lang::En => format!("Hot-reloaded project: {fname}"),
+                });
+            }
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "watch hot-reload skipped (likely mid-write)");
+            }
+        }
     }
 
     fn reconcile_mcp_server(&mut self) {
@@ -937,6 +1012,11 @@ impl CollieCutApp {
                         "{}: {err}",
                         tr(self.state.lang, TextKey::StatusProjectSaveFailed)
                     ));
+                } else {
+                    self.last_watched_path = Some(path.clone());
+                    self.last_watched_mtime = std::fs::metadata(&path)
+                        .ok()
+                        .and_then(|m| m.modified().ok());
                 }
             }
             PendingDialogResult::SaveProject(None) => {}
@@ -1128,7 +1208,14 @@ impl CollieCutApp {
                 self.state.finish_drag_edit("Edit");
             }
             match self.state.save_project() {
-                Ok(true) => {}
+                Ok(true) => {
+                    if let Some(ref p) = self.state.project_path {
+                        self.last_watched_path = Some(p.clone());
+                        self.last_watched_mtime = std::fs::metadata(p)
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                    }
+                }
                 Ok(false) => {
                     if self.pending_dialog.is_none() {
                         let default_name = self.state.active_project().name.clone();
@@ -1856,6 +1943,7 @@ impl eframe::App for CollieCutApp {
         self.poll_probe_job();
         self.poll_tts_job();
         self.poll_bg_util_job();
+        self.poll_watched_project();
         self.sync_mcp_host();
 
         // Advance active MagicShow choreography & flash newly landed video frames on Monitor
@@ -2159,6 +2247,8 @@ impl eframe::App for CollieCutApp {
                 || self.has_pending_thumbnails())
         {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if !self.state.playing && self.watch_enabled {
+            ctx.request_repaint_after(Duration::from_millis(350));
         }
     }
 }
@@ -2375,11 +2465,12 @@ fn main() -> ExitCode {
     };
 
     let initial_project = cli.project;
+    let watch_enabled = cli.watch;
     let result = eframe::run_native(
         "CollieCut",
         options,
         Box::new(move |cc| {
-            let app = CollieCutApp::new(cc, initial_project)
+            let app = CollieCutApp::new(cc, initial_project, watch_enabled)
                 .map_err(|err| Box::<dyn std::error::Error + Send + Sync>::from(err.to_string()))?;
             Ok(Box::new(app))
         }),

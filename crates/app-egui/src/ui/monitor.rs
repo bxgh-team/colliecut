@@ -9,7 +9,7 @@ use egui::{
 use gpu_compositor::{GpuCompositor, wgpu};
 use media_engine::{PreviewScale, RgbaFrame};
 use project_model::time::{FrameRate, Micros};
-use project_model::{AssetId, MediaAsset, MediaKind, Project};
+use project_model::{AssetId, ClipKind, MediaAsset, MediaKind, Project};
 use timeline_engine::{PlaybackTelemetry, ResolvedFrame, render_resolved_to_texture};
 use tracing::error;
 
@@ -512,6 +512,8 @@ pub fn show(
                 FontId::proportional(13.0),
                 theme::TEXT_MUTED,
             );
+        } else if !state.magic_show_active {
+            paint_and_interact_canvas_gizmo(ui, fitted, state);
         }
 
         let painter = ui.painter();
@@ -1067,5 +1069,232 @@ fn paint_dashed_rounded_rect(
             }
         }
         dist += seg_len;
+    }
+}
+
+/// Interactive Monitor Canvas Gizmo for directly dragging & resizing GPU Delogo boxes
+/// or repositioning Text Title clips right on top of the live 60fps preview.
+fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut EditorState) {
+    if fitted.width() < 40.0 || fitted.height() < 40.0 {
+        return;
+    }
+    let playhead = state.playhead_us;
+    let selected_id = state.selected_clips.iter().next().cloned();
+    let Some(clip_id) = selected_id else {
+        return;
+    };
+
+    enum GizmoTarget {
+        Delogo { x: f32, y: f32, w: f32, h: f32 },
+        Title { x: f32, y: f32 },
+    }
+
+    let target = {
+        let proj = state.active_project();
+        let Some(clip) = proj.clip(&clip_id) else {
+            return;
+        };
+        if playhead < clip.start_us || playhead >= clip.end_us() {
+            return;
+        }
+        if clip.kind == ClipKind::Text {
+            Some(GizmoTarget::Title {
+                x: clip.text.x,
+                y: clip.text.y,
+            })
+        } else {
+            clip.effects
+                .as_ref()
+                .and_then(|fx| fx.delogo)
+                .map(|d| GizmoTarget::Delogo {
+                    x: d.x,
+                    y: d.y,
+                    w: d.w,
+                    h: d.h,
+                })
+        }
+    };
+
+    let Some(target) = target else {
+        return;
+    };
+
+    match target {
+        GizmoTarget::Delogo { x, y, w, h } => {
+            let box_rect = Rect::from_min_size(
+                pos2(
+                    fitted.min.x + x * fitted.width(),
+                    fitted.min.y + y * fitted.height(),
+                ),
+                vec2(
+                    (w * fitted.width()).max(14.0),
+                    (h * fitted.height()).max(14.0),
+                ),
+            );
+            let handle_size = 12.0;
+            let handle_rect = Rect::from_center_size(box_rect.max, vec2(handle_size, handle_size));
+
+            // 1. Bottom-right resize knob (takes hit priority over move box)
+            let resize_resp = ui.interact(
+                handle_rect.expand(4.0),
+                ui.id().with(("monitor_delogo_resize", &clip_id)),
+                Sense::drag(),
+            );
+            if resize_resp.hovered() || resize_resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+            }
+            if resize_resp.drag_started() {
+                state.begin_drag_edit_for("monitor_delogo_resize");
+            }
+            if resize_resp.dragged() {
+                let delta = resize_resp.drag_delta();
+                let dw = delta.x / fitted.width();
+                let dh = delta.y / fitted.height();
+                let cid = clip_id.clone();
+                state.update_drag_edit(|proj| {
+                    if let Some(c) = proj.clip_mut(&cid)
+                        && let Some(ref mut fx) = c.effects
+                        && let Some(ref mut d) = fx.delogo
+                    {
+                        d.w = (d.w + dw).clamp(0.01, (1.0 - d.x).max(0.01));
+                        d.h = (d.h + dh).clamp(0.01, (1.0 - d.y).max(0.01));
+                    }
+                });
+            }
+            if resize_resp.drag_stopped() {
+                state.finish_drag_edit("Resize Delogo");
+            }
+
+            // 2. Box body drag to move (x, y)
+            let move_resp = ui.interact(
+                box_rect,
+                ui.id().with(("monitor_delogo_move", &clip_id)),
+                Sense::drag(),
+            );
+            if !resize_resp.hovered() && (move_resp.hovered() || move_resp.dragged()) {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            if move_resp.drag_started() {
+                state.begin_drag_edit_for("monitor_delogo_move");
+            }
+            if move_resp.dragged() {
+                let delta = move_resp.drag_delta();
+                let dx = delta.x / fitted.width();
+                let dy = delta.y / fitted.height();
+                let cid = clip_id.clone();
+                state.update_drag_edit(|proj| {
+                    if let Some(c) = proj.clip_mut(&cid)
+                        && let Some(ref mut fx) = c.effects
+                        && let Some(ref mut d) = fx.delogo
+                    {
+                        d.x = (d.x + dx).clamp(0.0, (1.0 - d.w).max(0.0));
+                        d.y = (d.y + dy).clamp(0.0, (1.0 - d.h).max(0.0));
+                    }
+                });
+            }
+            if move_resp.drag_stopped() {
+                state.finish_drag_edit("Move Delogo");
+            }
+
+            // Paint amber Delogo overlay + corner knob + compact UV readout
+            let amber = Color32::from_rgb(255, 210, 64);
+            let painter = ui.painter();
+            painter.rect_filled(
+                box_rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(255, 210, 64, 26),
+            );
+            paint_dashed_rounded_rect(painter, box_rect, 2.0, 5.0, 3.0, Stroke::new(1.5, amber));
+            painter.rect_filled(handle_rect, CornerRadius::same(2), amber);
+            painter.rect_stroke(
+                handle_rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0, Color32::BLACK),
+                egui::StrokeKind::Inside,
+            );
+
+            let label = format!("Delogo ({x:.2}, {y:.2}) {w:.2}×{h:.2}");
+            let pill_pos = pos2(
+                box_rect.min.x.clamp(fitted.min.x + 4.0, fitted.max.x - 165.0),
+                (box_rect.min.y - 18.0).max(fitted.min.y + 4.0),
+            );
+            let pill_rect = Rect::from_min_size(pill_pos, vec2(160.0, 15.0));
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(15, 15, 18, 215),
+            );
+            painter.text(
+                pill_rect.left_center() + vec2(4.0, 0.0),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::monospace(10.0),
+                amber,
+            );
+        }
+        GizmoTarget::Title { x, y } => {
+            let anchor = pos2(
+                fitted.min.x + x * fitted.width(),
+                fitted.min.y + y * fitted.height(),
+            );
+            let hit_rect = Rect::from_center_size(anchor, vec2(32.0, 32.0));
+            let resp = ui.interact(
+                hit_rect,
+                ui.id().with(("monitor_title_move", &clip_id)),
+                Sense::drag(),
+            );
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            if resp.drag_started() {
+                state.begin_drag_edit_for("monitor_title_move");
+            }
+            if resp.dragged() {
+                let delta = resp.drag_delta();
+                let dx = delta.x / fitted.width();
+                let dy = delta.y / fitted.height();
+                let cid = clip_id.clone();
+                state.update_drag_edit(|proj| {
+                    if let Some(c) = proj.clip_mut(&cid) {
+                        c.text.x = (c.text.x + dx).clamp(0.02, 0.98);
+                        c.text.y = (c.text.y + dy).clamp(0.02, 0.98);
+                    }
+                });
+            }
+            if resp.drag_stopped() {
+                state.finish_drag_edit("Move Title");
+            }
+
+            let cyan = Color32::from_rgb(96, 225, 255);
+            let painter = ui.painter();
+            painter.circle_filled(anchor, 6.0, Color32::from_rgba_unmultiplied(96, 225, 255, 64));
+            painter.circle_stroke(anchor, 7.0, Stroke::new(1.5, cyan));
+            painter.line_segment(
+                [anchor - vec2(11.0, 0.0), anchor + vec2(11.0, 0.0)],
+                Stroke::new(1.0, cyan),
+            );
+            painter.line_segment(
+                [anchor - vec2(0.0, 11.0), anchor + vec2(0.0, 11.0)],
+                Stroke::new(1.0, cyan),
+            );
+            let label = format!("Title ({x:.2}, {y:.2})");
+            let pill_pos = pos2(
+                (anchor.x + 12.0).min(fitted.max.x - 108.0),
+                (anchor.y - 8.0).clamp(fitted.min.y + 4.0, fitted.max.y - 20.0),
+            );
+            let pill_rect = Rect::from_min_size(pill_pos, vec2(104.0, 15.0));
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(15, 15, 18, 210),
+            );
+            painter.text(
+                pill_rect.left_center() + vec2(4.0, 0.0),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::monospace(10.0),
+                cyan,
+            );
+        }
     }
 }
