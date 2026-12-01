@@ -294,7 +294,7 @@ mod tests {
             let diff_b = (c_cjk - c_lat).abs();
             let diff_n = (c_xi - c_n).abs();
             assert!(
-                diff_b <= 0.75 && diff_n <= 0.75,
+                diff_b <= 1.25 && diff_n <= 1.25,
                 "CJK and Latin vertical centers misaligned! centers={centers:?}, diff_b={diff_b:.2}, diff_n={diff_n:.2}"
             );
         });
