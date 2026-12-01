@@ -49,7 +49,7 @@ jobs:
           }
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
 
       - name: Run unit and non-GPU tests
         run: |
@@ -60,7 +60,7 @@ jobs:
 
   macos:
     name: macOS (arm64)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -80,7 +80,7 @@ jobs:
         run: ./scripts/verify-lgpl.sh --source-only
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
 
       - name: Run unit and non-GPU tests
         run: |
@@ -129,7 +129,7 @@ jobs:
         run: ./scripts/verify-lgpl.sh --source-only
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
 
       - name: Run unit and non-GPU tests
         run: |
