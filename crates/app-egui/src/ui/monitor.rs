@@ -706,6 +706,37 @@ fn render_transport_bar(
                 }
             });
 
+        let pin_count = state.active_project().markers.len();
+        if pin_count > 0 {
+            let copy_lbl = if lang == Lang::ZhCn {
+                format!("复制{pin_count}批注")
+            } else {
+                format!("Copy {pin_count} Pins")
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(copy_lbl)
+                            .size(10.5)
+                            .color(Color32::from_rgb(255, 210, 64)),
+                    )
+                    .fill(Color32::from_rgb(44, 38, 22))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(175, 138, 42)))
+                    .min_size(Vec2::new(64.0, 24.0)),
+                )
+                .on_hover_text(tr(lang, TextKey::ReviewPinCopyBtn))
+                .clicked()
+            {
+                let md = EditorState::export_review_pins_markdown(state.active_project());
+                ui.ctx().copy_text(md);
+                state.set_status(if lang == Lang::ZhCn {
+                    format!("已复制 {pin_count} 条审片批注（Markdown），可直接粘贴给 AI 返工")
+                } else {
+                    format!("Copied {pin_count} review pins (Markdown) for AI Agent")
+                });
+            }
+        }
+
         if compact_mark_btn(ui, "M", false, tr(lang, TextKey::AddMarker)).clicked() {
             actions.add_marker = true;
         }
@@ -1085,7 +1116,7 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
     };
 
     enum GizmoTarget {
-        Delogo { x: f32, y: f32, w: f32, h: f32 },
+        Delogos(Vec<(usize, f32, f32, f32, f32)>),
         Title { x: f32, y: f32 },
     }
 
@@ -1103,15 +1134,18 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
                 y: clip.text.y,
             })
         } else {
-            clip.effects
-                .as_ref()
-                .and_then(|fx| fx.delogo)
-                .map(|d| GizmoTarget::Delogo {
-                    x: d.x,
-                    y: d.y,
-                    w: d.w,
-                    h: d.h,
-                })
+            clip.effects.as_ref().and_then(|fx| {
+                let mut slots = Vec::with_capacity(4);
+                if let Some(d) = fx.delogo {
+                    slots.push((0usize, d.x, d.y, d.w, d.h));
+                }
+                for (i, opt) in fx.extra_delogos.iter().enumerate() {
+                    if let Some(d) = opt {
+                        slots.push((i + 1, d.x, d.y, d.w, d.h));
+                    }
+                }
+                (!slots.is_empty()).then_some(GizmoTarget::Delogos(slots))
+            })
         }
     };
 
@@ -1120,117 +1154,151 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
     };
 
     match target {
-        GizmoTarget::Delogo { x, y, w, h } => {
-            let box_rect = Rect::from_min_size(
-                pos2(
-                    fitted.min.x + x * fitted.width(),
-                    fitted.min.y + y * fitted.height(),
-                ),
-                vec2(
-                    (w * fitted.width()).max(14.0),
-                    (h * fitted.height()).max(14.0),
-                ),
-            );
-            let handle_size = 12.0;
-            let handle_rect = Rect::from_center_size(box_rect.max, vec2(handle_size, handle_size));
+        GizmoTarget::Delogos(slots) => {
+            let active_slot = state.active_delogo_slot.min(3);
+            for (slot, x, y, w, h) in slots {
+                let is_active = slot == active_slot;
+                let box_rect = Rect::from_min_size(
+                    pos2(
+                        fitted.min.x + x * fitted.width(),
+                        fitted.min.y + y * fitted.height(),
+                    ),
+                    vec2(
+                        (w * fitted.width()).max(14.0),
+                        (h * fitted.height()).max(14.0),
+                    ),
+                );
+                let handle_size = 12.0;
+                let handle_rect =
+                    Rect::from_center_size(box_rect.max, vec2(handle_size, handle_size));
 
-            // 1. Bottom-right resize knob (takes hit priority over move box)
-            let resize_resp = ui.interact(
-                handle_rect.expand(4.0),
-                ui.id().with(("monitor_delogo_resize", &clip_id)),
-                Sense::drag(),
-            );
-            if resize_resp.hovered() || resize_resp.dragged() {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
-            }
-            if resize_resp.drag_started() {
-                state.begin_drag_edit_for("monitor_delogo_resize");
-            }
-            if resize_resp.dragged() {
-                let delta = resize_resp.drag_delta();
-                let dw = delta.x / fitted.width();
-                let dh = delta.y / fitted.height();
-                let cid = clip_id.clone();
-                state.update_drag_edit(|proj| {
-                    if let Some(c) = proj.clip_mut(&cid)
-                        && let Some(ref mut fx) = c.effects
-                        && let Some(ref mut d) = fx.delogo
-                    {
-                        d.w = (d.w + dw).clamp(0.01, (1.0 - d.x).max(0.01));
-                        d.h = (d.h + dh).clamp(0.01, (1.0 - d.y).max(0.01));
-                    }
-                });
-            }
-            if resize_resp.drag_stopped() {
-                state.finish_drag_edit("Resize Delogo");
-            }
+                // 1. Bottom-right resize knob (takes hit priority over move box)
+                let resize_resp = ui.interact(
+                    handle_rect.expand(4.0),
+                    ui.id().with(("monitor_delogo_resize", &clip_id, slot)),
+                    Sense::drag(),
+                );
+                if resize_resp.hovered() || resize_resp.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+                }
+                if resize_resp.drag_started() {
+                    state.active_delogo_slot = slot;
+                    state.begin_drag_edit_for("monitor_delogo_resize");
+                }
+                if resize_resp.dragged() {
+                    let delta = resize_resp.drag_delta();
+                    let dw = delta.x / fitted.width();
+                    let dh = delta.y / fitted.height();
+                    let cid = clip_id.clone();
+                    state.update_drag_edit(|proj| {
+                        if let Some(c) = proj.clip_mut(&cid)
+                            && let Some(ref mut fx) = c.effects
+                        {
+                            let slot_ref = if slot == 0 {
+                                fx.delogo.as_mut()
+                            } else {
+                                fx.extra_delogos.get_mut(slot - 1).and_then(Option::as_mut)
+                            };
+                            if let Some(d) = slot_ref {
+                                d.w = (d.w + dw).clamp(0.01, (1.0 - d.x).max(0.01));
+                                d.h = (d.h + dh).clamp(0.01, (1.0 - d.y).max(0.01));
+                            }
+                        }
+                    });
+                }
+                if resize_resp.drag_stopped() {
+                    state.finish_drag_edit("Resize Delogo");
+                }
 
-            // 2. Box body drag to move (x, y)
-            let move_resp = ui.interact(
-                box_rect,
-                ui.id().with(("monitor_delogo_move", &clip_id)),
-                Sense::drag(),
-            );
-            if !resize_resp.hovered() && (move_resp.hovered() || move_resp.dragged()) {
-                ui.ctx().set_cursor_icon(CursorIcon::Grab);
-            }
-            if move_resp.drag_started() {
-                state.begin_drag_edit_for("monitor_delogo_move");
-            }
-            if move_resp.dragged() {
-                let delta = move_resp.drag_delta();
-                let dx = delta.x / fitted.width();
-                let dy = delta.y / fitted.height();
-                let cid = clip_id.clone();
-                state.update_drag_edit(|proj| {
-                    if let Some(c) = proj.clip_mut(&cid)
-                        && let Some(ref mut fx) = c.effects
-                        && let Some(ref mut d) = fx.delogo
-                    {
-                        d.x = (d.x + dx).clamp(0.0, (1.0 - d.w).max(0.0));
-                        d.y = (d.y + dy).clamp(0.0, (1.0 - d.h).max(0.0));
-                    }
-                });
-            }
-            if move_resp.drag_stopped() {
-                state.finish_drag_edit("Move Delogo");
-            }
+                // 2. Box body drag to move (x, y) or click to focus this slot
+                let move_resp = ui.interact(
+                    box_rect,
+                    ui.id().with(("monitor_delogo_move", &clip_id, slot)),
+                    Sense::click_and_drag(),
+                );
+                if move_resp.clicked() {
+                    state.active_delogo_slot = slot;
+                }
+                if !resize_resp.hovered() && (move_resp.hovered() || move_resp.dragged()) {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                }
+                if move_resp.drag_started() {
+                    state.active_delogo_slot = slot;
+                    state.begin_drag_edit_for("monitor_delogo_move");
+                }
+                if move_resp.dragged() {
+                    let delta = move_resp.drag_delta();
+                    let dx = delta.x / fitted.width();
+                    let dy = delta.y / fitted.height();
+                    let cid = clip_id.clone();
+                    state.update_drag_edit(|proj| {
+                        if let Some(c) = proj.clip_mut(&cid)
+                            && let Some(ref mut fx) = c.effects
+                        {
+                            let slot_ref = if slot == 0 {
+                                fx.delogo.as_mut()
+                            } else {
+                                fx.extra_delogos.get_mut(slot - 1).and_then(Option::as_mut)
+                            };
+                            if let Some(d) = slot_ref {
+                                d.x = (d.x + dx).clamp(0.0, (1.0 - d.w).max(0.0));
+                                d.y = (d.y + dy).clamp(0.0, (1.0 - d.h).max(0.0));
+                            }
+                        }
+                    });
+                }
+                if move_resp.drag_stopped() {
+                    state.finish_drag_edit("Move Delogo");
+                }
 
-            // Paint amber Delogo overlay + corner knob + compact UV readout
-            let amber = Color32::from_rgb(255, 210, 64);
-            let painter = ui.painter();
-            painter.rect_filled(
-                box_rect,
-                CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(255, 210, 64, 26),
-            );
-            paint_dashed_rounded_rect(painter, box_rect, 2.0, 5.0, 3.0, Stroke::new(1.5, amber));
-            painter.rect_filled(handle_rect, CornerRadius::same(2), amber);
-            painter.rect_stroke(
-                handle_rect,
-                CornerRadius::same(2),
-                Stroke::new(1.0, Color32::BLACK),
-                egui::StrokeKind::Inside,
-            );
+                // Paint amber (active) or cyan (secondary) Delogo box + knob + UV readout
+                let stroke_col = if is_active {
+                    Color32::from_rgb(255, 210, 64)
+                } else {
+                    Color32::from_rgb(92, 225, 230)
+                };
+                let fill_col = if is_active {
+                    Color32::from_rgba_unmultiplied(255, 210, 64, 28)
+                } else {
+                    Color32::from_rgba_unmultiplied(92, 225, 230, 18)
+                };
+                let painter = ui.painter();
+                painter.rect_filled(box_rect, CornerRadius::same(2), fill_col);
+                paint_dashed_rounded_rect(
+                    painter,
+                    box_rect,
+                    2.0,
+                    5.0,
+                    3.0,
+                    Stroke::new(if is_active { 1.6 } else { 1.2 }, stroke_col),
+                );
+                painter.rect_filled(handle_rect, CornerRadius::same(2), stroke_col);
+                painter.rect_stroke(
+                    handle_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0, Color32::BLACK),
+                    egui::StrokeKind::Inside,
+                );
 
-            let label = format!("Delogo ({x:.2}, {y:.2}) {w:.2}×{h:.2}");
-            let pill_pos = pos2(
-                box_rect.min.x.clamp(fitted.min.x + 4.0, fitted.max.x - 165.0),
-                (box_rect.min.y - 18.0).max(fitted.min.y + 4.0),
-            );
-            let pill_rect = Rect::from_min_size(pill_pos, vec2(160.0, 15.0));
-            painter.rect_filled(
-                pill_rect,
-                CornerRadius::same(3),
-                Color32::from_rgba_unmultiplied(15, 15, 18, 215),
-            );
-            painter.text(
-                pill_rect.left_center() + vec2(4.0, 0.0),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::monospace(10.0),
-                amber,
-            );
+                let label = format!("Delogo #{} ({x:.2}, {y:.2}) {w:.2}×{h:.2}", slot + 1);
+                let pill_pos = pos2(
+                    box_rect.min.x.clamp(fitted.min.x + 4.0, fitted.max.x - 180.0),
+                    (box_rect.min.y - 18.0).max(fitted.min.y + 4.0),
+                );
+                let pill_rect = Rect::from_min_size(pill_pos, vec2(176.0, 15.0));
+                painter.rect_filled(
+                    pill_rect,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(15, 15, 18, 215),
+                );
+                painter.text(
+                    pill_rect.left_center() + vec2(4.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::monospace(10.0),
+                    stroke_col,
+                );
+            }
         }
         GizmoTarget::Title { x, y } => {
             let anchor = pos2(

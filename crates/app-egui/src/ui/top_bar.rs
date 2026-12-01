@@ -349,7 +349,7 @@ pub fn show(
             let delogo_active = crate::ui::inspector::inspected_clip_id(state)
                 .and_then(|cid| state.active_project().clip(&cid))
                 .and_then(|c| c.effects)
-                .is_some_and(|e| e.delogo.is_some());
+                .is_some_and(|e| !e.all_delogos().is_empty());
             let delogo_btn = egui::Button::new(
                 RichText::new(tr(lang, TextKey::TopBarDelogoBtn))
                     .size(11.5)

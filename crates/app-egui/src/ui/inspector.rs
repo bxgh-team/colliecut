@@ -6,9 +6,9 @@ use egui::{Align, Color32, CornerRadius, Layout, RichText, SliderClamping, Strok
 use gpu_compositor::LookId;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
-    CaptionFix, CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind, ClipTransform,
-    ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, EasingKind, FadeCurve, LogProfile,
-    Project, Rgba, SpeedRamp, TrackId, Transition, TransitionKind, ZoomMode, ZoomMove,
+    CaptionFix, CaptionPreset, CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind,
+    ClipTransform, ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, EasingKind, FadeCurve,
+    LogProfile, Project, Rgba, SpeedRamp, TrackId, Transition, TransitionKind, ZoomMode, ZoomMove,
     derive_caption_blocks, export_ass, export_srt,
 };
 use speech_engine::{AsrBackendKind, detect_asr_backend};
@@ -373,7 +373,100 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                 section_header(ui, tr(lang, TextKey::SectionCaptions), None);
                 render_captions_section(ui, state, &clip_id, clip.captioned, lang, actions);
             }
+
+            // 7. Review Pins (Human-in-the-loop Agent Feedback)
+            ui.separator();
+            section_header(ui, tr(lang, TextKey::SectionReviewPins), None);
+            render_review_pins_section(ui, state, lang);
         });
+}
+
+fn render_review_pins_section(ui: &mut egui::Ui, state: &mut EditorState, lang: Lang) {
+    let fps = state.active_project().fps;
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.review_pin_draft)
+                .desired_width((ui.available_width() - 62.0).max(80.0))
+                .hint_text(tr(lang, TextKey::ReviewPinHint)),
+        );
+        if ui
+            .small_button(tr(lang, TextKey::ReviewPinAddBtn))
+            .clicked()
+        {
+            let note = state.review_pin_draft.clone();
+            state.add_review_pin_at_playhead(&note);
+            state.review_pin_draft.clear();
+        }
+    });
+
+    let mut markers = state.active_project().markers.clone();
+    markers.sort_by_key(|m| m.time_us);
+    if markers.is_empty() {
+        ui.label(
+            RichText::new(tr(lang, TextKey::ReviewPinEmptyHint))
+                .size(10.5)
+                .color(theme::TEXT_MUTED),
+        );
+        return;
+    }
+
+    ui.add_space(4.0);
+    for m in &markers {
+        let tc = EditorState::format_timecode(m.time_us, fps);
+        ui.horizontal(|ui| {
+            if ui
+                .small_button(RichText::new(&tc).monospace().size(10.0).color(Color32::from_rgb(255, 210, 64)))
+                .clicked()
+            {
+                state.playhead_us = m.time_us;
+            }
+            ui.label(
+                RichText::new(m.name.trim())
+                    .size(11.0)
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    let mid = m.id.clone();
+                    state.commit_edit("Delete Review Pin", |p| {
+                        p.remove_marker(&mid);
+                    });
+                }
+            });
+        });
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui
+            .small_button(tr(lang, TextKey::ReviewPinCopyBtn))
+            .clicked()
+        {
+            let md = EditorState::export_review_pins_markdown(state.active_project());
+            ui.ctx().copy_text(md);
+            let n = markers.len();
+            state.set_status(if lang == Lang::ZhCn {
+                format!("已复制 {n} 条审片批注（Markdown），可直接粘贴给 AI 返工")
+            } else {
+                format!("Copied {n} review pins (Markdown) for AI Agent")
+            });
+        }
+        if ui
+            .small_button(tr(lang, TextKey::ReviewPinExportJsonBtn))
+            .clicked()
+        {
+            let json_str = EditorState::export_review_pins_json(state.active_project());
+            let out_path = state.default_review_pins_path();
+            match std::fs::write(&out_path, json_str.as_bytes()) {
+                Ok(()) => state.set_status(if lang == Lang::ZhCn {
+                    format!("已导出审片批注：{}", out_path.display())
+                } else {
+                    format!("Exported review pins: {}", out_path.display())
+                }),
+                Err(err) => state.set_status(format!("Export review JSON failed: {err}")),
+            }
+        }
+    });
 }
 
 fn render_captions_section(
@@ -462,6 +555,37 @@ fn render_captions_section(
         return;
     };
     let style = cap_track.style.clamped();
+
+    let caption_preset_label = |p: CaptionPreset| match p {
+        CaptionPreset::Default => tr(lang, TextKey::CaptionPresetDefault),
+        CaptionPreset::CinemaMinimal => tr(lang, TextKey::CaptionPresetCinemaMinimal),
+        CaptionPreset::ViralPop => tr(lang, TextKey::CaptionPresetViralPop),
+        CaptionPreset::CleanBox => tr(lang, TextKey::CaptionPresetCleanBox),
+        CaptionPreset::EditorialGold => tr(lang, TextKey::CaptionPresetEditorialGold),
+    };
+    let mut chosen_preset = style.preset;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::CaptionPresetLabel))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+        egui::ComboBox::from_id_salt(("caption_preset_combo", clip_id.as_str()))
+            .width(145.0)
+            .selected_text(caption_preset_label(chosen_preset))
+            .show_ui(ui, |ui| {
+                for &preset in CaptionPreset::all() {
+                    ui.selectable_value(&mut chosen_preset, preset, caption_preset_label(preset));
+                }
+            });
+    });
+    if chosen_preset != style.preset {
+        state.commit_edit("Apply Caption Preset", |p| {
+            if let Some(ref mut t) = p.captions {
+                t.style = CaptionStyle::from_preset(chosen_preset);
+            }
+        });
+    }
 
     let mut size = style.size;
     inspector_slider(
@@ -1520,8 +1644,24 @@ fn render_effects_section(
     }
 
     ui.add_space(4.0);
-    // Real-time GPU Delogo / Watermark Removal (Video & Image) + Extensible Plugin Import
-    let mut delogo_on = fx.delogo.is_some();
+    // Real-time GPU Delogo / Watermark Removal (up to 4 simultaneous regions per clip)
+    let delogo_slot_get = |e: &ClipEffects, slot: usize| -> Option<DelogoRegion> {
+        if slot == 0 {
+            e.delogo
+        } else {
+            e.extra_delogos.get(slot - 1).copied().flatten()
+        }
+    };
+    let delogo_slot_set = |e: &mut ClipEffects, slot: usize, val: Option<DelogoRegion>| {
+        if slot == 0 {
+            e.delogo = val;
+        } else if let Some(entry) = e.extra_delogos.get_mut(slot - 1) {
+            *entry = val;
+        }
+    };
+
+    let active_regions = fx.all_delogos();
+    let mut delogo_on = !active_regions.is_empty();
     ui.horizontal(|ui| {
         if ui
             .checkbox(&mut delogo_on, tr(lang, TextKey::DelogoToggle))
@@ -1531,11 +1671,20 @@ fn render_effects_section(
             state.commit_edit("Toggle Watermark Removal", |p| {
                 if let Some(c) = p.clip_mut(&cid) {
                     let mut e = c.effects.unwrap_or_default();
-                    e.delogo = delogo_on.then(DelogoRegion::default);
+                    if delogo_on {
+                        e.set_delogos(&[DelogoRegion::default()]);
+                    } else {
+                        e.set_delogos(&[]);
+                    }
                     c.effects = (!e.is_identity()).then_some(e);
                 }
             });
-            fx.delogo = delogo_on.then(DelogoRegion::default);
+            if delogo_on {
+                fx.set_delogos(&[DelogoRegion::default()]);
+                state.active_delogo_slot = 0;
+            } else {
+                fx.set_delogos(&[]);
+            }
         }
         if ui
             .small_button(tr(lang, TextKey::ImportPluginBtn))
@@ -1551,188 +1700,266 @@ fn render_effects_section(
         }
     });
 
-    if let Some(mut d) = fx.delogo {
-        let mode_label = |m: DelogoMode| match m {
-            DelogoMode::EdgeInpaint => tr(lang, TextKey::DelogoModeEdgeInpaint),
-            DelogoMode::SoftBlur => tr(lang, TextKey::DelogoModeSoftBlur),
-            DelogoMode::Mosaic => tr(lang, TextKey::DelogoModeMosaic),
-        };
-        let mut chosen_mode = d.mode;
-        let extra_delogo_plugins: Vec<String> = state
-            .installed_plugins
-            .iter()
-            .filter(|p| {
-                p.category == speech_engine::PluginCategory::Delogo
-                    && !matches!(p.id.as_str(), "gpu_delogo" | "gpu_blur" | "gpu_mosaic")
-            })
-            .map(|p| {
-                if lang == Lang::ZhCn {
-                    p.name_zh.clone().unwrap_or_else(|| p.name.clone())
-                } else {
-                    p.name.clone()
-                }
-            })
-            .collect();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, TextKey::DelogoPluginLabel))
-                    .size(11.0)
-                    .color(theme::TEXT_MUTED),
-            );
-            egui::ComboBox::from_id_salt(("delogo_mode_combo", clip_id.as_str()))
-                .width(155.0)
-                .selected_text(mode_label(chosen_mode))
-                .show_ui(ui, |ui| {
-                    for m in [
-                        DelogoMode::EdgeInpaint,
-                        DelogoMode::SoftBlur,
-                        DelogoMode::Mosaic,
-                    ] {
-                        ui.selectable_value(&mut chosen_mode, m, mode_label(m));
-                    }
-                    if !extra_delogo_plugins.is_empty() {
-                        ui.separator();
-                        for pname in &extra_delogo_plugins {
-                            if ui.selectable_label(false, format!("+ {pname}")).clicked() {
-                                actions.open_plugins_modal = true;
-                            }
-                        }
-                    }
-                });
-        });
-        if chosen_mode != d.mode {
-            let cid = clip_id.clone();
-            state.commit_edit("Set Delogo Mode", |p| {
-                if let Some(c) = p.clip_mut(&cid) {
-                    let mut e = c.effects.unwrap_or_default();
-                    let mut r = e.delogo.unwrap_or_default();
-                    r.mode = chosen_mode;
-                    e.delogo = Some(r);
-                    c.effects = Some(e);
-                }
-            });
-            d.mode = chosen_mode;
+    if !fx.all_delogos().is_empty() {
+        // Ensure active_delogo_slot points at an occupied slot (0..4)
+        let mut active_slot = state.active_delogo_slot.min(3);
+        if delogo_slot_get(&fx, active_slot).is_none() {
+            active_slot = (0..4)
+                .find(|&s| delogo_slot_get(&fx, s).is_some())
+                .unwrap_or(0);
+            state.active_delogo_slot = active_slot;
         }
 
-        // Quick 4-corner watermark position presets
-        ui.horizontal(|ui| {
-            for (label_key, px, py) in [
-                (TextKey::DelogoCornerTR, 0.78f32, 0.04f32),
-                (TextKey::DelogoCornerTL, 0.04, 0.04),
-                (TextKey::DelogoCornerBR, 0.78, 0.88),
-                (TextKey::DelogoCornerBL, 0.04, 0.88),
-            ] {
-                if ui.small_button(tr(lang, label_key)).clicked() {
-                    let cid = clip_id.clone();
-                    state.commit_edit("Move Delogo Corner", |p| {
-                        if let Some(c) = p.clip_mut(&cid) {
-                            let mut e = c.effects.unwrap_or_default();
-                            let mut r = e.delogo.unwrap_or_default();
-                            r.x = px;
-                            r.y = py;
-                            e.delogo = Some(r);
-                            c.effects = Some(e);
-                        }
-                    });
+        // Compact 4-slot Delogo switcher + Add/Remove buttons
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for slot in 0..4 {
+                if delogo_slot_get(&fx, slot).is_some() {
+                    let selected = slot == active_slot;
+                    if ui
+                        .selectable_label(selected, format!("#{}", slot + 1))
+                        .clicked()
+                    {
+                        state.active_delogo_slot = slot;
+                        active_slot = slot;
+                    }
+                }
+            }
+            if fx.all_delogos().len() < 4
+                && ui
+                    .small_button(tr(lang, TextKey::DelogoAddSlotBtn))
+                    .clicked()
+                && let Some(free_slot) = (0..4).find(|&s| delogo_slot_get(&fx, s).is_none())
+            {
+                // Place new slot at a smart distinct corner (TR, TL, BR, BL)
+                let (nx, ny) = match free_slot {
+                    0 => (0.78_f32, 0.04_f32),
+                    1 => (0.02_f32, 0.02_f32),
+                    2 => (0.78_f32, 0.86_f32),
+                    _ => (0.02_f32, 0.86_f32),
+                };
+                let new_reg = DelogoRegion {
+                    x: nx,
+                    y: ny,
+                    ..DelogoRegion::default()
+                };
+                let cid = clip_id.clone();
+                state.commit_edit("Add Delogo Region", |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        delogo_slot_set(&mut e, free_slot, Some(new_reg));
+                        c.effects = Some(e);
+                    }
+                });
+                delogo_slot_set(&mut fx, free_slot, Some(new_reg));
+                state.active_delogo_slot = free_slot;
+                active_slot = free_slot;
+            }
+            if fx.all_delogos().len() > 1
+                && ui
+                    .small_button(tr(lang, TextKey::DelogoRemoveSlotBtn))
+                    .clicked()
+            {
+                let cid = clip_id.clone();
+                let slot_to_rm = active_slot;
+                state.commit_edit("Remove Delogo Region", |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        delogo_slot_set(&mut e, slot_to_rm, None);
+                        c.effects = (!e.is_identity()).then_some(e);
+                    }
+                });
+                delogo_slot_set(&mut fx, slot_to_rm, None);
+                if let Some(next_slot) = (0..4).find(|&s| delogo_slot_get(&fx, s).is_some()) {
+                    state.active_delogo_slot = next_slot;
+                    active_slot = next_slot;
                 }
             }
         });
 
-        let cid = clip_id.clone();
-        inspector_slider(
-            ui,
-            state,
-            tr(lang, TextKey::DelogoX),
-            &mut d.x,
-            0.0..=0.95,
-            "",
-            "Adjust Delogo X",
-            move |p, v| {
-                if let Some(c) = p.clip_mut(&cid) {
-                    let mut e = c.effects.unwrap_or_default();
-                    let mut r = e.delogo.unwrap_or_default();
-                    r.x = v.clamp(0.0, 0.995);
-                    e.delogo = Some(r);
-                    c.effects = Some(e);
+        if let Some(mut d) = delogo_slot_get(&fx, active_slot) {
+            let mode_label = |m: DelogoMode| match m {
+                DelogoMode::EdgeInpaint => tr(lang, TextKey::DelogoModeEdgeInpaint),
+                DelogoMode::SoftBlur => tr(lang, TextKey::DelogoModeSoftBlur),
+                DelogoMode::Mosaic => tr(lang, TextKey::DelogoModeMosaic),
+            };
+            let mut chosen_mode = d.mode;
+            let extra_delogo_plugins: Vec<String> = state
+                .installed_plugins
+                .iter()
+                .filter(|p| {
+                    p.category == speech_engine::PluginCategory::Delogo
+                        && !matches!(p.id.as_str(), "gpu_delogo" | "gpu_blur" | "gpu_mosaic")
+                })
+                .map(|p| {
+                    if lang == Lang::ZhCn {
+                        p.name_zh.clone().unwrap_or_else(|| p.name.clone())
+                    } else {
+                        p.name.clone()
+                    }
+                })
+                .collect();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, TextKey::DelogoPluginLabel))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                egui::ComboBox::from_id_salt(("delogo_mode_combo", clip_id.as_str(), active_slot))
+                    .width(155.0)
+                    .selected_text(mode_label(chosen_mode))
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            DelogoMode::EdgeInpaint,
+                            DelogoMode::SoftBlur,
+                            DelogoMode::Mosaic,
+                        ] {
+                            ui.selectable_value(&mut chosen_mode, m, mode_label(m));
+                        }
+                        if !extra_delogo_plugins.is_empty() {
+                            ui.separator();
+                            for pname in &extra_delogo_plugins {
+                                if ui.selectable_label(false, format!("+ {pname}")).clicked() {
+                                    actions.open_plugins_modal = true;
+                                }
+                            }
+                        }
+                    });
+            });
+            if chosen_mode != d.mode {
+                let cid = clip_id.clone();
+                state.commit_edit("Set Delogo Mode", |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        let mut r = delogo_slot_get(&e, active_slot).unwrap_or_default();
+                        r.mode = chosen_mode;
+                        delogo_slot_set(&mut e, active_slot, Some(r));
+                        c.effects = Some(e);
+                    }
+                });
+                d.mode = chosen_mode;
+            }
+
+            // Quick 4-corner watermark position presets
+            ui.horizontal(|ui| {
+                for (label_key, px, py) in [
+                    (TextKey::DelogoCornerTR, 0.78f32, 0.04f32),
+                    (TextKey::DelogoCornerTL, 0.04, 0.04),
+                    (TextKey::DelogoCornerBR, 0.78, 0.88),
+                    (TextKey::DelogoCornerBL, 0.04, 0.88),
+                ] {
+                    if ui.small_button(tr(lang, label_key)).clicked() {
+                        let cid = clip_id.clone();
+                        state.commit_edit("Move Delogo Corner", |p| {
+                            if let Some(c) = p.clip_mut(&cid) {
+                                let mut e = c.effects.unwrap_or_default();
+                                let mut r = delogo_slot_get(&e, active_slot).unwrap_or_default();
+                                r.x = px;
+                                r.y = py;
+                                delogo_slot_set(&mut e, active_slot, Some(r));
+                                c.effects = Some(e);
+                            }
+                        });
+                    }
                 }
-            },
-        );
-        let cid = clip_id.clone();
-        inspector_slider(
-            ui,
-            state,
-            tr(lang, TextKey::DelogoY),
-            &mut d.y,
-            0.0..=0.95,
-            "",
-            "Adjust Delogo Y",
-            move |p, v| {
-                if let Some(c) = p.clip_mut(&cid) {
-                    let mut e = c.effects.unwrap_or_default();
-                    let mut r = e.delogo.unwrap_or_default();
-                    r.y = v.clamp(0.0, 0.995);
-                    e.delogo = Some(r);
-                    c.effects = Some(e);
-                }
-            },
-        );
-        let cid = clip_id.clone();
-        inspector_slider(
-            ui,
-            state,
-            tr(lang, TextKey::DelogoW),
-            &mut d.w,
-            0.02..=0.60,
-            "",
-            "Adjust Delogo Width",
-            move |p, v| {
-                if let Some(c) = p.clip_mut(&cid) {
-                    let mut e = c.effects.unwrap_or_default();
-                    let mut r = e.delogo.unwrap_or_default();
-                    r.w = v.clamp(0.004, 1.0);
-                    e.delogo = Some(r);
-                    c.effects = Some(e);
-                }
-            },
-        );
-        let cid = clip_id.clone();
-        inspector_slider(
-            ui,
-            state,
-            tr(lang, TextKey::DelogoH),
-            &mut d.h,
-            0.02..=0.40,
-            "",
-            "Adjust Delogo Height",
-            move |p, v| {
-                if let Some(c) = p.clip_mut(&cid) {
-                    let mut e = c.effects.unwrap_or_default();
-                    let mut r = e.delogo.unwrap_or_default();
-                    r.h = v.clamp(0.004, 1.0);
-                    e.delogo = Some(r);
-                    c.effects = Some(e);
-                }
-            },
-        );
-        let cid = clip_id.clone();
-        inspector_slider(
-            ui,
-            state,
-            tr(lang, TextKey::DelogoFeather),
-            &mut d.feather,
-            0.002..=0.05,
-            "",
-            "Adjust Delogo Feather",
-            move |p, v| {
-                if let Some(c) = p.clip_mut(&cid) {
-                    let mut e = c.effects.unwrap_or_default();
-                    let mut r = e.delogo.unwrap_or_default();
-                    r.feather = v.clamp(0.001, 0.08);
-                    e.delogo = Some(r);
-                    c.effects = Some(e);
-                }
-            },
-        );
+            });
+
+            let cid = clip_id.clone();
+            inspector_slider(
+                ui,
+                state,
+                tr(lang, TextKey::DelogoX),
+                &mut d.x,
+                0.0..=0.95,
+                "",
+                "Adjust Delogo X",
+                move |p, v| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        let mut r = delogo_slot_get(&e, active_slot).unwrap_or_default();
+                        r.x = v.clamp(0.0, 0.995);
+                        delogo_slot_set(&mut e, active_slot, Some(r));
+                        c.effects = Some(e);
+                    }
+                },
+            );
+            let cid = clip_id.clone();
+            inspector_slider(
+                ui,
+                state,
+                tr(lang, TextKey::DelogoY),
+                &mut d.y,
+                0.0..=0.95,
+                "",
+                "Adjust Delogo Y",
+                move |p, v| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        let mut r = delogo_slot_get(&e, active_slot).unwrap_or_default();
+                        r.y = v.clamp(0.0, 0.995);
+                        delogo_slot_set(&mut e, active_slot, Some(r));
+                        c.effects = Some(e);
+                    }
+                },
+            );
+            let cid = clip_id.clone();
+            inspector_slider(
+                ui,
+                state,
+                tr(lang, TextKey::DelogoW),
+                &mut d.w,
+                0.02..=0.60,
+                "",
+                "Adjust Delogo Width",
+                move |p, v| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        let mut r = delogo_slot_get(&e, active_slot).unwrap_or_default();
+                        r.w = v.clamp(0.004, 1.0);
+                        delogo_slot_set(&mut e, active_slot, Some(r));
+                        c.effects = Some(e);
+                    }
+                },
+            );
+            let cid = clip_id.clone();
+            inspector_slider(
+                ui,
+                state,
+                tr(lang, TextKey::DelogoH),
+                &mut d.h,
+                0.02..=0.40,
+                "",
+                "Adjust Delogo Height",
+                move |p, v| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        let mut r = delogo_slot_get(&e, active_slot).unwrap_or_default();
+                        r.h = v.clamp(0.004, 1.0);
+                        delogo_slot_set(&mut e, active_slot, Some(r));
+                        c.effects = Some(e);
+                    }
+                },
+            );
+            let cid = clip_id.clone();
+            inspector_slider(
+                ui,
+                state,
+                tr(lang, TextKey::DelogoFeather),
+                &mut d.feather,
+                0.002..=0.05,
+                "",
+                "Adjust Delogo Feather",
+                move |p, v| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        let mut r = delogo_slot_get(&e, active_slot).unwrap_or_default();
+                        r.feather = v.clamp(0.001, 0.08);
+                        delogo_slot_set(&mut e, active_slot, Some(r));
+                        c.effects = Some(e);
+                    }
+                },
+            );
+        }
     }
 }
 

@@ -237,6 +237,8 @@ pub struct EditorState {
     pub keyframe_easing: EasingKind,
     pub editing_marker_id: Option<MarkerId>,
     pub editing_marker_name: String,
+    pub active_delogo_slot: usize,
+    pub review_pin_draft: String,
     pub bg_task_running: Option<String>,
     pub proxy_ready_assets: HashSet<AssetId>,
 }
@@ -345,6 +347,8 @@ impl EditorState {
             keyframe_easing: EasingKind::EaseInOut,
             editing_marker_id: None,
             editing_marker_name: String::new(),
+            active_delogo_slot: 0,
+            review_pin_draft: String::new(),
             bg_task_running: None,
             proxy_ready_assets: HashSet::new(),
         }
@@ -1239,12 +1243,126 @@ impl EditorState {
         });
     }
 
+    /// Sets the bottom status bar feedback message.
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+    }
+
     pub fn add_marker_at_playhead(&mut self) -> MarkerId {
         let t = self.playhead_us.max(0);
         let default_name = tr(self.lang, TextKey::MarkerDefaultName).to_string();
         self.commit_project_edit("Add Marker", |p| {
             p.add_marker(t, default_name, MarkerTint::Yellow)
         })
+    }
+
+    /// Adds a timestamped Review Pin at the current playhead with reviewer `note`.
+    pub fn add_review_pin_at_playhead(&mut self, note: &str) -> MarkerId {
+        let t = self.playhead_us.max(0);
+        let label = {
+            let trimmed = note.trim();
+            if trimmed.is_empty() {
+                tr(self.lang, TextKey::MarkerDefaultName).to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        self.commit_project_edit("Add Review Pin", |p| {
+            p.add_marker(t, label, MarkerTint::Red)
+        })
+    }
+
+    /// Default destination path for exporting structured `.review.json` pins for an AI Agent.
+    pub fn default_review_pins_path(&self) -> PathBuf {
+        if let Some(ref proj_path) = self.project_path {
+            let stem = proj_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("project");
+            let clean_stem = stem.strip_suffix(".ccut").unwrap_or(stem);
+            if let Some(parent) = proj_path.parent() {
+                return parent.join(format!("{clean_stem}.review.json"));
+            }
+        }
+        std::env::temp_dir().join("colliecut_review_pins.review.json")
+    }
+
+    /// Formats all timeline markers as an AI-Agent-ready Markdown review checklist with exact
+    /// SMPTE timecodes, seconds (`t_s`), active clip IDs under each pin, and reviewer comments.
+    pub fn export_review_pins_markdown(project: &Project) -> String {
+        let mut markers = project.markers.clone();
+        markers.sort_by_key(|m| m.time_us);
+        let mut out = format!(
+            "# CollieCut Review Pins — {}\n\n- Canvas: {}x{} @ {}/{} fps\n- Total Pins: {}\n\n",
+            project.name,
+            project.width,
+            project.height,
+            project.fps.num,
+            project.fps.den,
+            markers.len()
+        );
+        if markers.is_empty() {
+            out.push_str("_No review pins recorded._\n");
+            return out;
+        }
+        for (idx, m) in markers.iter().enumerate() {
+            let tc = Self::format_timecode(m.time_us, project.fps);
+            let t_s = (m.time_us as f64) / (MICROS_PER_SEC as f64);
+            let active_ids: Vec<String> = project
+                .clips
+                .iter()
+                .filter(|c| m.time_us >= c.start_us && m.time_us < c.end_us())
+                .map(|c| c.id.as_str().to_string())
+                .collect();
+            let clips_str = if active_ids.is_empty() {
+                "none".to_string()
+            } else {
+                active_ids.join(", ")
+            };
+            out.push_str(&format!(
+                "{}. **[{tc} / {t_s:.2}s]** — {} _(clips: `{clips_str}`)_\n",
+                idx + 1,
+                m.name.trim()
+            ));
+        }
+        out
+    }
+
+    /// Formats all timeline markers as structured JSON for automated AI Agent review pipelines.
+    pub fn export_review_pins_json(project: &Project) -> String {
+        let mut markers = project.markers.clone();
+        markers.sort_by_key(|m| m.time_us);
+        let pins: Vec<serde_json::Value> = markers
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let tc = Self::format_timecode(m.time_us, project.fps);
+                let t_s = ((m.time_us as f64) / (MICROS_PER_SEC as f64) * 1000.0).round() / 1000.0;
+                let active_clip_ids: Vec<&str> = project
+                    .clips
+                    .iter()
+                    .filter(|c| m.time_us >= c.start_us && m.time_us < c.end_us())
+                    .map(|c| c.id.as_str())
+                    .collect();
+                serde_json::json!({
+                    "index": idx + 1,
+                    "marker_id": m.id.as_str(),
+                    "timecode": tc,
+                    "time_s": t_s,
+                    "note": m.name.trim(),
+                    "active_clip_ids": active_clip_ids,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "schema": "colliecut.review_pins.v1",
+            "project_name": project.name,
+            "width": project.width,
+            "height": project.height,
+            "fps": { "num": project.fps.num, "den": project.fps.den },
+            "pins": pins,
+        });
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
     }
 
     /// Formats `us` as SMPTE-style `HH:MM:SS:FF` for `fps`.
@@ -1486,5 +1604,29 @@ mod tests {
         assert!(state.finish_drag_edit("Drag remove clip"));
         assert!(state.selected_clips.is_empty());
         assert!(!state.show_inspector);
+    }
+
+    #[test]
+    fn review_pins_export_sorted_markdown_and_json_with_active_clips() {
+        let mut state = EditorState::new();
+        let clip_id = state.add_solid_at_playhead().expect("solid clip");
+        state.playhead_us = 2_000_000;
+        state.add_review_pin_at_playhead("Tighten cut 0.4s");
+        state.playhead_us = 500_000;
+        state.add_review_pin_at_playhead("Erase top-right corner logo");
+
+        let md = EditorState::export_review_pins_markdown(state.active_project());
+        assert!(md.contains("Total Pins: 2"));
+        let idx_logo = md.find("Erase top-right corner logo").expect("logo pin");
+        let idx_cut = md.find("Tighten cut 0.4s").expect("cut pin");
+        assert!(idx_logo < idx_cut, "pins must be sorted chronologically");
+        assert!(md.contains(clip_id.as_str()));
+
+        let json_str = EditorState::export_review_pins_json(state.active_project());
+        let val: serde_json::Value = serde_json::from_str(&json_str).expect("valid review json");
+        assert_eq!(val["schema"], "colliecut.review_pins.v1");
+        assert_eq!(val["pins"].as_array().unwrap().len(), 2);
+        assert_eq!(val["pins"][0]["time_s"], 0.5);
+        assert_eq!(val["pins"][1]["time_s"], 2.0);
     }
 }

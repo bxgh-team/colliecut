@@ -23,11 +23,11 @@
 
 代码动效框架（如 Remotion）擅长用前端代码画图表和动态字幕，而传统 GUI 剪辑软件（剪映、Premiere、达芬奇）强依赖人工逐帧拖拽。**CollieCut 用单个 MIT 开源的 Rust + `wgpu` 引擎，直接打通实拍视频素材与 AI 编程智能体（Claude Code、Cursor、Codex、Antigravity）**：
 
-- **声明式 `storyboard.json` 编译器（`--build` 与 MCP `apply_storyboard`）**：用一份可纳入 Git 版本管理的 JSON 声明旁白文案与情感指令、镜头起止点、GPU 去水印坐标、3D 胶片 LUT、转场、标题、BGM 自动闪避与卡拉 OK 字幕，确定性编译成片，**工程级保证配音零重叠**并自动完成 `-14 LUFS` 响度母带。
+- **声明式 Storyboard 2.0 编译器（`--build`、MCP `apply_storyboard` 与 [`storyboard.schema.json`](schemas/storyboard.schema.json)）**：用一份纳入 Git 版本管理的 JSON 声明旁白与情感指令、`source_end` 硬防串镜边界、**单镜头最多 4 区域同时 WGSL GPU 去水印（`delogos[]`）**、`V2`/`V3` 声明式画中画与绿幕浮层（`overlays[]`）、纯 Rust 程序化音效（`whoosh`/`riser`/`pop`/`chime`）、4 套电影字幕预设（`cinema_minimal` / `viral_pop` / `clean_box` / `editorial_gold`），以及 `-14 LUFS` + **`-1.5 dBFS` 4× True-Peak Limiter** 母带级导出。
 - **`0.1` 归一化 UV 网格接触表（`--contact-sheet --grid` 与 `look_at_media`）**：直接给视觉大模型输出带 `.2/.4/.6/.8` 琥珀网格与 `.5` 中心十字线的抽帧图，一次看图即可精准读出水印 `[x, y, w, h]` 与标题位置，告别盲猜坐标。
 - **59 个原子 MCP 工具 + 4 大场景 Skills 矩阵**：一条命令完成环境诊断、Skills 安装与 MCP 接入（`--doctor` / `--install-skills` / `--install-mcp`），内置商业宣传片、口播/播客竖屏切片、通用成片剪辑以及 Remotion 动效混剪 4 套专业工作流。
-- **16 款开放 TTS 与 GPU 去水印插件生态**：原生支持本地 SOTA 开源语音模型（**Qwen3-TTS 1.7B MLX** 自然语言情感控制、**Kokoro-82M MLX**、**Chatterbox Turbo**、**CosyVoice**、**IndexTTS2**、**Fish Speech**）、**Edge Neural**、**阿里云百炼**，以及 **60fps WGSL GPU 边缘修复 / 柔化模糊 / 马赛克去水印**。
-- **60fps 伴随审片 GUI（`--watch` 热重载 + 监视器画布 Gizmo）**：在 Claude Code / Cursor 旁边开一个 `colliecut --project edit.ccut.json --watch` 窗口，AI 每次重新编译或调用 MCP 都会实时热重载；审核时可直接在 60fps 预览画面上拖拽移动/缩放去水印框和标题位置，松手即 1 步原子撤销。
+- **16 款开放 TTS 与 GPU 去水印插件生态**：原生支持本地 SOTA 开源语音模型（**Qwen3-TTS 1.7B MLX** 自然语言情感控制、**Kokoro-82M MLX**、**Chatterbox Turbo**、**CosyVoice**、**IndexTTS2**、**Fish Speech**）、**Edge Neural**、**阿里云百炼**，以及 **60fps 4 区域 WGSL GPU 边缘修复 / 柔化模糊 / 马赛克去水印**。
+- **60fps 伴随审片 GUI（`--watch` 热重载 + 4 区域 Gizmo + 审片批注导出）**：在 Claude Code / Cursor 旁边开一个 `colliecut --project edit.ccut.json --watch` 窗口，直接在 60fps 预览画面拖拽/缩放最多 4 个去水印框、一键切换 4 套电影字幕预设，并支持打时间码**审片批注（Review Pins）**一键复制 Markdown 或导出 `.review.json` 给 AI Agent 精准返工。
 - **零代理 4K 硬解硬编 & 严格 MIT + LGPL-2.1+ 边界**：跨平台原生硬件加速（VideoToolbox / MediaFoundation / NVENC / VAAPI），动态链接 LGPL FFmpeg 8.1+（零 `libx264`/`libx265` GPL 依赖），支持导出 FCPXML v1.10、CMX 3600 EDL、SRT 与 ASS。
 
 ---
