@@ -93,8 +93,9 @@ colliecut --project promo.ccut.json --watch
 ### macOS (Apple Silicon / Intel)
 
 ```bash
-brew install ffmpeg pkg-config
-cargo run --release -p app-egui --bin colliecut
+brew install ffmpeg@8 pkg-config
+FFMPEG_DIR="$(brew --prefix ffmpeg@8)" PKG_CONFIG_PATH="$(brew --prefix ffmpeg@8)/lib/pkgconfig" \
+  cargo run --release -p app-egui --bin colliecut
 ```
 
 ### Windows (x64)

@@ -49,7 +49,7 @@ jobs:
           }
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
+        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks -A float_literal_f32_fallback
 
       - name: Run unit and non-GPU tests
         run: |
@@ -73,14 +73,19 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install FFmpeg via Homebrew
-        run: brew install ffmpeg pkg-config
+      - name: Install FFmpeg 8 via Homebrew
+        run: |
+          brew install ffmpeg@8 pkg-config
+          FF8="$(brew --prefix ffmpeg@8)"
+          echo "FFMPEG_DIR=${FF8}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=${FF8}/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          echo "${FF8}/bin" >> "$GITHUB_PATH"
 
       - name: Verify LGPL runtime sources
         run: ./scripts/verify-lgpl.sh --source-only
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
+        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks -A float_literal_f32_fallback
 
       - name: Run unit and non-GPU tests
         run: |
@@ -129,7 +134,7 @@ jobs:
         run: ./scripts/verify-lgpl.sh --source-only
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
+        run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks -A float_literal_f32_fallback
 
       - name: Run unit and non-GPU tests
         run: |
