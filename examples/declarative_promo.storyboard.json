@@ -24,10 +24,9 @@
   },
   "captions": {
     "enabled": true,
+    "preset": "editorial_gold",
     "size": 48,
-    "y": 0.86,
-    "highlight": true,
-    "outline": true
+    "y": 0.87
   },
   "normalize_lufs": -14.0,
   "duck_bgm_db": -10.0,

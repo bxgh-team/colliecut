@@ -371,9 +371,15 @@ struct CaptionCacheKey {
     y_bits: u32,
     highlight: bool,
     outline: bool,
+    bold: bool,
+    shadow: bool,
     text_color_bits: [u32; 4],
     highlight_color_bits: [u32; 4],
     outline_color_bits: [u32; 4],
+    box_color_bits: Option<[u32; 4]>,
+    box_radius_bits: u32,
+    letter_spacing_bits: u32,
+    highlight_scale_bits: u32,
     canvas_w: u32,
     canvas_h: u32,
 }
@@ -388,6 +394,8 @@ impl CaptionCacheKey {
             y_bits: f32_canonical_bits(s.y),
             highlight: s.highlight,
             outline: s.outline,
+            bold: s.bold,
+            shadow: s.shadow,
             text_color_bits: [
                 f32_canonical_bits(s.text_color.r),
                 f32_canonical_bits(s.text_color.g),
@@ -406,6 +414,17 @@ impl CaptionCacheKey {
                 f32_canonical_bits(s.outline_color.b),
                 f32_canonical_bits(s.outline_color.a),
             ],
+            box_color_bits: s.box_color.map(|c| {
+                [
+                    f32_canonical_bits(c.r),
+                    f32_canonical_bits(c.g),
+                    f32_canonical_bits(c.b),
+                    f32_canonical_bits(c.a),
+                ]
+            }),
+            box_radius_bits: f32_canonical_bits(s.box_radius),
+            letter_spacing_bits: f32_canonical_bits(s.letter_spacing),
+            highlight_scale_bits: f32_canonical_bits(s.highlight_scale),
             canvas_w,
             canvas_h,
         }
@@ -859,6 +878,20 @@ fn rasterize_with_fonts(
     }
 }
 
+/// Signed-distance anti-aliased alpha in `[0, 1]` for a rounded rectangle `[x0..x1, y0..y1]`.
+#[inline]
+fn rounded_rect_coverage(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hw = ((x1 - x0) * 0.5).max(0.5);
+    let hh = ((y1 - y0) * 0.5).max(0.5);
+    let r = radius.clamp(0.0, hw.min(hh));
+    let qx = (px - cx).abs() - (hw - r);
+    let qy = (py - cy).abs() - (hh - r);
+    let outside = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r;
+    (0.5 - outside).clamp(0.0, 1.0)
+}
+
 fn rasterize_caption_with_font(
     font: &FontArc,
     words: &[String],
@@ -870,15 +903,26 @@ fn rasterize_caption_with_font(
     let short_edge = canvas_w.min(canvas_h) as f32;
     let scale_factor = (short_edge / 1080.0).max(0.01);
     let px_size = (style.size * scale_factor).clamp(10.0, (short_edge * 0.5).max(10.0));
+    let tracking_px = style.letter_spacing * scale_factor;
     let scale = PxScale::from(px_size);
     let scaled = font.as_scaled(scale);
     let space_w = (scaled.h_advance(scaled.glyph_id(' ')) + px_size * 0.06).max(px_size * 0.25);
 
-    // Measure every word individually so we can wrap cleanly into <= 86% canvas width.
+    // Measure every word individually (applying subtle tracking if requested) so we wrap cleanly
+    // into <= 86% canvas width.
     let safe_w = (canvas_w as f32 * 0.86).max(32.0);
     let measured_words: Vec<MeasuredLine> = words
         .iter()
-        .map(|w| measure_line_glyphs(w, &scaled, None))
+        .map(|w| {
+            let mut m = measure_line_glyphs(w, &scaled, None);
+            if tracking_px.abs() > 1e-4 && m.glyphs.len() > 1 {
+                for (gi, g) in m.glyphs.iter_mut().enumerate() {
+                    g.2 += (gi as f32) * tracking_px;
+                }
+                m.width += ((m.glyphs.len() - 1) as f32) * tracking_px;
+            }
+            m
+        })
         .collect();
 
     // Greedy word-wrap preserving word indices for karaoke highlighting.
@@ -916,11 +960,13 @@ fn rasterize_caption_with_font(
     let total_height = (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
     let center_x = canvas_w as f32 * 0.5;
     let raw_center_y = style.y.clamp(CaptionStyle::MIN_Y, CaptionStyle::MAX_Y) * canvas_h as f32;
-    let half_h = total_height * 0.5 + px_size * 0.25;
+    let half_h = total_height * 0.5 + px_size * 0.35;
     let center_y = raw_center_y.clamp(half_h, (canvas_h as f32 - half_h).max(half_h));
     let first_baseline = center_y - total_height * 0.5 + ascent;
 
     let bold_shift = (0.95 * scale_factor).clamp(0.5, 2.2);
+    let lit_scale_mult = style.highlight_scale.clamp(1.0, 1.35);
+    let lit_scale = PxScale::from(px_size * lit_scale_mult);
     let mut outlined: Vec<(bool, ab_glyph::OutlinedGlyph)> = Vec::new();
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
@@ -937,8 +983,25 @@ fn rasterize_caption_with_font(
 
         for (wi, wx) in line_words {
             let is_lit = style.highlight && lit_word == Some(wi);
+            let word_w = measured_words[wi].width;
+            let (glyph_scale, x_offset, y_offset) = if is_lit && lit_scale_mult > 1.001 {
+                let extra_w = word_w * (lit_scale_mult - 1.0);
+                let lift_y = px_size * (lit_scale_mult - 1.0) * 0.16;
+                (lit_scale, -extra_w * 0.5, -lift_y)
+            } else {
+                (scale, 0.0, 0.0)
+            };
+
             for &(_, gid, gx) in &measured_words[wi].glyphs {
-                let g = gid.with_scale_and_position(scale, point(start_x + wx + gx, baseline_y));
+                let gx_scaled = if is_lit && lit_scale_mult > 1.001 {
+                    gx * lit_scale_mult
+                } else {
+                    gx
+                };
+                let g = gid.with_scale_and_position(
+                    glyph_scale,
+                    point(start_x + wx + x_offset + gx_scaled, baseline_y + y_offset),
+                );
                 if let Some(og) = font.outline_glyph(g.clone()) {
                     let bb = og.px_bounds();
                     min_x = min_x.min(bb.min.x.floor() as i32);
@@ -947,15 +1010,17 @@ fn rasterize_caption_with_font(
                     max_y = max_y.max(bb.max.y.ceil() as i32);
                     outlined.push((is_lit, og));
                 }
-                let mut bold_g = g;
-                bold_g.position.x += bold_shift;
-                if let Some(og) = font.outline_glyph(bold_g) {
-                    let bb = og.px_bounds();
-                    min_x = min_x.min(bb.min.x.floor() as i32);
-                    min_y = min_y.min(bb.min.y.floor() as i32);
-                    max_x = max_x.max(bb.max.x.ceil() as i32);
-                    max_y = max_y.max(bb.max.y.ceil() as i32);
-                    outlined.push((is_lit, og));
+                if style.bold {
+                    let mut bold_g = g;
+                    bold_g.position.x += bold_shift;
+                    if let Some(og) = font.outline_glyph(bold_g) {
+                        let bb = og.px_bounds();
+                        min_x = min_x.min(bb.min.x.floor() as i32);
+                        min_y = min_y.min(bb.min.y.floor() as i32);
+                        max_x = max_x.max(bb.max.x.ceil() as i32);
+                        max_y = max_y.max(bb.max.y.ceil() as i32);
+                        outlined.push((is_lit, og));
+                    }
                 }
             }
         }
@@ -975,11 +1040,40 @@ fn rasterize_caption_with_font(
     } else {
         0
     };
-    let pad = outline_r + 2;
-    let box_x0 = (min_x - pad).max(0);
-    let box_y0 = (min_y - pad).max(0);
-    let box_x1 = (max_x + pad).min(canvas_w as i32);
-    let box_y1 = (max_y + pad).min(canvas_h as i32);
+    let shadow_dx = if style.shadow {
+        (1.6 * scale_factor).round().clamp(1.0, 4.0) as i32
+    } else {
+        0
+    };
+    let shadow_dy = if style.shadow {
+        (3.4 * scale_factor).round().clamp(1.0, 8.0) as i32
+    } else {
+        0
+    };
+    let shadow_blur_r = if style.shadow {
+        (3.0 * scale_factor).round().clamp(1.0, 6.0) as i32
+    } else {
+        0
+    };
+    let (pill_pad_x, pill_pad_y) = if style.box_color.is_some() {
+        (
+            (px_size * 0.48).round().clamp(8.0, 64.0) as i32,
+            (px_size * 0.26).round().clamp(5.0, 40.0) as i32,
+        )
+    } else {
+        (0, 0)
+    };
+
+    let extra_x = (outline_r + 2)
+        .max(shadow_dx + shadow_blur_r + 2)
+        .max(pill_pad_x + 2);
+    let extra_y = (outline_r + 2)
+        .max(shadow_dy + shadow_blur_r + 2)
+        .max(pill_pad_y + 2);
+    let box_x0 = (min_x - extra_x).max(0);
+    let box_y0 = (min_y - extra_y).max(0);
+    let box_x1 = (max_x + extra_x).min(canvas_w as i32);
+    let box_y1 = (max_y + extra_y).min(canvas_h as i32);
     if box_x0 >= box_x1 || box_y0 >= box_y1 {
         return RasterizedText {
             width: canvas_w,
@@ -1044,6 +1138,47 @@ fn rasterize_caption_with_font(
         }
     }
 
+    // Build soft downward Gaussian-like drop shadow alpha mask when `style.shadow` is enabled.
+    let mut shadow_cov = vec![0.0_f32; bw * bh];
+    if style.shadow && shadow_blur_r > 0 {
+        let r = shadow_blur_r as isize;
+        let sigma2 = (shadow_blur_r as f32 * 0.55).max(0.8).powi(2) * 2.0;
+        let mut kernel: Vec<(isize, isize, f32)> = Vec::new();
+        let mut weight_sum = 0.0_f32;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let d2 = (dx * dx + dy * dy) as f32;
+                if d2 <= (r * r) as f32 {
+                    let w = (-d2 / sigma2).exp();
+                    kernel.push((dx, dy, w));
+                    weight_sum += w;
+                }
+            }
+        }
+        let inv_w = if weight_sum > 0.0 { 1.0 / weight_sum } else { 1.0 };
+        for y in 0..bh {
+            for x in 0..bw {
+                let mut acc = 0.0_f32;
+                for &(dx, dy, w) in &kernel {
+                    let sx = x as isize - shadow_dx as isize + dx;
+                    let sy = y as isize - shadow_dy as isize + dy;
+                    if sx >= 0 && sx < bw as isize && sy >= 0 && sy < bh as isize {
+                        let sidx = (sy as usize) * bw + (sx as usize);
+                        let u = normal_cov[sidx].max(lit_cov[sidx]).max(outline_cov[sidx] * 0.65);
+                        acc += u * w;
+                    }
+                }
+                shadow_cov[y * bw + x] = (acc * inv_w * 1.35).clamp(0.0, 0.78);
+            }
+        }
+    }
+
+    let pill_x0 = (min_x - pill_pad_x) as f32;
+    let pill_y0 = (min_y - pill_pad_y) as f32;
+    let pill_x1 = (max_x + pill_pad_x) as f32;
+    let pill_y1 = (max_y + pill_pad_y) as f32;
+    let pill_r = style.box_radius * scale_factor;
+
     let tc = style.text_color;
     let hc = style.highlight_color;
     let oc = style.outline_color;
@@ -1053,28 +1188,87 @@ fn rasterize_caption_with_font(
         let cy = (box_y0 as usize) + by;
         let out_row = cy * canvas_w_usize;
         let box_row = by * bw;
+        let py_f = cy as f32 + 0.5;
         for bx in 0..bw {
+            let cx = (box_x0 as usize) + bx;
             let idx = box_row + bx;
+
+            // Layer stack (bottom -> top): Background Pill Box -> Soft Shadow -> Outline -> Glyph.
+            let mut acc_r = 0.0_f32;
+            let mut acc_g = 0.0_f32;
+            let mut acc_b = 0.0_f32;
+            let mut acc_a = 0.0_f32;
+
+            let mut blend_over = |sr: f32, sg: f32, sb: f32, sa: f32| {
+                let sa = sa.clamp(0.0, 1.0);
+                if sa <= 1e-5 {
+                    return;
+                }
+                let out_a = sa + acc_a * (1.0 - sa);
+                if out_a > 1e-5 {
+                    acc_r = (sr * sa + acc_r * acc_a * (1.0 - sa)) / out_a;
+                    acc_g = (sg * sa + acc_g * acc_a * (1.0 - sa)) / out_a;
+                    acc_b = (sb * sa + acc_b * acc_a * (1.0 - sa)) / out_a;
+                    acc_a = out_a;
+                }
+            };
+
+            if let Some(bc) = style.box_color {
+                let cov = rounded_rect_coverage(
+                    cx as f32 + 0.5,
+                    py_f,
+                    pill_x0,
+                    pill_y0,
+                    pill_x1,
+                    pill_y1,
+                    pill_r,
+                );
+                blend_over(
+                    bc.r.clamp(0.0, 1.0),
+                    bc.g.clamp(0.0, 1.0),
+                    bc.b.clamp(0.0, 1.0),
+                    cov * bc.a.clamp(0.0, 1.0),
+                );
+            }
+
+            if style.shadow {
+                let sh_a = shadow_cov[idx];
+                if sh_a > 1e-5 {
+                    blend_over(0.0, 0.0, 0.0, sh_a);
+                }
+            }
+
+            let oa = outline_cov[idx] * oc.a.clamp(0.0, 1.0);
+            if oa > 1e-5 {
+                blend_over(
+                    oc.r.clamp(0.0, 1.0),
+                    oc.g.clamp(0.0, 1.0),
+                    oc.b.clamp(0.0, 1.0),
+                    oa,
+                );
+            }
+
             let lc = lit_cov[idx];
             let nc = normal_cov[idx];
             let fg_cov = lc.max(nc);
-            let fg_col = if lc >= nc && lc > 0.0 { hc } else { tc };
-            let sa = (fg_cov * fg_col.a.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let oa = (outline_cov[idx] * oc.a.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let out_a = sa + oa * (1.0 - sa);
-            if out_a <= 1e-5 {
+            if fg_cov > 1e-5 {
+                let fg_col = if lc >= nc && lc > 0.0 { hc } else { tc };
+                blend_over(
+                    fg_col.r.clamp(0.0, 1.0),
+                    fg_col.g.clamp(0.0, 1.0),
+                    fg_col.b.clamp(0.0, 1.0),
+                    fg_cov * fg_col.a.clamp(0.0, 1.0),
+                );
+            }
+
+            if acc_a <= 1e-5 {
                 continue;
             }
-            let r = (fg_col.r.clamp(0.0, 1.0) * sa + oc.r.clamp(0.0, 1.0) * oa * (1.0 - sa)) / out_a;
-            let g = (fg_col.g.clamp(0.0, 1.0) * sa + oc.g.clamp(0.0, 1.0) * oa * (1.0 - sa)) / out_a;
-            let b = (fg_col.b.clamp(0.0, 1.0) * sa + oc.b.clamp(0.0, 1.0) * oa * (1.0 - sa)) / out_a;
-
-            let cx = (box_x0 as usize) + bx;
             let dst = (out_row + cx) * 4;
-            rgba[dst] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[dst + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[dst + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[dst + 3] = (out_a * 255.0).round() as u8;
+            rgba[dst] = (acc_r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 1] = (acc_g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 2] = (acc_b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 3] = (acc_a.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
 
@@ -1256,5 +1450,53 @@ mod tests {
             min_x >= 16 && max_x <= w - 17,
             "wrapped 9:16 caption must stay inside safe margins (min_x={min_x}, max_x={max_x})"
         );
+    }
+
+    #[test]
+    fn studio_caption_presets_render_distinct_boxes_shadows_and_highlights() {
+        use project_model::CaptionPreset;
+
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let words = vec!["CollieCut".to_string(), "Cinema".to_string(), "Engine".to_string()];
+        let (w, h) = (960, 540);
+
+        let render_preset = |r: &mut TextRasterizer, preset: CaptionPreset| {
+            r.rasterize_caption(
+                &ActiveCaption {
+                    block_id: format!("p_{}", preset.as_str()),
+                    words: words.clone(),
+                    lit_word: Some(1),
+                    style: CaptionStyle::from_preset(preset),
+                },
+                w,
+                h,
+            )
+        };
+
+        let cinema = render_preset(&mut r, CaptionPreset::CinemaMinimal);
+        let viral = render_preset(&mut r, CaptionPreset::ViralPop);
+        let clean_box = render_preset(&mut r, CaptionPreset::CleanBox);
+        let gold = render_preset(&mut r, CaptionPreset::EditorialGold);
+
+        // CleanBox & EditorialGold must paint far more translucent dark pill pixels than CinemaMinimal.
+        let count_visible = |img: &RasterizedText| -> usize {
+            img.rgba.chunks_exact(4).filter(|px| px[3] > 60).count()
+        };
+        let cinema_vis = count_visible(&cinema);
+        let box_vis = count_visible(&clean_box);
+        let gold_vis = count_visible(&gold);
+        let viral_vis = count_visible(&viral);
+
+        assert!(cinema_vis > 500, "cinema_minimal should render crisp glyphs + shadow");
+        assert!(
+            box_vis > cinema_vis * 2,
+            "clean_box pill should cover significantly more pixels than outline-less cinema_minimal ({box_vis} vs {cinema_vis})"
+        );
+        assert!(gold_vis > cinema_vis * 2, "editorial_gold ribbon should render visible pill");
+        assert!(viral_vis > cinema_vis, "viral_pop bold + outline should render thicker pixels");
+        assert_ne!(clean_box.rgba, gold.rgba, "presets must produce distinct visual output");
     }
 }

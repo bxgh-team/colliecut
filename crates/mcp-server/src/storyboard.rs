@@ -17,9 +17,9 @@ use media_engine::probe_media;
 use project_model::keyframes::{ClipKeyframes, EasingKind};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, ClipEffects, ClipId, ClipKind, ClipTransform, ColorGrade, DelogoMode,
-    DelogoRegion, MarkerTint, MediaAsset, MediaKind, Project, Rgba, TrackKind, Transition,
-    TransitionKind, ZoomMode, ZoomMove,
+    AspectPreset, AssetId, CaptionPreset, CaptionStyle, ClipEffects, ClipId, ClipKind,
+    ClipTransform, ColorGrade, DelogoMode, DelogoRegion, MarkerTint, MediaAsset, MediaKind,
+    Project, Rgba, TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove,
 };
 use serde::{Deserialize, Serialize};
 use speech_engine::{
@@ -142,6 +142,10 @@ fn default_fade_out() -> f64 {
 pub struct StoryboardCaptions {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Curated studio preset: `"cinema_minimal"`, `"viral_pop"`, `"clean_box"`,
+    /// `"editorial_gold"`, or `"default"`. Individual fields below override the preset.
+    #[serde(default)]
+    pub preset: Option<String>,
     #[serde(default)]
     pub size: Option<f32>,
     #[serde(default)]
@@ -150,6 +154,16 @@ pub struct StoryboardCaptions {
     pub highlight: Option<bool>,
     #[serde(default)]
     pub outline: Option<bool>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub shadow: Option<bool>,
+    #[serde(default)]
+    pub text_color: Option<String>,
+    #[serde(default)]
+    pub highlight_color: Option<String>,
+    #[serde(default)]
+    pub box_color: Option<String>,
 }
 
 /// Voiceover specification on a beat: accepts either a plain string (`"Hello world"`)
@@ -1398,17 +1412,32 @@ pub fn compile_storyboard_into_project(
             project.enable_captions(None);
         }
         if let Some(cap) = project.captions.as_mut() {
-            cap.style.y = if project.width < project.height {
-                0.76
-            } else {
-                0.86
-            };
+            if let Some(ref cfg) = spec.captions
+                && let Some(ref preset_name) = cfg.preset
+                && !preset_name.trim().is_empty()
+            {
+                if let Some(preset) = CaptionPreset::from_name(preset_name) {
+                    cap.style = CaptionStyle::from_preset(preset);
+                } else {
+                    warnings.push(format!(
+                        "unknown caption preset '{}' (supported: cinema_minimal, viral_pop, clean_box, editorial_gold, default)",
+                        preset_name
+                    ));
+                }
+            }
+            if spec.captions.as_ref().and_then(|c| c.preset.as_ref()).is_none() {
+                cap.style.y = if project.width < project.height {
+                    0.76
+                } else {
+                    0.86
+                };
+            }
             if let Some(ref cfg) = spec.captions {
                 if let Some(sz) = cfg.size {
-                    cap.style.size = sz.clamp(16.0, 120.0);
+                    cap.style.size = sz.clamp(CaptionStyle::MIN_SIZE, CaptionStyle::MAX_SIZE);
                 }
                 if let Some(y) = cfg.y {
-                    cap.style.y = y.clamp(0.1, 0.96);
+                    cap.style.y = y.clamp(CaptionStyle::MIN_Y, CaptionStyle::MAX_Y);
                 }
                 if let Some(hl) = cfg.highlight {
                     cap.style.highlight = hl;
@@ -1416,7 +1445,29 @@ pub fn compile_storyboard_into_project(
                 if let Some(ol) = cfg.outline {
                     cap.style.outline = ol;
                 }
+                if let Some(b) = cfg.bold {
+                    cap.style.bold = b;
+                }
+                if let Some(sh) = cfg.shadow {
+                    cap.style.shadow = sh;
+                }
+                if let Some(ref hex) = cfg.text_color
+                    && let Some(rgba) = parse_hex_color(hex)
+                {
+                    cap.style.text_color = rgba;
+                }
+                if let Some(ref hex) = cfg.highlight_color
+                    && let Some(rgba) = parse_hex_color(hex)
+                {
+                    cap.style.highlight_color = rgba;
+                }
+                if let Some(ref hex) = cfg.box_color
+                    && let Some(rgba) = parse_hex_color(hex)
+                {
+                    cap.style.box_color = Some(rgba);
+                }
             }
+            cap.style = cap.style.clamped();
         }
     }
 
@@ -1533,10 +1584,16 @@ mod tests {
             bgm: None,
             captions: Some(StoryboardCaptions {
                 enabled: true,
+                preset: Some("editorial_gold".to_string()),
                 size: Some(46.0),
                 y: Some(0.86),
                 highlight: Some(true),
-                outline: Some(true),
+                outline: None,
+                bold: None,
+                shadow: None,
+                text_color: None,
+                highlight_color: None,
+                box_color: None,
             }),
             normalize_lufs: Some(-14.0),
             duck_bgm_db: -10.0,

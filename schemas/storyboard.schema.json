@@ -131,10 +131,20 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean", "default": true },
-        "size": { "type": "number", "minimum": 16.0, "maximum": 120.0 },
-        "y": { "type": "number", "minimum": 0.1, "maximum": 0.96 },
+        "preset": {
+          "type": "string",
+          "enum": ["default", "cinema_minimal", "viral_pop", "clean_box", "editorial_gold"],
+          "description": "Curated broadcast/cinema caption style preset applied before any explicit field overrides."
+        },
+        "size": { "type": "number", "minimum": 28.0, "maximum": 140.0 },
+        "y": { "type": "number", "minimum": 0.08, "maximum": 0.94 },
         "highlight": { "type": "boolean" },
-        "outline": { "type": "boolean" }
+        "outline": { "type": "boolean" },
+        "bold": { "type": "boolean" },
+        "shadow": { "type": "boolean" },
+        "text_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "highlight_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "box_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" }
       }
     },
     "delogo": {

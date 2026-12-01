@@ -1,17 +1,22 @@
 pub mod audio_decoder;
 pub mod clock;
+pub mod limiter;
 pub mod loudness;
 pub mod meters;
 pub mod mixer;
 
 pub use audio_decoder::{AudioError, decode_audio_48k_stereo};
 pub use clock::MasterClock;
+pub use limiter::{
+    DEFAULT_LIMITER_LOOKAHEAD_FRAMES, DEFAULT_TRUE_PEAK_CEILING_DBFS, MasterBusMixer,
+    TruePeakLimiter, measure_true_peak_dbfs,
+};
 pub use loudness::{
     LoudnessMeasurement, LoudnessNormalizeReport, apply_dialogue_ducking, measure_clip_slice_lufs,
     measure_lufs_48k_stereo, normalize_project_loudness,
 };
 pub use meters::{AudioMeters, SCRUB_GRAIN_FRAMES_48K, ScrubGrainSlot, StereoLevels, hann_window};
-pub use mixer::{AudioTrackSource, mix_window, render_clip_pcm_48k};
+pub use mixer::{AudioTrackSource, mix_window, mix_window_unclipped, render_clip_pcm_48k};
 pub use project_model;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

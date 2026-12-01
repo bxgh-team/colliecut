@@ -4,7 +4,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::ptr;
 
-use audio_engine::{AudioTrackSource, mix_window};
+use audio_engine::{AudioTrackSource, MasterBusMixer};
 use ffmpeg_next::ffi;
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use thiserror::Error;
@@ -755,12 +755,20 @@ fn export_wav(
 
     let mut mix_buf = vec![0.0f32; WAV_CHUNK_FRAMES * AUDIO_CHANNELS];
     let mut pcm_bytes = Vec::with_capacity(WAV_CHUNK_FRAMES * bytes_per_frame);
+    let mut master_bus = MasterBusMixer::broadcast_default();
+    let end_sample = start_sample.saturating_add(total_frames);
     let mut written_frames = 0usize;
 
     while written_frames < total_frames {
         let chunk = (total_frames - written_frames).min(WAV_CHUNK_FRAMES);
         let slice = &mut mix_buf[..chunk * AUDIO_CHANNELS];
-        mix_window(audio_tracks, start_sample + written_frames, chunk, slice);
+        master_bus.mix_limited_window(
+            audio_tracks,
+            start_sample + written_frames,
+            chunk,
+            end_sample,
+            slice,
+        );
 
         pcm_bytes.clear();
         for &sample in slice.iter() {
@@ -798,6 +806,7 @@ struct AudioEncoderState {
     total_samples: usize,
     samples_sent: usize,
     mix_buf: Vec<f32>,
+    master_bus: MasterBusMixer,
 }
 
 fn init_audio_encoder(
@@ -902,6 +911,7 @@ fn init_audio_encoder(
         total_samples: us_to_48k_sample_index(duration_us).max(1),
         samples_sent: 0,
         mix_buf: vec![0.0f32; frame_size * AUDIO_CHANNELS],
+        master_bus: MasterBusMixer::broadcast_default(),
     })
 }
 
@@ -1015,10 +1025,12 @@ fn encode_audio_chunk(
     };
 
     let mix_slice = &mut audio.mix_buf[..mix_frames * AUDIO_CHANNELS];
-    mix_window(
+    let end_sample = audio.start_sample.saturating_add(audio.total_samples);
+    audio.master_bus.mix_limited_window(
         audio_tracks,
         audio.start_sample + audio.samples_sent,
         mix_frames,
+        end_sample,
         mix_slice,
     );
 

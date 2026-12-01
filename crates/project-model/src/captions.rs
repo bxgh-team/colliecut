@@ -324,9 +324,78 @@ impl Transcript {
     }
 }
 
+/// Curated studio caption visual presets (applied via [`CaptionStyle::from_preset`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionPreset {
+    /// Classic crisp white karaoke text with yellow highlight and dark outline.
+    #[default]
+    Default,
+    /// A24 / Apple Keynote minimal film subtitle: sleek regular weight, refined tracking,
+    /// soft drop shadow, no heavy cartoon outline.
+    CinemaMinimal,
+    /// High-energy Shorts/Reels karaoke hook: large bold glyphs, electric amber active-word
+    /// pop (`1.12x`), strong dark outline + drop shadow.
+    ViralPop,
+    /// Modern SaaS / documentary lower-third pill: frosted dark rounded background capsule
+    /// with crisp white text and sky-cyan active highlight.
+    CleanBox,
+    /// Luxury editorial / brand film style: warm champagne ivory text, burnished gold active
+    /// highlight, translucent dark charcoal ribbon + soft shadow.
+    EditorialGold,
+}
+
+impl CaptionPreset {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "classic" | "karaoke" => Some(Self::Default),
+            "cinema_minimal" | "cinema" | "minimal" | "film" | "keynote" => {
+                Some(Self::CinemaMinimal)
+            }
+            "viral_pop" | "viral" | "pop" | "shorts" | "reels" => Some(Self::ViralPop),
+            "clean_box" | "box" | "pill" | "lower_third" | "saas" => Some(Self::CleanBox),
+            "editorial_gold" | "editorial" | "gold" | "luxury" | "brand" => {
+                Some(Self::EditorialGold)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::CinemaMinimal => "cinema_minimal",
+            Self::ViralPop => "viral_pop",
+            Self::CleanBox => "clean_box",
+            Self::EditorialGold => "editorial_gold",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Default,
+            Self::CinemaMinimal,
+            Self::ViralPop,
+            Self::CleanBox,
+            Self::EditorialGold,
+        ]
+    }
+}
+
+fn default_box_radius() -> f32 {
+    14.0
+}
+
+fn default_highlight_scale() -> f32 {
+    1.0
+}
+
 /// Visual styling for the sequence-wide [`CaptionTrack`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptionStyle {
+    /// Named studio preset this style was derived from (informational + serialization).
+    #[serde(default)]
+    pub preset: CaptionPreset,
     /// Point size relative to a 1080px short edge (`[28.0, 140.0]`).
     #[serde(default = "default_caption_size")]
     pub size: f32,
@@ -345,6 +414,24 @@ pub struct CaptionStyle {
     pub outline: bool,
     #[serde(default = "default_black")]
     pub outline_color: Rgba,
+    /// Embolden caption glyphs (default `true`; set `false` for sleek cinema subtitles).
+    #[serde(default = "default_true")]
+    pub bold: bool,
+    /// Soft downward drop shadow behind glyphs for clean separation without a heavy border.
+    #[serde(default)]
+    pub shadow: bool,
+    /// Optional rounded translucent background pill behind the caption block.
+    #[serde(default)]
+    pub box_color: Option<Rgba>,
+    /// Corner radius in 1080p reference pixels for [`Self::box_color`] (`[0.0, 40.0]`).
+    #[serde(default = "default_box_radius")]
+    pub box_radius: f32,
+    /// Extra tracking between glyphs in 1080p reference pixels (`[-2.0, 12.0]`).
+    #[serde(default)]
+    pub letter_spacing: f32,
+    /// Scale multiplier applied to the currently spoken karaoke word (`[1.0, 1.35]`).
+    #[serde(default = "default_highlight_scale")]
+    pub highlight_scale: f32,
 }
 
 impl CaptionStyle {
@@ -353,8 +440,80 @@ impl CaptionStyle {
     pub const MIN_Y: f32 = 0.08;
     pub const MAX_Y: f32 = 0.94;
 
+    /// Returns a curated broadcast/cinema [`CaptionStyle`] for `preset`.
+    pub fn from_preset(preset: CaptionPreset) -> Self {
+        match preset {
+            CaptionPreset::Default => Self::default(),
+            CaptionPreset::CinemaMinimal => Self {
+                preset,
+                size: 42.0,
+                y: 0.89,
+                highlight: false,
+                text_color: Rgba::new(0.96, 0.96, 0.97, 1.0),
+                highlight_color: Rgba::new(1.0, 0.95, 0.80, 1.0),
+                outline: false,
+                outline_color: Rgba::new(0.0, 0.0, 0.0, 0.85),
+                bold: false,
+                shadow: true,
+                box_color: None,
+                box_radius: 0.0,
+                letter_spacing: 1.8,
+                highlight_scale: 1.0,
+            },
+            CaptionPreset::ViralPop => Self {
+                preset,
+                size: 58.0,
+                y: 0.78,
+                highlight: true,
+                text_color: Rgba::WHITE,
+                highlight_color: Rgba::new(1.0, 0.84, 0.04, 1.0),
+                outline: true,
+                outline_color: Rgba::new(0.04, 0.04, 0.06, 1.0),
+                bold: true,
+                shadow: true,
+                box_color: None,
+                box_radius: 0.0,
+                letter_spacing: 0.0,
+                highlight_scale: 1.12,
+            },
+            CaptionPreset::CleanBox => Self {
+                preset,
+                size: 46.0,
+                y: 0.86,
+                highlight: true,
+                text_color: Rgba::WHITE,
+                highlight_color: Rgba::new(0.36, 0.88, 0.90, 1.0),
+                outline: false,
+                outline_color: Rgba::BLACK,
+                bold: true,
+                shadow: false,
+                box_color: Some(Rgba::new(0.05, 0.06, 0.09, 0.78)),
+                box_radius: 16.0,
+                letter_spacing: 0.4,
+                highlight_scale: 1.0,
+            },
+            CaptionPreset::EditorialGold => Self {
+                preset,
+                size: 48.0,
+                y: 0.87,
+                highlight: true,
+                text_color: Rgba::new(0.98, 0.96, 0.93, 1.0),
+                highlight_color: Rgba::new(0.95, 0.79, 0.30, 1.0),
+                outline: false,
+                outline_color: Rgba::new(0.05, 0.04, 0.03, 0.9),
+                bold: true,
+                shadow: true,
+                box_color: Some(Rgba::new(0.06, 0.05, 0.04, 0.50)),
+                box_radius: 10.0,
+                letter_spacing: 1.2,
+                highlight_scale: 1.03,
+            },
+        }
+    }
+
     pub fn clamped(&self) -> Self {
         Self {
+            preset: self.preset,
             size: if self.size.is_finite() {
                 self.size.clamp(Self::MIN_SIZE, Self::MAX_SIZE)
             } else {
@@ -370,6 +529,24 @@ impl CaptionStyle {
             highlight_color: self.highlight_color,
             outline: self.outline,
             outline_color: self.outline_color,
+            bold: self.bold,
+            shadow: self.shadow,
+            box_color: self.box_color,
+            box_radius: if self.box_radius.is_finite() {
+                self.box_radius.clamp(0.0, 40.0)
+            } else {
+                default_box_radius()
+            },
+            letter_spacing: if self.letter_spacing.is_finite() {
+                self.letter_spacing.clamp(-2.0, 12.0)
+            } else {
+                0.0
+            },
+            highlight_scale: if self.highlight_scale.is_finite() {
+                self.highlight_scale.clamp(1.0, 1.35)
+            } else {
+                1.0
+            },
         }
     }
 }
@@ -377,6 +554,7 @@ impl CaptionStyle {
 impl Default for CaptionStyle {
     fn default() -> Self {
         Self {
+            preset: CaptionPreset::Default,
             size: default_caption_size(),
             y: default_caption_y(),
             highlight: true,
@@ -384,6 +562,12 @@ impl Default for CaptionStyle {
             highlight_color: default_highlight_yellow(),
             outline: true,
             outline_color: Rgba::BLACK,
+            bold: true,
+            shadow: false,
+            box_color: None,
+            box_radius: default_box_radius(),
+            letter_spacing: 0.0,
+            highlight_scale: 1.0,
         }
     }
 }
@@ -670,12 +854,26 @@ pub fn export_ass(
     let primary = rgba_to_ass_color(s.text_color);
     let secondary = rgba_to_ass_color(s.highlight_color);
     let outline = rgba_to_ass_color(s.outline_color);
-    let outline_w = if s.outline { 4 } else { 0 };
+    let back = s
+        .box_color
+        .map(rgba_to_ass_color)
+        .unwrap_or_else(|| "&H80000000".to_string());
+    let bold_flag = if s.bold { -1 } else { 0 };
+    let border_style = if s.box_color.is_some() { 3 } else { 1 };
+    let outline_w = if s.box_color.is_some() {
+        10
+    } else if s.outline {
+        4
+    } else {
+        0
+    };
+    let shadow_w = if s.shadow { 2 } else { 0 };
+    let spacing = (s.letter_spacing * (short_edge / 1080.0)).round() as i32;
 
     let mut out = format!(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\nWrapStyle: 0\n\n\
          [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Default,PingFang SC,{font_px},{primary},{secondary},{outline},&H80000000,-1,0,0,0,100,100,0,0,1,{outline_w},0,2,48,48,{margin_v},1\n\n\
+         Style: Default,PingFang SC,{font_px},{primary},{secondary},{outline},{back},{bold_flag},0,0,0,100,100,{spacing},0,{border_style},{outline_w},{shadow_w},2,48,48,{margin_v},1\n\n\
          [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
 

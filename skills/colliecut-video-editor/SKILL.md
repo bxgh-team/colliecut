@@ -65,6 +65,7 @@ Instead of issuing 40+ error-prone imperative timeline tool calls, author a sing
 - **`source_end`** — hard source-out boundary guard on any shot; prevents clips from accidentally spilling past the intended scene window (auto-adjusts speed & logs a compile warning).
 - **`overlays: [...]`** — declarative `V2`/`V3` PNG badges, PiP videos, or Chroma-Key (`#00B140`) motion graphics on any beat.
 - **`sfx`** — beat-level or shot-level sound effects on `A4`/`A5+` (external file `path` OR built-in pure-Rust 48kHz stereo presets: `"whoosh"`, `"riser"`, `"pop"`, `"chime"`).
+- **`captions.preset`** — 4 studio caption presets: `"cinema_minimal"` (sleek A24/Keynote tracking + shadow), `"viral_pop"` (bold Shorts karaoke + `1.12x` word pop), `"clean_box"` (frosted rounded lower-third pill), `"editorial_gold"` (warm ivory + burnished gold ribbon). Master export bus automatically applies a `-1.5 dBFS` 4× oversampled True-Peak Limiter.
 
 ```json
 {

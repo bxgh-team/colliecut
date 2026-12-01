@@ -25,11 +25,12 @@ use media_engine::{
 };
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, CaptionFix, Clip, ClipEffects, ClipId, ClipKeyframes, ClipKind,
-    ColorPipeline, DelogoMode, DelogoRegion, EasingKind, KeyframeChannel, LinkId, LogProfile,
-    MarkerId, MarkerTint, MediaAsset, MediaKind, Project, ProjectHistory, Rgba, SpeedRamp, TrackId,
-    TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass,
-    export_edl, export_fcpxml, export_srt, parse_srt, save_project as save_project_file,
+    AspectPreset, AssetId, CaptionFix, CaptionPreset, CaptionStyle, Clip, ClipEffects, ClipId,
+    ClipKeyframes, ClipKind, ColorPipeline, DelogoMode, DelogoRegion, EasingKind, KeyframeChannel,
+    LinkId, LogProfile, MarkerId, MarkerTint, MediaAsset, MediaKind, Project, ProjectHistory, Rgba,
+    SpeedRamp, TrackId, TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove,
+    derive_caption_blocks, export_ass, export_edl, export_fcpxml, export_srt, parse_srt,
+    save_project as save_project_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -905,6 +906,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 json!({
                     "enabled": { "type": "boolean", "description": "Enable or disable sequence captions." },
                     "hidden": { "type": "boolean", "description": "Hide or show the caption track without clearing settings." },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["default", "cinema_minimal", "viral_pop", "clean_box", "editorial_gold"],
+                        "description": "Curated studio caption preset applied before any explicit field overrides."
+                    },
                     "size": { "type": "number", "description": "Caption font size relative to 1080px short edge (28..140, default 64)." },
                     "y": { "type": "number", "description": "Normalized vertical center down the frame (0.08..0.94, default 0.78)." },
                     "highlight": { "type": "boolean", "description": "Highlight the currently spoken word (default true)." },
@@ -4542,6 +4548,15 @@ fn tool_set_captions(
 ) -> Result<ToolResult, McpToolError> {
     let enabled = opt_bool(args, "enabled")?;
     let hidden = opt_bool(args, "hidden")?;
+    let preset = match opt_str(args, "preset")? {
+        Some(raw) => Some(CaptionPreset::from_name(raw).ok_or_else(|| McpToolError::InvalidArg {
+            name: "preset",
+            message: format!(
+                "unknown caption preset '{raw}' (supported: default, cinema_minimal, viral_pop, clean_box, editorial_gold)"
+            ),
+        })?),
+        None => None,
+    };
     let size = opt_f64(args, "size")?;
     let y = opt_f64(args, "y")?;
     let highlight = opt_bool(args, "highlight")?;
@@ -4586,7 +4601,8 @@ fn tool_set_captions(
             if enabled == Some(false) {
                 project.disable_captions();
             } else {
-                let any_style = size.is_some()
+                let any_style = preset.is_some()
+                    || size.is_some()
                     || y.is_some()
                     || highlight.is_some()
                     || outline.is_some()
@@ -4597,6 +4613,9 @@ fn tool_set_captions(
                     project.enable_captions(None);
                 }
                 if let Some(ref mut track) = project.captions {
+                    if let Some(p) = preset {
+                        track.style = CaptionStyle::from_preset(p);
+                    }
                     if let Some(h) = hidden {
                         track.hidden = h;
                     }

@@ -56,10 +56,9 @@ fn soft_clip(x: f32) -> f32 {
 }
 
 /// Mixes active `tracks` for `[start_sample, start_sample + frame_count)` into interleaved stereo
-/// `out`, respecting `source_start_us`, `duration_us`, constant-speed linear resampling (`speed`
-/// clamped to `[0.25, 4.0]`), gain, linear fade-in/out envelopes over the trimmed clip duration,
-/// and soft-clipping to `[-1.0, 1.0]`.
-pub fn mix_window(
+/// `out` **without** soft-clipping so downstream master-bus processing (such as
+/// [`crate::TruePeakLimiter`]) receives the full linear headroom before limiting.
+pub fn mix_window_unclipped(
     tracks: &[AudioTrackSource],
     start_sample: usize,
     frame_count: usize,
@@ -176,7 +175,21 @@ pub fn mix_window(
             out[dst_idx + 1] += r * gain;
         }
     }
+}
 
+/// Mixes active `tracks` for `[start_sample, start_sample + frame_count)` into interleaved stereo
+/// `out`, respecting `source_start_us`, `duration_us`, constant-speed linear resampling (`speed`
+/// clamped to `[0.25, 4.0]`), gain, linear fade-in/out envelopes over the trimmed clip duration,
+/// and soft-clipping to `[-1.0, 1.0]`.
+pub fn mix_window(
+    tracks: &[AudioTrackSource],
+    start_sample: usize,
+    frame_count: usize,
+    out: &mut [f32],
+) {
+    mix_window_unclipped(tracks, start_sample, frame_count, out);
+    let frames = frame_count.min(out.len() / TARGET_CHANNELS);
+    let out_samples = frames * TARGET_CHANNELS;
     for sample in &mut out[..out_samples] {
         *sample = soft_clip(*sample);
     }
