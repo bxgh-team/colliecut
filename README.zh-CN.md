@@ -14,7 +14,10 @@
 </p>
 
 <p align="center">
-  <img src="assets/colliecut-v02-launch-preview.jpg" width="920" alt="CollieCut v0.2 发布演示 —— 0.1 UV 网格、60fps GPU 无痕去水印、声明式 storyboard.json 编译器与 60fps 实时审片 GUI">
+  <a href="https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">
+    <img src="assets/colliecut-v03-launch-preview.jpg" width="920" alt="CollieCut v0.3.0 发布演示 —— 单次 GPU 多区去水印扫描对比、Storyboard 2.0、4 套电影字幕预设与 60fps 审片批注">
+  </a><br>
+  <sub><em>点击预览观看 49 秒 1080p60 <a href="https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">CollieCut v0.3.0 实战演示片</a> —— 全程由 CollieCut 自身通过 Storyboard 2.0 编译渲染（-14.8 LUFS / -1.4 dBFS True Peak）</em></sub>
 </p>
 
 ---

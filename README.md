@@ -14,7 +14,10 @@
 </p>
 
 <p align="center">
-  <img src="assets/colliecut-v02-launch-preview.jpg" width="920" alt="CollieCut v0.2 Launch Demo — 0.1 UV Grid, 60fps GPU EdgeInpaint Delogo, Declarative storyboard.json Compiler, and 60fps Companion Review GUI">
+  <a href="https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">
+    <img src="assets/colliecut-v03-launch-preview.jpg" width="920" alt="CollieCut v0.3.0 Launch Demo — 4-Region WGSL GPU Delogo Wipe, Storyboard 2.0, 4 Studio Caption Presets, and Companion Review GUI with Review Pins">
+  </a><br>
+  <sub><em>Click preview to watch the 49s 1080p60 <a href="https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">CollieCut v0.3.0 Launch Demo</a> — compiled &amp; mastered end-to-end by CollieCut itself (-14.8 LUFS / -1.4 dBFS True Peak)</em></sub>
 </p>
 
 ---
