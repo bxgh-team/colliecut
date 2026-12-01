@@ -34,6 +34,15 @@ Code-first motion frameworks (like Remotion) excel at programmatic SVG/React gra
 
 ## 30-Second Agent & Developer Quickstart
 
+### One-Line Install (macOS Apple Silicon & Linux x64)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/johnathonstarkwill-jpg/colliecut/main/scripts/install.sh | sh
+```
+*(Windows x64: download `CollieCut-Setup-x64.exe` or `CollieCut-win64-portable.zip` from [GitHub Releases](https://github.com/johnathonstarkwill-jpg/colliecut/releases/latest). Homebrew Cask formula is also provided at [`packaging/homebrew/colliecut.rb`](packaging/homebrew/colliecut.rb).)*
+
+### Connect Your AI Agent & Compile Your First Video
+
 ```bash
 # 1. Inspect GPU, ASR, MLX runtime, 16 TTS/Delogo plugins & skills as JSON
 colliecut --doctor
@@ -43,6 +52,9 @@ colliecut --install-skills
 
 # 3. Register CollieCut's 59-tool MCP server in Claude Code / Cursor / Codex / Antigravity
 colliecut --install-mcp all
+
+# (Optional) One-click local SOTA open-source TTS setup (Qwen3-TTS 1.7B MLX on Apple Silicon)
+colliecut --setup-tts qwen3
 
 # 4. Inspect raw footage with a 0.1 normalized UV coordinate grid (read exact Delogo [x,y,w,h])
 colliecut --contact-sheet raw_clip.mp4 --count 6 --grid --out audit_grid.jpg

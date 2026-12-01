@@ -102,6 +102,9 @@ fi
 if [[ -d "${REPO_ROOT}/examples" ]]; then
     cp -R "${REPO_ROOT}/examples" "${RESOURCES_DIR}/examples"
 fi
+if [[ -d "${REPO_ROOT}/plugins" ]]; then
+    cp -R "${REPO_ROOT}/plugins" "${RESOURCES_DIR}/plugins"
+fi
 
 cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

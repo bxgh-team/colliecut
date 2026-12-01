@@ -638,6 +638,230 @@ pub fn run_install_mcp(client: &str) -> Result<Value, String> {
     }))
 }
 
+fn discover_bundled_plugins_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("../Resources/plugins"));
+        candidates.push(exe_dir.join("plugins"));
+        candidates.push(exe_dir.join("../../plugins"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("plugins"));
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins"));
+
+    for c in candidates {
+        if c.is_dir() && c.join("qwen3_tts_mlx.json").is_file() {
+            return Some(std::fs::canonicalize(&c).unwrap_or(c));
+        }
+    }
+    None
+}
+
+fn find_uv_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = home_dir() {
+        #[cfg(target_os = "windows")]
+        {
+            candidates.push(home.join(".local").join("bin").join("uv.exe"));
+            candidates.push(home.join(".cargo").join("bin").join("uv.exe"));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            candidates.push(home.join(".local").join("bin").join("uv"));
+            candidates.push(home.join(".cargo").join("bin").join("uv"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/uv"));
+        candidates.push(PathBuf::from("/usr/local/bin/uv"));
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    speech_engine::resolve_tool_binary(&["uv"])
+}
+
+fn copy_plugin_files(
+    source_plugins_dir: &Path,
+    dest_plugins_dir: &Path,
+    manifest_files: &[&str],
+    include_mlx_runner: bool,
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(dest_plugins_dir).map_err(|e| {
+        format!(
+            "failed to create plugins dir '{}': {e}",
+            dest_plugins_dir.display()
+        )
+    })?;
+    let mut installed = Vec::new();
+    for &fname in manifest_files {
+        let src = source_plugins_dir.join(fname);
+        if src.is_file() {
+            let dst = dest_plugins_dir.join(fname);
+            std::fs::copy(&src, &dst).map_err(|e| {
+                format!(
+                    "failed to copy plugin manifest '{}' -> '{}': {e}",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
+            installed.push(fname.to_string());
+        }
+    }
+    if include_mlx_runner {
+        let runner_src = source_plugins_dir.join("scripts").join("mlx_tts_runner.py");
+        if runner_src.is_file() {
+            let runner_dst = dest_plugins_dir.join("scripts").join("mlx_tts_runner.py");
+            ensure_parent_dir(&runner_dst)?;
+            std::fs::copy(&runner_src, &runner_dst).map_err(|e| {
+                format!(
+                    "failed to copy '{}' -> '{}': {e}",
+                    runner_src.display(),
+                    runner_dst.display()
+                )
+            })?;
+        }
+    }
+    Ok(installed)
+}
+
+/// Runs `colliecut --setup-tts <qwen3|kokoro|chatterbox|edge|all>`.
+///
+/// Installs bundled SOTA open-source TTS plugin manifests into `default_plugins_dir()` and
+/// provisions the isolated Python MLX audio runtime (`mlx-audio`) or `edge-tts` CLI via `uv`.
+pub fn run_setup_tts(engine: &str, custom_plugins_dir: Option<&Path>) -> Result<Value, String> {
+    let norm = engine.trim().to_ascii_lowercase();
+    let (manifests, needs_mlx, needs_edge): (Vec<&str>, bool, bool) = match norm.as_str() {
+        "qwen3" | "qwen3_tts" | "qwen3_tts_mlx" => (vec!["qwen3_tts_mlx.json"], true, false),
+        "kokoro" | "kokoro_tts" | "kokoro_tts_mlx" => (vec!["kokoro_tts_mlx.json"], true, false),
+        "chatterbox" | "chatterbox_mlx" => (vec!["chatterbox_mlx.json"], true, false),
+        "edge" | "edge_tts" | "edge_neural" => (Vec::new(), false, true),
+        "all" => (
+            vec![
+                "qwen3_tts_mlx.json",
+                "kokoro_tts_mlx.json",
+                "chatterbox_mlx.json",
+                "cosyvoice_local.json",
+                "indextts2_local.json",
+                "fish_speech_local.json",
+            ],
+            true,
+            true,
+        ),
+        other => {
+            return Err(format!(
+                "unsupported --setup-tts target '{other}' (use qwen3, kokoro, chatterbox, edge, or all)"
+            ));
+        }
+    };
+
+    let dest_plugins_dir = custom_plugins_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_plugins_dir);
+
+    let mut installed_manifests = Vec::new();
+    if !manifests.is_empty() {
+        let src_dir = discover_bundled_plugins_dir().ok_or_else(|| {
+            "could not locate bundled plugins/ directory next to CollieCut binary or working directory"
+                .to_string()
+        })?;
+        installed_manifests = copy_plugin_files(&src_dir, &dest_plugins_dir, &manifests, needs_mlx)?;
+    }
+
+    let mut runtime_python: Option<String> = None;
+    let mut runtime_ready = false;
+    let mut notes: Vec<String> = Vec::new();
+
+    if needs_mlx
+        && let Some(py) = mlx_venv_python_path()
+    {
+        runtime_python = Some(py.to_string_lossy().into_owned());
+        let already_ok = py.is_file()
+            && std::process::Command::new(&py)
+                .args(["-c", "import mlx_audio, soundfile"])
+                .status()
+                .is_ok_and(|s| s.success());
+        if already_ok {
+            runtime_ready = true;
+            notes.push("mlx-audio isolated runtime already installed and verified".to_string());
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            let uv = find_uv_binary().ok_or_else(|| {
+                "uv is required for one-click MLX TTS setup. Install via: curl -LsSf https://astral.sh/uv/install.sh | sh"
+                    .to_string()
+            })?;
+            let venv_dir = py
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(|| "invalid mlx-audio-venv path".to_string())?;
+            ensure_parent_dir(venv_dir)?;
+            let st_venv = std::process::Command::new(&uv)
+                .args(["venv", "--python", "3.12"])
+                .arg(venv_dir)
+                .status()
+                .map_err(|e| format!("failed to run uv venv: {e}"))?;
+            if !st_venv.success() {
+                return Err("uv venv creation failed for mlx-audio-venv".to_string());
+            }
+            let st_pip = std::process::Command::new(&uv)
+                .args(["pip", "install", "--python"])
+                .arg(&py)
+                .args(["mlx-audio", "soundfile"])
+                .status()
+                .map_err(|e| format!("failed to run uv pip install: {e}"))?;
+            if !st_pip.success() {
+                return Err("uv pip install mlx-audio soundfile failed".to_string());
+            }
+            runtime_ready = py.is_file();
+            notes.push("provisioned isolated mlx-audio-venv via uv".to_string());
+        } else {
+            notes.push(
+                "MLX local runtime requires Apple Silicon macOS; on Windows/Linux use edge_neural, cosyvoice_local, indextts2_local, or aliyun_dashscope"
+                    .to_string(),
+            );
+        }
+    }
+
+    if needs_edge {
+        if speech_engine::is_edge_neural_available() {
+            if !needs_mlx {
+                runtime_ready = true;
+            }
+            notes.push("edge-tts CLI is already available".to_string());
+        } else if let Some(uv) = find_uv_binary() {
+            let st = std::process::Command::new(&uv)
+                .args(["tool", "install", "edge-tts"])
+                .status()
+                .map_err(|e| format!("failed to run uv tool install edge-tts: {e}"))?;
+            if st.success() {
+                if !needs_mlx {
+                    runtime_ready = true;
+                }
+                notes.push("installed edge-tts via uv tool".to_string());
+            } else {
+                notes.push("failed to install edge-tts automatically; install manually with `pip install edge-tts`".to_string());
+            }
+        } else {
+            notes.push("install edge-tts with `pip install edge-tts` or `uv tool install edge-tts`".to_string());
+        }
+    }
+
+    Ok(json!({
+        "engine": norm,
+        "plugins_dir": dest_plugins_dir.to_string_lossy(),
+        "installed_manifests": installed_manifests,
+        "runtime_python": runtime_python,
+        "runtime_ready": runtime_ready,
+        "notes": notes,
+        "next_step": "Run `colliecut --doctor` to confirm plugin status.",
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

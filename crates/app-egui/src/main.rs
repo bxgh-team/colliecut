@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use app_egui::agent_cli::{
     BuildStoryboardOptions, run_build_storyboard, run_contact_sheet, run_doctor, run_install_mcp,
-    run_install_skills,
+    run_install_skills, run_setup_tts,
 };
 use app_egui::file_dialog;
 use app_egui::headless::{
@@ -246,6 +246,10 @@ struct Cli {
     /// Register CollieCut's MCP server into coding agent config (`claude`, `cursor`, `codex`, `antigravity`, or `all`).
     #[arg(long, value_name = "CLIENT")]
     install_mcp: Option<String>,
+
+    /// One-click setup for local SOTA open-source TTS runtimes & plugin manifests (`qwen3`, `kokoro`, `chatterbox`, `edge`, or `all`).
+    #[arg(long, value_name = "ENGINE")]
+    setup_tts: Option<String>,
 }
 
 struct CollieCutApp {
@@ -2308,6 +2312,22 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("CollieCut --install-mcp error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(ref engine) = cli.setup_tts {
+        match run_setup_tts(engine, None) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --setup-tts error: {err}");
                 return ExitCode::FAILURE;
             }
         }

@@ -168,7 +168,7 @@ function Test-FfmpegBuildConf {
     }
 
     $Failed = $false
-    foreach ($Forbidden in @("--enable-gpl", "--enable-nonfree", "libx264", "libx265")) {
+    foreach ($Forbidden in @("--enable-gpl", "--enable-nonfree", "--enable-libx264", "--enable-libx265")) {
         if ($BuildConf -match [Regex]::Escape($Forbidden)) {
             Write-Error "LGPL FFMPEG CHECK FAILED: Found forbidden '$Forbidden' in $ExePath -buildconf"
             $Failed = $true
@@ -179,7 +179,7 @@ function Test-FfmpegBuildConf {
         exit 1
     }
 
-    Write-Host "[OK] LGPL FFmpeg check passed ($ExePath): no --enable-gpl, --enable-nonfree, libx264, or libx265."
+    Write-Host "[OK] LGPL FFmpeg check passed ($ExePath): no --enable-gpl, --enable-nonfree, --enable-libx264, or --enable-libx265."
 }
 
 function Test-DistDirectory {

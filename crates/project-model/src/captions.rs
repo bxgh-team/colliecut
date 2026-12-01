@@ -269,8 +269,9 @@ impl Transcript {
             while i < self.words.len() {
                 let mut acc = String::new();
                 let mut matched_end = None;
-                for j in i..self.words.len() {
-                    acc.push_str(&normalize_cjk_search(&self.words[j].text));
+                for (offset, word) in self.words[i..].iter().enumerate() {
+                    let j = i + offset;
+                    acc.push_str(&normalize_cjk_search(&word.text));
                     if acc.contains(&needle) {
                         matched_end = Some(j);
                         break;

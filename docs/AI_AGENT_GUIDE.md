@@ -1,7 +1,18 @@
-# CollieCut AI Agent Integration & 58-Tool MCP Playbook
+# CollieCut AI Agent Integration & 59-Tool MCP Playbook
 
-> **Authoritative integration, film-editor Skill, plugin catalog, and workflow reference for AI Agents (Claude Code, Cursor, OpenAI Codex, Antigravity, Windsurf, and custom MCP clients).**  
-> Chinese version: [AI_AGENT_GUIDE.zh-CN.md](AI_AGENT_GUIDE.zh-CN.md) · Human manual: [USER_GUIDE.md](USER_GUIDE.md) · Film Editor Skill: [skills/colliecut-video-editor/SKILL.md](../skills/colliecut-video-editor/SKILL.md)
+> **Authoritative integration, 4-Skill scenario matrix, declarative `storyboard.json` compiler, plugin catalog, and CLI reference for AI Agents (Claude Code, Cursor, OpenAI Codex, Antigravity, Windsurf, and custom MCP clients).**  
+> Chinese version: [AI_AGENT_GUIDE.zh-CN.md](AI_AGENT_GUIDE.zh-CN.md) · Human manual: [USER_GUIDE.md](USER_GUIDE.md) · Storyboard Example: [examples/declarative_promo.storyboard.json](../examples/declarative_promo.storyboard.json)
+
+---
+
+## 0. One-Command Agent Setup (Recommended)
+
+```bash
+colliecut --doctor               # JSON preflight (GPU, ASR, MLX runtime, 16 plugins, skills)
+colliecut --install-skills       # Installs all 4 bundled skills into ~/.agents/skills & ~/.claude/skills
+colliecut --install-mcp all      # Registers CollieCut MCP in Claude Code, Cursor, Codex & Antigravity
+colliecut --setup-tts qwen3      # Optional: one-click Qwen3-TTS 1.7B MLX local runtime on Apple Silicon
+```
 
 ---
 
@@ -132,9 +143,10 @@ url = "http://127.0.0.1:17865/mcp"
 | `history` | `action` (`status`/`undo`/`redo`) | Query undo stack or trigger Undo/Redo |
 | `save_project` | `path?` | Save `.ccut.json` project file |
 
-### F. AI-Native Workflows, Interchange & Drafts (10)
+### F. AI-Native Workflows, Storyboard Compiler, Interchange & Drafts (11)
 | Tool | Key Arguments | Purpose |
 | :--- | :--- | :--- |
+| `apply_storyboard` | `storyboard?`, `storyboard_path?` | Compile a declarative `storyboard.json` into a full multi-track timeline (zero voiceover overlap, GPU Delogo, LUT, transitions, titles, BGM ducking, captions, `-14 LUFS`) in 1 atomic Undo step |
 | `auto_edit` | `request`, `music_pref?` | High-level talking-head cut or music beat-cut montage |
 | `auto_reframe` | `aspect`, `track_subject?` | Subject-tracking reframe (`9:16`/`1:1`/`4:5`/`16:9`) with smooth keyframes |
 | `visual_critique` | `sample_count?`, `auto_fix?` | GPU offscreen visual & loudness audit (0–100 score) + automatic self-repair |

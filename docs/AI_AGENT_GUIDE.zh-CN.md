@@ -1,7 +1,18 @@
-# CollieCut AI Agent 接入与 58 工具 MCP 操作手册
+# CollieCut AI Agent 接入与 59 工具 MCP 操作手册
 
-> **给 AI Agent（Claude Code / Cursor / Codex / Antigravity / 自定义 Agent）的权威接口、剪辑师 Skill 与插件编排指南**  
-> English version: [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) · 用户手册：[USER_GUIDE.zh-CN.md](USER_GUIDE.zh-CN.md) · 剪辑师 Skill：[skills/colliecut-video-editor/SKILL.md](../skills/colliecut-video-editor/SKILL.md)
+> **给 AI Agent（Claude Code / Cursor / Codex / Antigravity / 自定义 Agent）的权威接口、4 大场景 Skills、声明式 `storyboard.json` 编译器与插件编排指南**  
+> English version: [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) · 用户手册：[USER_GUIDE.zh-CN.md](USER_GUIDE.zh-CN.md) · 声明式分镜示例：[examples/declarative_promo.storyboard.json](../examples/declarative_promo.storyboard.json)
+
+---
+
+## 0. 一键初始化 Agent 环境（推荐）
+
+```bash
+colliecut --doctor               # 输出 JSON 环境诊断（GPU、ASR、MLX、16 款插件、Skills）
+colliecut --install-skills       # 一键安装全部 4 套官方剪辑 Skills 到 ~/.agents/skills 与 ~/.claude/skills
+colliecut --install-mcp all      # 一键注册 MCP 到 Claude Code / Cursor / Codex / Antigravity
+colliecut --setup-tts qwen3      # （可选）一键配置 Apple Silicon 本地 Qwen3-TTS 1.7B MLX 运行时
+```
 
 ---
 
@@ -38,7 +49,7 @@ url = "http://127.0.0.1:17865/mcp"
 
 ### 方式 B：Stdio 桥接模式（`--mcp`，兼容仅支持 Stdio 的客户端或无头工程）
 - 若 CollieCut 桌面端正在运行，自动桥接到实时的 `http://127.0.0.1:17865/mcp`；
-- 若未启动桌面端，可直接指定 `--project` 离线打开工程执行全部 57 个工具并保存：
+- 若未启动桌面端，可直接指定 `--project` 离线打开工程执行全部 59 个工具并保存：
 ```json
 {
   "mcpServers": {
@@ -147,6 +158,7 @@ url = "http://127.0.0.1:17865/mcp"
 | `auto_edit` | `request`, `music_pref?` | 智能粗剪（口播去静音或音乐卡点自动剪辑） |
 | `auto_reframe` | `aspect`, `track_subject?` | 智能主体追踪重构图（`9:16`/`1:1`/`4:5`/`16:9`），自动生成平滑平移关键帧 |
 | `visual_critique` | `sample_count?`, `auto_fix?` | GPU 离屏抽帧与音频响度自检（0–100 评分）+ 一键自动修复 |
+| `apply_storyboard` | `storyboard?`, `storyboard_path?` | 编译声明式 `storyboard.json` 为完整多轨时间线（工程级保证配音零重叠、GPU 去水印、调色、转场、标题、BGM 闪避与 `-14 LUFS`） |
 | `multi_agent_studio` | `brief?`, `aspect?`, `auto_fix?` | 5 位专精角色一键全流程成片（Director/Colorist/Captionist/Mixer/Critic） |
 | `export_video` | `output_path`, `codec?`, `quality?`, `use_in_out?` | 导出严格 LGPL H.264 / 硬件 HEVC MP4 或 48kHz WAV |
 | `export_status` | — | 查询当前导出进度与结果 |

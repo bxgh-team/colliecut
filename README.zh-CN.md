@@ -34,6 +34,15 @@
 
 ## 30 秒 AI Agent & 开发者极速上手
 
+### 一行命令安装（macOS Apple Silicon / Linux x64）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/johnathonstarkwill-jpg/colliecut/main/scripts/install.sh | sh
+```
+*（Windows x64 请前往 [GitHub Releases](https://github.com/johnathonstarkwill-jpg/colliecut/releases/latest) 下载 `CollieCut-Setup-x64.exe` 或绿色便携包；Homebrew Cask 配方见 [`packaging/homebrew/colliecut.rb`](packaging/homebrew/colliecut.rb)。）*
+
+### 接入 AI 编程助手并编译你的第一条视频
+
 ```bash
 # 1. 输出 JSON 格式环境诊断（GPU、ASR、MLX 运行时、16 款插件就绪状态与推荐配音引擎）
 colliecut --doctor
@@ -43,6 +52,9 @@ colliecut --install-skills
 
 # 3. 一键注册 CollieCut 59 工具 MCP 到 Claude Code / Cursor / Codex / Antigravity
 colliecut --install-mcp all
+
+# （可选）一键配置本地 SOTA 开源配音运行时（Apple Silicon Qwen3-TTS 1.7B MLX）
+colliecut --setup-tts qwen3
 
 # 4. 抽帧并叠加 0.1 归一化 UV 坐标网格（精准读出水印 Delogo [x, y, w, h]）
 colliecut --contact-sheet raw_clip.mp4 --count 6 --grid --out audit_grid.jpg

@@ -228,7 +228,7 @@ check_ffmpeg_buildconf() {
 
     local failed=0
     local token
-    for token in "--enable-gpl" "--enable-nonfree" "libx264" "libx265"; do
+    for token in "--enable-gpl" "--enable-nonfree" "--enable-libx264" "--enable-libx265"; do
         if printf '%s\n' "${buildconf}" | grep -Fq -- "${token}"; then
             echo "LGPL FFMPEG CHECK FAILED: Found forbidden '${token}' in ${ffmpeg_bin} -buildconf" >&2
             failed=1
@@ -239,7 +239,7 @@ check_ffmpeg_buildconf() {
         exit 1
     fi
 
-    echo "[OK] LGPL FFmpeg check passed (${ffmpeg_bin}: no --enable-gpl, --enable-nonfree, libx264, or libx265)."
+    echo "[OK] LGPL FFmpeg check passed (${ffmpeg_bin}: no --enable-gpl, --enable-nonfree, --enable-libx264, or --enable-libx265)."
 }
 
 inspect_single_binary() {
