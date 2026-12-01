@@ -1,6 +1,6 @@
 cask "colliecut" do
-  version "0.2.0"
-  sha256 "faec8580df8fc1ada70e0a45559d95608d10d660862ea2019f055be757851eb2"
+  version "0.3.0"
+  sha256 "ebe562cefacbe2565b9ebc66241df9b058270be79cb6ae12d439d2c0cf83637d"
 
   url "https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v#{version}/CollieCut-macos-arm64.dmg"
   name "CollieCut"
