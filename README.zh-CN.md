@@ -13,6 +13,10 @@
   <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/USER_GUIDE.zh-CN.md">完整使用手册</a> · <a href="docs/AI_AGENT_GUIDE.zh-CN.md">AI Agent 接入指南（59 工具 MCP）</a> · <a href="examples/declarative_promo.storyboard.json">声明式分镜示例</a> · <a href="LICENSE">MIT 协议</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ 合规声明</a>
 </p>
 
+<p align="center">
+  <img src="assets/colliecut-v02-launch-preview.jpg" width="920" alt="CollieCut v0.2 发布演示 —— 0.1 UV 网格、60fps GPU 无痕去水印、声明式 storyboard.json 编译器与 60fps 实时审片 GUI">
+</p>
+
 ---
 
 ## 为什么选择 CollieCut？

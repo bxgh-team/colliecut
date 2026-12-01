@@ -13,6 +13,10 @@
   <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/AI_AGENT_GUIDE.md">AI Agent MCP Guide (59 Tools)</a> · <a href="examples/declarative_promo.storyboard.json">Storyboard Example</a> · <a href="LICENSE">MIT License</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ Notice</a>
 </p>
 
+<p align="center">
+  <img src="assets/colliecut-v02-launch-preview.jpg" width="920" alt="CollieCut v0.2 Launch Demo — 0.1 UV Grid, 60fps GPU EdgeInpaint Delogo, Declarative storyboard.json Compiler, and 60fps Companion Review GUI">
+</p>
+
 ---
 
 ## Why CollieCut?
