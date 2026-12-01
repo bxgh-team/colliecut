@@ -113,6 +113,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
+            mesa-vulkan-drivers \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
