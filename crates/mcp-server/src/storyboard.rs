@@ -14,6 +14,7 @@ use audio_engine::{
     apply_dialogue_ducking, decode_audio_48k_stereo, normalize_project_loudness,
 };
 use media_engine::probe_media;
+use project_model::keyframes::{ClipKeyframes, EasingKind};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
     AspectPreset, AssetId, ClipEffects, ClipId, ClipKind, ClipTransform, ColorGrade, DelogoMode,
@@ -21,7 +22,10 @@ use project_model::{
     TransitionKind, ZoomMode, ZoomMove,
 };
 use serde::{Deserialize, Serialize};
-use speech_engine::{TtsProvider, TtsRequest, default_tts_output_path, synthesize_tts};
+use speech_engine::{
+    TtsProvider, TtsRequest, default_tts_output_path, synthesize_tts,
+    write_canonical_wav_48k_stereo,
+};
 
 /// Top-level declarative storyboard document compiled into a CollieCut [`Project`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +225,12 @@ pub struct StoryboardBeat {
     /// Optional overlay title placed on `V2` for this beat.
     #[serde(default)]
     pub title: Option<StoryboardTitle>,
+    /// Optional visual overlays (PiP, PNG badges, Remotion graphics, or chroma-key clips) on `V2`/`V3`.
+    #[serde(default)]
+    pub overlays: Vec<StoryboardOverlay>,
+    /// Optional beat-level sound effect (external file or built-in preset) placed on `A4`.
+    #[serde(default)]
+    pub sfx: Option<StoryboardSfx>,
     /// One or more visual shots spanning this beat on `V1`.
     pub shots: Vec<StoryboardShot>,
 }
@@ -239,6 +249,11 @@ pub struct StoryboardShot {
     pub path: String,
     #[serde(default)]
     pub source_start: f64,
+    /// Optional hard source-out boundary in seconds. When the compiled shot duration exceeds
+    /// `(source_end - source_start) / speed`, the compiler slows playback (`0.25..=1.0`) to keep
+    /// the shot strictly inside `[source_start, source_end]` and records a warning.
+    #[serde(default)]
+    pub source_end: Option<f64>,
     /// Relative share of parent beat duration (defaults to equal split across sibling shots).
     #[serde(default)]
     pub fraction: Option<f64>,
@@ -271,8 +286,91 @@ pub struct StoryboardShot {
     pub rotation_deg: Option<f32>,
     #[serde(default)]
     pub delogo: Option<StoryboardDelogo>,
+    /// Up to 4 simultaneous GPU watermark/logo removal regions (merged with `delogo` if both set).
+    #[serde(default)]
+    pub delogos: Vec<StoryboardDelogo>,
     #[serde(default)]
     pub transition: Option<StoryboardTransition>,
+    /// Optional shot-entry sound effect (external file or built-in preset) placed on `A4`.
+    #[serde(default)]
+    pub sfx: Option<StoryboardSfx>,
+}
+
+/// Optional chroma-key matting config for a [`StoryboardOverlay`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardChromaKey {
+    /// Key color hex (default `"#00B140"`).
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Color distance tolerance in `[0.02..0.8]` (default `0.26`).
+    #[serde(default)]
+    pub tolerance: Option<f32>,
+    /// Edge feather softness in `[0.01..0.4]` (default `0.08`).
+    #[serde(default)]
+    pub softness: Option<f32>,
+}
+
+/// Visual overlay (PNG badge, PiP video, or Remotion/HTML graphic) placed on `V2`/`V3`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardOverlay {
+    pub path: String,
+    #[serde(default)]
+    pub source_start: f64,
+    /// Offset from the parent beat start in seconds (default `0.0`).
+    #[serde(default)]
+    pub start_offset: f64,
+    /// Explicit duration in seconds (defaults to remaining beat duration).
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub scale: Option<f32>,
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    /// Static opacity multiplier in `[0.0..1.0]` (default `1.0`).
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    #[serde(default)]
+    pub corner_radius: Option<f32>,
+    #[serde(default)]
+    pub rotation_deg: Option<f32>,
+    #[serde(default)]
+    pub chroma_key: Option<StoryboardChromaKey>,
+    #[serde(default = "default_overlay_fade")]
+    pub fade_in: f64,
+    #[serde(default = "default_overlay_fade")]
+    pub fade_out: f64,
+    /// Optional target video track name: `"V2"` (default unless beat has a title) or `"V3"`.
+    #[serde(default)]
+    pub track: Option<String>,
+}
+
+fn default_overlay_fade() -> f64 {
+    0.2
+}
+
+/// Sound effect triggered on a beat or shot (placed on `A4`).
+/// Specify either an external `path` or a built-in procedural `preset`
+/// (`"whoosh"`, `"riser"`, `"pop"`, `"chime"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardSfx {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Offset from beat/shot start in seconds (may be slightly negative for pre-cut whooshes).
+    #[serde(default)]
+    pub offset: f64,
+    #[serde(default = "default_sfx_gain")]
+    pub gain_db: f32,
+    /// Optional explicit duration in seconds (for presets or trimming external SFX).
+    #[serde(default)]
+    pub duration: Option<f64>,
+}
+
+fn default_sfx_gain() -> f32 {
+    -6.0
 }
 
 /// GPU watermark/logo removal region in normalized `[0, 1]` source UV space.
@@ -345,7 +443,11 @@ pub struct StoryboardCompileReport {
     pub voiceover_count: usize,
     pub delogo_count: usize,
     pub title_count: usize,
+    pub overlay_count: usize,
+    pub sfx_count: usize,
     pub normalized_lufs: Option<f64>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub beats: Vec<CompiledBeatSummary>,
 }
 
@@ -465,6 +567,217 @@ fn us_to_secs(us: Micros) -> f64 {
     (us as f64) / (MICROS_PER_SEC as f64)
 }
 
+/// Synthesizes a clean broadcast-ready 48 kHz stereo procedural SFX WAV file for built-in presets
+/// (`"whoosh"`, `"riser"`, `"pop"`, `"chime"`) with zero external dependencies.
+fn generate_procedural_sfx_wav(
+    preset: &str,
+    duration_override_s: Option<f64>,
+    out_path: &Path,
+) -> Result<Micros, String> {
+    const SR: f64 = 48_000.0;
+    let kind = preset.trim().to_ascii_lowercase();
+    let default_dur = match kind.as_str() {
+        "whoosh" | "swoosh" => 0.45,
+        "riser" | "swell" => 1.20,
+        "pop" | "click" | "blip" => 0.16,
+        "chime" | "ding" | "bell" => 0.90,
+        other => {
+            return Err(format!(
+                "unknown sfx preset '{other}' (supported: whoosh, riser, pop, chime)"
+            ));
+        }
+    };
+    let dur_s = duration_override_s.unwrap_or(default_dur).clamp(0.06, 6.0);
+    let frames = ((dur_s * SR).round() as usize).max(1);
+    let mut pcm = vec![0.0_f32; frames * 2];
+
+    // Deterministic Xorshift64 white-noise generator for silky stereo air textures.
+    let mut rng_l: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rng_r: u64 = 0xBF58_476D_1CE4_E5B9;
+    let next_noise = |state: &mut u64| -> f64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        ((x >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    };
+
+    // Simple 2-pole resonant lowpass/bandpass state for L/R channels.
+    let (mut lp_l, mut bp_l) = (0.0_f64, 0.0_f64);
+    let (mut lp_r, mut bp_r) = (0.0_f64, 0.0_f64);
+    let mut phase = 0.0_f64;
+
+    for (i, frame) in pcm.chunks_exact_mut(2).enumerate() {
+        let t = (i as f64) / SR;
+        let u = (t / dur_s).clamp(0.0, 1.0);
+        let (sl, sr) = match kind.as_str() {
+            "whoosh" | "swoosh" => {
+                // Smooth symmetric bell envelope + upward-then-downward bandpass air sweep.
+                let env = (std::f64::consts::PI * u).sin().powf(1.6);
+                let cutoff_hz = 220.0 + 3_200.0 * (std::f64::consts::PI * u).sin().powf(1.2);
+                let f = (2.0 * (std::f64::consts::PI * cutoff_hz / SR).sin()).clamp(0.01, 0.75);
+                let q = 0.45;
+                let nl = next_noise(&mut rng_l);
+                let nr = next_noise(&mut rng_r);
+                let hp_l = nl - lp_l - q * bp_l;
+                bp_l += f * hp_l;
+                lp_l += f * bp_l;
+                let hp_r = nr - lp_r - q * bp_r;
+                bp_r += f * hp_r;
+                lp_r += f * bp_r;
+                // Gentle stereo pan sweep L -> R
+                let pan_l = (1.0 - 0.35 * u).clamp(0.4, 1.0);
+                let pan_r = (0.65 + 0.35 * u).clamp(0.4, 1.0);
+                (bp_l * env * 0.75 * pan_l, bp_r * env * 0.75 * pan_r)
+            }
+            "riser" | "swell" => {
+                // Exponential rise + bright shimmer + crisp tail cutoff.
+                let fade_out = if u > 0.92 {
+                    ((1.0 - u) / 0.08).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let env = u.powf(2.2) * fade_out;
+                let freq = 140.0 * (12.0_f64).powf(u);
+                phase += 2.0 * std::f64::consts::PI * freq / SR;
+                let tone = 0.38 * phase.sin() + 0.16 * (phase * 2.0).sin();
+                let cutoff_hz = 300.0 + 5_500.0 * u * u;
+                let f = (2.0 * (std::f64::consts::PI * cutoff_hz / SR).sin()).clamp(0.01, 0.8);
+                let q = 0.55;
+                let nl = next_noise(&mut rng_l);
+                let nr = next_noise(&mut rng_r);
+                bp_l += f * (nl - lp_l - q * bp_l);
+                lp_l += f * bp_l;
+                bp_r += f * (nr - lp_r - q * bp_r);
+                lp_r += f * bp_r;
+                ((tone + 0.45 * bp_l) * env * 0.72, (tone + 0.45 * bp_r) * env * 0.72)
+            }
+            "pop" | "click" | "blip" => {
+                // Crisp UI pop: rapid sine pitch drop from 920 Hz -> 220 Hz with clean exponential decay.
+                let attack = (t / 0.004).min(1.0);
+                let decay = (-t * 28.0).exp();
+                let env = attack * decay;
+                let freq = 220.0 + 700.0 * (-t * 45.0).exp();
+                phase += 2.0 * std::f64::consts::PI * freq / SR;
+                let s = phase.sin() * env * 0.78;
+                (s, s)
+            }
+            _ => {
+                // "chime" / "ding" / "bell": warm major-9th harmonic bell triad (C6, E6, G6, D7).
+                let attack = (t / 0.008).min(1.0);
+                let decay = (-t * 4.2).exp();
+                let env = attack * decay;
+                let tau = 2.0 * std::f64::consts::PI * t;
+                let c6 = (tau * 1046.50).sin() * 0.45;
+                let e6 = (tau * 1318.51).sin() * 0.28 * (-t * 1.4).exp();
+                let g6 = (tau * 1567.98).sin() * 0.18 * (-t * 2.2).exp();
+                let d7 = (tau * 2349.32).sin() * 0.09 * (-t * 3.5).exp();
+                let base = (c6 + e6 + g6 + d7) * env * 0.75;
+                // Subtle stereo shimmer detune
+                let shimmer = (tau * 1048.50).sin() * 0.05 * env;
+                (base + shimmer, base - shimmer)
+            }
+        };
+        frame[0] = (sl as f32).clamp(-0.95, 0.95);
+        frame[1] = (sr as f32).clamp(-0.95, 0.95);
+    }
+
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    write_canonical_wav_48k_stereo(out_path, &pcm)
+        .map_err(|e| format!("failed to write procedural sfx wav '{}': {e}", out_path.display()))?;
+    Ok(secs_to_us(dur_s))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_storyboard_sfx(
+    project: &mut Project,
+    sfx: &StoryboardSfx,
+    anchor_us: Micros,
+    a4_id: &project_model::TrackId,
+    base_dir: Option<&Path>,
+    sfx_cache_dir: &Path,
+    asset_cache: &mut HashMap<PathBuf, AssetId>,
+    tag: &str,
+) -> Result<(), String> {
+    let sfx_path = if let Some(ref raw_path) = sfx.path
+        && !raw_path.trim().is_empty()
+    {
+        resolve_media_path(raw_path, base_dir)
+    } else if let Some(ref preset) = sfx.preset
+        && !preset.trim().is_empty()
+    {
+        let dur_tag = sfx
+            .duration
+            .map(|d| format!("_{}ms", (d.clamp(0.06, 6.0) * 1000.0).round() as u32))
+            .unwrap_or_default();
+        let clean_preset: String = preset
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let wav_path = sfx_cache_dir.join(format!("colliecut_sfx_{clean_preset}{dur_tag}.wav"));
+        if !wav_path.is_file() {
+            generate_procedural_sfx_wav(preset, sfx.duration, &wav_path)?;
+        }
+        wav_path
+    } else {
+        return Err(format!(
+            "{tag}: sfx requires either 'path' or 'preset' (whoosh, riser, pop, chime)"
+        ));
+    };
+
+    let asset_id = ensure_imported_asset(project, &sfx_path, asset_cache)?;
+    let offset_us = (sfx.offset * MICROS_PER_SEC as f64).round() as Micros;
+    let start_us = anchor_us.saturating_add(offset_us).max(0);
+    let asset_dur_us = project
+        .asset(&asset_id)
+        .map(|a| a.duration_us)
+        .unwrap_or(500_000);
+    let desired_dur_us = sfx
+        .duration
+        .map(|d| asset_dur_us.min(secs_to_us(d.max(0.05))).max(50_000))
+        .unwrap_or(asset_dur_us.max(50_000));
+    let end_us = start_us.saturating_add(desired_dur_us);
+
+    // Choose A4 if free over [start_us, end_us), otherwise spill cleanly onto A5+ so
+    // layered SFX (e.g., beat whoosh + shot pop) never overwrite each other.
+    let a4_idx = project
+        .audio_tracks
+        .iter()
+        .position(|t| t.id == *a4_id)
+        .unwrap_or(3);
+    let mut target_track_id = None;
+    for track in project.audio_tracks.iter().skip(a4_idx) {
+        let overlaps = project.clips.iter().any(|c| {
+            c.track_id == track.id && c.start_us < end_us && c.end_us() > start_us
+        });
+        if !overlaps {
+            target_track_id = Some(track.id.clone());
+            break;
+        }
+    }
+    let target_track_id = target_track_id.unwrap_or_else(|| project.add_track(TrackKind::Audio));
+
+    let inserted = project.insert_asset_at(&asset_id, Some(&target_track_id), start_us);
+    let Some(sfx_cid) = inserted.first() else {
+        return Err(format!("{tag}: failed to insert SFX clip onto SFX track"));
+    };
+    if let Some(sc) = project.clip_mut(sfx_cid) {
+        sc.gain_db = sfx.gain_db.clamp(-48.0, 12.0);
+        if let Some(dur_s) = sfx.duration {
+            sc.duration_us = sc.duration_us.min(secs_to_us(dur_s.max(0.05))).max(50_000);
+        }
+        sc.fade_in_us = 10_000.min(sc.duration_us / 6);
+        sc.fade_out_us = 20_000.min(sc.duration_us / 4);
+        sc.clamp_fades();
+    }
+    Ok(())
+}
+
 /// Compiles a declarative [`StoryboardSpec`] into `project` using Voiceover-First non-overlapping
 /// pacing, GPU Delogo, cohesive color grading, transitions, karaoke captions, and `-14 LUFS` mix.
 pub fn compile_storyboard_into_project(
@@ -509,18 +822,23 @@ pub fn compile_storyboard_into_project(
         };
     }
 
-    // Ensure dedicated tracks: V1 (primary video), V2 (titles/overlays), A1 (source audio),
-    // A2 (voiceover), A3 (BGM).
-    while project.video_tracks.len() < 2 {
+    // Ensure dedicated tracks: V1 (primary video), V2 (titles/overlays), V3 (secondary overlays),
+    // A1 (source audio), A2 (voiceover), A3 (BGM), A4 (SFX).
+    while project.video_tracks.len() < 3 {
         project.add_track(TrackKind::Video);
     }
-    while project.audio_tracks.len() < 3 {
+    while project.audio_tracks.len() < 4 {
         project.add_track(TrackKind::Audio);
     }
     let v1_id = project.video_tracks[0].id.clone();
     let v2_id = project.video_tracks[1].id.clone();
+    let v3_id = project.video_tracks[2].id.clone();
     let a2_id = project.audio_tracks[1].id.clone();
     let a3_id = project.audio_tracks[2].id.clone();
+    let a4_id = project.audio_tracks[3].id.clone();
+    let sfx_cache_dir = tts_cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join("colliecut_storyboard_sfx"));
 
     let any_vo = spec
         .beats
@@ -555,6 +873,9 @@ pub fn compile_storyboard_into_project(
     let mut voiceover_count = 0usize;
     let mut delogo_count = 0usize;
     let mut title_count = 0usize;
+    let mut overlay_count = 0usize;
+    let mut sfx_count = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
     let mut beat_summaries = Vec::with_capacity(spec.beats.len());
 
     for (idx, beat) in spec.beats.iter().enumerate() {
@@ -698,7 +1019,41 @@ pub fn compile_storyboard_into_project(
             };
 
             let src_start_us = secs_to_us(shot.source_start);
-            let speed = f64::from(shot.speed.unwrap_or(1.0).clamp(0.1, 8.0));
+            let mut speed = f64::from(shot.speed.unwrap_or(1.0).clamp(0.1, 8.0));
+            let shot_dur_s = us_to_secs(s_dur_us);
+
+            // Hard source_end boundary guard: never let a shot accidentally spill past source_end
+            // into an unrelated scene or watermarked tail.
+            if let Some(src_end) = shot.source_end {
+                let avail_s = src_end - shot.source_start;
+                if avail_s > 0.05 {
+                    let consumed_s = shot_dur_s * speed;
+                    if consumed_s > avail_s + 0.005 {
+                        let clamped_speed = (avail_s / shot_dur_s).clamp(0.25, 1.0);
+                        warnings.push(format!(
+                            "beat #{} shot #{}: source window [{:.2}s..{:.2}s] ({:.2}s) shorter than shot ({:.2}s @ {:.2}x); auto-adjusted speed to {:.2}x",
+                            idx + 1,
+                            s_idx + 1,
+                            shot.source_start,
+                            src_end,
+                            avail_s,
+                            shot_dur_s,
+                            speed,
+                            clamped_speed
+                        ));
+                        speed = clamped_speed;
+                    }
+                } else {
+                    warnings.push(format!(
+                        "beat #{} shot #{}: ignored invalid source_end ({:.2}s <= source_start {:.2}s)",
+                        idx + 1,
+                        s_idx + 1,
+                        src_end,
+                        shot.source_start
+                    ));
+                }
+            }
+
             let linked_audio_id = project.clip(&cid).and_then(|c| c.link_id.clone());
 
             if let Some(c) = project.clip_mut(&cid) {
@@ -735,7 +1090,7 @@ pub fn compile_storyboard_into_project(
                     c.grade = Some(grade);
                 }
 
-                // Creative GPU Effects + Delogo
+                // Creative GPU Effects + Multi-Region Delogo (up to 4 simultaneous GPU boxes)
                 let mut fx = ClipEffects::default();
                 if let Some(v) = shot.vignette {
                     fx.vignette = v.clamp(0.0, 1.0);
@@ -749,8 +1104,9 @@ pub fn compile_storyboard_into_project(
                 if let Some(v) = shot.rotation_deg {
                     fx.rotation_deg = v;
                 }
+                let mut merged_delogos: Vec<DelogoRegion> = Vec::new();
                 if let Some(d) = shot.delogo {
-                    fx.delogo = Some(DelogoRegion {
+                    merged_delogos.push(DelogoRegion {
                         x: d.x.clamp(0.0, 0.995),
                         y: d.y.clamp(0.0, 0.995),
                         w: d.w.clamp(0.004, 1.0),
@@ -758,7 +1114,29 @@ pub fn compile_storyboard_into_project(
                         feather: d.feather.clamp(0.001, 0.08),
                         mode: d.mode.unwrap_or(DelogoMode::EdgeInpaint),
                     });
-                    delogo_count += 1;
+                }
+                for d in &shot.delogos {
+                    merged_delogos.push(DelogoRegion {
+                        x: d.x.clamp(0.0, 0.995),
+                        y: d.y.clamp(0.0, 0.995),
+                        w: d.w.clamp(0.004, 1.0),
+                        h: d.h.clamp(0.004, 1.0),
+                        feather: d.feather.clamp(0.001, 0.08),
+                        mode: d.mode.unwrap_or(DelogoMode::EdgeInpaint),
+                    });
+                }
+                if merged_delogos.len() > 4 {
+                    warnings.push(format!(
+                        "beat #{} shot #{}: {} delogo regions specified, GPU supports up to 4 per clip; extra regions truncated",
+                        idx + 1,
+                        s_idx + 1,
+                        merged_delogos.len()
+                    ));
+                    merged_delogos.truncate(4);
+                }
+                if !merged_delogos.is_empty() {
+                    delogo_count += merged_delogos.len();
+                    fx.set_delogos(&merged_delogos);
                 }
                 if !fx.is_identity() {
                     c.effects = Some(fx);
@@ -795,12 +1173,31 @@ pub fn compile_storyboard_into_project(
                 }
             }
 
+            // Optional shot-entry SFX on A4
+            if let Some(ref sfx) = shot.sfx {
+                place_storyboard_sfx(
+                    project,
+                    sfx,
+                    shot_cursor_us,
+                    &a4_id,
+                    base_dir,
+                    &sfx_cache_dir,
+                    &mut asset_cache,
+                    &format!("beat #{} shot #{}", idx + 1, s_idx + 1),
+                )?;
+                sfx_count += 1;
+            }
+
             shot_clip_ids.push(cid.as_str().to_string());
             shot_count += 1;
             shot_cursor_us = shot_cursor_us.saturating_add(s_dur_us);
         }
 
         // 3. Optional beat title overlay on V2
+        let has_beat_title = beat
+            .title
+            .as_ref()
+            .is_some_and(|t| !t.text.trim().is_empty());
         if let Some(ref title) = beat.title
             && !title.text.trim().is_empty()
             && let Some(tid) = project.insert_text_clip(
@@ -832,6 +1229,125 @@ pub fn compile_storyboard_into_project(
                 tc.fade_out_us = 200_000.min(beat_dur_us / 4);
             }
             title_count += 1;
+        }
+
+        // 3b. Optional visual overlays (PiP, PNG badges, Remotion graphics, chroma-key) on V2/V3
+        for (o_idx, ov) in beat.overlays.iter().enumerate() {
+            let ov_path = resolve_media_path(&ov.path, base_dir);
+            let ov_asset_id = ensure_imported_asset(project, &ov_path, &mut asset_cache)?;
+            let start_off_us = secs_to_us(ov.start_offset.max(0.0)).min(beat_dur_us.saturating_sub(50_000));
+            let ov_start_us = beat_start_us.saturating_add(start_off_us);
+            let remaining_us = beat_end_us.saturating_sub(ov_start_us).max(100_000);
+            let ov_dur_us = ov
+                .duration
+                .map(|d| secs_to_us(d.max(0.1)))
+                .unwrap_or(remaining_us);
+
+            let ov_end_us = ov_start_us.saturating_add(ov_dur_us);
+            let target_track_id = match ov.track.as_deref().map(str::trim) {
+                Some(t) if t.eq_ignore_ascii_case("v3") => v3_id.clone(),
+                Some(t) if t.eq_ignore_ascii_case("v2") && !has_beat_title => v2_id.clone(),
+                _ => {
+                    let min_idx = if has_beat_title { 2 } else { 1 };
+                    let mut chosen = None;
+                    for track in project.video_tracks.iter().skip(min_idx) {
+                        let overlaps = project.clips.iter().any(|c| {
+                            c.track_id == track.id && c.start_us < ov_end_us && c.end_us() > ov_start_us
+                        });
+                        if !overlaps {
+                            chosen = Some(track.id.clone());
+                            break;
+                        }
+                    }
+                    chosen.unwrap_or_else(|| project.add_track(TrackKind::Video))
+                }
+            };
+
+            let inserted = project.insert_asset_at(&ov_asset_id, Some(&target_track_id), ov_start_us);
+            let Some(ov_cid) = inserted.first().cloned() else {
+                return Err(format!(
+                    "beat #{} overlay #{} failed to insert onto overlay track",
+                    idx + 1,
+                    o_idx + 1
+                ));
+            };
+
+            // Remove any auto-linked camera audio from video overlays so PiP graphics stay silent.
+            if inserted.len() > 1 {
+                for extra_id in inserted.iter().skip(1) {
+                    project.clips.retain(|c| c.id != *extra_id);
+                }
+            }
+
+            if let Some(oc) = project.clip_mut(&ov_cid) {
+                oc.source_start_us = secs_to_us(ov.source_start);
+                oc.duration_us = ov_dur_us;
+                oc.fade_in_us = secs_to_us(ov.fade_in.max(0.0));
+                oc.fade_out_us = secs_to_us(ov.fade_out.max(0.0));
+                oc.clamp_fades();
+
+                let scale = ov.scale.unwrap_or(1.0).clamp(0.05, 8.0);
+                let x = ov.x.unwrap_or(0.0).clamp(-2.0, 2.0);
+                let y = ov.y.unwrap_or(0.0).clamp(-2.0, 2.0);
+                let tr = ClipTransform {
+                    scale,
+                    x,
+                    y,
+                    zoom: None,
+                };
+                if !tr.is_identity() {
+                    oc.transform = Some(tr);
+                }
+
+                if let Some(op) = ov.opacity {
+                    let clamped_op = op.clamp(0.0, 1.0);
+                    if (clamped_op - 1.0).abs() > 1e-4 {
+                        let kf = oc.keyframes.get_or_insert_with(ClipKeyframes::default);
+                        kf.opacity.set_point(0, clamped_op, EasingKind::Linear);
+                    }
+                }
+
+                let mut fx = ClipEffects::default();
+                if let Some(cr) = ov.corner_radius {
+                    fx.corner_radius = cr.clamp(0.0, 0.5);
+                }
+                if let Some(rot) = ov.rotation_deg {
+                    fx.rotation_deg = rot;
+                }
+                if let Some(ref ck) = ov.chroma_key {
+                    fx.chroma_key_enabled = true;
+                    if let Some(ref hex) = ck.color
+                        && let Some(rgba) = parse_hex_color(hex)
+                    {
+                        fx.chroma_key_color = rgba;
+                    }
+                    if let Some(tol) = ck.tolerance {
+                        fx.chroma_key_tolerance = tol.clamp(0.02, 0.8);
+                    }
+                    if let Some(soft) = ck.softness {
+                        fx.chroma_key_softness = soft.clamp(0.01, 0.4);
+                    }
+                }
+                if !fx.is_identity() {
+                    oc.effects = Some(fx);
+                }
+            }
+            overlay_count += 1;
+        }
+
+        // 3c. Optional beat-level SFX on A4
+        if let Some(ref sfx) = beat.sfx {
+            place_storyboard_sfx(
+                project,
+                sfx,
+                beat_start_us,
+                &a4_id,
+                base_dir,
+                &sfx_cache_dir,
+                &mut asset_cache,
+                &format!("beat #{}", idx + 1),
+            )?;
+            sfx_count += 1;
         }
 
         // 4. Optional timeline marker
@@ -942,7 +1458,10 @@ pub fn compile_storyboard_into_project(
         voiceover_count,
         delogo_count,
         title_count,
+        overlay_count,
+        sfx_count,
         normalized_lufs,
+        warnings,
         beats: beat_summaries,
     })
 }
@@ -1039,9 +1558,12 @@ mod tests {
                         bold: Some(true),
                         color: Some("#FFFFFF".to_string()),
                     }),
+                    overlays: vec![],
+                    sfx: None,
                     shots: vec![StoryboardShot {
                         path: "frame.png".to_string(),
                         source_start: 0.0,
+                        source_end: None,
                         fraction: None,
                         speed: None,
                         scale: Some(1.15),
@@ -1064,7 +1586,9 @@ mod tests {
                             feather: 0.016,
                             mode: Some(DelogoMode::EdgeInpaint),
                         }),
+                        delogos: vec![],
                         transition: None,
+                        sfx: None,
                     }],
                 },
                 StoryboardBeat {
@@ -1079,9 +1603,12 @@ mod tests {
                     duration: None,
                     marker: Some("Beat 2".to_string()),
                     title: None,
+                    overlays: vec![],
+                    sfx: None,
                     shots: vec![StoryboardShot {
                         path: "frame.png".to_string(),
                         source_start: 0.0,
+                        source_end: None,
                         fraction: None,
                         speed: None,
                         scale: None,
@@ -1097,10 +1624,12 @@ mod tests {
                         corner_radius: None,
                         rotation_deg: None,
                         delogo: None,
+                        delogos: vec![],
                         transition: Some(StoryboardTransition {
                             kind: "whip_pan".to_string(),
                             duration: 0.3,
                         }),
+                        sfx: None,
                     }],
                 },
             ],
@@ -1124,6 +1653,121 @@ mod tests {
             b2_start >= b1_end + 0.35,
             "voiceovers must never overlap: b1_end={b1_end:.3}, b2_start={b2_start:.3}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_v2_multi_delogo_source_end_overlay_and_sfx() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_sb2_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bg_path = dir.join("bg.png");
+        let badge_path = dir.join("badge.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([30, 80, 120, 255]))
+            .save(&bg_path)
+            .unwrap();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 177, 64, 255]))
+            .save(&badge_path)
+            .unwrap();
+
+        let json = r##"{
+            "$schema": "../schemas/storyboard.schema.json",
+            "name": "Storyboard 2.0 Test",
+            "aspect": "16:9",
+            "fps": 60,
+            "normalize_lufs": null,
+            "beats": [
+                {
+                    "duration": 4.0,
+                    "title": { "text": "Dual Delogo + Overlay", "y": 0.15 },
+                    "sfx": { "preset": "whoosh", "offset": 0.0, "gain_db": -8.0 },
+                    "overlays": [
+                        {
+                            "path": "badge.png",
+                            "start_offset": 0.5,
+                            "duration": 2.5,
+                            "scale": 0.25,
+                            "x": 0.38,
+                            "y": 0.35,
+                            "opacity": 0.85,
+                            "corner_radius": 0.12,
+                            "chroma_key": { "color": "#00B140", "tolerance": 0.25, "softness": 0.06 }
+                        }
+                    ],
+                    "shots": [
+                        {
+                            "path": "bg.png",
+                            "source_start": 10.0,
+                            "source_end": 12.0,
+                            "delogos": [
+                                { "x": 0.0, "y": 0.0, "w": 0.24, "h": 0.07, "mode": "edge_inpaint" },
+                                { "x": 0.78, "y": 0.01, "w": 0.21, "h": 0.11, "mode": "edge_inpaint" }
+                            ],
+                            "sfx": { "preset": "pop", "offset": 0.2, "gain_db": -9.0 }
+                        }
+                    ]
+                }
+            ]
+        }"##;
+        let spec: StoryboardSpec = serde_json::from_str(json).expect("parse storyboard v2");
+        let mut proj = Project::default();
+        let report =
+            compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir)).unwrap();
+
+        assert_eq!(report.delogo_count, 2);
+        assert_eq!(report.overlay_count, 1);
+        assert_eq!(report.sfx_count, 2);
+        assert_eq!(report.title_count, 1);
+        assert!(
+            !report.warnings.is_empty(),
+            "source_end (2.0s) < beat duration (4.0s) must trigger auto-slowdown warning"
+        );
+
+        // Verify V1 shot has 2 simultaneous delogo regions and slowed playback speed (~0.5x).
+        let v1_id = proj.video_tracks[0].id.clone();
+        let shot_clip = proj
+            .clips
+            .iter()
+            .find(|c| c.track_id == v1_id)
+            .expect("v1 shot clip");
+        assert!(
+            (shot_clip.speed - 0.5).abs() < 0.05,
+            "expected speed ~0.5x from source_end guard, got {}",
+            shot_clip.speed
+        );
+        let fx = shot_clip.effects.expect("shot effects");
+        assert_eq!(fx.all_delogos().len(), 2);
+
+        // Verify overlay landed on V3 (since V2 holds beat.title) with chroma key + opacity keyframe.
+        let v3_id = proj.video_tracks[2].id.clone();
+        let ov_clip = proj
+            .clips
+            .iter()
+            .find(|c| c.track_id == v3_id)
+            .expect("v3 overlay clip");
+        assert!(ov_clip.effects.is_some_and(|e| e.chroma_key_enabled));
+        assert!(
+            ov_clip
+                .keyframes
+                .as_ref()
+                .and_then(|kf| kf.opacity.evaluate(0))
+                .is_some_and(|op| (op - 0.85).abs() < 0.01)
+        );
+
+        // Verify both overlapping procedural SFX clips survived (layered cleanly across A4 / A5).
+        let sfx_track_ids: Vec<_> = proj.audio_tracks.iter().skip(3).map(|t| t.id.clone()).collect();
+        let sfx_clips: Vec<_> = proj
+            .clips
+            .iter()
+            .filter(|c| sfx_track_ids.contains(&c.track_id))
+            .collect();
+        assert_eq!(sfx_clips.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

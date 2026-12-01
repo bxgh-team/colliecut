@@ -1,5 +1,6 @@
 {
-  "name": "CollieCut Declarative Storyboard Example",
+  "$schema": "../schemas/storyboard.schema.json",
+  "name": "CollieCut Declarative Storyboard 2.0 Example",
   "aspect": "16:9",
   "fps": 60,
   "look": "golden_hour",
@@ -35,7 +36,7 @@
       "marker": "Hook",
       "lead_pad": 0.18,
       "tail_breath": 0.35,
-      "voiceover": "One declarative JSON storyboard. Zero audio overlap. 60fps GPU-rendered video.",
+      "voiceover": "One declarative JSON storyboard. Multi-corner GPU Delogo. 60fps mastered video.",
       "title": {
         "text": "CollieCut",
         "size": 72,
@@ -44,21 +45,49 @@
         "bold": true,
         "color": "#FFFFFF"
       },
+      "overlays": [
+        {
+          "path": "../assets/colliecut-icon-transparent.png",
+          "start_offset": 0.25,
+          "scale": 0.14,
+          "x": 0.41,
+          "y": 0.36,
+          "opacity": 0.92,
+          "fade_in": 0.25,
+          "fade_out": 0.25
+        }
+      ],
+      "sfx": {
+        "preset": "whoosh",
+        "offset": 0.0,
+        "gain_db": -8.0
+      },
       "shots": [
         {
           "path": "./clip_01.mp4",
           "source_start": 2.0,
+          "source_end": 9.5,
           "scale": 1.08,
           "zoom": "in",
           "vignette": 0.18,
-          "delogo": {
-            "x": 0.80,
-            "y": 0.02,
-            "w": 0.19,
-            "h": 0.10,
-            "feather": 0.016,
-            "mode": "edge_inpaint"
-          }
+          "delogos": [
+            {
+              "x": 0.0,
+              "y": 0.0,
+              "w": 0.24,
+              "h": 0.07,
+              "feather": 0.016,
+              "mode": "edge_inpaint"
+            },
+            {
+              "x": 0.79,
+              "y": 0.01,
+              "w": 0.21,
+              "h": 0.11,
+              "feather": 0.016,
+              "mode": "edge_inpaint"
+            }
+          ]
         }
       ]
     },
@@ -74,10 +103,16 @@
         {
           "path": "./clip_02.mp4",
           "source_start": 0.5,
+          "source_end": 5.5,
           "fraction": 0.5,
           "transition": {
             "kind": "whip_pan",
             "duration": 0.32
+          },
+          "sfx": {
+            "preset": "whoosh",
+            "offset": -0.1,
+            "gain_db": -9.0
           }
         },
         {
@@ -87,6 +122,11 @@
           "transition": {
             "kind": "dissolve",
             "duration": 0.35
+          },
+          "sfx": {
+            "preset": "chime",
+            "offset": 0.0,
+            "gain_db": -10.0
           }
         }
       ]

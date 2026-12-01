@@ -57,12 +57,18 @@ Whenever a creative or provider fork is unspecified by the user, **combine all o
 
 Skip any gate the user already answered explicitly.
 
-## Phase 3: Declarative Storyboard-First Assembly (Preferred)
+## Phase 3: Declarative Storyboard-First Assembly (Preferred — Storyboard 2.0)
 
-Instead of issuing 40+ error-prone imperative timeline tool calls, author a single Git-versionable **`storyboard.json`** and compile it deterministically with **guaranteed zero voiceover overlap**:
+Instead of issuing 40+ error-prone imperative timeline tool calls, author a single Git-versionable **`storyboard.json`** (validated by `schemas/storyboard.schema.json`) and compile it deterministically with **guaranteed zero voiceover overlap**:
+
+- **`delogos: [...]`** — erase up to **4 simultaneous watermarks/logos per shot** in one WGSL GPU pass (e.g. top-left AI tag + top-right platform watermark).
+- **`source_end`** — hard source-out boundary guard on any shot; prevents clips from accidentally spilling past the intended scene window (auto-adjusts speed & logs a compile warning).
+- **`overlays: [...]`** — declarative `V2`/`V3` PNG badges, PiP videos, or Chroma-Key (`#00B140`) motion graphics on any beat.
+- **`sfx`** — beat-level or shot-level sound effects on `A4`/`A5+` (external file `path` OR built-in pure-Rust 48kHz stereo presets: `"whoosh"`, `"riser"`, `"pop"`, `"chime"`).
 
 ```json
 {
+  "$schema": "./schemas/storyboard.schema.json",
   "name": "My Film",
   "aspect": "16:9",
   "fps": 60,
@@ -85,13 +91,21 @@ Instead of issuing 40+ error-prone imperative timeline tool calls, author a sing
       "tail_breath": 0.35,
       "voiceover": "一份 JSON 分镜，直接编译出 60 帧电影感成片。",
       "title": { "text": "CollieCut", "size": 68, "x": 0.5, "y": 0.16, "bold": true },
+      "overlays": [
+        { "path": "./badge.png", "scale": 0.16, "x": 0.40, "y": 0.36, "opacity": 0.92 }
+      ],
+      "sfx": { "preset": "whoosh", "offset": 0.0, "gain_db": -8.0 },
       "shots": [
         {
           "path": "./hero.mp4",
           "source_start": 12.0,
+          "source_end": 18.5,
           "scale": 1.08,
           "zoom": "in",
-          "delogo": { "x": 0.80, "y": 0.02, "w": 0.19, "h": 0.10, "mode": "edge_inpaint" }
+          "delogos": [
+            { "x": 0.0, "y": 0.0, "w": 0.24, "h": 0.07, "mode": "edge_inpaint" },
+            { "x": 0.80, "y": 0.02, "w": 0.19, "h": 0.10, "mode": "edge_inpaint" }
+          ]
         }
       ]
     }

@@ -157,3 +157,54 @@ fn gpu_delogo_edge_inpaint_erases_bright_watermark_on_dark_background() {
         assert_eq!(rendered.len(), (w * h * 4) as usize);
     }
 }
+
+#[test]
+fn gpu_multi_delogo_erases_top_left_and_top_right_simultaneously() {
+    let mut comp = GpuCompositor::new_headless().expect("headless GPU compositor");
+    let (w, h) = (128u32, 128u32);
+    let mut src_rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let in_tl = (10..38).contains(&x) && (10..28).contains(&y);
+            let in_tr = (88..118).contains(&x) && (10..28).contains(&y);
+            if in_tl || in_tr {
+                src_rgba[idx] = 252;
+                src_rgba[idx + 1] = 252;
+                src_rgba[idx + 2] = 252;
+                src_rgba[idx + 3] = 255;
+            } else {
+                src_rgba[idx] = 24;
+                src_rgba[idx + 1] = 48;
+                src_rgba[idx + 2] = 88;
+                src_rgba[idx + 3] = 255;
+            }
+        }
+    }
+
+    let mut layer = RenderLayer::rgba(&src_rgba, w, h);
+    // Slot 0: top-left watermark
+    layer.effects.delogo_mode = 1;
+    layer.effects.delogo_rect = [8.0 / 128.0, 8.0 / 128.0, 32.0 / 128.0, 22.0 / 128.0];
+    layer.effects.delogo_feather = 0.01;
+    // Extra slot 0: top-right watermark
+    layer.effects.extra_delogo_rects[0] = [86.0 / 128.0, 8.0 / 128.0, 34.0 / 128.0, 22.0 / 128.0];
+    layer.effects.extra_delogo_params[0] = [1.0, 0.01, 0.0, 0.0];
+
+    let out = comp
+        .render_layers_offscreen_rgba(w, h, &[layer])
+        .expect("multi-delogo render");
+
+    let tl_center = ((19 * w + 24) * 4) as usize;
+    let tr_center = ((19 * w + 103) * 4) as usize;
+    assert!(
+        out[tl_center] < 50 && out[tl_center + 1] < 75 && out[tl_center + 2] > 60,
+        "top-left watermark should be inpainted to navy blue, got {:?}",
+        &out[tl_center..tl_center + 4]
+    );
+    assert!(
+        out[tr_center] < 50 && out[tr_center + 1] < 75 && out[tr_center + 2] > 60,
+        "top-right watermark should be inpainted to navy blue, got {:?}",
+        &out[tr_center..tr_center + 4]
+    );
+}

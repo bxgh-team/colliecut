@@ -56,11 +56,15 @@ struct LayerUniforms {
     delogo_mode: u32,
     delogo_feather: f32,
 
-    // Normalized source UV rectangle for GPU watermark / logo removal
+    // Normalized source UV rectangle for primary GPU watermark / logo removal
     delogo_x: f32,
     delogo_y: f32,
     delogo_w: f32,
     delogo_h: f32,
+
+    // Up to 3 additional simultaneous GPU watermark removal regions (4 total)
+    extra_delogo_rects: array<vec4<f32>, 3>,
+    extra_delogo_params: array<vec4<f32>, 3>,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -301,6 +305,111 @@ fn sample_source_sdr(uv_in: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(rgb, 1.0);
 }
 
+fn apply_single_delogo(
+    graded_in: vec3<f32>,
+    sample_uv: vec2<f32>,
+    rect: vec4<f32>,
+    mode: u32,
+    feather_in: f32,
+) -> vec3<f32> {
+    if (mode == 0u) {
+        return graded_in;
+    }
+    let rx = clamp(rect.x, 0.0, 0.995);
+    let ry = clamp(rect.y, 0.0, 0.995);
+    let rw = clamp(rect.z, 0.004, 1.0 - rx);
+    let rh = clamp(rect.w, 0.004, 1.0 - ry);
+    let u = (sample_uv.x - rx) / rw;
+    let v = (sample_uv.y - ry) / rh;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return graded_in;
+    }
+    let left_clipped = rx <= 0.004;
+    let right_clipped = (rx + rw) >= 0.996;
+    let top_clipped = ry <= 0.004;
+    let bottom_clipped = (ry + rh) >= 0.996;
+
+    let d_l = select(u * rw, 1.0, left_clipped);
+    let d_r = select((1.0 - u) * rw, 1.0, right_clipped);
+    let d_t = select(v * rh, 1.0, top_clipped);
+    let d_b = select((1.0 - v) * rh, 1.0, bottom_clipped);
+    let edge_dist = min(min(d_l, d_r), min(d_t, d_b));
+    let feather = clamp(feather_in, 0.001, 0.08);
+    let blend = smoothstep(0.0, feather, edge_dist);
+    var clean_rgb = graded_in;
+    if (mode == 1u) {
+        // Coons-patch 4-edge bilinear inpainting sampled just outside the logo box
+        // with 3-tap tangential smoothing and screen-border-aware gradient extrapolation
+        // so corner watermarks touching x=0/y=0/x=1/y=1 never leak edge pixels back in.
+        let pad = 0.006;
+        let x0 = max(rx - pad, 0.0);
+        let x1 = min(rx + rw + pad, 1.0);
+        let y0 = max(ry - pad, 0.0);
+        let y1 = min(ry + rh + pad, 1.0);
+        let dt = 0.005;
+
+        let raw_l = (
+            sample_source_sdr(vec2<f32>(x0, clamp(sample_uv.y - dt, 0.0, 1.0))).rgb
+            + sample_source_sdr(vec2<f32>(x0, sample_uv.y)).rgb * 2.0
+            + sample_source_sdr(vec2<f32>(x0, clamp(sample_uv.y + dt, 0.0, 1.0))).rgb
+        ) * 0.25;
+        let raw_r = (
+            sample_source_sdr(vec2<f32>(x1, clamp(sample_uv.y - dt, 0.0, 1.0))).rgb
+            + sample_source_sdr(vec2<f32>(x1, sample_uv.y)).rgb * 2.0
+            + sample_source_sdr(vec2<f32>(x1, clamp(sample_uv.y + dt, 0.0, 1.0))).rgb
+        ) * 0.25;
+        let raw_t = (
+            sample_source_sdr(vec2<f32>(clamp(sample_uv.x - dt, 0.0, 1.0), y0)).rgb
+            + sample_source_sdr(vec2<f32>(sample_uv.x, y0)).rgb * 2.0
+            + sample_source_sdr(vec2<f32>(clamp(sample_uv.x + dt, 0.0, 1.0), y0)).rgb
+        ) * 0.25;
+        let raw_b = (
+            sample_source_sdr(vec2<f32>(clamp(sample_uv.x - dt, 0.0, 1.0), y1)).rgb
+            + sample_source_sdr(vec2<f32>(sample_uv.x, y1)).rgb * 2.0
+            + sample_source_sdr(vec2<f32>(clamp(sample_uv.x + dt, 0.0, 1.0), y1)).rgb
+        ) * 0.25;
+
+        let c_l = select(raw_l, raw_r, left_clipped && !right_clipped);
+        let c_r = select(raw_r, raw_l, right_clipped && !left_clipped);
+        let c_t = select(raw_t, raw_b, top_clipped && !bottom_clipped);
+        let c_b = select(raw_b, raw_t, bottom_clipped && !top_clipped);
+
+        let sx_l = select(x0, x1, left_clipped && !right_clipped);
+        let sx_r = select(x1, x0, right_clipped && !left_clipped);
+        let sy_t = select(y0, y1, top_clipped && !bottom_clipped);
+        let sy_b = select(y1, y0, bottom_clipped && !top_clipped);
+
+        let c_tl = sample_source_sdr(vec2<f32>(sx_l, sy_t)).rgb;
+        let c_tr = sample_source_sdr(vec2<f32>(sx_r, sy_t)).rgb;
+        let c_bl = sample_source_sdr(vec2<f32>(sx_l, sy_b)).rgb;
+        let c_br = sample_source_sdr(vec2<f32>(sx_r, sy_b)).rgb;
+
+        let h = mix(c_l, c_r, u);
+        let vert = mix(c_t, c_b, v);
+        let bilinear = mix(mix(c_tl, c_tr, u), mix(c_bl, c_br, u), v);
+        clean_rgb = clamp(h + vert - bilinear, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode == 2u) {
+        // Soft 9-tap blur inside the region.
+        let r = max(max(rw, rh) * 0.16, 0.012);
+        let s0 = sample_source_sdr(sample_uv).rgb;
+        let s1 = sample_source_sdr(sample_uv + vec2<f32>(r, 0.0)).rgb;
+        let s2 = sample_source_sdr(sample_uv + vec2<f32>(-r, 0.0)).rgb;
+        let s3 = sample_source_sdr(sample_uv + vec2<f32>(0.0, r)).rgb;
+        let s4 = sample_source_sdr(sample_uv + vec2<f32>(0.0, -r)).rgb;
+        let s5 = sample_source_sdr(sample_uv + vec2<f32>(r * 0.7, r * 0.7)).rgb;
+        let s6 = sample_source_sdr(sample_uv + vec2<f32>(-r * 0.7, r * 0.7)).rgb;
+        let s7 = sample_source_sdr(sample_uv + vec2<f32>(r * 0.7, -r * 0.7)).rgb;
+        let s8 = sample_source_sdr(sample_uv + vec2<f32>(-r * 0.7, -r * 0.7)).rgb;
+        clean_rgb = (s0 * 2.0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8) / 10.0;
+    } else {
+        // Crisp pixel mosaic redaction.
+        let grid = vec2<f32>(96.0, 54.0);
+        let q_uv = (floor(sample_uv * grid) + vec2<f32>(0.5)) / grid;
+        clean_rgb = sample_source_sdr(q_uv).rgb;
+    }
+    return mix(graded_in, clean_rgb, blend);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Aspect-corrected 2D rotation + pan + scale around canvas center.
@@ -348,79 +457,28 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var graded = sampled.rgb;
     var src_alpha = sampled.a;
 
-    // Real-time GPU Delogo / Watermark Removal in source UV space.
-    if (params.delogo_mode != 0u && in_bounds) {
-        let rx = clamp(params.delogo_x, 0.0, 0.995);
-        let ry = clamp(params.delogo_y, 0.0, 0.995);
-        let rw = clamp(params.delogo_w, 0.004, 1.0 - rx);
-        let rh = clamp(params.delogo_h, 0.004, 1.0 - ry);
-        let u = (sample_uv.x - rx) / rw;
-        let v = (sample_uv.y - ry) / rh;
-        if (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) {
-            let edge_dist = min(min(u, 1.0 - u) * rw, min(v, 1.0 - v) * rh);
-            let feather = clamp(params.delogo_feather, 0.001, 0.08);
-            let blend = smoothstep(0.0, feather, edge_dist);
-            var clean_rgb = graded;
-            if (params.delogo_mode == 1u) {
-                // Coons-patch 4-edge bilinear inpainting sampled just outside the logo box
-                // with 3-tap tangential smoothing to suppress single-pixel streaks.
-                let pad = 0.006;
-                let x0 = max(rx - pad, 0.0);
-                let x1 = min(rx + rw + pad, 1.0);
-                let y0 = max(ry - pad, 0.0);
-                let y1 = min(ry + rh + pad, 1.0);
-                let dt = 0.005;
-
-                let c_l = (
-                    sample_source_sdr(vec2<f32>(x0, clamp(sample_uv.y - dt, 0.0, 1.0))).rgb
-                    + sample_source_sdr(vec2<f32>(x0, sample_uv.y)).rgb * 2.0
-                    + sample_source_sdr(vec2<f32>(x0, clamp(sample_uv.y + dt, 0.0, 1.0))).rgb
-                ) * 0.25;
-                let c_r = (
-                    sample_source_sdr(vec2<f32>(x1, clamp(sample_uv.y - dt, 0.0, 1.0))).rgb
-                    + sample_source_sdr(vec2<f32>(x1, sample_uv.y)).rgb * 2.0
-                    + sample_source_sdr(vec2<f32>(x1, clamp(sample_uv.y + dt, 0.0, 1.0))).rgb
-                ) * 0.25;
-                let c_t = (
-                    sample_source_sdr(vec2<f32>(clamp(sample_uv.x - dt, 0.0, 1.0), y0)).rgb
-                    + sample_source_sdr(vec2<f32>(sample_uv.x, y0)).rgb * 2.0
-                    + sample_source_sdr(vec2<f32>(clamp(sample_uv.x + dt, 0.0, 1.0), y0)).rgb
-                ) * 0.25;
-                let c_b = (
-                    sample_source_sdr(vec2<f32>(clamp(sample_uv.x - dt, 0.0, 1.0), y1)).rgb
-                    + sample_source_sdr(vec2<f32>(sample_uv.x, y1)).rgb * 2.0
-                    + sample_source_sdr(vec2<f32>(clamp(sample_uv.x + dt, 0.0, 1.0), y1)).rgb
-                ) * 0.25;
-
-                let c_tl = sample_source_sdr(vec2<f32>(x0, y0)).rgb;
-                let c_tr = sample_source_sdr(vec2<f32>(x1, y0)).rgb;
-                let c_bl = sample_source_sdr(vec2<f32>(x0, y1)).rgb;
-                let c_br = sample_source_sdr(vec2<f32>(x1, y1)).rgb;
-
-                let h = mix(c_l, c_r, u);
-                let vert = mix(c_t, c_b, v);
-                let bilinear = mix(mix(c_tl, c_tr, u), mix(c_bl, c_br, u), v);
-                clean_rgb = clamp(h + vert - bilinear, vec3<f32>(0.0), vec3<f32>(1.0));
-            } else if (params.delogo_mode == 2u) {
-                // Soft 9-tap blur inside the region.
-                let r = max(max(rw, rh) * 0.16, 0.012);
-                let s0 = sample_source_sdr(sample_uv).rgb;
-                let s1 = sample_source_sdr(sample_uv + vec2<f32>(r, 0.0)).rgb;
-                let s2 = sample_source_sdr(sample_uv + vec2<f32>(-r, 0.0)).rgb;
-                let s3 = sample_source_sdr(sample_uv + vec2<f32>(0.0, r)).rgb;
-                let s4 = sample_source_sdr(sample_uv + vec2<f32>(0.0, -r)).rgb;
-                let s5 = sample_source_sdr(sample_uv + vec2<f32>(r * 0.7, r * 0.7)).rgb;
-                let s6 = sample_source_sdr(sample_uv + vec2<f32>(-r * 0.7, r * 0.7)).rgb;
-                let s7 = sample_source_sdr(sample_uv + vec2<f32>(r * 0.7, -r * 0.7)).rgb;
-                let s8 = sample_source_sdr(sample_uv + vec2<f32>(-r * 0.7, -r * 0.7)).rgb;
-                clean_rgb = (s0 * 2.0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8) / 10.0;
-            } else {
-                // Crisp pixel mosaic redaction.
-                let grid = vec2<f32>(96.0, 54.0);
-                let q_uv = (floor(sample_uv * grid) + vec2<f32>(0.5)) / grid;
-                clean_rgb = sample_source_sdr(q_uv).rgb;
+    // Real-time GPU Delogo / Watermark Removal in source UV space (up to 4 simultaneous regions).
+    if (in_bounds) {
+        if (params.delogo_mode != 0u) {
+            graded = apply_single_delogo(
+                graded,
+                sample_uv,
+                vec4<f32>(params.delogo_x, params.delogo_y, params.delogo_w, params.delogo_h),
+                params.delogo_mode,
+                params.delogo_feather,
+            );
+        }
+        for (var di: u32 = 0u; di < 3u; di = di + 1u) {
+            let ex_mode = u32(round(params.extra_delogo_params[di].x));
+            if (ex_mode != 0u) {
+                graded = apply_single_delogo(
+                    graded,
+                    sample_uv,
+                    params.extra_delogo_rects[di],
+                    ex_mode,
+                    params.extra_delogo_params[di].y,
+                );
             }
-            graded = mix(graded, clean_rgb, blend);
         }
     }
 

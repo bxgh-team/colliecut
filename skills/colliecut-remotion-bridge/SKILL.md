@@ -73,25 +73,34 @@ Render intro/callout/outro motion cards first (e.g., via `npx remotion render ..
 
 **Important Color Rule:** Do NOT set a global film `look` at the top level if your Remotion brand cards must preserve exact brand hex colors — instead set `"look": "golden_hour"` only on the real-footage shots!
 
-## Pattern B: Picture-in-Picture / Chroma-Key Overlay on `V2` (MCP)
+## Pattern B: Picture-in-Picture / Chroma-Key Overlays on `V2`/`V3` (Declarative Storyboard 2.0)
 
-When overlaying animated widgets, lower-thirds, or badges **on top of** real camera footage:
+You can declare PiP cards, lower-thirds, PNG badges, or `#00B140` chroma-key Remotion animations **directly inside any beat's `overlays` array** in `storyboard.json` (no manual MCP calls needed; CollieCut auto-routes overlays to `V3` whenever `beat.title` occupies `V2`):
 
-1. Compile the base edit first via `apply_storyboard` (or `colliecut --build`).
-2. Import the rendered motion overlay (`.png` or green-screen `#00B140` `.mp4`) via `import_media`.
-3. Place it on `V2` (`add_clip(track="V2", start=<t>, duration=<d>)`).
-4. Position and blend it cleanly with CollieCut's WGSL GPU shader:
-   - **Rounded PiP card:** `set_transform(clip_id="<v2_id>", scale=0.38, x=0.28, y=-0.24)` + `set_effects(clip_id="<v2_id>", corner_radius=0.06)`.
-   - **Transparent motion graphics via Chroma Key:** Render the Remotion composition over solid `#00B140`, then call:
-     ```json
-     {
-       "clip_id": "<v2_id>",
-       "chroma_key_enabled": true,
-       "chroma_key_color": "#00B140",
-       "chroma_key_tolerance": 0.28,
-       "chroma_key_softness": 0.08
-     }
-     ```
+```json
+{
+  "marker": "Footage + Remotion HUD Overlay",
+  "voiceover": "把绿幕动效浮层直接声明在分镜里，GPU 实时抠像合成。",
+  "overlays": [
+    {
+      "path": "./motion/metric_callout_green.mp4",
+      "start_offset": 0.3,
+      "scale": 0.38,
+      "x": 0.28,
+      "y": -0.24,
+      "opacity": 0.96,
+      "corner_radius": 0.06,
+      "chroma_key": { "color": "#00B140", "tolerance": 0.28, "softness": 0.08 }
+    }
+  ],
+  "sfx": { "preset": "pop", "offset": 0.3, "gain_db": -8.0 },
+  "shots": [
+    { "path": "./footage/camera_a.mp4", "source_start": 4.2, "source_end": 10.5 }
+  ]
+}
+```
+
+For live interactive tweaking in an MCP session, you can still fine-tune any overlay clip with `set_transform` and `set_effects`.
 
 ## Step 3: Verify Frame-Rate Match & Visual QC
 

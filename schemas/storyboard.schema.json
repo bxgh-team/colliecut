@@ -1,0 +1,301 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/johnathonstarkwill-jpg/colliecut/main/schemas/storyboard.schema.json",
+  "title": "CollieCut Storyboard 2.0",
+  "description": "Declarative Git-versionable video storyboard compiled deterministically by CollieCut (colliecut --build / MCP apply_storyboard).",
+  "type": "object",
+  "required": ["beats"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI for IDE autocompletion and validation."
+    },
+    "name": {
+      "type": "string",
+      "description": "Project title."
+    },
+    "aspect": {
+      "type": "string",
+      "enum": ["16:9", "16:9-4k", "9:16", "1:1", "4:5"],
+      "description": "Target canvas aspect ratio preset."
+    },
+    "fps": {
+      "type": "integer",
+      "enum": [24, 25, 30, 60],
+      "default": 30,
+      "description": "Sequence frame rate."
+    },
+    "clear_existing": {
+      "type": "boolean",
+      "default": true,
+      "description": "Clear existing clips, captions, and markers before compiling."
+    },
+    "mute_source_audio": {
+      "type": "boolean",
+      "description": "Mute source camera audio on A1 (defaults to true whenever any beat includes voiceover)."
+    },
+    "look": {
+      "type": "string",
+      "description": "Global film look applied to all shots unless overridden per shot (e.g. golden_hour, kodak_2383, cinematic, fuji_velvia)."
+    },
+    "exposure": {
+      "type": "number",
+      "minimum": -2.0,
+      "maximum": 2.0
+    },
+    "contrast": {
+      "type": "number",
+      "minimum": 0.2,
+      "maximum": 2.5
+    },
+    "saturation": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 2.5
+    },
+    "tts": {
+      "$ref": "#/definitions/ttsConfig"
+    },
+    "bgm": {
+      "$ref": "#/definitions/bgm"
+    },
+    "captions": {
+      "$ref": "#/definitions/captions"
+    },
+    "normalize_lufs": {
+      "type": ["number", "null"],
+      "default": -14.0,
+      "description": "Target integrated broadcast loudness in LUFS (null to skip normalization)."
+    },
+    "duck_bgm_db": {
+      "type": "number",
+      "default": -10.0,
+      "minimum": -24.0,
+      "maximum": 0.0,
+      "description": "Automatic BGM attenuation under speech in dB."
+    },
+    "beats": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Ordered narrative beats compiled sequentially with guaranteed zero voiceover overlap.",
+      "items": {
+        "$ref": "#/definitions/beat"
+      }
+    }
+  },
+  "definitions": {
+    "ttsConfig": {
+      "type": "object",
+      "description": "Shared TTS engine defaults across beats.",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "custom_plugin",
+            "edge_neural",
+            "aliyun_dashscope",
+            "local_neural",
+            "openai_compat",
+            "local_system"
+          ]
+        },
+        "plugin_id": {
+          "type": "string",
+          "description": "Installed TTS plugin ID (e.g. qwen3_tts_mlx, kokoro_tts_mlx, chatterbox_mlx)."
+        },
+        "voice": { "type": "string" },
+        "speed": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+        "instruct": {
+          "type": "string",
+          "description": "Natural-language vocal style / emotion prompt (supported by Qwen3-TTS / CosyVoice)."
+        },
+        "reference_audio": { "type": "string" },
+        "base_url": { "type": "string" },
+        "api_key": { "type": "string" },
+        "model": { "type": "string" }
+      }
+    },
+    "bgm": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string" },
+        "source_start": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "gain_db": { "type": "number", "minimum": -48.0, "maximum": 12.0, "default": -11.0 },
+        "fade_in": { "type": "number", "minimum": 0.0, "default": 0.35 },
+        "fade_out": { "type": "number", "minimum": 0.0, "default": 1.2 },
+        "tail_pad": { "type": "number", "minimum": 0.0, "default": 0.0 }
+      }
+    },
+    "captions": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "size": { "type": "number", "minimum": 16.0, "maximum": 120.0 },
+        "y": { "type": "number", "minimum": 0.1, "maximum": 0.96 },
+        "highlight": { "type": "boolean" },
+        "outline": { "type": "boolean" }
+      }
+    },
+    "delogo": {
+      "type": "object",
+      "description": "Real-time WGSL GPU watermark/logo removal region in normalized [0..1] source UV coordinates.",
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": { "type": "number", "minimum": 0.0, "maximum": 0.995 },
+        "y": { "type": "number", "minimum": 0.0, "maximum": 0.995 },
+        "w": { "type": "number", "minimum": 0.004, "maximum": 1.0 },
+        "h": { "type": "number", "minimum": 0.004, "maximum": 1.0 },
+        "feather": { "type": "number", "minimum": 0.001, "maximum": 0.08, "default": 0.016 },
+        "mode": {
+          "type": "string",
+          "enum": ["edge_inpaint", "soft_blur", "mosaic"],
+          "default": "edge_inpaint"
+        }
+      }
+    },
+    "transition": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["dissolve", "whip_pan", "zoom_blur"] },
+        "duration": { "type": "number", "minimum": 0.05, "maximum": 3.0, "default": 0.35 }
+      }
+    },
+    "title": {
+      "type": "object",
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string" },
+        "size": { "type": "number", "minimum": 12.0, "maximum": 240.0 },
+        "x": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
+        "y": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
+        "bold": { "type": "boolean" },
+        "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" }
+      }
+    },
+    "chromaKey": {
+      "type": "object",
+      "properties": {
+        "color": {
+          "type": "string",
+          "default": "#00B140",
+          "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"
+        },
+        "tolerance": { "type": "number", "minimum": 0.02, "maximum": 0.8, "default": 0.26 },
+        "softness": { "type": "number", "minimum": 0.01, "maximum": 0.4, "default": 0.08 }
+      }
+    },
+    "overlay": {
+      "type": "object",
+      "description": "Visual overlay (PNG badge, PiP video, or Remotion/HTML motion graphic) placed on V2/V3.",
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string" },
+        "source_start": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "start_offset": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "duration": { "type": "number", "minimum": 0.1 },
+        "scale": { "type": "number", "minimum": 0.05, "maximum": 8.0, "default": 1.0 },
+        "x": { "type": "number", "minimum": -2.0, "maximum": 2.0, "default": 0.0 },
+        "y": { "type": "number", "minimum": -2.0, "maximum": 2.0, "default": 0.0 },
+        "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
+        "corner_radius": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
+        "rotation_deg": { "type": "number" },
+        "chroma_key": { "$ref": "#/definitions/chromaKey" },
+        "fade_in": { "type": "number", "minimum": 0.0, "default": 0.2 },
+        "fade_out": { "type": "number", "minimum": 0.0, "default": 0.2 },
+        "track": { "type": "string", "enum": ["V2", "V3"] }
+      }
+    },
+    "sfx": {
+      "type": "object",
+      "description": "Sound effect placed on A4 (auto-spills to A5+ when layered). Provide either 'path' or built-in procedural 'preset'.",
+      "properties": {
+        "path": { "type": "string", "description": "Path to external audio file (.wav/.mp3/.flac)." },
+        "preset": {
+          "type": "string",
+          "enum": ["whoosh", "riser", "pop", "chime"],
+          "description": "Built-in pure-Rust 48kHz stereo procedural SFX preset."
+        },
+        "offset": { "type": "number", "default": 0.0 },
+        "gain_db": { "type": "number", "minimum": -48.0, "maximum": 12.0, "default": -6.0 },
+        "duration": { "type": "number", "minimum": 0.06, "maximum": 6.0 }
+      }
+    },
+    "shot": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string" },
+        "source_start": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "source_end": {
+          "type": "number",
+          "minimum": 0.0,
+          "description": "Optional hard source-out guard in seconds. Automatically slows playback (0.25x..1.0x) and logs a warning if shot duration would spill past source_end."
+        },
+        "fraction": { "type": "number", "exclusiveMinimum": 0.0 },
+        "speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
+        "scale": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
+        "x": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
+        "y": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
+        "zoom": { "type": "string", "enum": ["in", "out", "in_out", "none"] },
+        "look": { "type": "string" },
+        "exposure": { "type": "number" },
+        "contrast": { "type": "number" },
+        "saturation": { "type": "number" },
+        "vignette": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "film_grain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "corner_radius": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
+        "rotation_deg": { "type": "number" },
+        "delogo": { "$ref": "#/definitions/delogo" },
+        "delogos": {
+          "type": "array",
+          "maxItems": 4,
+          "description": "Up to 4 simultaneous real-time GPU watermark/logo removal regions per clip.",
+          "items": { "$ref": "#/definitions/delogo" }
+        },
+        "transition": { "$ref": "#/definitions/transition" },
+        "sfx": { "$ref": "#/definitions/sfx" }
+      }
+    },
+    "beat": {
+      "type": "object",
+      "required": ["shots"],
+      "properties": {
+        "voiceover": {
+          "oneOf": [
+            { "type": "string" },
+            {
+              "type": "object",
+              "required": ["text"],
+              "properties": {
+                "text": { "type": "string" },
+                "voice": { "type": "string" },
+                "instruct": { "type": "string" },
+                "speed": { "type": "number", "minimum": 0.5, "maximum": 2.0 }
+              }
+            }
+          ]
+        },
+        "voice": { "type": "string" },
+        "instruct": { "type": "string" },
+        "speed": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+        "lead_pad": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.18 },
+        "tail_breath": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.35 },
+        "duration": { "type": "number", "minimum": 0.25 },
+        "marker": { "type": "string" },
+        "title": { "$ref": "#/definitions/title" },
+        "overlays": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/overlay" }
+        },
+        "sfx": { "$ref": "#/definitions/sfx" },
+        "shots": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/shot" }
+        }
+      }
+    }
+  }
+}

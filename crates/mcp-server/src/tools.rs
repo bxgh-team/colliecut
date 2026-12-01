@@ -1141,6 +1141,23 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                             "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." }
                         }
                     },
+                    "delogos": {
+                        "type": "array",
+                        "maxItems": 4,
+                        "description": "Up to 4 simultaneous real-time GPU watermark/logo removal regions in normalized source UV coordinates [0..1]. Pass [] to clear all delogo regions.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "number", "description": "Left edge in [0..1]." },
+                                "y": { "type": "number", "description": "Top edge in [0..1]." },
+                                "w": { "type": "number", "description": "Width in (0..1]." },
+                                "h": { "type": "number", "description": "Height in (0..1]." },
+                                "feather": { "type": "number", "description": "Edge feather in [0.001..0.08] (default 0.012)." },
+                                "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." }
+                            },
+                            "required": ["x", "y", "w", "h"]
+                        }
+                    },
                     "delogo_enabled": { "type": "boolean", "description": "Shorthand toggle for GPU delogo." },
                     "delogo_x": { "type": "number", "description": "Shorthand delogo left edge [0..1]." },
                     "delogo_y": { "type": "number", "description": "Shorthand delogo top edge [0..1]." },
@@ -5330,6 +5347,50 @@ fn tool_set_effects(
     let chroma_tol = opt_f64(args, "chroma_key_tolerance")?.map(|v| (v as f32).clamp(0.02, 0.8));
     let chroma_soft = opt_f64(args, "chroma_key_softness")?.map(|v| (v as f32).clamp(0.01, 0.4));
 
+    // Support multi-region `delogos: [{ x, y, w, h, feather?, mode? }, ...]` (up to 4 simultaneous
+    // GPU watermark removal boxes per clip).
+    let delogos_list: Option<Vec<DelogoRegion>> = match args.get("delogos") {
+        Some(Value::Array(arr)) => {
+            let mut regions = Vec::with_capacity(arr.len().min(4));
+            for item in arr.iter().take(4) {
+                let Some(obj) = item.as_object() else {
+                    return Err(McpToolError::InvalidArg {
+                        name: "delogos",
+                        message: "each element of 'delogos' must be an object".to_string(),
+                    });
+                };
+                let mut reg = DelogoRegion::default();
+                if let Some(v) = obj.get("x").and_then(Value::as_f64) {
+                    reg.x = (v as f32).clamp(0.0, 0.995);
+                }
+                if let Some(v) = obj.get("y").and_then(Value::as_f64) {
+                    reg.y = (v as f32).clamp(0.0, 0.995);
+                }
+                if let Some(v) = obj.get("w").and_then(Value::as_f64) {
+                    reg.w = (v as f32).clamp(0.004, 1.0);
+                }
+                if let Some(v) = obj.get("h").and_then(Value::as_f64) {
+                    reg.h = (v as f32).clamp(0.004, 1.0);
+                }
+                if let Some(v) = obj.get("feather").and_then(Value::as_f64) {
+                    reg.feather = (v as f32).clamp(0.001, 0.08);
+                }
+                if let Some(m) = obj.get("mode").and_then(Value::as_str) {
+                    reg.mode = DelogoMode::from_name(m);
+                }
+                regions.push(reg);
+            }
+            Some(regions)
+        }
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(McpToolError::InvalidArg {
+                name: "delogos",
+                message: "'delogos' must be an array of delogo region objects".to_string(),
+            });
+        }
+    };
+
     // Support both nested `delogo: { enabled, x, y, w, h, feather, mode }` and flat `delogo_*` args.
     let delogo_obj = args.get("delogo").and_then(Value::as_object);
     let delogo_enabled = delogo_obj
@@ -5366,13 +5427,13 @@ fn tool_set_effects(
         || delogo_feather.is_some()
         || delogo_mode.is_some();
 
-    mutate_active(host, draft_token, "Set GPU effects", |project, _| {
+    let delogo_count = mutate_active(host, draft_token, "Set GPU effects", |project, _| {
         let Some(clip) = project.clip_mut(&clip_id) else {
             return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
         };
         if clear {
             clip.effects = None;
-            return Ok((true, ()));
+            return Ok((true, 0usize));
         }
         let fx = clip.effects.get_or_insert_with(ClipEffects::default);
         if let Some(v) = rotation_deg {
@@ -5399,8 +5460,10 @@ fn tool_set_effects(
         if let Some(v) = chroma_soft {
             fx.chroma_key_softness = v;
         }
-        if delogo_enabled == Some(false) {
-            fx.delogo = None;
+        if let Some(ref regions) = delogos_list {
+            fx.set_delogos(regions);
+        } else if delogo_enabled == Some(false) {
+            fx.set_delogos(&[]);
         } else if delogo_enabled == Some(true) || has_delogo_geom {
             let region = fx.delogo.get_or_insert_with(DelogoRegion::default);
             if let Some(v) = delogo_x {
@@ -5422,15 +5485,17 @@ fn tool_set_effects(
                 region.mode = m;
             }
         }
+        let count = fx.all_delogos().len();
         if fx.is_identity() {
             clip.effects = None;
         }
-        Ok((true, ()))
+        Ok((true, count))
     })?;
 
     Ok(ToolResult::json(&json!({
         "clip_id": clip_id.as_str(),
         "updated": true,
+        "delogo_count": delogo_count,
     })))
 }
 

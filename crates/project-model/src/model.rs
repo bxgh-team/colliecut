@@ -532,6 +532,38 @@ fn default_delogo_feather() -> f32 {
     0.012
 }
 
+/// Custom compact serde for up to 3 extra Delogo regions stored inline (`Copy`, zero heap alloc)
+/// while serializing cleanly as a JSON array `[ ... ]` and omitting when empty.
+mod serde_extra_delogos {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::DelogoRegion;
+
+    pub fn is_empty(arr: &[Option<DelogoRegion>; 3]) -> bool {
+        arr.iter().all(Option::is_none)
+    }
+
+    pub fn serialize<S>(arr: &[Option<DelogoRegion>; 3], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let active: Vec<DelogoRegion> = arr.iter().filter_map(|&r| r).collect();
+        active.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[Option<DelogoRegion>; 3], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let items = Vec::<DelogoRegion>::deserialize(deserializer)?;
+        let mut out = [None; 3];
+        for (slot, item) in out.iter_mut().zip(items.into_iter().take(3)) {
+            *slot = Some(item);
+        }
+        Ok(out)
+    }
+}
+
 /// Creative WGSL GPU effects applied per visual clip in preview and export.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClipEffects {
@@ -559,9 +591,16 @@ pub struct ClipEffects {
     /// Edge feather softness in `[0.01, 0.4]`.
     #[serde(default = "default_chroma_softness")]
     pub chroma_key_softness: f32,
-    /// Optional real-time GPU watermark / logo removal region in source UV space.
+    /// Primary real-time GPU watermark / logo removal region in source UV space.
     #[serde(default)]
     pub delogo: Option<DelogoRegion>,
+    /// Additional simultaneous GPU watermark / logo removal regions (up to 3 extra, 4 total).
+    #[serde(
+        default,
+        skip_serializing_if = "serde_extra_delogos::is_empty",
+        with = "serde_extra_delogos"
+    )]
+    pub extra_delogos: [Option<DelogoRegion>; 3],
 }
 
 impl Default for ClipEffects {
@@ -576,11 +615,37 @@ impl Default for ClipEffects {
             chroma_key_tolerance: default_chroma_tolerance(),
             chroma_key_softness: default_chroma_softness(),
             delogo: None,
+            extra_delogos: [None; 3],
         }
     }
 }
 
 impl ClipEffects {
+    /// Returns all configured Delogo regions (primary + extras, capped at 4 GPU slots).
+    pub fn all_delogos(&self) -> Vec<DelogoRegion> {
+        let mut out = Vec::with_capacity(4);
+        if let Some(primary) = self.delogo {
+            out.push(primary);
+        }
+        for &extra in &self.extra_delogos {
+            if let Some(r) = extra
+                && out.len() < 4
+            {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// Sets up to 4 simultaneous Delogo regions (first goes to `delogo`, remaining to `extra_delogos`).
+    pub fn set_delogos(&mut self, regions: &[DelogoRegion]) {
+        self.delogo = regions.first().copied();
+        self.extra_delogos = [None; 3];
+        for (slot, &r) in self.extra_delogos.iter_mut().zip(regions.iter().skip(1).take(3)) {
+            *slot = Some(r);
+        }
+    }
+
     pub fn is_identity(&self) -> bool {
         self.rotation_deg.abs() < 1e-4
             && self.vignette <= 1e-4
@@ -588,6 +653,7 @@ impl ClipEffects {
             && self.corner_radius <= 1e-4
             && !self.chroma_key_enabled
             && self.delogo.is_none()
+            && self.extra_delogos.iter().all(Option::is_none)
     }
 }
 

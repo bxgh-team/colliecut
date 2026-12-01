@@ -530,10 +530,15 @@ fn resolve_clip_effects_and_pipeline(
         ];
         fx.chroma_key_tolerance = e.chroma_key_tolerance;
         fx.chroma_key_softness = e.chroma_key_softness;
-        if let Some(d) = e.delogo {
+        let regions = e.all_delogos();
+        if let Some(d) = regions.first() {
             fx.delogo_mode = d.mode.shader_id();
             fx.delogo_rect = [d.x, d.y, d.w, d.h];
             fx.delogo_feather = d.feather;
+        }
+        for (i, d) in regions.iter().skip(1).take(3).enumerate() {
+            fx.extra_delogo_rects[i] = [d.x, d.y, d.w, d.h];
+            fx.extra_delogo_params[i] = [d.mode.shader_id() as f32, d.feather, 0.0, 0.0];
         }
     }
 

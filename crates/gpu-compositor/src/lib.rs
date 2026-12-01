@@ -188,6 +188,10 @@ pub struct LayerEffects {
     pub delogo_rect: [f32; 4],
     /// Delogo edge feather width in normalized UV space `[0.0, 0.08]`.
     pub delogo_feather: f32,
+    /// Up to 3 additional simultaneous Delogo rectangles `[x, y, w, h]`.
+    pub extra_delogo_rects: [[f32; 4]; 3],
+    /// Mode (`0..3` as `f32`) and feather `[0.001..0.08]` for each of the 3 extra slots: `[mode, feather, 0, 0]`.
+    pub extra_delogo_params: [[f32; 4]; 3],
 }
 
 impl Default for LayerEffects {
@@ -208,6 +212,8 @@ impl Default for LayerEffects {
             delogo_mode: 0,
             delogo_rect: [0.0; 4],
             delogo_feather: 0.012,
+            extra_delogo_rects: [[0.0; 4]; 3],
+            extra_delogo_params: [[0.0; 4]; 3],
         }
     }
 }
@@ -354,6 +360,9 @@ struct LayerUniforms {
     delogo_y: f32,
     delogo_w: f32,
     delogo_h: f32,
+
+    extra_delogo_rects: [[f32; 4]; 3],
+    extra_delogo_params: [[f32; 4]; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1284,6 +1293,24 @@ impl GpuCompositor {
                 delogo_y: fx.delogo_rect[1].clamp(0.0, 0.995),
                 delogo_w: fx.delogo_rect[2].clamp(0.004, 1.0),
                 delogo_h: fx.delogo_rect[3].clamp(0.004, 1.0),
+                extra_delogo_rects: std::array::from_fn(|i| {
+                    let r = fx.extra_delogo_rects[i];
+                    [
+                        r[0].clamp(0.0, 0.995),
+                        r[1].clamp(0.0, 0.995),
+                        r[2].clamp(0.004, 1.0),
+                        r[3].clamp(0.004, 1.0),
+                    ]
+                }),
+                extra_delogo_params: std::array::from_fn(|i| {
+                    let p = fx.extra_delogo_params[i];
+                    [
+                        p[0].clamp(0.0, 3.0),
+                        p[1].clamp(0.001, 0.08),
+                        0.0,
+                        0.0,
+                    ]
+                }),
             };
 
             let slot = &self.layer_slots[slot_idx];
@@ -1418,7 +1445,7 @@ mod tests {
 
     #[test]
     fn layer_uniforms_matches_wgsl_16_byte_alignment() {
-        assert_eq!(std::mem::size_of::<LayerUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<LayerUniforms>(), 240);
         assert_eq!(std::mem::size_of::<LayerUniforms>() % 16, 0);
     }
 }

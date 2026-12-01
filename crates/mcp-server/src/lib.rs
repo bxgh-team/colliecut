@@ -21,9 +21,10 @@ pub use protocol::{
 };
 pub use stdio::{run_stdio_bridge_to_http, run_stdio_cli, run_stdio_with_host};
 pub use storyboard::{
-    CompiledBeatSummary, StoryboardBeat, StoryboardBgm, StoryboardCaptions,
-    StoryboardCompileReport, StoryboardDelogo, StoryboardShot, StoryboardSpec, StoryboardTitle,
-    StoryboardTransition, StoryboardTtsConfig, compile_storyboard_into_project,
+    CompiledBeatSummary, StoryboardBeat, StoryboardBgm, StoryboardCaptions, StoryboardChromaKey,
+    StoryboardCompileReport, StoryboardDelogo, StoryboardOverlay, StoryboardSfx, StoryboardShot,
+    StoryboardSpec, StoryboardTitle, StoryboardTransition, StoryboardTtsConfig,
+    compile_storyboard_into_project,
 };
 pub use studio::{
     MultiAgentStudioReport, StudioRole, StudioStepReport, run_multi_agent_studio,
