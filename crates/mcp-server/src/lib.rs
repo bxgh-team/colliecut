@@ -9,6 +9,7 @@ pub mod protocol;
 pub mod stdio;
 pub mod storyboard;
 pub mod studio;
+pub mod surgical;
 pub mod tools;
 
 pub use base64::encode_base64;
@@ -28,6 +29,11 @@ pub use storyboard::{
 };
 pub use studio::{
     MultiAgentStudioReport, StudioRole, StudioStepReport, run_multi_agent_studio,
+};
+pub use surgical::{
+    ClipPatchResult, ClipPatchSpec, WatchFocusSignal, apply_clip_patch,
+    first_changed_clip_start_us, focus_sidecar_path, inspect_project_at, read_focus_sidecar,
+    write_focus_sidecar,
 };
 pub use tools::{
     AgentPresenceEvent, ExportJobStatus, HostState, McpToolError, PlaybackCommand,

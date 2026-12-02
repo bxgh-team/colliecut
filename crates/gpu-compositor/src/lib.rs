@@ -168,6 +168,8 @@ pub struct LayerEffects {
     pub grain_seed: f32,
     /// Normalized rounded-corner PiP radius `[0.0, 0.5]`.
     pub corner_radius: f32,
+    /// Normalized radial Gaussian blur strength `[0.0, 1.0]` (`0.0` = sharp/off).
+    pub blur_radius: f32,
     /// Blend intensity for active 3D LUT `[0.0, 1.0]`.
     pub lut_intensity: f32,
     /// Enables green/blue/custom color Chroma Key matting.
@@ -202,6 +204,7 @@ impl Default for LayerEffects {
             film_grain: 0.0,
             grain_seed: 0.0,
             corner_radius: 0.0,
+            blur_radius: 0.0,
             lut_intensity: 1.0,
             chroma_key_enabled: false,
             chroma_key_rgb: [0.0, 0.694, 0.251],
@@ -363,6 +366,8 @@ struct LayerUniforms {
 
     extra_delogo_rects: [[f32; 4]; 3],
     extra_delogo_params: [[f32; 4]; 3],
+    /// `[blur_radius, 0, 0, 0]` — 16-byte aligned WGSL blur controls.
+    blur_params: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1311,6 +1316,7 @@ impl GpuCompositor {
                         0.0,
                     ]
                 }),
+                blur_params: [fx.blur_radius.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
             };
 
             let slot = &self.layer_slots[slot_idx];
@@ -1445,7 +1451,7 @@ mod tests {
 
     #[test]
     fn layer_uniforms_matches_wgsl_16_byte_alignment() {
-        assert_eq!(std::mem::size_of::<LayerUniforms>(), 240);
+        assert_eq!(std::mem::size_of::<LayerUniforms>(), 256);
         assert_eq!(std::mem::size_of::<LayerUniforms>() % 16, 0);
     }
 }

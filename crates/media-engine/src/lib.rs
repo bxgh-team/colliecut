@@ -9,8 +9,8 @@ pub mod waveform;
 
 pub use decoder::{DecodeBackend, DecodedFrame, PixelLayout, VideoDecoder};
 pub use exporter::{
-    ExportCodec, ExportConfig, ExportError, ExportQuality, ExportReport, export_clip,
-    select_lgpl_encoder,
+    ExportCodec, ExportConfig, ExportError, ExportQuality, ExportReport, concat_mp4_segments,
+    export_clip, select_lgpl_encoder,
 };
 pub use image_loader::{RgbaFrame, is_image_extension, load_image_rgba};
 pub use probe::{ColorSpace, MediaError, MediaProbeInfo, ProbeInfo, probe_file, probe_media};

@@ -1592,6 +1592,72 @@ fn render_effects_section(
         },
     );
 
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        match lang {
+            Lang::ZhCn => "背景/柔焦模糊",
+            Lang::En => "Soft Blur",
+        },
+        &mut fx.blur_radius,
+        0.0..=1.0,
+        "",
+        "Adjust Soft Blur",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut e = c.effects.unwrap_or_default();
+                e.blur_radius = v.clamp(0.0, 1.0);
+                c.effects = (!e.is_identity()).then_some(e);
+            }
+        },
+    );
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(match lang {
+                Lang::ZhCn => "画幅适配",
+                Lang::En => "Frame Fit",
+            })
+            .size(11.0)
+            .color(theme::TEXT_MUTED),
+        );
+        for (mode, label) in [
+            (
+                project_model::FitMode::Fit,
+                match lang {
+                    Lang::ZhCn => "适应",
+                    Lang::En => "Fit",
+                },
+            ),
+            (
+                project_model::FitMode::Fill,
+                match lang {
+                    Lang::ZhCn => "满屏",
+                    Lang::En => "Fill",
+                },
+            ),
+            (
+                project_model::FitMode::ContainBlurredBg,
+                match lang {
+                    Lang::ZhCn => "模糊底防裁切",
+                    Lang::En => "Blurred BG",
+                },
+            ),
+        ] {
+            if ui.selectable_label(fx.fit_mode == mode, label).clicked() && fx.fit_mode != mode {
+                let cid = clip_id.clone();
+                state.commit_edit("Change Frame Fit Mode", |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut e = c.effects.unwrap_or_default();
+                        e.fit_mode = mode;
+                        c.effects = (!e.is_identity()).then_some(e);
+                    }
+                });
+            }
+        }
+    });
+
     let mut chroma_on = fx.chroma_key_enabled;
     if ui
         .checkbox(&mut chroma_on, tr(lang, TextKey::ChromaKeyToggle))

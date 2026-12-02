@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use audio_engine::{
     apply_dialogue_ducking, decode_audio_48k_stereo, normalize_project_loudness,
@@ -22,10 +21,7 @@ use project_model::{
     Project, Rgba, TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove,
 };
 use serde::{Deserialize, Serialize};
-use speech_engine::{
-    TtsProvider, TtsRequest, default_tts_output_path, synthesize_tts,
-    write_canonical_wav_48k_stereo,
-};
+use speech_engine::{TtsProvider, TtsRequest, synthesize_tts, write_canonical_wav_48k_stereo};
 
 /// Top-level declarative storyboard document compiled into a CollieCut [`Project`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +293,11 @@ pub struct StoryboardShot {
     #[serde(default)]
     pub corner_radius: Option<f32>,
     #[serde(default)]
+    pub blur_radius: Option<f32>,
+    /// Canvas framing mode: `"fit"`, `"fill"`, or `"contain_blurred_bg"`.
+    #[serde(default)]
+    pub fit_mode: Option<String>,
+    #[serde(default)]
     pub rotation_deg: Option<f32>,
     #[serde(default)]
     pub delogo: Option<StoryboardDelogo>,
@@ -347,6 +348,11 @@ pub struct StoryboardOverlay {
     pub opacity: Option<f32>,
     #[serde(default)]
     pub corner_radius: Option<f32>,
+    #[serde(default)]
+    pub blur_radius: Option<f32>,
+    /// Canvas framing mode: `"fit"`, `"fill"`, or `"contain_blurred_bg"`.
+    #[serde(default)]
+    pub fit_mode: Option<String>,
     #[serde(default)]
     pub rotation_deg: Option<f32>,
     #[serde(default)]
@@ -459,10 +465,55 @@ pub struct StoryboardCompileReport {
     pub title_count: usize,
     pub overlay_count: usize,
     pub sfx_count: usize,
+    #[serde(default)]
+    pub tts_cache_hits: usize,
+    #[serde(default)]
+    pub tts_cache_misses: usize,
     pub normalized_lufs: Option<f64>,
     #[serde(default)]
     pub warnings: Vec<String>,
     pub beats: Vec<CompiledBeatSummary>,
+}
+
+/// Deterministic 128-bit FNV-1a content-addressed cache key for synthesized TTS beats.
+#[allow(clippy::too_many_arguments)]
+fn tts_content_cache_key(
+    provider: TtsProvider,
+    plugin_id: Option<&str>,
+    voice: &str,
+    speed: f32,
+    instruct: Option<&str>,
+    ref_audio: Option<&Path>,
+    cloud_model: Option<&str>,
+    text: &str,
+) -> String {
+    fn fnv_mix(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h.wrapping_mul(0x100000001b3)
+    }
+    let parts: [String; 8] = [
+        format!("{provider:?}"),
+        plugin_id.unwrap_or("").trim().to_string(),
+        voice.trim().to_string(),
+        format!("{}", (speed * 1000.0).round() as i32),
+        instruct.unwrap_or("").trim().to_string(),
+        ref_audio
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        cloud_model.unwrap_or("").trim().to_string(),
+        text.trim().to_string(),
+    ];
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (i, p) in parts.iter().enumerate() {
+        h1 = fnv_mix(h1, p.as_bytes());
+        h2 = fnv_mix(h2 ^ ((i as u64).wrapping_mul(0x9e3779b97f4a7c15)), p.as_bytes());
+    }
+    format!("{h1:016x}{h2:016x}")
 }
 
 fn parse_provider(raw: &str) -> Result<TtsProvider, String> {
@@ -850,9 +901,11 @@ pub fn compile_storyboard_into_project(
     let a2_id = project.audio_tracks[1].id.clone();
     let a3_id = project.audio_tracks[2].id.clone();
     let a4_id = project.audio_tracks[3].id.clone();
-    let sfx_cache_dir = tts_cache_dir
+    let effective_tts_cache_dir = tts_cache_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::temp_dir().join("colliecut_storyboard_sfx"));
+        .unwrap_or_else(|| std::env::temp_dir().join("colliecut_tts_cache"));
+    let _ = std::fs::create_dir_all(&effective_tts_cache_dir);
+    let sfx_cache_dir = effective_tts_cache_dir.clone();
 
     let any_vo = spec
         .beats
@@ -885,6 +938,8 @@ pub fn compile_storyboard_into_project(
 
     let mut shot_count = 0usize;
     let mut voiceover_count = 0usize;
+    let mut tts_cache_hits = 0usize;
+    let mut tts_cache_misses = 0usize;
     let mut delogo_count = 0usize;
     let mut title_count = 0usize;
     let mut overlay_count = 0usize;
@@ -911,16 +966,6 @@ pub fn compile_storyboard_into_project(
             })
         {
             let vo_start_us = beat_start_us.saturating_add(lead_pad_us);
-            let output_path = match tts_cache_dir {
-                Some(dir) => {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    dir.join(format!("sb_beat{}_{ts}.wav", idx + 1))
-                }
-                None => default_tts_output_path(vo_text),
-            };
             let voice = vo_spec
                 .voice()
                 .map(str::to_string)
@@ -944,35 +989,78 @@ pub fn compile_storyboard_into_project(
                 .as_deref()
                 .map(|p| resolve_media_path(p, base_dir));
 
-            let req = TtsRequest {
-                text: vo_text.to_string(),
-                provider: default_provider,
-                voice,
+            let cache_key = tts_content_cache_key(
+                default_provider,
+                spec.tts.plugin_id.as_deref(),
+                &voice,
                 speed,
-                output_path,
-                cloud_base_url: spec.tts.base_url.clone(),
-                cloud_api_key: spec.tts.api_key.clone(),
-                cloud_model: spec.tts.model.clone(),
-                plugin_id: spec.tts.plugin_id.clone(),
-                instruct,
-                reference_audio: ref_audio,
+                instruct.as_deref(),
+                ref_audio.as_deref(),
+                spec.tts.model.as_deref(),
+                vo_text,
+            );
+            let output_path = effective_tts_cache_dir.join(format!("tts_{cache_key}.wav"));
+            let transcript_cache_path =
+                effective_tts_cache_dir.join(format!("tts_{cache_key}.transcript.json"));
+
+            let cached_hit = if output_path.is_file()
+                && std::fs::metadata(&output_path)
+                    .map(|m| m.len() > 64)
+                    .unwrap_or(false)
+                && transcript_cache_path.is_file()
+            {
+                std::fs::read_to_string(&transcript_cache_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<project_model::Transcript>(&s).ok())
+                    .and_then(|tr| {
+                        probe_media(&output_path).ok().map(|probed| (probed, tr))
+                    })
+            } else {
+                None
             };
-            let tts_out = synthesize_tts(&req)
-                .map_err(|e| format!("beat #{} TTS synthesis failed: {e}", idx + 1))?;
-            let probed = probe_media(&tts_out.path)
-                .map_err(|e| format!("beat #{} failed to probe TTS wav: {e}", idx + 1))?;
-            let vo_name = tts_out
-                .path
+
+            let (final_wav_path, probed, transcript, vo_dur_us) =
+                if let Some((probed, tr)) = cached_hit {
+                    tts_cache_hits += 1;
+                    let dur_us = probed.duration_us.max(200_000);
+                    (output_path, probed, tr, dur_us)
+                } else {
+                    let req = TtsRequest {
+                        text: vo_text.to_string(),
+                        provider: default_provider,
+                        voice,
+                        speed,
+                        output_path: output_path.clone(),
+                        cloud_base_url: spec.tts.base_url.clone(),
+                        cloud_api_key: spec.tts.api_key.clone(),
+                        cloud_model: spec.tts.model.clone(),
+                        plugin_id: spec.tts.plugin_id.clone(),
+                        instruct,
+                        reference_audio: ref_audio,
+                    };
+                    let tts_out = synthesize_tts(&req)
+                        .map_err(|e| format!("beat #{} TTS synthesis failed: {e}", idx + 1))?;
+                    let probed = probe_media(&tts_out.path)
+                        .map_err(|e| format!("beat #{} failed to probe TTS wav: {e}", idx + 1))?;
+                    if let Ok(json_tr) = serde_json::to_string(&tts_out.transcript) {
+                        let _ = std::fs::write(&transcript_cache_path, json_tr);
+                    }
+                    tts_cache_misses += 1;
+                    let dur_us = tts_out.duration_us.max(probed.duration_us);
+                    (tts_out.path, probed, tts_out.transcript, dur_us)
+                };
+
+            let vo_name = final_wav_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("beat_{}_vo.wav", idx + 1));
             let vo_asset = MediaAsset {
                 id: AssetId::new(),
-                path: tts_out.path.to_string_lossy().into_owned(),
+                path: final_wav_path.to_string_lossy().into_owned(),
                 relative_path: None,
                 name: vo_name,
                 kind: probed.kind,
-                duration_us: tts_out.duration_us.max(probed.duration_us),
+                duration_us: vo_dur_us,
                 width: probed.width,
                 height: probed.height,
                 fps: probed.fps,
@@ -980,20 +1068,25 @@ pub fn compile_storyboard_into_project(
             };
             let vo_asset_id = vo_asset.id.clone();
             project.assets.push(vo_asset);
-            project.set_asset_transcript(vo_asset_id.clone(), tts_out.transcript);
+            project.set_asset_transcript(vo_asset_id.clone(), transcript);
             let inserted = project.insert_asset_at(&vo_asset_id, Some(&a2_id), vo_start_us);
             if inserted.is_empty() {
                 return Err(format!("beat #{} failed to place TTS clip on A2", idx + 1));
+            }
+            if let Some(vo_cid) = inserted.first()
+                && let Some(vc) = project.clip_mut(vo_cid)
+            {
+                vc.captioned = true;
             }
             voiceover_count += 1;
 
             let min_dur_us = beat.duration.map(secs_to_us).unwrap_or(0);
             let natural_us = lead_pad_us
-                .saturating_add(tts_out.duration_us)
+                .saturating_add(vo_dur_us)
                 .saturating_add(tail_breath_us);
             (
                 Some(us_to_secs(vo_start_us)),
-                Some(us_to_secs(tts_out.duration_us)),
+                Some(us_to_secs(vo_dur_us)),
                 natural_us.max(min_dur_us).max(200_000),
             )
         } else {
@@ -1114,6 +1207,20 @@ pub fn compile_storyboard_into_project(
                 }
                 if let Some(v) = shot.corner_radius {
                     fx.corner_radius = v.clamp(0.0, 0.5);
+                }
+                if let Some(v) = shot.blur_radius {
+                    fx.blur_radius = v.clamp(0.0, 1.0);
+                }
+                if let Some(ref fm) = shot.fit_mode {
+                    if let Some(parsed) = project_model::FitMode::from_str_loose(fm) {
+                        fx.fit_mode = parsed;
+                    } else {
+                        warnings.push(format!(
+                            "beat #{} shot #{}: unknown fit_mode '{fm}' (use fit, fill, or contain_blurred_bg)",
+                            idx + 1,
+                            s_idx + 1
+                        ));
+                    }
                 }
                 if let Some(v) = shot.rotation_deg {
                     fx.rotation_deg = v;
@@ -1511,6 +1618,8 @@ pub fn compile_storyboard_into_project(
         title_count,
         overlay_count,
         sfx_count,
+        tts_cache_hits,
+        tts_cache_misses,
         normalized_lufs,
         warnings,
         beats: beat_summaries,
@@ -1520,6 +1629,73 @@ pub fn compile_storyboard_into_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn tts_content_cache_hits_on_unchanged_voiceover_in_zero_synthesis() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_tts_cache_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("still.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([24, 30, 48, 255]))
+            .save(&img_path)
+            .unwrap();
+
+        let text = "中国摇滚排行榜前五缓存测试";
+        let key = tts_content_cache_key(
+            TtsProvider::LocalSystem,
+            None,
+            "auto",
+            1.0,
+            None,
+            None,
+            None,
+            text,
+        );
+        let wav_path = dir.join(format!("tts_{key}.wav"));
+        let tr_path = dir.join(format!("tts_{key}.transcript.json"));
+        let pcm = vec![0.05_f32; 48_000 * 2 * 2]; // 2.0s stereo 48kHz
+        write_canonical_wav_48k_stereo(&wav_path, &pcm).unwrap();
+        let tr = project_model::Transcript {
+            language: "zh".to_string(),
+            words: vec![project_model::TranscriptWord {
+                text: text.to_string(),
+                start_us: 0,
+                end_us: 2_000_000,
+            }],
+        };
+        std::fs::write(&tr_path, serde_json::to_string(&tr).unwrap()).unwrap();
+
+        let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "CacheHitTest",
+            "aspect": "16:9",
+            "fps": 30,
+            "normalize_lufs": null,
+            "beats": [{
+                "voiceover": text,
+                "shots": [{ "path": img_path.to_string_lossy(), "fit_mode": "contain_blurred_bg" }]
+            }]
+        }))
+        .unwrap();
+
+        let mut proj = Project::new("CacheHitTest");
+        let rep = compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir))
+            .expect("cached beat compiles without invoking TTS engine");
+        assert_eq!(rep.tts_cache_hits, 1);
+        assert_eq!(rep.tts_cache_misses, 0);
+        assert_eq!(rep.voiceover_count, 1);
+        assert!(proj.clips.iter().any(|c| c.kind == ClipKind::Audio && c.captioned));
+        assert!(proj.clips.iter().any(|c| {
+            c.effects
+                .is_some_and(|fx| fx.fit_mode == project_model::FitMode::ContainBlurredBg)
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn storyboard_spec_deserializes_with_defaults_and_delogo() {
@@ -1634,6 +1810,8 @@ mod tests {
                         vignette: Some(0.15),
                         film_grain: None,
                         corner_radius: None,
+                        blur_radius: None,
+                        fit_mode: None,
                         rotation_deg: None,
                         delogo: Some(StoryboardDelogo {
                             x: 0.6,
@@ -1679,6 +1857,8 @@ mod tests {
                         vignette: None,
                         film_grain: None,
                         corner_radius: None,
+                        blur_radius: None,
+                        fit_mode: None,
                         rotation_deg: None,
                         delogo: None,
                         delogos: vec![],

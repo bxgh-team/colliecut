@@ -1334,6 +1334,255 @@ where
     })
 }
 
+fn path_to_cstr(path: &std::path::Path) -> Result<CString, ExportError> {
+    CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
+        ExportError::EncodeFailed(format!("path contains interior NUL: '{}'", path.display()))
+    })
+}
+
+/// RAII wrapper for an input `AVFormatContext*` opened for lossless segment remuxing.
+struct OwnedInputContext {
+    ptr: *mut ffi::AVFormatContext,
+}
+
+impl OwnedInputContext {
+    fn open(path: &std::path::Path) -> Result<Self, ExportError> {
+        let path_c = path_to_cstr(path)?;
+        let mut ptr: *mut ffi::AVFormatContext = ptr::null_mut();
+        let ret = unsafe {
+            ffi::avformat_open_input(&mut ptr, path_c.as_ptr(), ptr::null(), ptr::null_mut())
+        };
+        if ret < 0 || ptr.is_null() {
+            return Err(ExportError::EncodeFailed(format!(
+                "avformat_open_input failed for '{}': {}",
+                path.display(),
+                ffmpeg_err(ret)
+            )));
+        }
+        let guard = Self { ptr };
+        let info_ret = unsafe { ffi::avformat_find_stream_info(guard.ptr, ptr::null_mut()) };
+        if info_ret < 0 {
+            return Err(ExportError::EncodeFailed(format!(
+                "avformat_find_stream_info failed for '{}': {}",
+                path.display(),
+                ffmpeg_err(info_ret)
+            )));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for OwnedInputContext {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                ffi::avformat_close_input(&mut self.ptr);
+            }
+        }
+    }
+}
+
+/// Losslessly concatenates homogeneous MP4 segment files (produced by [`export_clip`] with
+/// identical codec, dimensions, fps, and 48 kHz stereo AAC) into `output_path` via pure
+/// strict-LGPL `libavformat` packet-copy remuxing with `+faststart` and zero re-encoding.
+pub fn concat_mp4_segments(
+    segment_paths: &[PathBuf],
+    output_path: &std::path::Path,
+) -> Result<u64, ExportError> {
+    if segment_paths.is_empty() {
+        return Err(ExportError::EncodeFailed(
+            "concat_mp4_segments requires at least one segment".to_string(),
+        ));
+    }
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if segment_paths.len() == 1 {
+        std::fs::copy(&segment_paths[0], output_path)?;
+        return Ok(std::fs::metadata(output_path)?.len());
+    }
+
+    ensure_ffmpeg_init().map_err(|e| ExportError::EncodeFailed(format!("ffmpeg init failed: {e}")))?;
+
+    let first = OwnedInputContext::open(&segment_paths[0])?;
+    let out_path_c = path_to_cstr(output_path)?;
+    let mut out_ctx = OwnedFormatContext::alloc_mp4(&out_path_c)?;
+
+    let mut out_stream_tbs: Vec<ffi::AVRational> = Vec::new();
+    let mut out_media_types: Vec<ffi::AVMediaType> = Vec::new();
+
+    unsafe {
+        let nb = (*first.ptr).nb_streams as usize;
+        for i in 0..nb {
+            let in_st = *(*first.ptr).streams.add(i);
+            let codecpar = (*in_st).codecpar;
+            let mtype = (*codecpar).codec_type;
+            if mtype != ffi::AVMediaType::AVMEDIA_TYPE_VIDEO
+                && mtype != ffi::AVMediaType::AVMEDIA_TYPE_AUDIO
+            {
+                continue;
+            }
+            let out_st = ffi::avformat_new_stream(out_ctx.as_mut_ptr(), ptr::null());
+            if out_st.is_null() {
+                return Err(ExportError::EncodeFailed(
+                    "avformat_new_stream failed during concat".to_string(),
+                ));
+            }
+            let cp = ffi::avcodec_parameters_copy((*out_st).codecpar, codecpar);
+            if cp < 0 {
+                return Err(ExportError::EncodeFailed(format!(
+                    "avcodec_parameters_copy failed: {}",
+                    ffmpeg_err(cp)
+                )));
+            }
+            (*(*out_st).codecpar).codec_tag = 0;
+            (*out_st).time_base = (*in_st).time_base;
+            out_media_types.push(mtype);
+            out_stream_tbs.push((*out_st).time_base);
+        }
+    }
+    drop(first);
+
+    out_ctx.open_io(&out_path_c)?;
+
+    unsafe {
+        let mut opts: *mut ffi::AVDictionary = ptr::null_mut();
+        let k = c"movflags";
+        let v = c"+faststart";
+        let _ = ffi::av_dict_set(&mut opts, k.as_ptr(), v.as_ptr(), 0);
+        let hdr = ffi::avformat_write_header(out_ctx.as_mut_ptr(), &mut opts);
+        if !opts.is_null() {
+            ffi::av_dict_free(&mut opts);
+        }
+        if hdr < 0 {
+            return Err(ExportError::EncodeFailed(format!(
+                "concat avformat_write_header failed: {}",
+                ffmpeg_err(hdr)
+            )));
+        }
+        // Read back the actual muxer-assigned output time_bases after write_header.
+        for (idx, tb) in out_stream_tbs.iter_mut().enumerate() {
+            let out_st = *(*out_ctx.as_mut_ptr()).streams.add(idx);
+            *tb = (*out_st).time_base;
+        }
+    }
+
+    let n_out = out_stream_tbs.len();
+    let mut stream_offsets: Vec<i64> = vec![0; n_out];
+    let mut last_dts: Vec<Option<i64>> = vec![None; n_out];
+    let mut packet = OwnedPacket::new()?;
+
+    for seg_path in segment_paths {
+        let inp = OwnedInputContext::open(seg_path)?;
+        // Map input stream index -> output stream index by media type.
+        let mut in_to_out: Vec<Option<(usize, ffi::AVRational)>> = Vec::new();
+        unsafe {
+            let nb = (*inp.ptr).nb_streams as usize;
+            for i in 0..nb {
+                let in_st = *(*inp.ptr).streams.add(i);
+                let mtype = (*(*in_st).codecpar).codec_type;
+                let mapped = out_media_types
+                    .iter()
+                    .position(|&mt| mt == mtype)
+                    .map(|oidx| (oidx, (*in_st).time_base));
+                in_to_out.push(mapped);
+            }
+        }
+
+        let mut seg_max_end: Vec<i64> = stream_offsets.clone();
+        let mut seg_first_dts: Vec<Option<i64>> = vec![None; n_out];
+
+        loop {
+            let r = unsafe { ffi::av_read_frame(inp.ptr, packet.as_mut_ptr()) };
+            if r == ffi::AVERROR_EOF {
+                break;
+            }
+            if r < 0 {
+                return Err(ExportError::EncodeFailed(format!(
+                    "concat av_read_frame failed for '{}': {}",
+                    seg_path.display(),
+                    ffmpeg_err(r)
+                )));
+            }
+
+            unsafe {
+                let pkt = packet.as_mut_ptr();
+                let in_idx = (*pkt).stream_index as usize;
+                if let Some((out_idx, in_tb)) = in_to_out.get(in_idx).copied().flatten() {
+                    let out_tb = out_stream_tbs[out_idx];
+                    let raw_dts = if (*pkt).dts != ffi::AV_NOPTS_VALUE {
+                        (*pkt).dts
+                    } else if (*pkt).pts != ffi::AV_NOPTS_VALUE {
+                        (*pkt).pts
+                    } else {
+                        0
+                    };
+                    let raw_pts = if (*pkt).pts != ffi::AV_NOPTS_VALUE {
+                        (*pkt).pts
+                    } else {
+                        raw_dts
+                    };
+                    let raw_dur = (*pkt).duration.max(0);
+
+                    let dts_rescaled = ffi::av_rescale_q(raw_dts, in_tb, out_tb);
+                    let pts_rescaled = ffi::av_rescale_q(raw_pts, in_tb, out_tb);
+                    let dur_rescaled = ffi::av_rescale_q(raw_dur, in_tb, out_tb).max(1);
+
+                    // Normalize any negative AAC priming DTS within segment relative to 0.
+                    let base = *seg_first_dts[out_idx].get_or_insert(dts_rescaled.min(0));
+                    let mut out_dts = stream_offsets[out_idx] + (dts_rescaled - base);
+                    let mut out_pts = stream_offsets[out_idx] + (pts_rescaled - base);
+
+                    if let Some(prev) = last_dts[out_idx]
+                        && out_dts <= prev
+                    {
+                        let bump = (prev + 1) - out_dts;
+                        out_dts += bump;
+                        out_pts += bump;
+                    }
+                    if out_pts < out_dts {
+                        out_pts = out_dts;
+                    }
+
+                    last_dts[out_idx] = Some(out_dts);
+                    seg_max_end[out_idx] = seg_max_end[out_idx].max(out_pts + dur_rescaled);
+
+                    (*pkt).stream_index = out_idx as c_int;
+                    (*pkt).dts = out_dts;
+                    (*pkt).pts = out_pts;
+                    (*pkt).duration = dur_rescaled;
+                    (*pkt).pos = -1;
+
+                    let wr = ffi::av_interleaved_write_frame(out_ctx.as_mut_ptr(), pkt);
+                    if wr < 0 {
+                        ffi::av_packet_unref(pkt);
+                        return Err(ExportError::EncodeFailed(format!(
+                            "concat av_interleaved_write_frame failed: {}",
+                            ffmpeg_err(wr)
+                        )));
+                    }
+                }
+                ffi::av_packet_unref(pkt);
+            }
+        }
+
+        // Advance per-stream offsets for the next segment.
+        stream_offsets[..n_out].copy_from_slice(&seg_max_end[..n_out]);
+    }
+
+    let tr = unsafe { ffi::av_write_trailer(out_ctx.as_mut_ptr()) };
+    if tr < 0 {
+        return Err(ExportError::EncodeFailed(format!(
+            "concat av_write_trailer failed: {}",
+            ffmpeg_err(tr)
+        )));
+    }
+    out_ctx.close_io()?;
+    Ok(std::fs::metadata(output_path)?.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

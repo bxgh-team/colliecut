@@ -543,6 +543,7 @@ fn full_gui_headless_render_sweep_bilingual_compact_and_wide() {
                 chroma_key_softness: 0.10,
                 delogo: None,
                 extra_delogos: [None; 3],
+                ..Default::default()
             });
             c.color_pipeline = Some(ColorPipeline {
                 log_profile: LogProfile::AppleLog,
@@ -902,6 +903,7 @@ fn combined_phase4_to_8_stress_export_mp4() {
             chroma_key_softness: 0.10,
             delogo: None,
             extra_delogos: [None; 3],
+            ..Default::default()
         });
         c.transition_in = Some(Transition {
             kind: TransitionKind::WhipPan,

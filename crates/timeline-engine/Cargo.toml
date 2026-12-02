@@ -10,6 +10,7 @@ gpu-compositor = { path = "../gpu-compositor" }
 media-engine = { path = "../media-engine" }
 project-model = { path = "../project-model" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

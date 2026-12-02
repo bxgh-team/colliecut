@@ -21,7 +21,9 @@ use speech_engine::{
     AsrBackendKind, all_plugins, default_plugins_dir, detect_asr_backend, models_dir,
 };
 use timeline_engine::{
-    ProjectExportConfig, apply_self_critique_fixes, audit_project_visual_and_audio, export_project,
+    ProjectExportConfig, SmartExportReport, apply_self_critique_fixes,
+    audit_project_visual_and_audio, export_project, export_project_range,
+    render_resolved_offscreen_rgba, smart_export_project,
 };
 
 /// Options for [`run_build_storyboard`].
@@ -32,6 +34,8 @@ pub struct BuildStoryboardOptions {
     pub reframe: Option<AspectPreset>,
     pub critique_fix: bool,
     pub render_output: Option<PathBuf>,
+    pub smart_render: bool,
+    pub cache_dir: Option<PathBuf>,
     pub codec: ExportCodec,
     pub quality: ExportQuality,
     pub save_project_output: Option<PathBuf>,
@@ -402,6 +406,7 @@ pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, Stri
     let mut rendered_output = None;
     let mut rendered_bytes = None;
     let mut rendered_frames = None;
+    let mut smart_report: Option<SmartExportReport> = None;
     if let Some(ref out_path) = opts.render_output {
         ensure_parent_dir(out_path)?;
         let cfg = ProjectExportConfig {
@@ -411,11 +416,19 @@ pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, Stri
             use_in_out: false,
             backend: opts.backend,
         };
-        let rep = export_project(&project, &cfg, |_| {})
-            .map_err(|e| format!("storyboard render failed: {e}"))?;
-        rendered_output = Some(out_path.to_string_lossy().into_owned());
-        rendered_bytes = Some(rep.output_bytes);
-        rendered_frames = Some(rep.frames_written);
+        if opts.smart_render {
+            let srep = smart_export_project(&project, &cfg, opts.cache_dir.as_deref(), |_| {})
+                .map_err(|e| format!("storyboard smart-render failed: {e}"))?;
+            rendered_output = Some(out_path.to_string_lossy().into_owned());
+            rendered_bytes = Some(srep.output_bytes);
+            smart_report = Some(srep);
+        } else {
+            let rep = export_project(&project, &cfg, |_| {})
+                .map_err(|e| format!("storyboard render failed: {e}"))?;
+            rendered_output = Some(out_path.to_string_lossy().into_owned());
+            rendered_bytes = Some(rep.output_bytes);
+            rendered_frames = Some(rep.frames_written);
+        }
     }
 
     Ok(json!({
@@ -427,10 +440,151 @@ pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, Stri
         "rendered_output": rendered_output,
         "rendered_bytes": rendered_bytes,
         "rendered_frames": rendered_frames,
+        "smart_render": smart_report,
         "srt_path": srt_path_out,
         "ass_path": ass_path_out,
         "fcpxml_path": fcpxml_path_out,
         "edl_path": edl_path_out,
+    }))
+}
+
+/// Inspects every active clip, caption, and marker at `time_s` inside `project_path`,
+/// optionally rendering the exact composited GPU frame to `frame_out`.
+pub fn run_inspect_at(
+    project_path: &Path,
+    time_s: f64,
+    frame_out: Option<&Path>,
+) -> Result<Value, String> {
+    let project = load_project(project_path)
+        .map_err(|e| format!("failed to load project '{}': {e}", project_path.display()))?
+        .project;
+    let mut info = mcp_server::inspect_project_at(&project, time_s);
+
+    if let Some(out_path) = frame_out {
+        ensure_parent_dir(out_path)?;
+        let time_us = (time_s.max(0.0) * 1_000_000.0).round() as i64;
+        let w = project.width.max(2);
+        let h = project.height.max(2);
+        let mut pool = timeline_engine::TimelineDecoderPool::new(DecodeBackend::Auto);
+        let mut compositor = gpu_compositor::GpuCompositor::new_headless()
+            .map_err(|e| format!("GPU compositor init failed: {e}"))?;
+        let resolved = pool
+            .resolve_frame_at(&project, time_us, w, h, true)
+            .map_err(|e| format!("frame resolve failed: {e}"))?;
+        let rgba = render_resolved_offscreen_rgba(&mut compositor, w, h, &resolved)
+            .map_err(|e| format!("GPU render failed: {e}"))?;
+        let img = image::RgbaImage::from_raw(w, h, rgba)
+            .ok_or_else(|| "rendered RGBA buffer size mismatch".to_string())?;
+        let ext = out_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("jpg")
+            .to_ascii_lowercase();
+        if ext == "png" {
+            img.save(out_path)
+                .map_err(|e| format!("failed to save PNG '{}': {e}", out_path.display()))?;
+        } else {
+            image::DynamicImage::ImageRgba8(img)
+                .to_rgb8()
+                .save(out_path)
+                .map_err(|e| format!("failed to save JPEG '{}': {e}", out_path.display()))?;
+        }
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("frame_output".into(), json!(out_path.to_string_lossy()));
+        }
+    }
+
+    Ok(info)
+}
+
+/// Applies a strongly-typed surgical clip patch (inline JSON or path to a JSON file) to
+/// `project_path`, saves to `save_out` (or in-place), writes `<saved>.focus.json` for live
+/// `--watch` GUI auto-seek, and returns `(report_json, saved_path, seek_us)`.
+pub fn run_patch_clip(
+    project_path: &Path,
+    patch_raw: &str,
+    save_out: Option<&Path>,
+) -> Result<(Value, PathBuf, i64), String> {
+    let json_text = if Path::new(patch_raw).is_file() {
+        std::fs::read_to_string(patch_raw)
+            .map_err(|e| format!("failed to read patch file '{patch_raw}': {e}"))?
+    } else {
+        patch_raw.to_string()
+    };
+    let patch: mcp_server::ClipPatchSpec = serde_json::from_str(&json_text)
+        .map_err(|e| format!("invalid --patch JSON: {e}"))?;
+
+    let mut project = load_project(project_path)
+        .map_err(|e| format!("failed to load project '{}': {e}", project_path.display()))?
+        .project;
+    let res = mcp_server::apply_clip_patch(&mut project, &patch)?;
+
+    let target_path = save_out.unwrap_or(project_path).to_path_buf();
+    ensure_parent_dir(&target_path)?;
+    save_project(&project, &target_path)
+        .map_err(|e| format!("failed to save patched project '{}': {e}", target_path.display()))?;
+
+    let note = patch
+        .note
+        .clone()
+        .unwrap_or_else(|| format!("patched {} ({})", res.track, res.updated_fields.join(", ")));
+    let _ = mcp_server::write_focus_sidecar(&target_path, res.seek_us, &note);
+
+    let report = json!({
+        "saved_project": target_path.to_string_lossy(),
+        "patch": res,
+    });
+    Ok((report, target_path, res.seek_us))
+}
+
+/// Parses `"START:END"` or `"START-END"` (in seconds) and renders only that range via
+/// [`export_project_range`].
+pub fn run_preview_range(
+    project_path: &Path,
+    range_raw: &str,
+    output_path: &Path,
+    quality: ExportQuality,
+) -> Result<Value, String> {
+    let sep = if range_raw.contains(':') { ':' } else { '-' };
+    let parts: Vec<&str> = range_raw.split(sep).collect();
+    if parts.len() != 2 {
+        return Err(format!(
+            "invalid --preview-range '{range_raw}' (expected START:END in seconds, e.g. 135:145)"
+        ));
+    }
+    let start_s: f64 = parts[0]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid start time in --preview-range '{range_raw}'"))?;
+    let end_s: f64 = parts[1]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid end time in --preview-range '{range_raw}'"))?;
+
+    let project = load_project(project_path)
+        .map_err(|e| format!("failed to load project '{}': {e}", project_path.display()))?
+        .project;
+    ensure_parent_dir(output_path)?;
+    let start_us = (start_s.max(0.0) * 1_000_000.0).round() as i64;
+    let end_us = (end_s.max(0.0) * 1_000_000.0).round() as i64;
+    let cfg = ProjectExportConfig {
+        output_path: output_path.to_path_buf(),
+        codec: ExportCodec::H264,
+        quality,
+        use_in_out: false,
+        backend: DecodeBackend::Auto,
+    };
+    let t0 = std::time::Instant::now();
+    let rep = export_project_range(&project, start_us, end_us, &cfg, |_| {})
+        .map_err(|e| format!("preview-range render failed: {e}"))?;
+    Ok(json!({
+        "output_path": output_path.to_string_lossy(),
+        "start_s": start_s,
+        "end_s": end_s,
+        "duration_s": (end_us.saturating_sub(start_us) as f64) / 1_000_000.0,
+        "frames": rep.frames_written,
+        "bytes": rep.output_bytes,
+        "elapsed_ms": t0.elapsed().as_millis() as u64,
     }))
 }
 

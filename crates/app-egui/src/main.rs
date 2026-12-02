@@ -11,8 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use app_egui::agent_cli::{
-    BuildStoryboardOptions, run_build_storyboard, run_contact_sheet, run_doctor, run_install_mcp,
-    run_install_skills, run_setup_tts,
+    BuildStoryboardOptions, run_build_storyboard, run_contact_sheet, run_doctor, run_inspect_at,
+    run_install_mcp, run_install_skills, run_patch_clip, run_preview_range, run_setup_tts,
 };
 use app_egui::file_dialog;
 use app_egui::headless::{
@@ -151,6 +151,34 @@ struct Cli {
     #[arg(long)]
     watch: bool,
 
+    /// Configurable GUI handoff mode for `--build` / `--patch`: `headless` (no window), `review` (compile/patch and pop open the live `--watch` review GUI without waiting for full export), or `live` (same with auto-seek).
+    #[arg(long, value_name = "MODE", default_value = "headless")]
+    gui_mode: String,
+
+    /// Optional initial playhead seek position in seconds when opening the GUI window.
+    #[arg(long, value_name = "SEC")]
+    seek: Option<f64>,
+
+    /// Inspect all active clips, captions, and markers at timestamp SEC in `--project` (combine with `--out <IMG>` to also render the exact GPU frame).
+    #[arg(long, value_name = "SEC")]
+    inspect_at: Option<f64>,
+
+    /// Surgically patch a single clip in `--project` using an inline JSON string or path to a JSON file, save, and signal any `--watch` GUI window to seek straight to the edited second.
+    #[arg(long, value_name = "JSON_OR_FILE")]
+    patch: Option<String>,
+
+    /// Fast localized preview export of a `[START:END]` second range (e.g. `135:145`) from `--project` to `--render` or `--out`.
+    #[arg(long, value_name = "START:END")]
+    preview_range: Option<String>,
+
+    /// Enable GOP/Beat-aligned Smart Segment Render caching for `--render` (unmodified segments reuse cached MP4s in 0ms; modified segments re-render and concat losslessly).
+    #[arg(long)]
+    smart_render: bool,
+
+    /// Optional custom directory for Smart Segment Render cache (`--smart-render`).
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+
     /// Run CollieCut as a stdio MCP server (bridges to running app or opens `--project` standalone).
     #[arg(long)]
     mcp: bool,
@@ -287,6 +315,7 @@ struct CollieCutApp {
     last_watch_poll: Instant,
     last_watched_path: Option<PathBuf>,
     last_watched_mtime: Option<SystemTime>,
+    last_focus_updated_ms: u128,
 }
 
 impl CollieCutApp {
@@ -294,6 +323,7 @@ impl CollieCutApp {
         cc: &eframe::CreationContext<'_>,
         initial_project: Option<PathBuf>,
         watch_enabled: bool,
+        initial_seek_s: Option<f64>,
     ) -> anyhow::Result<Self> {
         theme::configure_fonts_and_style(&cc.egui_ctx);
         let render_state = cc
@@ -331,6 +361,11 @@ impl CollieCutApp {
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
+        let initial_focus_ms = initial_watched_path
+            .as_deref()
+            .and_then(mcp_server::read_focus_sidecar)
+            .map(|sig| sig.updated_ms)
+            .unwrap_or(0);
 
         let mut app = Self {
             state,
@@ -367,7 +402,14 @@ impl CollieCutApp {
             last_watch_poll: Instant::now(),
             last_watched_path: initial_watched_path,
             last_watched_mtime: initial_watched_mtime,
+            last_focus_updated_ms: initial_focus_ms,
         };
+        if let Some(seek_s) = initial_seek_s {
+            let dur = app.state.active_project().duration_us().max(0);
+            let target_us = ((seek_s.max(0.0) * 1_000_000.0).round() as i64).clamp(0, dur);
+            app.state.playhead_us = target_us;
+            app.playback.seek(target_us);
+        }
         app.reconcile_mcp_server();
         Ok(app)
     }
@@ -390,41 +432,91 @@ impl CollieCutApp {
             self.last_watched_mtime = std::fs::metadata(&path)
                 .ok()
                 .and_then(|m| m.modified().ok());
+            self.last_focus_updated_ms = mcp_server::read_focus_sidecar(&path)
+                .map(|s| s.updated_ms)
+                .unwrap_or(0);
             return;
         }
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return;
-        };
-        let Ok(mtime) = meta.modified() else {
-            return;
-        };
-        if self.last_watched_mtime.is_some_and(|prev| mtime <= prev) {
-            return;
-        }
-        self.last_watched_mtime = Some(mtime);
 
-        match project_model::load_project(&path) {
-            Ok(loaded) => {
-                let prev_playhead = self.state.playhead_us;
-                self.state
-                    .sync_from_external_history(project_model::ProjectHistory::new(loaded.project));
-                let dur = self.state.active_project().duration_us().max(0);
-                self.state.playhead_us = prev_playhead.clamp(0, dur);
-                self.playback.seek(self.state.playhead_us);
-                self.mark_preview_pending();
-                self.mark_thumbs_pending();
-                let fname = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                self.state.status_message = Some(match self.state.lang {
-                    Lang::ZhCn => format!("已热重载最新工程：{fname}"),
-                    Lang::En => format!("Hot-reloaded project: {fname}"),
-                });
+        let focus_sig = mcp_server::read_focus_sidecar(&path)
+            .filter(|sig| sig.updated_ms > self.last_focus_updated_ms);
+
+        let project_changed = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .filter(|&mtime| self.last_watched_mtime.is_none_or(|prev| mtime > prev));
+
+        if let Some(mtime) = project_changed {
+            self.last_watched_mtime = Some(mtime);
+            match project_model::load_project(&path) {
+                Ok(loaded) => {
+                    let prev_project = self.state.active_project().clone();
+                    let prev_playhead = self.state.playhead_us;
+                    self.state
+                        .sync_from_external_history(project_model::ProjectHistory::new(
+                            loaded.project,
+                        ));
+                    let dur = self.state.active_project().duration_us().max(0);
+                    let auto_seek = if let Some(ref sig) = focus_sig {
+                        self.last_focus_updated_ms = sig.updated_ms;
+                        Some((sig.seek_us.clamp(0, dur), sig.note.clone()))
+                    } else {
+                        mcp_server::first_changed_clip_start_us(
+                            &prev_project,
+                            self.state.active_project(),
+                        )
+                        .map(|t| (t.clamp(0, dur), String::new()))
+                    };
+                    if let Some((target_us, note)) = auto_seek {
+                        self.state.playhead_us = target_us;
+                        let secs = target_us as f64 / 1_000_000.0;
+                        let mm = (secs / 60.0).floor() as u32;
+                        let ss = secs % 60.0;
+                        let suffix = if note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {note}")
+                        };
+                        self.state.status_message = Some(match self.state.lang {
+                            Lang::ZhCn => {
+                                format!("已热重载并定位至 {mm:02}:{ss:04.1}{suffix}")
+                            }
+                            Lang::En => {
+                                format!("Hot-reloaded & sought to {mm:02}:{ss:04.1}{suffix}")
+                            }
+                        });
+                    } else {
+                        self.state.playhead_us = prev_playhead.clamp(0, dur);
+                        let fname = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.state.status_message = Some(match self.state.lang {
+                            Lang::ZhCn => format!("已热重载最新工程：{fname}"),
+                            Lang::En => format!("Hot-reloaded project: {fname}"),
+                        });
+                    }
+                    self.playback.seek(self.state.playhead_us);
+                    self.mark_preview_pending();
+                    self.mark_thumbs_pending();
+                }
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "watch hot-reload skipped (likely mid-write)");
+                }
             }
-            Err(err) => {
-                warn!(path = %path.display(), error = %err, "watch hot-reload skipped (likely mid-write)");
-            }
+        } else if let Some(sig) = focus_sig {
+            // Focus-only jump (e.g. external inspect/review command highlighting a timestamp).
+            self.last_focus_updated_ms = sig.updated_ms;
+            let dur = self.state.active_project().duration_us().max(0);
+            let target_us = sig.seek_us.clamp(0, dur);
+            self.state.playhead_us = target_us;
+            self.playback.seek(target_us);
+            self.mark_preview_pending();
+            let secs = target_us as f64 / 1_000_000.0;
+            self.state.status_message = Some(match self.state.lang {
+                Lang::ZhCn => format!("已跳转至审片点 {:.1}s · {}", secs, sig.note),
+                Lang::En => format!("Sought to {:.1}s · {}", secs, sig.note),
+            });
         }
     }
 
@@ -2356,6 +2448,97 @@ fn main() -> ExitCode {
         }
     }
 
+    // Surgical inspect_at CLI (`colliecut --project P --inspect-at 139.0 [--out frame.jpg]`)
+    if let Some(time_s) = cli.inspect_at {
+        let Some(ref proj_path) = cli.project else {
+            eprintln!("CollieCut --inspect-at error: requires --project <PATH>");
+            return ExitCode::FAILURE;
+        };
+        match run_inspect_at(proj_path, time_s, cli.out.as_deref()) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --inspect-at error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // Surgical patch CLI (`colliecut --project P --patch '{...}' [--save-out Q] [--gui-mode review|live]`)
+    let mut launch_gui_project: Option<PathBuf> = cli.project.clone();
+    let mut launch_watch = cli.watch;
+    let mut launch_seek = cli.seek;
+    let want_gui_handoff = matches!(
+        cli.gui_mode.trim().to_ascii_lowercase().as_str(),
+        "review" | "live"
+    );
+
+    if let Some(ref patch_raw) = cli.patch {
+        let Some(ref proj_path) = cli.project else {
+            eprintln!("CollieCut --patch error: requires --project <PATH>");
+            return ExitCode::FAILURE;
+        };
+        match run_patch_clip(proj_path, patch_raw, cli.save_out.as_deref()) {
+            Ok((report, saved_path, seek_us)) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                if want_gui_handoff {
+                    launch_gui_project = Some(saved_path);
+                    launch_watch = true;
+                    launch_seek = Some(seek_us as f64 / 1_000_000.0);
+                } else if cli.render.is_none() && cli.preview_range.is_none() {
+                    return ExitCode::SUCCESS;
+                } else {
+                    launch_gui_project = Some(saved_path);
+                }
+            }
+            Err(err) => {
+                eprintln!("CollieCut --patch error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // Fast localized range preview export (`colliecut --project P --preview-range 135:145 --out preview.mp4`)
+    if let Some(ref range_raw) = cli.preview_range {
+        let Some(ref proj_path) = launch_gui_project else {
+            eprintln!("CollieCut --preview-range error: requires --project <PATH>");
+            return ExitCode::FAILURE;
+        };
+        let out_path = cli
+            .render
+            .clone()
+            .or_else(|| cli.out.clone())
+            .unwrap_or_else(|| proj_path.with_extension("preview.mp4"));
+        let quality = match parse_quality_flag(&cli.quality) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("CollieCut CLI error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match run_preview_range(proj_path, range_raw, &out_path, quality) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --preview-range error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     if let Some(storyboard_path) = cli.build {
         let reframe = match cli.reframe.as_deref().map(parse_aspect_flag).transpose() {
             Ok(v) => v,
@@ -2378,19 +2561,24 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        let save_out_resolved = cli.save_out.clone().or_else(|| {
+            want_gui_handoff.then(|| storyboard_path.with_extension("ccut.json"))
+        });
         let opts = BuildStoryboardOptions {
             storyboard_path,
-            base_project_path: cli.project,
+            base_project_path: cli.project.clone(),
             reframe,
             critique_fix: cli.critique_fix,
-            render_output: cli.render,
+            render_output: cli.render.clone(),
+            smart_render: cli.smart_render,
+            cache_dir: cli.cache_dir.clone(),
             codec,
             quality,
-            save_project_output: cli.save_out,
-            srt_output: cli.srt,
-            ass_output: cli.ass,
-            fcpxml_output: cli.fcpxml,
-            edl_output: cli.edl,
+            save_project_output: save_out_resolved.clone(),
+            srt_output: cli.srt.clone(),
+            ass_output: cli.ass.clone(),
+            fcpxml_output: cli.fcpxml.clone(),
+            edl_output: cli.edl.clone(),
             backend: media_engine::DecodeBackend::Auto,
         };
         match run_build_storyboard(&opts) {
@@ -2399,7 +2587,12 @@ fn main() -> ExitCode {
                     "{}",
                     serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
                 );
-                return ExitCode::SUCCESS;
+                if want_gui_handoff && let Some(saved) = save_out_resolved {
+                    launch_gui_project = Some(saved);
+                    launch_watch = true;
+                } else {
+                    return ExitCode::SUCCESS;
+                }
             }
             Err(err) => {
                 eprintln!("CollieCut --build error: {err}");
@@ -2409,11 +2602,12 @@ fn main() -> ExitCode {
     }
 
     // Phase 8: Headless batch render / programmatic AI-cut CLI (zero GUI required).
-    let is_headless = cli.render.is_some()
-        || cli.auto_cut.is_some()
-        || cli.studio
-        || cli.fcpxml.is_some()
-        || cli.edl.is_some();
+    let is_headless = !want_gui_handoff
+        && (cli.render.is_some()
+            || cli.auto_cut.is_some()
+            || cli.studio
+            || cli.fcpxml.is_some()
+            || cli.edl.is_some());
     if is_headless {
         let reframe = match cli.reframe.as_deref().map(parse_aspect_flag).transpose() {
             Ok(v) => v,
@@ -2437,13 +2631,15 @@ fn main() -> ExitCode {
             }
         };
         let opts = HeadlessRenderOptions {
-            project_path: cli.project,
+            project_path: launch_gui_project,
             auto_cut_dir: cli.auto_cut,
             prompt: cli.prompt,
             studio: cli.studio,
             reframe,
             critique_fix: cli.critique_fix,
             render_output: cli.render,
+            smart_render: cli.smart_render,
+            cache_dir: cli.cache_dir,
             codec,
             quality,
             fcpxml_output: cli.fcpxml,
@@ -2453,6 +2649,12 @@ fn main() -> ExitCode {
         };
         match run_headless_pipeline(&opts) {
             Ok(summary) => {
+                if let Some(ref srep) = summary.smart_report {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(srep).unwrap_or_else(|_| "{}".to_string())
+                    );
+                }
                 eprintln!(
                     "CollieCut headless complete: clips={}, duration={:.2}s, critique={:?}, bytes={:?}, fcpxml={}, edl={}",
                     summary.clip_count,
@@ -2484,13 +2686,14 @@ fn main() -> ExitCode {
         ..Default::default()
     };
 
-    let initial_project = cli.project;
-    let watch_enabled = cli.watch;
+    let initial_project = launch_gui_project;
+    let watch_enabled = launch_watch;
+    let initial_seek_s = launch_seek;
     let result = eframe::run_native(
         "CollieCut",
         options,
         Box::new(move |cc| {
-            let app = CollieCutApp::new(cc, initial_project, watch_enabled)
+            let app = CollieCutApp::new(cc, initial_project, watch_enabled, initial_seek_s)
                 .map_err(|err| Box::<dyn std::error::Error + Send + Sync>::from(err.to_string()))?;
             Ok(Box::new(app))
         }),

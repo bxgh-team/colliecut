@@ -210,6 +210,8 @@
         "y": { "type": "number", "minimum": -2.0, "maximum": 2.0, "default": 0.0 },
         "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
         "corner_radius": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
+        "blur_radius": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Normalized 17-tap radial Gaussian blur strength." },
+        "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"], "default": "fit", "description": "Canvas framing mode; use contain_blurred_bg for uncropped horizontal footage on 9:16 vertical canvases." },
         "rotation_deg": { "type": "number" },
         "chroma_key": { "$ref": "#/definitions/chromaKey" },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.2 },
@@ -256,6 +258,8 @@
         "vignette": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "film_grain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "corner_radius": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
+        "blur_radius": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Normalized 17-tap radial Gaussian blur strength." },
+        "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"], "default": "fit", "description": "Canvas framing mode; use contain_blurred_bg for uncropped horizontal footage on 9:16 vertical canvases." },
         "rotation_deg": { "type": "number" },
         "delogo": { "$ref": "#/definitions/delogo" },
         "delogos": {

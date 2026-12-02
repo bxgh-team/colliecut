@@ -564,6 +564,45 @@ mod serde_extra_delogos {
     }
 }
 
+/// How a visual clip fits into a mismatched canvas aspect ratio (e.g. 16:9 or 4:3 inside 9:16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    /// Default aspect-fit (letterbox/pillarbox when mismatched; `scale` zooms uniformly).
+    #[default]
+    Fit,
+    /// Scale up to cover the entire canvas (may crop edges on mismatched aspects).
+    Fill,
+    /// Preserve 100% uncropped original framing centered over a softly blurred, darkened
+    /// full-bleed copy of the same frame — ideal for horizontal MVs on 9:16 vertical canvases.
+    ContainBlurredBg,
+}
+
+impl FitMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Fit)
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fit" | "contain" | "default" => Some(Self::Fit),
+            "fill" | "cover" => Some(Self::Fill),
+            "contain_blurred_bg" | "blurred_bg" | "blur_bg" | "vertical_cinema" => {
+                Some(Self::ContainBlurredBg)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fit => "fit",
+            Self::Fill => "fill",
+            Self::ContainBlurredBg => "contain_blurred_bg",
+        }
+    }
+}
+
 /// Creative WGSL GPU effects applied per visual clip in preview and export.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClipEffects {
@@ -579,6 +618,12 @@ pub struct ClipEffects {
     /// Normalized rounded-corner PiP radius in `[0.0, 0.5]`.
     #[serde(default)]
     pub corner_radius: f32,
+    /// Normalized soft Gaussian-style blur radius in `[0.0, 1.0]` (`0.0` = crisp/off).
+    #[serde(default)]
+    pub blur_radius: f32,
+    /// Canvas framing mode (`fit`, `fill`, or `contain_blurred_bg`).
+    #[serde(default, skip_serializing_if = "FitMode::is_default")]
+    pub fit_mode: FitMode,
     /// Enables green/blue/custom color Chroma Key matting.
     #[serde(default)]
     pub chroma_key_enabled: bool,
@@ -610,6 +655,8 @@ impl Default for ClipEffects {
             vignette: 0.0,
             film_grain: 0.0,
             corner_radius: 0.0,
+            blur_radius: 0.0,
+            fit_mode: FitMode::Fit,
             chroma_key_enabled: false,
             chroma_key_color: default_chroma_green(),
             chroma_key_tolerance: default_chroma_tolerance(),
@@ -651,6 +698,8 @@ impl ClipEffects {
             && self.vignette <= 1e-4
             && self.film_grain <= 1e-4
             && self.corner_radius <= 1e-4
+            && self.blur_radius <= 1e-4
+            && self.fit_mode == FitMode::Fit
             && !self.chroma_key_enabled
             && self.delogo.is_none()
             && self.extra_delogos.iter().all(Option::is_none)

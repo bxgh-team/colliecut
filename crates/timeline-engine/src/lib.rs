@@ -1,6 +1,7 @@
 pub mod critique;
 pub mod export;
 pub mod player;
+pub mod smart_export;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,9 @@ use media_engine::{
     resolve_playback_path,
 };
 pub use media_engine;
-use project_model::{AssetId, Clip, ClipKind, LogProfile, Project, TransitionKind, time::Micros};
+use project_model::{
+    AssetId, Clip, ClipKind, FitMode, LogProfile, Project, TransitionKind, time::Micros,
+};
 pub use project_model;
 use tracing::warn;
 
@@ -26,7 +29,11 @@ pub use critique::{
     CritiqueIssue, CritiqueIssueKind, CritiqueReport, CritiqueSeverity, apply_self_critique_fixes,
     audit_project_visual_and_audio,
 };
-pub use export::{ProjectExportConfig, export_project};
+pub use export::{ProjectExportConfig, export_project, export_project_range};
+pub use smart_export::{
+    SmartExportReport, compute_smart_segments, default_smart_render_cache_dir,
+    segment_content_hash, smart_export_project,
+};
 pub use player::{PlaybackTelemetry, TimelinePlaybackController, build_audio_tracks_from_project};
 
 /// Maximum number of open [`VideoDecoder`] instances retained in [`TimelineDecoderPool`].
@@ -370,15 +377,56 @@ impl TimelineDecoderPool {
                 continue;
             };
             let (look, grade) = resolve_clip_color(clip);
-            let transform = resolve_clip_transform(clip, timeline_t_us);
+            let mut transform = resolve_clip_transform(clip, timeline_t_us);
             let (effects, log_profile, custom_lut_path) =
                 resolve_clip_effects_and_pipeline(clip, timeline_t_us, active.active_transition);
+            let fit_mode = clip
+                .effects
+                .map(|e| e.fit_mode)
+                .unwrap_or(FitMode::Fit);
+            let canvas_aspect = (canvas_w.max(1) as f32) / (canvas_h.max(1) as f32);
 
             match active.kind {
                 ClipKind::Video => {
                     if let Some((frame, dec_backend)) = decoded_video.remove(&layer_idx) {
                         if primary_backend.is_none() {
                             primary_backend = Some(dec_backend);
+                        }
+                        let src_aspect =
+                            (frame.width.max(1) as f32) / (frame.height.max(1) as f32);
+                        let cover_scale = (src_aspect / canvas_aspect)
+                            .max(canvas_aspect / src_aspect)
+                            .max(1.0);
+                        match fit_mode {
+                            FitMode::Fill => {
+                                transform.scale *= cover_scale;
+                            }
+                            FitMode::ContainBlurredBg if (cover_scale - 1.0).abs() > 0.03 => {
+                                let bg_fx = LayerEffects {
+                                    blur_radius: 0.95,
+                                    vignette: 0.55,
+                                    ..Default::default()
+                                };
+                                let mut bg_grade = grade;
+                                bg_grade.exposure = (bg_grade.exposure - 0.85).clamp(-2.0, 2.0);
+                                bg_grade.contrast = (bg_grade.contrast * 1.06).clamp(0.5, 2.0);
+                                layers.push(ResolvedLayer {
+                                    source: ResolvedLayerSource::Video(Arc::clone(&frame)),
+                                    opacity: active.opacity,
+                                    look,
+                                    grade: bg_grade,
+                                    transform: LayerTransform {
+                                        scale: cover_scale * 1.24,
+                                        offset_x: 0.0,
+                                        offset_y: 0.0,
+                                    },
+                                    apply_aspect_fit: true,
+                                    effects: bg_fx,
+                                    log_profile,
+                                    custom_lut_path: custom_lut_path.clone(),
+                                });
+                            }
+                            _ => {}
                         }
                         layers.push(ResolvedLayer {
                             source: ResolvedLayerSource::Video(frame),
@@ -402,6 +450,44 @@ impl TimelineDecoderPool {
                     };
                     match self.load_image_cached(asset_id, Path::new(&asset.path)) {
                         Ok(img) => {
+                            let src_aspect =
+                                (img.width.max(1) as f32) / (img.height.max(1) as f32);
+                            let cover_scale = (src_aspect / canvas_aspect)
+                                .max(canvas_aspect / src_aspect)
+                                .max(1.0);
+                            match fit_mode {
+                                FitMode::Fill => {
+                                    transform.scale *= cover_scale;
+                                }
+                                FitMode::ContainBlurredBg if (cover_scale - 1.0).abs() > 0.03 => {
+                                    let bg_fx = LayerEffects {
+                                        blur_radius: 0.95,
+                                        vignette: 0.55,
+                                        ..Default::default()
+                                    };
+                                    let mut bg_grade = grade;
+                                    bg_grade.exposure =
+                                        (bg_grade.exposure - 0.85).clamp(-2.0, 2.0);
+                                    bg_grade.contrast =
+                                        (bg_grade.contrast * 1.06).clamp(0.5, 2.0);
+                                    layers.push(ResolvedLayer {
+                                        source: ResolvedLayerSource::Image(Arc::clone(&img)),
+                                        opacity: active.opacity,
+                                        look,
+                                        grade: bg_grade,
+                                        transform: LayerTransform {
+                                            scale: cover_scale * 1.24,
+                                            offset_x: 0.0,
+                                            offset_y: 0.0,
+                                        },
+                                        apply_aspect_fit: true,
+                                        effects: bg_fx,
+                                        log_profile,
+                                        custom_lut_path: custom_lut_path.clone(),
+                                    });
+                                }
+                                _ => {}
+                            }
                             layers.push(ResolvedLayer {
                                 source: ResolvedLayerSource::Image(img),
                                 opacity: active.opacity,
@@ -522,6 +608,7 @@ fn resolve_clip_effects_and_pipeline(
         fx.film_grain = e.film_grain;
         fx.grain_seed = ((timeline_t_us / 16_667) % 10_000) as f32;
         fx.corner_radius = e.corner_radius;
+        fx.blur_radius = e.blur_radius;
         fx.chroma_key_enabled = e.chroma_key_enabled;
         fx.chroma_key_rgb = [
             e.chroma_key_color.r,

@@ -12,7 +12,8 @@ use media_engine::{DecodeBackend, ExportCodec, ExportQuality};
 use project_model::{AspectPreset, Project, export_edl, export_fcpxml, load_project, save_project};
 use serde_json::json;
 use timeline_engine::{
-    ProjectExportConfig, apply_self_critique_fixes, audit_project_visual_and_audio, export_project,
+    ProjectExportConfig, SmartExportReport, apply_self_critique_fixes,
+    audit_project_visual_and_audio, export_project, smart_export_project,
 };
 
 /// Options for [`run_headless_pipeline`].
@@ -25,6 +26,8 @@ pub struct HeadlessRenderOptions {
     pub reframe: Option<AspectPreset>,
     pub critique_fix: bool,
     pub render_output: Option<PathBuf>,
+    pub smart_render: bool,
+    pub cache_dir: Option<PathBuf>,
     pub codec: ExportCodec,
     pub quality: ExportQuality,
     pub fcpxml_output: Option<PathBuf>,
@@ -40,6 +43,7 @@ pub struct HeadlessPipelineSummary {
     pub duration_secs: f64,
     pub critique_score: Option<u32>,
     pub rendered_bytes: Option<u64>,
+    pub smart_report: Option<SmartExportReport>,
     pub fcpxml_written: bool,
     pub edl_written: bool,
 }
@@ -172,8 +176,9 @@ pub fn run_headless_pipeline(
         edl_written = true;
     }
 
-    // 7. Optional hardware MP4 / HEVC / WAV render
+    // 7. Optional hardware MP4 / HEVC / WAV render (full or Smart Segment Render)
     let mut rendered_bytes = None;
+    let mut smart_report = None;
     if let Some(ref out_path) = opts.render_output {
         ensure_parent_dir(out_path)?;
         let cfg = ProjectExportConfig {
@@ -183,9 +188,16 @@ pub fn run_headless_pipeline(
             use_in_out: false,
             backend: opts.backend,
         };
-        let report = export_project(&project, &cfg, |_| {})
-            .map_err(|e| format!("headless render failed: {e}"))?;
-        rendered_bytes = Some(report.output_bytes);
+        if opts.smart_render {
+            let srep = smart_export_project(&project, &cfg, opts.cache_dir.as_deref(), |_| {})
+                .map_err(|e| format!("headless smart-render failed: {e}"))?;
+            rendered_bytes = Some(srep.output_bytes);
+            smart_report = Some(srep);
+        } else {
+            let report = export_project(&project, &cfg, |_| {})
+                .map_err(|e| format!("headless render failed: {e}"))?;
+            rendered_bytes = Some(report.output_bytes);
+        }
     }
 
     Ok(HeadlessPipelineSummary {
@@ -193,6 +205,7 @@ pub fn run_headless_pipeline(
         duration_secs: project.duration_us() as f64 / 1_000_000.0,
         critique_score,
         rendered_bytes,
+        smart_report,
         fcpxml_written,
         edl_written,
     })
@@ -237,6 +250,8 @@ mod tests {
             reframe: Some(AspectPreset::Vertical9x16),
             critique_fix: true,
             render_output: None,
+            smart_render: false,
+            cache_dir: None,
             codec: ExportCodec::H264,
             quality: ExportQuality::Web,
             fcpxml_output: Some(xml_out.clone()),

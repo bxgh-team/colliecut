@@ -1314,6 +1314,70 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
             read_only: false,
         },
+        ToolDefinition {
+            name: "inspect_at",
+            title: "Inspect all active layers, captions & markers at an exact timestamp",
+            description: "Returns every active video/audio clip, transform, fit_mode, effects, source timestamp, active chapter marker, and active caption covering 'time_s'. Use this before 'patch_clip' when the user asks to modify a specific timestamp.",
+            input_schema: schema_obj(
+                json!({
+                    "time_s": { "type": "number", "description": "Timeline timestamp in seconds to inspect." },
+                    "render_frame": { "type": "boolean", "description": "When true, also renders the exact WYSIWYG composited JPEG frame at time_s." }
+                }),
+                &["time_s"],
+            ),
+            read_only: true,
+        },
+        ToolDefinition {
+            name: "patch_clip",
+            title: "Surgically patch a single clip by clip_id or (time_s, track)",
+            description: "Atomically updates only the specified properties (scale, x, y, zoom, fit_mode, blur_radius, corner_radius, source_start_s, start_s, duration_s, speed, gain_db, captioned, transition_in, delogos) on one clip without rebuilding unaffected beats, and seeks any open CollieCut GUI window to that timestamp.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Target clip ID (optional if time_s is given)." },
+                    "time_s": { "type": "number", "description": "Timeline timestamp in seconds used to select the clip on 'track' (defaults to V1)." },
+                    "track": { "type": "string", "description": "Track selector such as V1, V2, A2, A4 (used with time_s)." },
+                    "scale": { "type": "number" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "zoom": { "type": "string", "enum": ["in", "out", "in_out", "none"] },
+                    "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"] },
+                    "blur_radius": { "type": "number" },
+                    "corner_radius": { "type": "number" },
+                    "vignette": { "type": "number" },
+                    "film_grain": { "type": "number" },
+                    "rotation_deg": { "type": "number" },
+                    "source_start_s": { "type": "number" },
+                    "start_s": { "type": "number" },
+                    "duration_s": { "type": "number" },
+                    "speed": { "type": "number" },
+                    "gain_db": { "type": "number" },
+                    "fade_in_s": { "type": "number" },
+                    "fade_out_s": { "type": "number" },
+                    "captioned": { "type": "boolean" },
+                    "opacity": { "type": "number" },
+                    "transition_in": { "type": "string", "enum": ["dissolve", "whip_pan", "zoom_blur", "none"] },
+                    "transition_duration_s": { "type": "number" },
+                    "note": { "type": "string", "description": "Short note displayed in the live review GUI banner." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "preview_range",
+            title: "Fast localized MP4 export for a short [start_s, end_s] range",
+            description: "Renders only the requested [start_s, end_s] slice of the timeline to a fast preview MP4 so edits at a specific second can be verified in 2-3 seconds without full-timeline export.",
+            input_schema: schema_obj(
+                json!({
+                    "start_s": { "type": "number", "description": "Range start in seconds." },
+                    "end_s": { "type": "number", "description": "Range end in seconds." },
+                    "output_path": { "type": "string", "description": "Output MP4 file path." },
+                    "quality": { "type": "string", "enum": ["high", "web"], "description": "Encoding quality preset (default web for fastest preview)." }
+                }),
+                &["start_s", "end_s", "output_path"],
+            ),
+            read_only: true,
+        },
         // ---- Explicit Draft Session Tools (External MCP Clients) ----
         ToolDefinition {
             name: "begin_draft",
@@ -1465,6 +1529,9 @@ pub fn execute_tool(
         "generate_tts" => tool_generate_tts(host, draft_token, args),
         "list_plugins" => tool_list_plugins(args),
         "apply_storyboard" => tool_apply_storyboard(host, draft_token, args),
+        "inspect_at" => tool_inspect_at(host, draft_token, args),
+        "patch_clip" => tool_patch_clip(host, draft_token, args),
+        "preview_range" => tool_preview_range(host, draft_token, args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),
@@ -6114,4 +6181,121 @@ fn tool_apply_storyboard(
     let report_val = serde_json::to_value(&report)
         .map_err(|e| McpToolError::OperationFailed(format!("failed to serialize report: {e}")))?;
     Ok(ToolResult::json(&report_val))
+}
+
+fn tool_inspect_at(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let time_s = req_f64(args, "time_s")?;
+    let render_frame = opt_bool(args, "render_frame")?.unwrap_or(false);
+    let ctx = snapshot_active(host, draft_token)?;
+    let mut info = crate::surgical::inspect_project_at(&ctx.project, time_s);
+
+    if render_frame {
+        let time_us = (time_s.max(0.0) * (MICROS_PER_SEC as f64)).round() as Micros;
+        let out_w = ctx.project.width.clamp(160, 1280);
+        let out_h = ((u64::from(out_w) * u64::from(ctx.project.height.max(1)))
+            / u64::from(ctx.project.width.max(1)))
+        .clamp(90, 1280) as u32;
+        let mut pool = TimelineDecoderPool::new(DecodeBackend::Auto);
+        let mut compositor = GpuCompositor::new_headless()
+            .map_err(|e| McpToolError::OperationFailed(format!("GPU init failed: {e}")))?;
+        let resolved = pool
+            .resolve_frame_at(&ctx.project, time_us, out_w, out_h, true)
+            .map_err(|e| McpToolError::OperationFailed(format!("frame resolve failed: {e}")))?;
+        let rgba = render_resolved_offscreen_rgba(&mut compositor, out_w, out_h, &resolved)
+            .map_err(|e| McpToolError::OperationFailed(format!("GPU render failed: {e}")))?;
+        let mut rgb = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        let mut jpeg = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, FRAME_JPEG_QUALITY);
+        encoder
+            .encode(&rgb, out_w, out_h, ColorType::Rgb8.into())
+            .map_err(|e| McpToolError::OperationFailed(format!("JPEG encode failed: {e}")))?;
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("rendered_frame_width".into(), json!(out_w));
+            obj.insert("rendered_frame_height".into(), json!(out_h));
+        }
+        return Ok(ToolResult {
+            content: vec![
+                ToolContent::Text(serde_json::to_string_pretty(&info).unwrap_or_default()),
+                ToolContent::Image {
+                    mime_type: "image/jpeg".to_string(),
+                    base64: crate::encode_base64(&jpeg),
+                },
+            ],
+            is_error: false,
+        });
+    }
+
+    Ok(ToolResult::json(&info))
+}
+
+fn tool_patch_clip(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let patch: crate::surgical::ClipPatchSpec = serde_json::from_value(args.clone())
+        .map_err(|e| McpToolError::InvalidArg {
+            name: "patch_clip",
+            message: format!("invalid clip patch payload: {e}"),
+        })?;
+
+    let res = mutate_active(host, draft_token, "Patch clip", |project, _| {
+        let out = crate::surgical::apply_clip_patch(project, &patch)
+            .map_err(McpToolError::OperationFailed)?;
+        Ok((true, out))
+    })?;
+
+    // Seek any open live CollieCut GUI playhead straight to the modified timestamp.
+    if draft_token.is_none() {
+        host.push_playback_command(PlaybackCommand::Seek(res.seek_us));
+    }
+
+    let val = serde_json::to_value(&res)
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to serialize patch result: {e}")))?;
+    Ok(ToolResult::json(&val))
+}
+
+fn tool_preview_range(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let start_s = req_f64(args, "start_s")?;
+    let end_s = req_f64(args, "end_s")?;
+    let output_path = PathBuf::from(req_str(args, "output_path")?);
+    let quality = match opt_str(args, "quality")?.unwrap_or("web") {
+        "high" => ExportQuality::High,
+        _ => ExportQuality::Web,
+    };
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let start_us = (start_s.max(0.0) * (MICROS_PER_SEC as f64)).round() as Micros;
+    let end_us = (end_s.max(0.0) * (MICROS_PER_SEC as f64)).round() as Micros;
+    let cfg = ProjectExportConfig {
+        output_path: output_path.clone(),
+        codec: ExportCodec::H264,
+        quality,
+        use_in_out: false,
+        backend: DecodeBackend::Auto,
+    };
+    let report = timeline_engine::export_project_range(&ctx.project, start_us, end_us, &cfg, |_| {})
+        .map_err(|e| McpToolError::OperationFailed(format!("preview_range export failed: {e}")))?;
+
+    Ok(ToolResult::json(&json!({
+        "output_path": output_path.to_string_lossy(),
+        "start_s": start_s,
+        "end_s": end_s,
+        "duration_s": (end_us.saturating_sub(start_us) as f64) / (MICROS_PER_SEC as f64),
+        "frames": report.frames_written,
+        "bytes": report.output_bytes,
+    })))
 }

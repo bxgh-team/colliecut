@@ -149,3 +149,32 @@ where
     progress_cb(1.0);
     Ok(report)
 }
+
+/// Fast localized range export (`preview_range`): crops `project` to `[start_us, end_us]`
+/// and renders only that slice without touching the rest of the timeline.
+pub fn export_project_range<F>(
+    project: &Project,
+    start_us: Micros,
+    end_us: Micros,
+    config: &ProjectExportConfig,
+    progress_cb: F,
+) -> Result<ExportReport, ExportError>
+where
+    F: FnMut(f32),
+{
+    let total_us = project.duration_us().max(0);
+    let lo = start_us.clamp(0, total_us);
+    let hi = end_us.clamp(lo, total_us);
+    if hi <= lo {
+        return Err(ExportError::EncodeFailed(format!(
+            "invalid preview range [{:.3}s, {:.3}s] for timeline duration {:.3}s",
+            lo as f64 / MICROS_PER_SEC as f64,
+            hi as f64 / MICROS_PER_SEC as f64,
+            total_us as f64 / MICROS_PER_SEC as f64,
+        )));
+    }
+    let cropped = project.cropped_to_range(lo, hi);
+    let mut range_cfg = config.clone();
+    range_cfg.use_in_out = false;
+    export_project(&cropped, &range_cfg, progress_cb)
+}

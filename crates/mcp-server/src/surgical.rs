@@ -1,0 +1,656 @@
+//! Surgical timestamp inspection, strongly-typed clip patching, and live-GUI focus handoff.
+//!
+//! Enables AI agents and users to target an exact second on an existing timeline
+//! (`inspect_at(139.0)` -> `patch_clip(...)`) without re-compiling or re-synthesizing unaffected
+//! beats, and signals any watching CollieCut GUI window to seek straight to the modified moment.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use project_model::keyframes::{ClipKeyframes, EasingKind};
+use project_model::time::{MICROS_PER_SEC, Micros};
+use project_model::{
+    ClipId, ClipKind, DelogoMode, DelogoRegion, FitMode, Project, TrackKind, Transition,
+    TransitionKind, ZoomMode, ZoomMove, active_caption_at, join_spoken_tokens,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+fn us_to_s(us: Micros) -> f64 {
+    ((us as f64) / (MICROS_PER_SEC as f64) * 1000.0).round() / 1000.0
+}
+
+fn s_to_us(s: f64) -> Micros {
+    (s.max(0.0) * (MICROS_PER_SEC as f64)).round() as Micros
+}
+
+/// Sidecar focus instruction written alongside a `.ccut.json` file so a running
+/// `colliecut --watch` review window automatically jumps its playhead to the edited moment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchFocusSignal {
+    pub seek_us: Micros,
+    pub updated_ms: u128,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Returns the sidecar focus file path (`<project>.focus.json`) for a `.ccut.json` project path.
+pub fn focus_sidecar_path(project_path: &Path) -> PathBuf {
+    let mut os = project_path.as_os_str().to_os_string();
+    os.push(".focus.json");
+    PathBuf::from(os)
+}
+
+/// Atomically writes a [`WatchFocusSignal`] sidecar next to `project_path`.
+pub fn write_focus_sidecar(project_path: &Path, seek_us: Micros, note: &str) -> Result<PathBuf, String> {
+    let path = focus_sidecar_path(project_path);
+    let updated_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let sig = WatchFocusSignal {
+        seek_us: seek_us.max(0),
+        updated_ms,
+        note: note.to_string(),
+    };
+    let text = serde_json::to_string_pretty(&sig)
+        .map_err(|e| format!("failed to serialize focus sidecar: {e}"))?;
+    std::fs::write(&path, text)
+        .map_err(|e| format!("failed to write focus sidecar '{}': {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Reads a [`WatchFocusSignal`] sidecar if present and valid.
+pub fn read_focus_sidecar(project_path: &Path) -> Option<WatchFocusSignal> {
+    let path = focus_sidecar_path(project_path);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Formats a track label (`V1`, `V2`, `A1`, `A2`, ...) for a track ID.
+pub fn track_label_for_id(project: &Project, track_id: &project_model::TrackId) -> Option<(String, bool, bool)> {
+    if let Some((idx, t)) = project
+        .video_tracks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.id == *track_id)
+    {
+        return Some((format!("V{}", idx + 1), t.muted, t.hidden));
+    }
+    if let Some((idx, t)) = project
+        .audio_tracks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.id == *track_id)
+    {
+        return Some((format!("A{}", idx + 1), t.muted, t.hidden));
+    }
+    None
+}
+
+/// Inspects every active clip, chapter marker, and caption at `time_s` on `project`.
+pub fn inspect_project_at(project: &Project, time_s: f64) -> Value {
+    let dur_us = project.duration_us().max(0);
+    let time_us = s_to_us(time_s).clamp(0, dur_us);
+    let fps_f = if project.fps.den > 0 {
+        f64::from(project.fps.num) / f64::from(project.fps.den)
+    } else {
+        30.0
+    };
+    let frame_index = ((time_us as f64 / MICROS_PER_SEC as f64) * fps_f).round() as u64;
+
+    // Enclosing chapter marker
+    let mut sorted_markers = project.markers.clone();
+    sorted_markers.sort_by_key(|m| m.time_us);
+    let mut active_marker = Value::Null;
+    for (i, m) in sorted_markers.iter().enumerate() {
+        if m.time_us <= time_us {
+            let next_s = sorted_markers.get(i + 1).map(|nm| us_to_s(nm.time_us));
+            active_marker = json!({
+                "name": m.name,
+                "start_s": us_to_s(m.time_us),
+                "next_marker_s": next_s,
+            });
+        }
+    }
+
+    // Active karaoke caption
+    let active_caption = active_caption_at(project, time_us).map(|ac| {
+        let active_word = ac.lit_word.and_then(|wi| ac.words.get(wi)).cloned();
+        let text = join_spoken_tokens(ac.words.iter().map(String::as_str));
+        json!({
+            "text": text,
+            "active_word": active_word,
+            "lit_word_index": ac.lit_word,
+        })
+    });
+
+    // Active clips covering `time_us`
+    let mut clips_json = Vec::new();
+    for clip in &project.clips {
+        let end_us = clip.end_us();
+        let covers = clip.start_us <= time_us
+            && (time_us < end_us || (time_us == dur_us && end_us == dur_us && clip.duration_us > 0));
+        if !covers {
+            continue;
+        }
+        let (track_label, track_muted, track_hidden) = track_label_for_id(project, &clip.track_id)
+            .unwrap_or_else(|| ("?".to_string(), false, false));
+        let asset = clip.asset_id.as_ref().and_then(|aid| project.asset(aid));
+        let offset_us = time_us.saturating_sub(clip.start_us);
+        let src_time_us = clip.source_start_us.saturating_add(
+            ((offset_us as f64) * clip.clamped_speed()).round() as Micros,
+        );
+        let tr = clip.transform.unwrap_or_default();
+        let fx = clip.effects.unwrap_or_default();
+        let kind_str = match clip.kind {
+            ClipKind::Video => "video",
+            ClipKind::Audio => "audio",
+            ClipKind::Image => "image",
+            ClipKind::Solid => "solid",
+            ClipKind::Text => "text",
+        };
+        clips_json.push(json!({
+            "clip_id": clip.id.as_str(),
+            "track": track_label,
+            "track_muted": track_muted,
+            "track_hidden": track_hidden,
+            "kind": kind_str,
+            "name": project.clip_name(clip),
+            "asset_path": asset.map(|a| a.path.as_str()),
+            "asset_width": asset.map(|a| a.width),
+            "asset_height": asset.map(|a| a.height),
+            "start_s": us_to_s(clip.start_us),
+            "end_s": us_to_s(end_us),
+            "duration_s": us_to_s(clip.duration_us),
+            "source_start_s": us_to_s(clip.source_start_us),
+            "source_time_s": us_to_s(src_time_us),
+            "speed": clip.speed,
+            "gain_db": clip.gain_db,
+            "captioned": clip.captioned,
+            "transform": {
+                "scale": tr.scale,
+                "x": tr.x,
+                "y": tr.y,
+                "has_zoom": tr.zoom.is_some(),
+            },
+            "effects": {
+                "fit_mode": fx.fit_mode.as_str(),
+                "blur_radius": fx.blur_radius,
+                "corner_radius": fx.corner_radius,
+                "vignette": fx.vignette,
+                "film_grain": fx.film_grain,
+                "rotation_deg": fx.rotation_deg,
+                "delogo_count": fx.all_delogos().len(),
+            },
+            "transition_in": clip.transition_in.map(|t| json!({
+                "kind": format!("{:?}", t.kind),
+                "duration_s": us_to_s(t.duration_us),
+            })),
+        }));
+    }
+
+    json!({
+        "time_s": us_to_s(time_us),
+        "time_us": time_us,
+        "frame_index": frame_index,
+        "duration_s": us_to_s(dur_us),
+        "canvas": {
+            "width": project.width,
+            "height": project.height,
+            "fps": (fps_f * 1000.0).round() / 1000.0,
+        },
+        "active_marker": active_marker,
+        "active_caption": active_caption,
+        "clips": clips_json,
+    })
+}
+
+/// Optional Delogo box inside a [`ClipPatchSpec`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct PatchDelogoSpec {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default = "default_feather")]
+    pub feather: f32,
+    #[serde(default)]
+    pub mode: Option<DelogoMode>,
+}
+
+fn default_feather() -> f32 {
+    0.016
+}
+
+/// Strongly-typed surgical patch targeting a single clip by `clip_id` or `(time_s, track)`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ClipPatchSpec {
+    #[serde(default)]
+    pub clip_id: Option<String>,
+    /// Alternative selector: find the clip covering `time_s` on `track` (defaults to `V1`).
+    #[serde(default)]
+    pub time_s: Option<f64>,
+    #[serde(default)]
+    pub track: Option<String>,
+    #[serde(default)]
+    pub scale: Option<f32>,
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    /// `"in"`, `"out"`, `"in_out"`, or `"none"`.
+    #[serde(default)]
+    pub zoom: Option<String>,
+    /// `"fit"`, `"fill"`, or `"contain_blurred_bg"`.
+    #[serde(default)]
+    pub fit_mode: Option<String>,
+    #[serde(default)]
+    pub blur_radius: Option<f32>,
+    #[serde(default)]
+    pub corner_radius: Option<f32>,
+    #[serde(default)]
+    pub vignette: Option<f32>,
+    #[serde(default)]
+    pub film_grain: Option<f32>,
+    #[serde(default)]
+    pub rotation_deg: Option<f32>,
+    #[serde(default)]
+    pub source_start_s: Option<f64>,
+    #[serde(default)]
+    pub start_s: Option<f64>,
+    #[serde(default)]
+    pub duration_s: Option<f64>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub gain_db: Option<f32>,
+    #[serde(default)]
+    pub fade_in_s: Option<f64>,
+    #[serde(default)]
+    pub fade_out_s: Option<f64>,
+    #[serde(default)]
+    pub captioned: Option<bool>,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    /// `"dissolve"`, `"whip_pan"`, `"zoom_blur"`, or `"none"`.
+    #[serde(default)]
+    pub transition_in: Option<String>,
+    #[serde(default)]
+    pub transition_duration_s: Option<f64>,
+    #[serde(default)]
+    pub delogos: Option<Vec<PatchDelogoSpec>>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Summary returned after applying [`apply_clip_patch`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipPatchResult {
+    pub clip_id: String,
+    pub track: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub seek_s: f64,
+    pub seek_us: Micros,
+    pub updated_fields: Vec<String>,
+}
+
+fn resolve_target_clip_id(project: &Project, patch: &ClipPatchSpec) -> Result<ClipId, String> {
+    if let Some(ref cid) = patch.clip_id
+        && !cid.trim().is_empty()
+    {
+        let id = ClipId::from(cid.trim());
+        if project.clip(&id).is_some() {
+            return Ok(id);
+        }
+        return Err(format!("clip_id '{}' not found in project", cid.trim()));
+    }
+
+    let Some(time_s) = patch.time_s else {
+        return Err("patch_clip requires either 'clip_id' or 'time_s'".to_string());
+    };
+    let time_us = s_to_us(time_s);
+
+    let desired_track_id = if let Some(ref raw_tr) = patch.track {
+        let up = raw_tr.trim().to_ascii_uppercase();
+        let (kind, idx_str) = if let Some(rest) = up.strip_prefix('V') {
+            (TrackKind::Video, rest)
+        } else if let Some(rest) = up.strip_prefix('A') {
+            (TrackKind::Audio, rest)
+        } else {
+            return Err(format!(
+                "invalid track selector '{raw_tr}' (use V1, V2, A1, A2, ...)"
+            ));
+        };
+        let idx1: usize = idx_str
+            .parse()
+            .map_err(|_| format!("invalid track index in '{raw_tr}'"))?;
+        if idx1 == 0 {
+            return Err(format!("track index must be >= 1 in '{raw_tr}'"));
+        }
+        let tracks = project.tracks(kind);
+        tracks
+            .get(idx1 - 1)
+            .map(|t| t.id.clone())
+            .ok_or_else(|| format!("track '{raw_tr}' does not exist"))?
+    } else {
+        project
+            .video_tracks
+            .first()
+            .map(|t| t.id.clone())
+            .ok_or_else(|| "project has no video tracks".to_string())?
+    };
+
+    project
+        .clips
+        .iter()
+        .find(|c| c.track_id == desired_track_id && c.start_us <= time_us && time_us < c.end_us())
+        .map(|c| c.id.clone())
+        .ok_or_else(|| {
+            format!(
+                "no clip found on {} at {:.3}s",
+                patch.track.as_deref().unwrap_or("V1"),
+                time_s
+            )
+        })
+}
+
+/// Applies a strongly-typed partial [`ClipPatchSpec`] to a single clip in `project`.
+pub fn apply_clip_patch(project: &mut Project, patch: &ClipPatchSpec) -> Result<ClipPatchResult, String> {
+    let cid = resolve_target_clip_id(project, patch)?;
+    let mut updated = Vec::new();
+
+    let (track_id, start_us, end_us) = {
+        let clip = project
+            .clip_mut(&cid)
+            .ok_or_else(|| format!("clip '{}' disappeared", cid.as_str()))?;
+
+        if let Some(ss) = patch.source_start_s {
+            clip.source_start_us = s_to_us(ss);
+            updated.push("source_start_s".to_string());
+        }
+        if let Some(st) = patch.start_s {
+            clip.start_us = s_to_us(st);
+            updated.push("start_s".to_string());
+        }
+        if let Some(dur) = patch.duration_s {
+            clip.duration_us = s_to_us(dur.max(0.05));
+            updated.push("duration_s".to_string());
+        }
+        if let Some(sp) = patch.speed {
+            clip.speed = f64::from(sp).clamp(0.1, 8.0);
+            updated.push("speed".to_string());
+        }
+        if let Some(g) = patch.gain_db {
+            clip.gain_db = g.clamp(-60.0, 12.0);
+            updated.push("gain_db".to_string());
+        }
+        if let Some(fi) = patch.fade_in_s {
+            clip.fade_in_us = s_to_us(fi);
+            updated.push("fade_in_s".to_string());
+        }
+        if let Some(fo) = patch.fade_out_s {
+            clip.fade_out_us = s_to_us(fo);
+            updated.push("fade_out_s".to_string());
+        }
+        clip.clamp_fades();
+
+        if let Some(cap) = patch.captioned {
+            clip.captioned = cap;
+            updated.push("captioned".to_string());
+        }
+
+        if patch.scale.is_some()
+            || patch.x.is_some()
+            || patch.y.is_some()
+            || patch.zoom.is_some()
+        {
+            let mut tr = clip.transform.unwrap_or_default();
+            if let Some(sc) = patch.scale {
+                tr.scale = sc.clamp(0.05, 8.0);
+                updated.push("scale".to_string());
+            }
+            if let Some(x) = patch.x {
+                tr.x = x.clamp(-2.0, 2.0);
+                updated.push("x".to_string());
+            }
+            if let Some(y) = patch.y {
+                tr.y = y.clamp(-2.0, 2.0);
+                updated.push("y".to_string());
+            }
+            if let Some(ref zraw) = patch.zoom {
+                let dur_s = (clip.duration_us as f64) / (MICROS_PER_SEC as f64);
+                tr.zoom = match zraw.trim().to_ascii_lowercase().as_str() {
+                    "none" | "off" | "" => None,
+                    "in" | "zoom_in" => Some(ZoomMove {
+                        mode: ZoomMode::ZoomIn,
+                        p1: 0.0,
+                        p2: (dur_s * 0.25).min(dur_s),
+                        p3: dur_s,
+                        p4: dur_s,
+                        smooth: true,
+                    }),
+                    "out" | "zoom_out" => Some(ZoomMove {
+                        mode: ZoomMode::ZoomOut,
+                        p1: 0.0,
+                        p2: (dur_s * 0.25).min(dur_s),
+                        p3: dur_s,
+                        p4: dur_s,
+                        smooth: true,
+                    }),
+                    "in_out" | "in-out" => ZoomMode::from_name("in_out")
+                        .map(|mode| ZoomMove::starter(mode, dur_s)),
+                    other => {
+                        return Err(format!(
+                            "unknown zoom mode '{other}' (use in, out, in_out, or none)"
+                        ));
+                    }
+                };
+                updated.push("zoom".to_string());
+            }
+            clip.transform = if tr.is_identity() && tr.zoom.is_none() {
+                None
+            } else {
+                Some(tr)
+            };
+        }
+
+        if patch.fit_mode.is_some()
+            || patch.blur_radius.is_some()
+            || patch.corner_radius.is_some()
+            || patch.vignette.is_some()
+            || patch.film_grain.is_some()
+            || patch.rotation_deg.is_some()
+            || patch.delogos.is_some()
+        {
+            let mut fx = clip.effects.unwrap_or_default();
+            if let Some(ref fm) = patch.fit_mode {
+                let parsed = FitMode::from_str_loose(fm).ok_or_else(|| {
+                    format!(
+                        "unknown fit_mode '{fm}' (use fit, fill, or contain_blurred_bg)"
+                    )
+                })?;
+                fx.fit_mode = parsed;
+                updated.push("fit_mode".to_string());
+            }
+            if let Some(br) = patch.blur_radius {
+                fx.blur_radius = br.clamp(0.0, 1.0);
+                updated.push("blur_radius".to_string());
+            }
+            if let Some(cr) = patch.corner_radius {
+                fx.corner_radius = cr.clamp(0.0, 0.5);
+                updated.push("corner_radius".to_string());
+            }
+            if let Some(v) = patch.vignette {
+                fx.vignette = v.clamp(0.0, 1.0);
+                updated.push("vignette".to_string());
+            }
+            if let Some(fg) = patch.film_grain {
+                fx.film_grain = fg.clamp(0.0, 1.0);
+                updated.push("film_grain".to_string());
+            }
+            if let Some(rot) = patch.rotation_deg {
+                fx.rotation_deg = rot.clamp(-360.0, 360.0);
+                updated.push("rotation_deg".to_string());
+            }
+            if let Some(ref dls) = patch.delogos {
+                let regions: Vec<DelogoRegion> = dls
+                    .iter()
+                    .take(4)
+                    .map(|d| DelogoRegion {
+                        x: d.x.clamp(0.0, 0.99),
+                        y: d.y.clamp(0.0, 0.99),
+                        w: d.w.clamp(0.01, 1.0),
+                        h: d.h.clamp(0.01, 1.0),
+                        feather: d.feather.clamp(0.0, 0.1),
+                        mode: d.mode.unwrap_or(DelogoMode::EdgeInpaint),
+                    })
+                    .collect();
+                fx.set_delogos(&regions);
+                updated.push("delogos".to_string());
+            }
+            clip.effects = if fx.is_identity() { None } else { Some(fx) };
+        }
+
+        if let Some(op) = patch.opacity {
+            let clamped = op.clamp(0.0, 1.0);
+            let kf = clip.keyframes.get_or_insert_with(ClipKeyframes::default);
+            kf.opacity.set_point(0, clamped, EasingKind::Linear);
+            updated.push("opacity".to_string());
+        }
+
+        if let Some(ref tr_in) = patch.transition_in {
+            let dur_us = s_to_us(patch.transition_duration_s.unwrap_or(0.35).clamp(0.05, 3.0));
+            clip.transition_in = match tr_in.trim().to_ascii_lowercase().as_str() {
+                "none" | "off" | "" => None,
+                "dissolve" | "cross_dissolve" | "fade" => Some(Transition {
+                    kind: TransitionKind::CrossDissolve,
+                    duration_us: dur_us,
+                }),
+                "whip_pan" | "whip" => Some(Transition {
+                    kind: TransitionKind::WhipPan,
+                    duration_us: dur_us,
+                }),
+                "zoom_blur" | "zoom" => Some(Transition {
+                    kind: TransitionKind::ZoomBlur,
+                    duration_us: dur_us,
+                }),
+                other => {
+                    return Err(format!(
+                        "unknown transition_in '{other}' (use dissolve, whip_pan, zoom_blur, or none)"
+                    ));
+                }
+            };
+            updated.push("transition_in".to_string());
+        }
+
+        (clip.track_id.clone(), clip.start_us, clip.end_us())
+    };
+
+    let track_label = track_label_for_id(project, &track_id)
+        .map(|(l, _, _)| l)
+        .unwrap_or_else(|| "?".to_string());
+    let seek_us = patch
+        .time_s
+        .map(s_to_us)
+        .unwrap_or(start_us)
+        .clamp(start_us, end_us.max(start_us));
+
+    Ok(ClipPatchResult {
+        clip_id: cid.as_str().to_string(),
+        track: track_label,
+        start_s: us_to_s(start_us),
+        end_s: us_to_s(end_us),
+        seek_s: us_to_s(seek_us),
+        seek_us,
+        updated_fields: updated,
+    })
+}
+
+/// Computes the earliest timeline timestamp where two projects differ (for smart watch auto-seek).
+pub fn first_changed_clip_start_us(prev: &Project, next: &Project) -> Option<Micros> {
+    let prev_map: std::collections::HashMap<&str, &project_model::Clip> = prev
+        .clips
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    let mut earliest: Option<Micros> = None;
+    for clip in &next.clips {
+        let changed = match prev_map.get(clip.id.as_str()) {
+            Some(old) => *old != clip,
+            None => true,
+        };
+        if changed {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(clip.start_us),
+                None => clip.start_us,
+            });
+        }
+    }
+    earliest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_model::{AssetId, Clip, MarkerTint, MediaAsset, MediaKind, time::FrameRate};
+
+    fn sample_project() -> Project {
+        let mut p = Project::new("SurgicalTest");
+        let v1 = p.video_tracks[0].id.clone();
+        let aid = AssetId::new();
+        p.assets.push(MediaAsset {
+            id: aid.clone(),
+            path: "/tmp/mv.mp4".into(),
+            relative_path: None,
+            name: "mv.mp4".into(),
+            kind: MediaKind::Video,
+            duration_us: 30 * MICROS_PER_SEC,
+            width: 1920,
+            height: 1080,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        });
+        let c1 = Clip::new(v1.clone(), ClipKind::Video, Some(aid.clone()), 0, 10 * MICROS_PER_SEC);
+        let c2 = Clip::new(v1, ClipKind::Video, Some(aid), 10 * MICROS_PER_SEC, 10 * MICROS_PER_SEC);
+        p.clips.push(c1);
+        p.clips.push(c2);
+        p.add_marker(0, "Beat 1", MarkerTint::Purple);
+        p.add_marker(10 * MICROS_PER_SEC, "Beat 2", MarkerTint::Yellow);
+        p
+    }
+
+    #[test]
+    fn inspect_at_and_patch_clip_by_timestamp_work_surgically() {
+        let mut proj = sample_project();
+        let snap = inspect_project_at(&proj, 14.5);
+        assert_eq!(snap["active_marker"]["name"], "Beat 2");
+        let clips = snap["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["track"], "V1");
+        assert_eq!(clips[0]["source_time_s"], 4.5);
+
+        let before = proj.clone();
+        let patch = ClipPatchSpec {
+            time_s: Some(14.5),
+            track: Some("V1".into()),
+            scale: Some(0.94),
+            fit_mode: Some("contain_blurred_bg".into()),
+            corner_radius: Some(0.04),
+            ..Default::default()
+        };
+        let res = apply_clip_patch(&mut proj, &patch).unwrap();
+        assert_eq!(res.track, "V1");
+        assert_eq!(res.start_s, 10.0);
+        assert!(res.updated_fields.contains(&"scale".to_string()));
+        assert!(res.updated_fields.contains(&"fit_mode".to_string()));
+
+        // Auto-diff detects the exact changed clip at t=10.0s!
+        assert_eq!(first_changed_clip_start_us(&before, &proj), Some(10 * MICROS_PER_SEC));
+
+        let snap2 = inspect_project_at(&proj, 14.5);
+        assert!((snap2["clips"][0]["transform"]["scale"].as_f64().unwrap() - 0.94).abs() < 1e-4);
+        assert_eq!(snap2["clips"][0]["effects"]["fit_mode"], "contain_blurred_bg");
+    }
+}

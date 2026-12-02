@@ -65,6 +65,8 @@ struct LayerUniforms {
     // Up to 3 additional simultaneous GPU watermark removal regions (4 total)
     extra_delogo_rects: array<vec4<f32>, 3>,
     extra_delogo_params: array<vec4<f32>, 3>,
+    // [blur_radius, 0, 0, 0]
+    blur_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -452,6 +454,32 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let s1 = sample_source_sdr(sample_uv - radial);
         let s2 = sample_source_sdr(sample_uv + radial);
         sampled = sampled * 0.5 + (s1 + s2) * 0.25;
+    }
+
+    // Native GPU 17-tap multi-ring radial Gaussian bokeh blur (powers ContainBlurredBg vertical framing).
+    if (params.blur_params.x > 0.001 && in_bounds) {
+        let r1 = params.blur_params.x * 0.011;
+        let r2 = params.blur_params.x * 0.023;
+        var acc = sampled * 0.14;
+        // Inner 8-tap ring
+        acc += sample_source_sdr(sample_uv + vec2<f32>( r1, 0.0)) * 0.065;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(-r1, 0.0)) * 0.065;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(0.0,  r1)) * 0.065;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(0.0, -r1)) * 0.065;
+        acc += sample_source_sdr(sample_uv + vec2<f32>( r1 * 0.707,  r1 * 0.707)) * 0.055;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(-r1 * 0.707,  r1 * 0.707)) * 0.055;
+        acc += sample_source_sdr(sample_uv + vec2<f32>( r1 * 0.707, -r1 * 0.707)) * 0.055;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(-r1 * 0.707, -r1 * 0.707)) * 0.055;
+        // Outer 8-tap ring (eliminates sparse-tap ghosting on high-contrast edges)
+        acc += sample_source_sdr(sample_uv + vec2<f32>( r2, 0.0)) * 0.05;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(-r2, 0.0)) * 0.05;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(0.0,  r2)) * 0.05;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(0.0, -r2)) * 0.05;
+        acc += sample_source_sdr(sample_uv + vec2<f32>( r2 * 0.707,  r2 * 0.707)) * 0.045;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(-r2 * 0.707,  r2 * 0.707)) * 0.045;
+        acc += sample_source_sdr(sample_uv + vec2<f32>( r2 * 0.707, -r2 * 0.707)) * 0.045;
+        acc += sample_source_sdr(sample_uv + vec2<f32>(-r2 * 0.707, -r2 * 0.707)) * 0.045;
+        sampled = acc;
     }
 
     var graded = sampled.rgb;
