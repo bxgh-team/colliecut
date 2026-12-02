@@ -1,4 +1,4 @@
-# CollieCut AI Agent Integration & 59-Tool MCP Playbook
+# CollieCut AI Agent Integration & 62-Tool MCP Playbook
 
 > **Authoritative integration, 4-Skill scenario matrix, declarative `storyboard.json` compiler, plugin catalog, and CLI reference for AI Agents (Claude Code, Cursor, OpenAI Codex, Antigravity, Windsurf, and custom MCP clients).**  
 > Chinese version: [AI_AGENT_GUIDE.zh-CN.md](AI_AGENT_GUIDE.zh-CN.md) · Human manual: [USER_GUIDE.md](USER_GUIDE.md) · Storyboard Example: [examples/declarative_promo.storyboard.json](../examples/declarative_promo.storyboard.json)
@@ -73,7 +73,7 @@ url = "http://127.0.0.1:17865/mcp"
 
 ---
 
-## 3. Complete 58-Tool MCP Catalog
+## 3. Complete 62-Tool MCP Catalog
 
 ### A. Project Inspection, Plugin Discovery & Multimodal Understanding (9)
 | Tool | Key Arguments | Purpose |
@@ -143,10 +143,13 @@ url = "http://127.0.0.1:17865/mcp"
 | `history` | `action` (`status`/`undo`/`redo`) | Query undo stack or trigger Undo/Redo |
 | `save_project` | `path?` | Save `.ccut.json` project file |
 
-### F. AI-Native Workflows, Storyboard Compiler, Interchange & Drafts (11)
+### F. AI-Native Workflows, Storyboard Compiler, Surgical Editing, Interchange & Drafts (14)
 | Tool | Key Arguments | Purpose |
 | :--- | :--- | :--- |
-| `apply_storyboard` | `storyboard?`, `storyboard_path?` | Compile a declarative `storyboard.json` into a full multi-track timeline (zero voiceover overlap, GPU Delogo, LUT, transitions, titles, BGM ducking, captions, `-14 LUFS`) in 1 atomic Undo step |
+| `apply_storyboard` | `storyboard?`, `storyboard_path?` | Compile a declarative `storyboard.json` into a full multi-track timeline (zero voiceover overlap, 128-bit TTS cache, GPU Delogo, `contain_blurred_bg`, LUT, transitions, titles, BGM ducking, captions, `-14 LUFS`) in 1 atomic Undo step |
+| `inspect_at` | `time`, `include_frame?`, `max_side?` | Inspect exact active video/audio/title clips, properties, markers, and caption text at `time` (sec), optionally returning a live GPU-rendered Base64 JPEG frame |
+| `patch_clip` | `clip_id`, `start?`, `duration?`, `source_start?`, `scale?`, `x?`, `y?`, `zoom?`, `fit_mode?`, `blur_radius?`, `look?`, `exposure?`, `contrast?`, `saturation?`, `temperature?`, `title_text?`, `title_size?`, `title_color?`, `title_x?`, `title_y?`, `gain_db?`, `muted?`, `transition?`, `speed?`, `delogos?` | Apply an in-place surgical patch to a specific clip and auto-seek the live Companion GUI playhead directly to that clip |
+| `preview_range` | `start`, `end`, `output_path`, `quality?` | Render only a targeted timeline sub-range `[start, end]` to MP4 in ~1–2s for fast surgical review |
 | `auto_edit` | `request`, `music_pref?` | High-level talking-head cut or music beat-cut montage |
 | `auto_reframe` | `aspect`, `track_subject?` | Subject-tracking reframe (`9:16`/`1:1`/`4:5`/`16:9`) with smooth keyframes |
 | `visual_critique` | `sample_count?`, `auto_fix?` | GPU offscreen visual & loudness audit (0–100 score) + automatic self-repair |
@@ -182,6 +185,18 @@ url = "http://127.0.0.1:17865/mcp"
 3. cut_silences(min_silence_s=0.45, padding_s=0.08, remove_fillers=true)
 4. set_captions(enabled=true, fixes=[...], export_ass_path="/path/out.ass")
 5. normalize_loudness(target_lufs=-14.0) -> visual_critique(auto_fix=true) -> commit_draft()
+```
+
+### Playbook 3: Surgical Timestamp Edit + Smart Segment Re-Render (`v0.4.0`)
+```text
+1. User: "Fix the shot at 28s — uncrop it with blurred background and tighten the title."
+2. inspect_at(time=28.0, include_frame=true) -> read exact clip_id(s) + inspect current frame
+3. patch_clip(clip_id="clip_v1_4", fit_mode="contain_blurred_bg")
+   patch_clip(clip_id="clip_v2_4", title_text="Updated Title", title_y=0.14)
+   (Live GUI playhead automatically seeks to 28.0s via focus sidecar / PlaybackCommand::Seek)
+4. preview_range(start=26.5, end=30.0, output_path="/tmp/fix_28s.mp4") -> verify 3.5s clip in ~1.5s
+5. CLI final delivery: colliecut --project edit.ccut.json --smart-render --render final.mp4
+   (Only the dirty segment re-encodes; unchanged segments concat losslessly in ~70ms!)
 ```
 
 ---

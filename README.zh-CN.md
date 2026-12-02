@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>AI-Agent 原生可编程视频剪辑引擎 —— <em>实拍素材与多轨剪辑领域的 Remotion</em></strong><br>
-  声明式 <code>storyboard.json</code> 编译器 · 59 个 MCP 工具 · 4 大场景 Agent Skills · 16 款配音/去水印插件 · 60fps 实时审片 GUI
+  声明式 <code>storyboard.json</code> 编译器 · 62 个 MCP 工具 · 智能分段增量渲染 · 毫秒级定点手术修改 · 60fps 实时审片 GUI
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/USER_GUIDE.zh-CN.md">完整使用手册</a> · <a href="docs/AI_AGENT_GUIDE.zh-CN.md">AI Agent 接入指南（59 工具 MCP）</a> · <a href="examples/declarative_promo.storyboard.json">声明式分镜示例</a> · <a href="LICENSE">MIT 协议</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ 合规声明</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="CHANGELOG.md">更新日志 (v0.4.0)</a> · <a href="docs/USER_GUIDE.zh-CN.md">完整使用手册</a> · <a href="docs/AI_AGENT_GUIDE.zh-CN.md">AI Agent 接入指南（62 工具 MCP）</a> · <a href="examples/declarative_promo.storyboard.json">声明式分镜示例</a> · <a href="LICENSE">MIT 协议</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ 合规声明</a>
 </p>
 
 <p align="center">
@@ -26,11 +26,12 @@
 
 代码动效框架（如 Remotion）擅长用前端代码画图表和动态字幕，而传统 GUI 剪辑软件（剪映、Premiere、达芬奇）强依赖人工逐帧拖拽。**CollieCut 用单个 MIT 开源的 Rust + `wgpu` 引擎，直接打通实拍视频素材与 AI 编程智能体（Claude Code、Cursor、Codex、Antigravity）**：
 
-- **声明式 Storyboard 2.0 编译器（`--build`、MCP `apply_storyboard` 与 [`storyboard.schema.json`](schemas/storyboard.schema.json)）**：用一份纳入 Git 版本管理的 JSON 声明旁白与情感指令、`source_end` 硬防串镜边界、**单镜头最多 4 区域同时 WGSL GPU 去水印（`delogos[]`）**、`V2`/`V3` 声明式画中画与绿幕浮层（`overlays[]`）、纯 Rust 程序化音效（`whoosh`/`riser`/`pop`/`chime`）、4 套电影字幕预设（`cinema_minimal` / `viral_pop` / `clean_box` / `editorial_gold`），以及 `-14 LUFS` + **`-1.5 dBFS` 4× True-Peak Limiter** 母带级导出。
+- **声明式 Storyboard 2.0 编译器（`--build`、MCP `apply_storyboard` 与 [`storyboard.schema.json`](schemas/storyboard.schema.json)）**：用一份纳入 Git 版本管理的 JSON 声明旁白与情感指令（内置 **128-bit 内容哈希 TTS 缓存**，未改动台词 `0ms` 零重新合成）、`source_end` 硬防串镜边界、**单镜头最多 4 区域同时 WGSL GPU 去水印（`delogos[]`）**、**GPU 原生 `fit_mode: "contain_blurred_bg"`**（17 采样双环径向毛玻璃虚化背景 + 100% 不裁切原画，横屏转 9:16 竖屏一步到位）、`V2`/`V3` 画中画与绿幕浮层（`overlays[]`）、纯 Rust 程序化音效（`whoosh`/`riser`/`pop`/`chime`）、4 套电影字幕预设（`cinema_minimal` / `viral_pop` / `clean_box` / `editorial_gold`），以及 `-14 LUFS` + **`-1.5 dBFS` 4× True-Peak Limiter** 母带级导出。
+- **毫秒级定点手术修改与智能分段增量渲染（`v0.4.0`）**：当用户说“第 28 秒这里改一下”时，AI 不再从头重做。通过 `--inspect-at 28.0`（或 MCP `inspect_at`）秒查该时刻精确片段 ID 与实渲帧，用 `--patch`（或 MCP `patch_clip`）原地手术级修改，用 `--preview-range 26.5:30.0` 1–2 秒导出局部预览，再用 **`--smart-render`** 对帧对齐、转场安全的分段哈希校验，仅重渲脏段并通过纯 LGPL `libavformat` 零重编码无损拼接（**实测提速 5–15 倍**）。
+- **可配置 60fps 实时伴随审片 GUI（`--gui-mode review|live` + 自动跳转定位 + 审片批注）**：在 `--build` 或 `--patch` 时通过 `--gui-mode review` 按需弹出 60fps 审片窗（批量/CI 默认 `headless` 静默）；AI 每次修改保存后，监视器通过 `.focus.json` 与自动 diff **将播放头精准跳转到刚修改的那一帧**并弹出状态提示。支持画布直拖 4 区域去水印框、切换 Fit / Blurred BG 适配模式、以及导出时间码**审片批注（Markdown / `.review.json`）**给 AI 精准返工。
 - **`0.1` 归一化 UV 网格接触表（`--contact-sheet --grid` 与 `look_at_media`）**：直接给视觉大模型输出带 `.2/.4/.6/.8` 琥珀网格与 `.5` 中心十字线的抽帧图，一次看图即可精准读出水印 `[x, y, w, h]` 与标题位置，告别盲猜坐标。
-- **59 个原子 MCP 工具 + 4 大场景 Skills 矩阵**：一条命令完成环境诊断、Skills 安装与 MCP 接入（`--doctor` / `--install-skills` / `--install-mcp`），内置商业宣传片、口播/播客竖屏切片、通用成片剪辑以及 Remotion 动效混剪 4 套专业工作流。
+- **62 个原子 MCP 工具 + 4 大场景 Skills 矩阵**：一条命令完成环境诊断、Skills 安装与 MCP 接入（`--doctor` / `--install-skills` / `--install-mcp`），内置商业宣传片、口播/播客竖屏切片、通用成片剪辑以及 Remotion 动效混剪 4 套专业工作流。
 - **16 款开放 TTS 与 GPU 去水印插件生态**：原生支持本地 SOTA 开源语音模型（**Qwen3-TTS 1.7B MLX** 自然语言情感控制、**Kokoro-82M MLX**、**Chatterbox Turbo**、**CosyVoice**、**IndexTTS2**、**Fish Speech**）、**Edge Neural**、**阿里云百炼**，以及 **60fps 4 区域 WGSL GPU 边缘修复 / 柔化模糊 / 马赛克去水印**。
-- **60fps 伴随审片 GUI（`--watch` 热重载 + 4 区域 Gizmo + 审片批注导出）**：在 Claude Code / Cursor 旁边开一个 `colliecut --project edit.ccut.json --watch` 窗口，直接在 60fps 预览画面拖拽/缩放最多 4 个去水印框、一键切换 4 套电影字幕预设，并支持打时间码**审片批注（Review Pins）**一键复制 Markdown 或导出 `.review.json` 给 AI Agent 精准返工。
 - **零代理 4K 硬解硬编 & 严格 MIT + LGPL-2.1+ 边界**：跨平台原生硬件加速（VideoToolbox / MediaFoundation / NVENC / VAAPI），动态链接 LGPL FFmpeg 8.1+（零 `libx264`/`libx265` GPL 依赖），支持导出 FCPXML v1.10、CMX 3600 EDL、SRT 与 ASS。
 
 ---
@@ -53,7 +54,7 @@ colliecut --doctor
 # 2. 一键安装全部 4 套官方剪辑 Skills 到 ~/.agents/skills/（以及 ~/.claude/skills/）
 colliecut --install-skills
 
-# 3. 一键注册 CollieCut 59 工具 MCP 到 Claude Code / Cursor / Codex / Antigravity
+# 3. 一键注册 CollieCut 62 工具 MCP 到 Claude Code / Cursor / Codex / Antigravity
 colliecut --install-mcp all
 
 # （可选）一键配置本地 SOTA 开源配音运行时（Apple Silicon Qwen3-TTS 1.7B MLX）
@@ -62,15 +63,20 @@ colliecut --setup-tts qwen3
 # 4. 抽帧并叠加 0.1 归一化 UV 坐标网格（精准读出水印 Delogo [x, y, w, h]）
 colliecut --contact-sheet raw_clip.mp4 --count 6 --grid --out audit_grid.jpg
 
-# 5. 一条命令编译声明式分镜 -> .ccut.json + .srt + 视觉自检修复 + 硬件编码 1080p MP4
+# 5. 编译声明式分镜 -> 智能分段增量渲染 -> 自动弹出 60fps 实时审片 GUI
 colliecut --build examples/declarative_promo.storyboard.json \
   --critique-fix \
   --save-out promo.ccut.json \
   --srt promo.srt \
-  --render promo.mp4
+  --smart-render \
+  --render promo.mp4 \
+  --gui-mode review
 
-# 6. 启动 60fps 伴随审片 GUI（监听文件热重载 + 画布直接拖拽去水印框与标题）
-colliecut --project promo.ccut.json --watch
+# 6. 定点修改第 28 秒（审片窗播放头自动跳转定位，仅重渲脏段无损拼接）
+colliecut --project promo.ccut.json --inspect-at 28.0 --out check_28s.jpg
+colliecut --project promo.ccut.json --patch '{"clip_id":"clip_3","fit_mode":"contain_blurred_bg","title_text":"修改后的标题"}'
+colliecut --project promo.ccut.json --preview-range 26.5:30.0 --render preview_28s.mp4
+colliecut --project promo.ccut.json --smart-render --render promo.mp4
 ```
 
 ---

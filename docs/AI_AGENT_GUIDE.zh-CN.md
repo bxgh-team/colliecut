@@ -1,4 +1,4 @@
-# CollieCut AI Agent 接入与 59 工具 MCP 操作手册
+# CollieCut AI Agent 接入与 62 工具 MCP 操作手册
 
 > **给 AI Agent（Claude Code / Cursor / Codex / Antigravity / 自定义 Agent）的权威接口、4 大场景 Skills、声明式 `storyboard.json` 编译器与插件编排指南**  
 > English version: [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) · 用户手册：[USER_GUIDE.zh-CN.md](USER_GUIDE.zh-CN.md) · 声明式分镜示例：[examples/declarative_promo.storyboard.json](../examples/declarative_promo.storyboard.json)
@@ -49,7 +49,7 @@ url = "http://127.0.0.1:17865/mcp"
 
 ### 方式 B：Stdio 桥接模式（`--mcp`，兼容仅支持 Stdio 的客户端或无头工程）
 - 若 CollieCut 桌面端正在运行，自动桥接到实时的 `http://127.0.0.1:17865/mcp`；
-- 若未启动桌面端，可直接指定 `--project` 离线打开工程执行全部 59 个工具并保存：
+- 若未启动桌面端，可直接指定 `--project` 离线打开工程执行全部 62 个工具并保存：
 ```json
 {
   "mcpServers": {
@@ -82,7 +82,7 @@ url = "http://127.0.0.1:17865/mcp"
 
 ---
 
-## 3. 全部 58 个 MCP 工具分类速查
+## 3. 全部 62 个 MCP 工具分类速查
 
 ### A. 工程检查、插件发现与视觉理解（9 个 · 只读为主）
 | 工具名 | 核心参数 | 说明 |
@@ -152,13 +152,16 @@ url = "http://127.0.0.1:17865/mcp"
 | `history` | `action` (`status`/`undo`/`redo`) | 查询撤销栈状态或执行撤销/重做 |
 | `save_project` | `path?` | 保存 `.ccut.json` 工程文件 |
 
-### F. AI 原生高级工作流与导出（10 个）
+### F. AI 原生高级工作流、定点手术修改与导出（14 个）
 | 工具名 | 核心参数 | 说明 |
 | :--- | :--- | :--- |
 | `auto_edit` | `request`, `music_pref?` | 智能粗剪（口播去静音或音乐卡点自动剪辑） |
 | `auto_reframe` | `aspect`, `track_subject?` | 智能主体追踪重构图（`9:16`/`1:1`/`4:5`/`16:9`），自动生成平滑平移关键帧 |
 | `visual_critique` | `sample_count?`, `auto_fix?` | GPU 离屏抽帧与音频响度自检（0–100 评分）+ 一键自动修复 |
-| `apply_storyboard` | `storyboard?`, `storyboard_path?` | 编译声明式 `storyboard.json` 为完整多轨时间线（工程级保证配音零重叠、GPU 去水印、调色、转场、标题、BGM 闪避与 `-14 LUFS`） |
+| `apply_storyboard` | `storyboard?`, `storyboard_path?` | 编译声明式 `storyboard.json` 为完整多轨时间线（零配音重叠、128-bit TTS 内容缓存、GPU 去水印、`contain_blurred_bg`、调色、转场、标题、BGM 闪避与 `-14 LUFS`） |
+| `inspect_at` | `time`, `include_frame?`, `max_side?` | 检查 `time`（秒）处所有活跃视频/音频/标题片段 ID、属性、标记与字幕，并可同时返回 GPU 实渲帧 Base64 JPEG |
+| `patch_clip` | `clip_id`, `start?`, `duration?`, `source_start?`, `scale?`, `x?`, `y?`, `zoom?`, `fit_mode?`, `blur_radius?`, `look?`, `exposure?`, `contrast?`, `saturation?`, `temperature?`, `title_text?`, `title_size?`, `title_color?`, `title_x?`, `title_y?`, `gain_db?`, `muted?`, `transition?`, `speed?`, `delogos?` | 对指定片段原地执行手术级局部修改，并自动驱动实时审片 GUI 播放头跳转到该片段 |
+| `preview_range` | `start`, `end`, `output_path`, `quality?` | 仅渲染指定时间段 `[start, end]` 为局部预览 MP4（~1–2 秒完成），免全片重渲 |
 | `multi_agent_studio` | `brief?`, `aspect?`, `auto_fix?` | 5 位专精角色一键全流程成片（Director/Colorist/Captionist/Mixer/Critic） |
 | `export_video` | `output_path`, `codec?`, `quality?`, `use_in_out?` | 导出严格 LGPL H.264 / 硬件 HEVC MP4 或 48kHz WAV |
 | `export_status` | — | 查询当前导出进度与结果 |
@@ -186,6 +189,13 @@ url = "http://127.0.0.1:17865/mcp"
 2. `cut_silences`（`min_silence_s: 0.45`, `padding_s: 0.08`, `remove_fillers: true`）。
 3. 检查 `get_transcript` 返回的错别字，调用 `set_captions` 传入 `fixes` 精准纠错并导出 `.srt`/`.ass`。
 4. `normalize_loudness`（`target_lufs: -14.0`）统一响度，再用 `visual_critique` 终检。
+
+### 剧本 3：毫秒级定点修改 + 智能分段增量出片（`v0.4.0`）
+1. 用户反馈：“第 28 秒这里画面截掉了，改成完整原画加虚化背景，再把标题上移一点。”
+2. `inspect_at(time=28.0, include_frame=true)` → 秒查该时刻精确 `clip_id` 并看当前帧画面。
+3. `patch_clip(clip_id="clip_v1_4", fit_mode="contain_blurred_bg")` 与 `patch_clip(clip_id="clip_v2_4", title_y=0.14)`（实时审片窗自动跳转定位到第 28 秒）。
+4. `preview_range(start=26.5, end=30.0, output_path="/tmp/fix_28s.mp4")` → 1–2 秒导出局部预览复核。
+5. CLI 最终成片交付：`colliecut --project edit.ccut.json --smart-render --render final.mp4`（仅脏段重渲，其余分段零重编码无损拼接，提速 5–15×）。
 
 ---
 

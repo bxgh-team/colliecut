@@ -2,6 +2,28 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.4.0] - 2026-12-02
+
+### Added
+- **Surgical Timestamp Editing (CLI + 3 New MCP Tools — 62 Total)**:
+  - **CLI**: `--inspect-at <SEC> [--out frame.jpg]` (renders exact frame + JSON snapshot of all active video/audio/title clips and captions at `SEC`), `--patch <JSON_OR_FILE>` (in-place clip edits: `trim`, `move`, `scale`, `x`, `y`, `zoom`, `fit_mode`, `blur_radius`, `look`, `exposure`, `contrast`, `saturation`, `temperature`, `title_text`, `title_size`, `title_color`, `title_x`, `title_y`, `gain_db`, `muted`, `transition`, `speed`, `delogos`), and `--preview-range <START:END>` (renders only a targeted sub-range MP4 in ~1–2 seconds without touching the rest of the timeline).
+  - **MCP Tools (#60–#62)**: `inspect_at`, `patch_clip` (also auto-seeks the live Companion GUI playhead to the edited clip), and `preview_range`.
+- **Configurable Live Visual Review & Auto-Seek (`--gui-mode`)**:
+  - `--gui-mode <headless|review|live>` + `--seek <SEC>`: seamlessly pop open the 60fps Companion Review GUI right after `--build` / `--patch` (`review`) or watch live assembly (`live`), while keeping CI/batch pipelines silent (`headless`, default).
+  - Upgraded `--watch` hot-reload with `<project>.focus.json` sidecar + automatic clip-diff playhead seeking and bilingual status toast so users immediately see the exact frame the AI just modified.
+- **Content-Addressed TTS Cache & Beat/GOP-Aligned Smart Segment Render (`--smart-render`)**:
+  - **128-bit FNV-1a TTS Cache** (`tts_<hash>.wav` + `.transcript.json`, default `<temp>/colliecut_tts_cache`): unchanged voiceover lines reuse cached speech in `0ms` with `tts_cache_hits` / `tts_cache_misses` telemetry in `--build` JSON output.
+  - **Pure Strict-LGPL Zero-Reencode MP4 Concatenation (`concat_mp4_segments`)**: Native `libavformat` packet-copy remuxer (`+faststart`, monotonic DTS/PTS, zero external `ffmpeg` binary dependency).
+  - **`--smart-render [--cache-dir <DIR>]`**: Splits timelines at frame-aligned, transition-safe boundaries, hashes each segment's clips/effects/captions/audio + source asset `mtime/size`, re-renders only dirty segments, and losslessly concatenates cached + fresh MP4 segments (measured **5.3× faster** on a 6-beat 50s vertical timeline — `21.33s` → `4.03s`, with `69ms` remux — scaling to **10–15×** on longer timelines).
+- **GPU-Native `contain_blurred_bg` Fit Mode & 17-Tap Radial Bokeh Shader**:
+  - New `FitMode::{Fit, Fill, ContainBlurredBg}` and `blur_radius` in `project-model`, `schemas/storyboard.schema.json`, `gpu-compositor` (`composite.wgsl` 17-tap dual-ring radial Gaussian bokeh), `timeline-engine` (single-pass zero-duplicate-decode darkened bokeh background + 100% uncropped foreground), and Companion GUI Inspector UI.
+  - Eliminates manual Python/FFmpeg letterboxing scripts when adapting 16:9/4:3 footage with burned-in lyrics or subtitles onto 9:16 vertical canvases.
+
+### Fixed
+- **Audio Loudness & Dialogue Ducking (`audio-engine`)**: `normalize_project_loudness` now skips muted tracks, and `apply_dialogue_ducking` prioritizes unmuted captioned audio clips (e.g., `A2` TTS voiceover) over muted `A1` source camera audio so dialogue ducking works accurately when original clip audio is muted.
+
+---
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

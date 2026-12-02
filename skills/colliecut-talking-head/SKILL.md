@@ -44,7 +44,8 @@ Wrap the session in `begin_draft` -> `commit_draft`:
    ```
    *(Optional highlight clip extraction: pass `"keep_phrase": "<keyword>"` to isolate specific talking points.)*
 5. **If converting to 9:16 Shorts/Reels/Douyin:**
-   Call `auto_reframe(aspect="9:16", track_subject=true)` — automatically computes smooth Bezier X/Y pan keyframes keeping the speaker centered and adjusts caption safe-zone (`y: 0.76`).
+   - For single-speaker talking heads: call `auto_reframe(aspect="9:16", track_subject=true)` — automatically computes smooth Bezier X/Y pan keyframes keeping the speaker centered and adjusts caption safe-zone (`y: 0.76`).
+   - For 16:9 / 4:3 footage containing burned-in subtitles, wide stage shots, or full-frame UI that **must not be cropped**: use GPU-native `fit_mode: "contain_blurred_bg"` (via `storyboard.json`, `patch_clip(clip_id=..., fit_mode="contain_blurred_bg")`, or Inspector → Frame Fit → Blurred BG) instead of cropping!
 6. **Style Karaoke Captions & Export Subtitles:**
    ```json
    {

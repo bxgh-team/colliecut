@@ -1,6 +1,6 @@
 ---
 name: colliecut-video-editor
-description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, or producing promo/story/social videos using CollieCut (declarative storyboard.json, CLI, or 59 MCP tools), from raw footage and creative brief to verified final render.
+description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, or producing promo/story/social videos using CollieCut (declarative storyboard.json, CLI surgical patch & smart-render, or 62 MCP tools), from raw footage and creative brief to verified final render.
 ---
 
 # CollieCut AI-Native Video Editing Workflow
@@ -16,7 +16,7 @@ Think and work like a senior commercial film editor wielding a programmable Rust
 
 - Turning raw clips, photos, or screen recordings into a promo, documentary, tutorial, vlog, or social reel in CollieCut.
 - Re-cutting, dubbing (TTS voiceover), removing watermarks (GPU Delogo), or reframing (16:9 / 9:16 / 1:1 / 4:5) an existing `.ccut.json` project.
-- Driving CollieCut headlessly via CLI (`colliecut --build`, `--contact-sheet`, `--doctor`) or live via its 59 MCP tools (`colliecut --mcp`).
+- Driving CollieCut headlessly via CLI (`colliecut --build`, `--smart-render`, `--inspect-at`, `--patch`, `--preview-range`, `--gui-mode review|live`, `--contact-sheet`, `--doctor`) or live via its 62 MCP tools (`colliecut --mcp`).
 
 For specialized formats, also check sibling skills:
 - `colliecut-product-promo` — SaaS/app launch trailers & feature showcases.
@@ -61,6 +61,8 @@ Skip any gate the user already answered explicitly.
 
 Instead of issuing 40+ error-prone imperative timeline tool calls, author a single Git-versionable **`storyboard.json`** (validated by `schemas/storyboard.schema.json`) and compile it deterministically with **guaranteed zero voiceover overlap**:
 
+- **`fit_mode` & `blur_radius` (GPU-Native Vertical Framing, `v0.4.0`)** — when placing 16:9 or 4:3 footage with important lyrics/subtitles/full-frame composition onto a `9:16` vertical canvas, set `"fit_mode": "contain_blurred_bg"` on the shot instead of cropping or writing external Python/FFmpeg letterboxing scripts. The WGSL shader renders a 17-tap radial Gaussian bokeh background + 100% uncropped foreground in one GPU pass.
+- **Content-Addressed TTS Cache (`v0.4.0`)** — `--build` automatically caches synthesized voiceover WAV + transcript JSON by 128-bit FNV-1a hash (`tts_cache_hits` / `tts_cache_misses`), so tweaking one beat never re-synthesizes unchanged lines.
 - **`delogos: [...]`** — erase up to **4 simultaneous watermarks/logos per shot** in one WGSL GPU pass (e.g. top-left AI tag + top-right platform watermark).
 - **`source_end`** — hard source-out boundary guard on any shot; prevents clips from accidentally spilling past the intended scene window (auto-adjusts speed & logs a compile warning).
 - **`overlays: [...]`** — declarative `V2`/`V3` PNG badges, PiP videos, or Chroma-Key (`#00B140`) motion graphics on any beat.
@@ -114,17 +116,42 @@ Instead of issuing 40+ error-prone imperative timeline tool calls, author a sing
 }
 ```
 
-**Compile & Render in one step:**
-- **CLI:**
+**Compile & Render in one step (with Smart Segment Render & optional Live Review GUI):**
+- **CLI (Initial Build + Smart Segment Cache + Live Review Window):**
   ```bash
   colliecut --build storyboard.json \
     --critique-fix \
     --save-out project.ccut.json \
     --srt subtitles.srt \
-    --render output.mp4
+    --smart-render \
+    --render output.mp4 \
+    --gui-mode review
   ```
+  *(Pass `--gui-mode headless` or omit it for silent batch/CI runs; pass `--gui-mode review` when the user wants to visually inspect the timeline live.)*
+- **Surgical Timestamp Iterations (NEVER rebuild from scratch for localized fixes!):**
+  When the user says *"fix something at 28s"* or sends Review Pins:
+  1. Inspect exact clip IDs and frame at the timestamp:
+     ```bash
+     colliecut --project project.ccut.json --inspect-at 28.0 --out /tmp/check_28s.jpg
+     ```
+     (Or MCP: `inspect_at(time=28.0, include_frame=true)`.)
+  2. Patch only the target clip in-place (auto-seeks the live Review GUI playhead to that frame):
+     ```bash
+     colliecut --project project.ccut.json \
+       --patch '{"clip_id":"clip_3","fit_mode":"contain_blurred_bg","title_text":"Updated"}'
+     ```
+     (Or MCP: `patch_clip(clip_id="clip_3", fit_mode="contain_blurred_bg", ...)`.)
+  3. Fast 1–2s local preview of just the edited range:
+     ```bash
+     colliecut --project project.ccut.json --preview-range 26.5:30.0 --render /tmp/preview_28s.mp4
+     ```
+     (Or MCP: `preview_range(start=26.5, end=30.0, output_path="/tmp/preview_28s.mp4")`.)
+  4. Re-export the full video via `--smart-render` (hashes every segment, re-encodes only dirty segments, and losslessly remuxes unchanged segments in milliseconds):
+     ```bash
+     colliecut --project project.ccut.json --smart-render --render output.mp4
+     ```
 - **MCP (Live GUI or Draft-Isolated):**
-  Call `begin_draft` -> `apply_storyboard(storyboard_path="...")` -> fine-tune individual clips if needed (`set_keyframes`, `set_effects`, `set_title_style`) -> `commit_draft` (1 atomic Undo step!).
+  Call `begin_draft` -> `apply_storyboard(storyboard_path="...")` -> fine-tune individual clips if needed (`inspect_at`, `patch_clip`, `preview_range`, `set_keyframes`, `set_effects`, `set_title_style`) -> `commit_draft` (1 atomic Undo step!).
 
 **Pacing discipline:**
 - Voiceover leads picture automatically in `storyboard.json` (`beat_duration = lead_pad + actual_vo_duration + tail_breath`).

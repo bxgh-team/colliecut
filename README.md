@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>AI-Agent-Native Programmable Video Editing Engine — <em>Remotion for Real Footage &amp; Multi-Track NLE</em></strong><br>
-  Declarative <code>storyboard.json</code> Compiler · 59 MCP Tools · 4 Agent Skills · 16 TTS &amp; GPU Delogo Plugins · 60fps Companion Review GUI
+  Declarative <code>storyboard.json</code> Compiler · 62 MCP Tools · Smart Segment Render · Surgical Timestamp Patch · 60fps Live Review GUI
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/AI_AGENT_GUIDE.md">AI Agent MCP Guide (59 Tools)</a> · <a href="examples/declarative_promo.storyboard.json">Storyboard Example</a> · <a href="LICENSE">MIT License</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ Notice</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="CHANGELOG.md">Changelog (v0.4.0)</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/AI_AGENT_GUIDE.md">AI Agent MCP Guide (62 Tools)</a> · <a href="examples/declarative_promo.storyboard.json">Storyboard Example</a> · <a href="LICENSE">MIT License</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ Notice</a>
 </p>
 
 <p align="center">
@@ -26,11 +26,12 @@
 
 Code-first motion frameworks (like Remotion) excel at programmatic SVG/React graphics, while traditional GUI NLEs (CapCut, Premiere, Resolve) require hundreds of manual clicks. **CollieCut bridges real camera footage and AI coding agents (Claude Code, Cursor, Codex, Antigravity)** in a single MIT-licensed Rust + `wgpu` binary:
 
-- **Declarative Storyboard 2.0 Compiler (`--build`, MCP `apply_storyboard` & [`storyboard.schema.json`](schemas/storyboard.schema.json))**: Describe voiceover scripts with emotion prompts, shot cuts with `source_end` boundary guards, **up to 4 simultaneous WGSL GPU Delogo regions (`delogos[]`)**, `V2`/`V3` PiP & Chroma-Key `overlays[]`, pure-Rust procedural `sfx` (`whoosh`/`riser`/`pop`/`chime`), 4 studio caption presets (`cinema_minimal`, `viral_pop`, `clean_box`, `editorial_gold`), BGM ducking, and `-14 LUFS` + **`-1.5 dBFS` 4× True-Peak Limiter** mastering in one Git-versionable JSON.
+- **Declarative Storyboard 2.0 Compiler (`--build`, MCP `apply_storyboard` & [`storyboard.schema.json`](schemas/storyboard.schema.json))**: Describe voiceover scripts with emotion prompts (backed by a **128-bit content-addressed TTS cache** so unchanged lines reuse audio in `0ms`), shot cuts with `source_end` boundary guards, **up to 4 simultaneous WGSL GPU Delogo regions (`delogos[]`)**, **GPU-native `fit_mode: "contain_blurred_bg"`** (17-tap radial bokeh fill + 100% uncropped foreground for 16:9→9:16 adaptation), `V2`/`V3` PiP & Chroma-Key `overlays[]`, pure-Rust procedural `sfx` (`whoosh`/`riser`/`pop`/`chime`), 4 studio caption presets (`cinema_minimal`, `viral_pop`, `clean_box`, `editorial_gold`), BGM ducking, and `-14 LUFS` + **`-1.5 dBFS` 4× True-Peak Limiter** mastering in one Git-versionable JSON.
+- **Surgical Timestamp Editing & Smart Segment Render (`v0.4.0`)**: When you say *"fix 28s"*, AI agents don't rebuild from scratch. Run `--inspect-at 28.0` (or MCP `inspect_at`) to read exact active clip IDs + frame, apply an in-place `--patch` (or MCP `patch_clip`), verify a 2-second clip with `--preview-range 26.5:30.0`, and finish with **`--smart-render`** — hashing frame-aligned, transition-safe segments, re-encoding only dirty segments, and losslessly concatenating via pure LGPL `libavformat` packet-copy remuxing (**5–15× faster iterations**).
+- **Configurable 60fps Live Review GUI (`--gui-mode review|live`, `--watch` Auto-Seek, 4-Region Gizmo & Review Pins)**: Keep `colliecut --project edit.ccut.json --watch` open (or auto-launch with `--gui-mode review`). Whenever the AI compiles or patches a clip, the live 60fps monitor **automatically seeks to the edited frame** with a status toast. Drag/resize up to 4 Delogo boxes, adjust Fit/Blurred BG, switch caption presets, and export timestamped **Review Pins (Markdown / `.review.json`)** straight back to your AI Agent.
 - **`0.1` Normalized UV Grid Contact Sheets (`--contact-sheet --grid` & `look_at_media`)**: Lets vision agents inspect raw footage and read exact `[x, y, w, h]` watermark removal & title placement coordinates in one pass without trial-and-error.
-- **59 Atomic MCP Tools + 4-Skill Scenario Matrix**: Connect Claude Code / Cursor / Codex / Antigravity in one command (`--install-mcp`, `--install-skills`) with curated workflows for general film editing, product launch trailers, talking-head/podcast shorts, and Remotion hybrid pipelines.
+- **62 Atomic MCP Tools + 4-Skill Scenario Matrix**: Connect Claude Code / Cursor / Codex / Antigravity in one command (`--install-mcp`, `--install-skills`) with curated workflows for general film editing, product launch trailers, talking-head/podcast shorts, and Remotion hybrid pipelines.
 - **16-Plugin Open TTS & GPU Delogo Ecosystem**: Native support for local SOTA open-source TTS (**Qwen3-TTS 1.7B MLX** with natural-language emotion `instruct`, **Kokoro-82M MLX**, **Chatterbox Turbo**, **CosyVoice**, **IndexTTS2**, **Fish Speech**), **Edge Neural**, **Aliyun Bailian**, plus **60fps 4-region WGSL GPU EdgeInpaint / SoftBlur / Mosaic Delogo**.
-- **60fps Companion Review GUI (`--watch` Hot-Reload + 4-Region Gizmo + Review Pins)**: Keep `colliecut --project edit.ccut.json --watch` open beside your coding agent. Drag/resize up to 4 Delogo boxes directly on the 60fps preview, switch studio caption presets, and export timestamped **Review Pins (Markdown / `.review.json`)** straight back to your AI Agent.
 - **Zero-Proxy 4K Hardware Pipeline & Strict MIT + LGPL-2.1+**: VideoToolbox / MediaFoundation / NVENC / VAAPI hardware decode & encode, dynamic LGPL FFmpeg 8.1+ (zero GPL `libx264`/`libx265`), and FCPXML v1.10 / CMX 3600 EDL / SRT / ASS interchange.
 
 ---
@@ -53,7 +54,7 @@ colliecut --doctor
 # 2. Install all 4 bundled AI editor skills into ~/.agents/skills/ (and ~/.claude/skills/)
 colliecut --install-skills
 
-# 3. Register CollieCut's 59-tool MCP server in Claude Code / Cursor / Codex / Antigravity
+# 3. Register CollieCut's 62-tool MCP server in Claude Code / Cursor / Codex / Antigravity
 colliecut --install-mcp all
 
 # (Optional) One-click local SOTA open-source TTS setup (Qwen3-TTS 1.7B MLX on Apple Silicon)
@@ -62,15 +63,20 @@ colliecut --setup-tts qwen3
 # 4. Inspect raw footage with a 0.1 normalized UV coordinate grid (read exact Delogo [x,y,w,h])
 colliecut --contact-sheet raw_clip.mp4 --count 6 --grid --out audit_grid.jpg
 
-# 5. Compile a declarative storyboard.json -> .ccut.json + .srt + Critique QC + Hardware 1080p MP4
+# 5. Compile storyboard.json -> Smart Segment Render + auto-open 60fps Live Review GUI
 colliecut --build examples/declarative_promo.storyboard.json \
   --critique-fix \
   --save-out promo.ccut.json \
   --srt promo.srt \
-  --render promo.mp4
+  --smart-render \
+  --render promo.mp4 \
+  --gui-mode review
 
-# 6. Open the 60fps Companion Review GUI with live hot-reload & interactive Delogo/Title Canvas Gizmo
-colliecut --project promo.ccut.json --watch
+# 6. Surgical 1-second edit at 28s (auto-seeks the live Review GUI & re-renders only the dirty segment)
+colliecut --project promo.ccut.json --inspect-at 28.0 --out check_28s.jpg
+colliecut --project promo.ccut.json --patch '{"clip_id":"clip_3","fit_mode":"contain_blurred_bg","title_text":"Updated Hook"}'
+colliecut --project promo.ccut.json --preview-range 26.5:30.0 --render preview_28s.mp4
+colliecut --project promo.ccut.json --smart-render --render promo.mp4
 ```
 
 ---
