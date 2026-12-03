@@ -112,6 +112,9 @@
         "$ref": "#/definitions/titleCard"
       }
     },
+    "cover": {
+      "$ref": "#/definitions/cover"
+    },
     "normalize_lufs": {
       "type": ["number", "null"],
       "default": -14.0,
@@ -268,6 +271,23 @@
         "subtitle_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.45 },
         "fade_out": { "type": "number", "minimum": 0.0, "default": 0.45 }
+      }
+    },
+    "cover": {
+      "type": "object",
+      "description": "Automatic video cover / homepage thumbnail rendered from the GPU-graded timeline (auto-emitted alongside --render as <output>.cover.jpg unless enabled is false).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "at": { "type": "number", "minimum": 0.0, "description": "Timeline timestamp in seconds to sample as the cover background (defaults to a non-black hero frame)." },
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "font": { "type": "string" },
+        "title_size": { "type": "number", "minimum": 24.0, "maximum": 240.0 },
+        "subtitle_size": { "type": "number", "minimum": 14.0, "maximum": 140.0 },
+        "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "subtitle_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "darken": { "type": "number", "minimum": 0.0, "maximum": 0.8, "default": 0.28 },
+        "out": { "type": "string", "description": "Optional output image path (.jpg or .png)." }
       }
     },
     "chromaKey": {

@@ -39,6 +39,7 @@ pub struct BuildStoryboardOptions {
     pub codec: ExportCodec,
     pub quality: ExportQuality,
     pub save_project_output: Option<PathBuf>,
+    pub cover_output: Option<PathBuf>,
     pub srt_output: Option<PathBuf>,
     pub ass_output: Option<PathBuf>,
     pub fcpxml_output: Option<PathBuf>,
@@ -431,6 +432,46 @@ pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, Stri
         }
     }
 
+    let mut cover_path_out = None;
+    let cover_enabled = spec.cover.as_ref().map(|c| c.enabled).unwrap_or(true);
+    let resolved_cover_out: Option<PathBuf> = if let Some(ref cli_cover) = opts.cover_output {
+        Some(cli_cover.clone())
+    } else if cover_enabled {
+        if let Some(ref cfg_out) = spec.cover.as_ref().and_then(|c| c.out.as_ref()) {
+            let p = PathBuf::from(cfg_out);
+            Some(if p.is_absolute() {
+                p
+            } else if let Some(dir) = base_dir {
+                dir.join(p)
+            } else {
+                p
+            })
+        } else if let Some(ref render_out) = opts.render_output {
+            let stem = render_out
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("output");
+            Some(render_out.with_file_name(format!("{stem}.cover.jpg")))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref cover_out) = resolved_cover_out {
+        match render_storyboard_cover(&project, &spec, cover_out, opts.backend) {
+            Ok(()) => {
+                cover_path_out = Some(cover_out.to_string_lossy().into_owned());
+            }
+            Err(err) => {
+                if opts.cover_output.is_some() {
+                    return Err(format!("cover render failed: {err}"));
+                }
+            }
+        }
+    }
+
     Ok(json!({
         "storyboard": opts.storyboard_path.to_string_lossy(),
         "compile": compile_report,
@@ -440,12 +481,193 @@ pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, Stri
         "rendered_output": rendered_output,
         "rendered_bytes": rendered_bytes,
         "rendered_frames": rendered_frames,
+        "cover_path": cover_path_out,
         "smart_render": smart_report,
         "srt_path": srt_path_out,
         "ass_path": ass_path_out,
         "fcpxml_path": fcpxml_path_out,
         "edl_path": edl_path_out,
     }))
+}
+
+fn parse_cover_hex(hex: &str) -> Option<project_model::Rgba> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 && h.len() != 8 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    let a = if h.len() == 8 {
+        u8::from_str_radix(&h[6..8], 16).ok()?
+    } else {
+        255
+    };
+    Some(project_model::Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: f32::from(a) / 255.0,
+    })
+}
+
+/// Renders a clean full-resolution video cover / homepage poster directly from the compiled
+/// timeline's GPU compositor (preserving 3D LUT, grain, vignette, and letterbox, without
+/// timed mid-song lyrics colliding with the cover headline).
+fn render_storyboard_cover(
+    project: &Project,
+    spec: &StoryboardSpec,
+    out_path: &Path,
+    backend: DecodeBackend,
+) -> Result<(), String> {
+    ensure_parent_dir(out_path)?;
+    let cover_cfg = spec.cover.as_ref();
+    let total_s = (project.duration_us() as f64) / 1_000_000.0;
+    let default_at = (spec.fade_in.unwrap_or(0.0) + 1.8)
+        .max((total_s * 0.15).min(8.0))
+        .min((total_s - 0.5).max(0.0));
+    let at_s = cover_cfg
+        .and_then(|c| c.at)
+        .unwrap_or(default_at)
+        .clamp(0.0, (total_s - 0.05).max(0.0));
+    let at_us = (at_s * 1_000_000.0).round() as i64;
+
+    // Clone project and strip timed lyrics/captions/title_cards so only clean graded footage + letterbox remain
+    let mut cover_proj = project.clone();
+    cover_proj.captions = None;
+    cover_proj
+        .clips
+        .retain(|c| c.kind != project_model::ClipKind::Text);
+    // Clear fade_in / fade_out on V1 so sampled cover frame is never dimmed by timeline fade
+    for c in &mut cover_proj.clips {
+        c.fade_in_us = 0;
+        c.fade_out_us = 0;
+    }
+
+    let first_card = spec.title_cards.first();
+    let title_text = cover_cfg
+        .and_then(|c| c.title.clone())
+        .or_else(|| first_card.map(|tc| tc.text.clone()))
+        .or_else(|| spec.name.clone())
+        .unwrap_or_else(|| project.name.clone());
+    let subtitle_text = cover_cfg
+        .and_then(|c| c.subtitle.clone())
+        .or_else(|| first_card.and_then(|tc| tc.subtitle.clone()));
+    let font_name = cover_cfg
+        .and_then(|c| c.font.clone())
+        .or_else(|| first_card.and_then(|tc| tc.font.clone()))
+        .or_else(|| spec.subtitles.as_ref().and_then(|s| s.font.clone()))
+        .unwrap_or_default();
+
+    let title_color = cover_cfg
+        .and_then(|c| c.color.as_deref())
+        .and_then(parse_cover_hex)
+        .or_else(|| {
+            first_card
+                .and_then(|tc| tc.color.as_deref())
+                .and_then(parse_cover_hex)
+        })
+        .unwrap_or(project_model::Rgba {
+            r: 0.95,
+            g: 0.94,
+            b: 0.90,
+            a: 0.98,
+        });
+    let sub_color = cover_cfg
+        .and_then(|c| c.subtitle_color.as_deref())
+        .and_then(parse_cover_hex)
+        .or_else(|| {
+            first_card
+                .and_then(|tc| tc.subtitle_color.as_deref())
+                .and_then(parse_cover_hex)
+        })
+        .unwrap_or(project_model::Rgba {
+            r: 0.78,
+            g: 0.82,
+            b: 0.86,
+            a: 0.92,
+        });
+
+    let title_size = cover_cfg
+        .and_then(|c| c.title_size)
+        .unwrap_or(104.0)
+        .clamp(24.0, 240.0);
+    let sub_size = cover_cfg
+        .and_then(|c| c.subtitle_size)
+        .unwrap_or(36.0)
+        .clamp(14.0, 140.0);
+
+    let span_start = (at_us - 500_000).max(0);
+    let span_dur = 2_000_000;
+
+    if !title_text.trim().is_empty() {
+        let t_track = cover_proj.add_track(project_model::TrackKind::Video);
+        if let Some(tid) = cover_proj.insert_text_clip(
+            title_text.trim().to_string(),
+            Some(&t_track),
+            span_start,
+            span_dur,
+        ) && let Some(tc) = cover_proj.clip_mut(&tid)
+        {
+            if !font_name.trim().is_empty() {
+                tc.text.font_name = font_name.trim().to_string();
+            }
+            tc.text.size = title_size;
+            tc.text.x = 0.5;
+            tc.text.y = if subtitle_text.is_some() { 0.44 } else { 0.48 };
+            tc.text.bold = false;
+            tc.text.color = title_color;
+        }
+    }
+    if let Some(ref sub) = subtitle_text
+        && !sub.trim().is_empty()
+    {
+        let s_track = cover_proj.add_track(project_model::TrackKind::Video);
+        if let Some(sid) = cover_proj.insert_text_clip(
+            sub.trim().to_string(),
+            Some(&s_track),
+            span_start,
+            span_dur,
+        ) && let Some(sc) = cover_proj.clip_mut(&sid)
+        {
+            if !font_name.trim().is_empty() {
+                sc.text.font_name = font_name.trim().to_string();
+            }
+            sc.text.size = sub_size;
+            sc.text.x = 0.5;
+            sc.text.y = 0.56;
+            sc.text.bold = false;
+            sc.text.color = sub_color;
+        }
+    }
+
+    let w = cover_proj.width.max(2);
+    let h = cover_proj.height.max(2);
+    let mut pool = timeline_engine::TimelineDecoderPool::new(backend);
+    let mut compositor = gpu_compositor::GpuCompositor::new_headless()
+        .map_err(|e| format!("GPU compositor init failed: {e}"))?;
+    let resolved = pool
+        .resolve_frame_at(&cover_proj, at_us, w, h, true)
+        .map_err(|e| format!("cover frame resolve failed: {e}"))?;
+    let rgba = render_resolved_offscreen_rgba(&mut compositor, w, h, &resolved)
+        .map_err(|e| format!("cover GPU render failed: {e}"))?;
+    let img = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "cover RGBA buffer size mismatch".to_string())?;
+    let ext = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    if ext == "png" {
+        img.save(out_path)
+            .map_err(|e| format!("failed to save cover PNG '{}': {e}", out_path.display()))?;
+    } else {
+        image::DynamicImage::ImageRgba8(img)
+            .to_rgb8()
+            .save(out_path)
+            .map_err(|e| format!("failed to save cover JPEG '{}': {e}", out_path.display()))?;
+    }
+    Ok(())
 }
 
 /// Inspects every active clip, caption, and marker at `time_s` inside `project_path`,

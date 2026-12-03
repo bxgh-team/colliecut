@@ -79,6 +79,9 @@ pub struct StoryboardSpec {
     /// Timeline-level title cards (`start`..`end` in seconds) independent of beat boundaries.
     #[serde(default)]
     pub title_cards: Vec<StoryboardTitleCard>,
+    /// Automatic video cover / thumbnail homepage configuration (auto-generated alongside `--render` unless `enabled: false`).
+    #[serde(default)]
+    pub cover: Option<StoryboardCover>,
     /// Target integrated loudness in LUFS (e.g. `-14.0`). Set to `null` to skip loudness pass.
     #[serde(default = "default_lufs")]
     pub normalize_lufs: Option<f64>,
@@ -518,6 +521,43 @@ pub struct StoryboardTitleCard {
 
 fn default_title_card_fade() -> f64 {
     0.45
+}
+
+/// Automatic video cover / homepage thumbnail configuration (`--cover` or auto-emitted on `--render`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardCover {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Timeline timestamp in seconds to sample as the cover background (defaults to a non-black hero frame).
+    #[serde(default)]
+    pub at: Option<f64>,
+    /// Cover headline text (defaults to `title_cards[0].text` or `storyboard.name`).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Cover subtitle text (defaults to `title_cards[0].subtitle`).
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    /// System font family or font path (defaults to `title_cards[0].font` or `subtitles.font`).
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub title_size: Option<f32>,
+    #[serde(default)]
+    pub subtitle_size: Option<f32>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub subtitle_color: Option<String>,
+    /// Darkening scrim opacity `[0.0..0.8]` behind cover text for contrast (default `0.28`).
+    #[serde(default = "default_cover_darken")]
+    pub darken: f32,
+    /// Optional output image path (defaults to `<render_stem>.cover.jpg`).
+    #[serde(default)]
+    pub out: Option<String>,
+}
+
+fn default_cover_darken() -> f32 {
+    0.28
 }
 
 /// Timing summary for one compiled beat.
@@ -2250,6 +2290,7 @@ mod tests {
             }),
             subtitles: None,
             title_cards: vec![],
+            cover: None,
             normalize_lufs: Some(-14.0),
             duck_bgm_db: -10.0,
             beats: vec![

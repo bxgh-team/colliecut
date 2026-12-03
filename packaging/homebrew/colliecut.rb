@@ -1,5 +1,5 @@
 cask "colliecut" do
-  version "0.5.0"
+  version "0.5.1"
   sha256 "e252e904bd304d027887e7422098940f6c657622ebcaaafe1531ce2b5e67a760"
 
   url "https://github.com/bxgh-team/colliecut/releases/download/v#{version}/CollieCut-macos-arm64.dmg"

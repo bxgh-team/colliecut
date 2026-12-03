@@ -2,6 +2,16 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.5.1] - 2026-12-03
+
+### Added
+- **Automatic Video Cover / Homepage Poster (`cover` & `--cover`)**:
+  - Every `colliecut --build ... --render output.mp4` run now automatically generates a full-resolution GPU-graded cover poster (`<output>.cover.jpg`, returned as `cover_path` in JSON output) unless `"cover": { "enabled": false }`.
+  - Samples a non-black hero frame (avoiding `fade_in` black frames), strips timed mid-video subtitles/captions so they never collide with the cover headline, preserves the exact 3D LUT, film grain, vignette, and letterbox matte, and renders crisp Songti/system-font title + subtitle typography.
+  - Supports standalone `--cover <FILE.JPG|PNG>` and declarative `storyboard.cover` overrides (`at`, `title`, `subtitle`, `font`, `title_size`, `subtitle_size`, `color`, `subtitle_color`, `darken`, `out`) in `schemas/storyboard.schema.json`.
+
+---
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

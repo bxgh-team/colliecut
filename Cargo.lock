@@ -161,7 +161,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-egui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "audio-engine",
@@ -242,7 +242,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cpal",
  "ffmpeg-next",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "auto-planner"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "media-analyzer",
  "project-model",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "gpu-compositor"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "magic-agent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "audio-engine",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "audio-engine",
@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "media-analyzer"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ab_glyph",
  "audio-engine",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "media-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "audio-engine",
  "ffmpeg-next",
@@ -2504,7 +2504,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "project-model"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "speech-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "audio-engine",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "spike-app"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "audio-engine",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "timeline-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "audio-engine",
  "gpu-compositor",

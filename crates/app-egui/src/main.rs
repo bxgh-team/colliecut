@@ -260,6 +260,10 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     srt: Option<PathBuf>,
 
+    /// Optional video cover / homepage thumbnail output path (`.jpg` or `.png`) for `--build` (also auto-generated alongside `--render` as `<output>.cover.jpg` unless `cover.enabled` is `false`).
+    #[arg(long, value_name = "FILE")]
+    cover: Option<PathBuf>,
+
     /// Optional `.ass` styled subtitle export path for `--build`.
     #[arg(long, value_name = "FILE")]
     ass: Option<PathBuf>,
@@ -2660,6 +2664,7 @@ fn main() -> ExitCode {
             codec,
             quality,
             save_project_output: save_out_resolved.clone(),
+            cover_output: cli.cover.clone(),
             srt_output: cli.srt.clone(),
             ass_output: cli.ass.clone(),
             fcpxml_output: cli.fcpxml.clone(),
