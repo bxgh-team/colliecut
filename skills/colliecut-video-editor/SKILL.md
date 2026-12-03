@@ -176,7 +176,21 @@ Before claiming completion:
    - No blank/corrupted frames or awkward crop cutoffs.
 3. If anything is off, tweak the exact beat/coordinate in `storyboard.json`, re-run `--build`, and visually re-verify.
 
-## Phase 5: Delivery
+## Phase 5: Delivery & Workspace Storage Convention
+
+**Never store CollieCut projects, source media, or rendered `.mp4` exports inside `~/.gemini/.../brain/` or inside a Git source repository.**
+
+Always organize user projects under **`~/Movies/CollieCut/<project_name>/`** (or the user's explicitly requested folder):
+```text
+~/Movies/CollieCut/<project_name>/
+├── storyboard.json        # Declarative edit source
+├── <project>.ccut.json    # Editable CollieCut GUI project
+├── lyrics.srt             # Timed subtitles / lyrics (if any)
+├── media/                 # Only the source clips used by this project
+├── <project>.mp4          # Final rendered video
+└── <project>.cover.jpg    # Auto-generated homepage cover poster
+```
+Place disposable intermediate files (candidate contact sheets, unpicked stock downloads, audit frames) in `/tmp/colliecut_tmp/` and delete them once final QC passes.
 
 Return cleanly to the user:
 - Final `.mp4` path + verified duration, resolution, FPS, loudness (`-14 LUFS`), and `critique_score`.
