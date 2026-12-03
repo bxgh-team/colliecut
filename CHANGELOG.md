@@ -2,6 +2,26 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.5.0] - 2026-12-03
+
+### Added
+- **Native MV / Documentary Subtitles, Cross-Beat Title Cards & Cinema Framing (`storyboard.json`)**:
+  - Top-level `subtitles` loads timed `.srt` or `.lrc` lyric/subtitle files directly onto a dedicated track (completely decoupled from TTS `voiceover`) with custom system `font` (e.g. `"Songti SC"`, `"Kaiti"`), `size`, `y`, `color`, `bold`, and `fade_in` / `fade_out`.
+  - Top-level `title_cards` places main + subtitle typography across arbitrary `[start, end]` timeline windows independently of beat cuts.
+  - Global film controls: `vignette`, `film_grain`, `fade_in`, `fade_out`, and `letterbox` (`"2.35:1"`, `"2.39:1"`, `"1.85:1"`) rendered automatically above video and below subtitles/titles.
+  - Strict `look` enum validation in `schemas/storyboard.schema.json` and `compile_storyboard_into_project` (canonical 9 3D LUT looks synced with `gpu_compositor::LookId`, emitting clear compile warnings on unknown names).
+- **Forced Lyric Alignment (`--align-lyrics`)**:
+  - New `colliecut --align-lyrics <AUDIO> --lyrics <LYRICS.TXT> [--lang zh] [--out lyrics.srt|lrc]` command backed by CollieCut's local ASR (WhisperKit / whisper.cpp) and global character-level DP alignment (`speech-engine::lyrics`), tolerating singing ASR errors while outputting monotonic `.srt`/`.lrc` files.
+- **Pluggable Stock & External Media Search (`--search-media` + `PluginCategory::MediaSearch`)**:
+  - New `colliecut --search-media <QUERY> [--provider mixkit|pexels|<plugin_id>] [--orientation landscape|portrait|any] [--limit N] [--download-dir DIR] [--out candidates.jpg]` CLI with automatic orientation validation and candidate Contact Sheet generation.
+  - Extends `ColliePluginManifest` (`PluginCategory::MediaSearch`), `--doctor`, GUI Plugins Modal, and MCP `list_plugins` so external `local_cli` media search plugins (e.g. `yt-dlp` YouTube / Bilibili) can be installed in the user plugins directory without coupling to core.
+
+### Fixed
+- **macOS CJK Font Family Matching (`gpu-compositor`)**: `find_system_font_bytes` now matches family names like `"Songti SC"` and `"Kaiti SC"` against `Songti.ttc` / `Kaiti.ttc` system font files.
+- **Repository Transfer**: Updated canonical GitHub URLs (`bxgh-team/colliecut`) across README, installer script, Homebrew formula, and JSON Schema.
+
+---
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

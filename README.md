@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">
+  <a href="https://github.com/bxgh-team/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">
     <img src="assets/colliecut-v03-launch-preview.jpg" width="920" alt="CollieCut v0.3.0 Launch Demo — 4-Region WGSL GPU Delogo Wipe, Storyboard 2.0, 4 Studio Caption Presets, and Companion Review GUI with Review Pins">
   </a><br>
-  <sub><em>Click preview to watch the 49s 1080p60 <a href="https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">CollieCut v0.3.0 Launch Demo</a> — compiled &amp; mastered end-to-end by CollieCut itself (-14.8 LUFS / -1.4 dBFS True Peak)</em></sub>
+  <sub><em>Click preview to watch the 49s 1080p60 <a href="https://github.com/bxgh-team/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">CollieCut v0.3.0 Launch Demo</a> — compiled &amp; mastered end-to-end by CollieCut itself (-14.8 LUFS / -1.4 dBFS True Peak)</em></sub>
 </p>
 
 ---
@@ -41,9 +41,9 @@ Code-first motion frameworks (like Remotion) excel at programmatic SVG/React gra
 ### One-Line Install (macOS Apple Silicon & Linux x64)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/johnathonstarkwill-jpg/colliecut/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/bxgh-team/colliecut/main/scripts/install.sh | sh
 ```
-*(Windows x64: download `CollieCut-Setup-x64.exe` or `CollieCut-win64-portable.zip` from [GitHub Releases](https://github.com/johnathonstarkwill-jpg/colliecut/releases/latest). Homebrew Cask formula is also provided at [`packaging/homebrew/colliecut.rb`](packaging/homebrew/colliecut.rb).)*
+*(Windows x64: download `CollieCut-Setup-x64.exe` or `CollieCut-win64-portable.zip` from [GitHub Releases](https://github.com/bxgh-team/colliecut/releases/latest). Homebrew Cask formula is also provided at [`packaging/homebrew/colliecut.rb`](packaging/homebrew/colliecut.rb).)*
 
 ### Connect Your AI Agent & Compile Your First Video
 

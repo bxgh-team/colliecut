@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">
+  <a href="https://github.com/bxgh-team/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">
     <img src="assets/colliecut-v03-launch-preview.jpg" width="920" alt="CollieCut v0.3.0 发布演示 —— 单次 GPU 多区去水印扫描对比、Storyboard 2.0、4 套电影字幕预设与 60fps 审片批注">
   </a><br>
-  <sub><em>点击预览观看 49 秒 1080p60 <a href="https://github.com/johnathonstarkwill-jpg/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">CollieCut v0.3.0 实战演示片</a> —— 全程由 CollieCut 自身通过 Storyboard 2.0 编译渲染（-14.8 LUFS / -1.4 dBFS True Peak）</em></sub>
+  <sub><em>点击预览观看 49 秒 1080p60 <a href="https://github.com/bxgh-team/colliecut/releases/download/v0.3.0/CollieCut_v0.3_Launch_Demo.mp4">CollieCut v0.3.0 实战演示片</a> —— 全程由 CollieCut 自身通过 Storyboard 2.0 编译渲染（-14.8 LUFS / -1.4 dBFS True Peak）</em></sub>
 </p>
 
 ---
@@ -41,9 +41,9 @@
 ### 一行命令安装（macOS Apple Silicon / Linux x64）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/johnathonstarkwill-jpg/colliecut/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/bxgh-team/colliecut/main/scripts/install.sh | sh
 ```
-*（Windows x64 请前往 [GitHub Releases](https://github.com/johnathonstarkwill-jpg/colliecut/releases/latest) 下载 `CollieCut-Setup-x64.exe` 或绿色便携包；Homebrew Cask 配方见 [`packaging/homebrew/colliecut.rb`](packaging/homebrew/colliecut.rb)。）*
+*（Windows x64 请前往 [GitHub Releases](https://github.com/bxgh-team/colliecut/releases/latest) 下载 `CollieCut-Setup-x64.exe` 或绿色便携包；Homebrew Cask 配方见 [`packaging/homebrew/colliecut.rb`](packaging/homebrew/colliecut.rb)。）*
 
 ### 接入 AI 编程助手并编译你的第一条视频
 

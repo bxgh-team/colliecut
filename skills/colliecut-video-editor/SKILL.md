@@ -53,7 +53,7 @@ Whenever a creative or provider fork is unspecified by the user, **combine all o
 | **Aspect Ratio** | 16:9 landscape vs 9:16 vertical vs 1:1 square? | 16:9 1080p for promos/demos; 9:16 for vertical feeds |
 | **Voiceover Engine** | Offer currently `ready: true` TTS plugins from `--doctor` / `list_plugins` (`qwen3_tts_mlx`, `kokoro_tts_mlx`, `edge_neural`, `aliyun_dashscope`, `cosyvoice_local`, `indextts2_local`, `fish_speech_local`). | `recommended_tts_plugin` from `--doctor` (prefer `qwen3_tts_mlx` with tailored `instruct` emotion prompt on Apple Silicon) |
 | **Watermark & Subtitle Cleanup** | GPU Delogo (`edge_inpaint` / `soft_blur` / `mosaic`) vs subtle overscan crop? | `edge_inpaint` for corner/floating logos + gentle crop for burned-in subtitles |
-| **Color Look & Captions** | Film look (`golden_hour`, `kodak_2383`, `cinematic`, `fuji_velvia`, etc.) & karaoke captions? | `golden_hour` or `kodak_2383`, karaoke captions on, `-14 LUFS` + `-10 dB` ducked BGM |
+| **Color Look & Captions** | Built-in 3D LUT film look (`warm_film`, `golden_hour`, `film_print`, `teal_and_orange`, `pastel`, `bleach_bypass`, `mono`, `cool_night`) & captions/subtitles? | `warm_film` or `golden_hour`, karaoke captions (or native `subtitles` `.srt`/`.lrc` for MVs), `-14 LUFS` + `-10 dB` ducked BGM |
 
 Skip any gate the user already answered explicitly.
 
@@ -61,6 +61,8 @@ Skip any gate the user already answered explicitly.
 
 Instead of issuing 40+ error-prone imperative timeline tool calls, author a single Git-versionable **`storyboard.json`** (validated by `schemas/storyboard.schema.json`) and compile it deterministically with **guaranteed zero voiceover overlap**:
 
+- **`subtitles` & `title_cards` (MV / Documentary Native Typography)** — load independent timed `.srt` or `.lrc` lyrics/subtitles (`"subtitles": { "path": "./lyrics.srt", "font": "Songti SC", "color": "#EFE0B8", "y": 0.91 }`) and cross-beat `"title_cards": [{ "start": 1.0, "end": 7.2, "text": "...", "subtitle": "...", "font": "Songti SC" }]` directly above optional global `"letterbox": "2.35:1"`, `"fade_in"`, `"fade_out"`, `"vignette"`, and `"film_grain"` — zero external Swift/Pillow scripts needed.
+- **`--align-lyrics` & `--search-media`** — use `colliecut --align-lyrics song.m4a --lyrics lyrics.txt --lang zh --out lyrics.srt` (powered by local WhisperKit/whisper.cpp + global character DP) to auto-time unaligned lyrics, and `colliecut --search-media "beijing night" --orientation landscape --limit 6 --download-dir ./clips --out candidates.jpg` to retrieve stock clips + a visual candidate contact sheet in one command.
 - **`fit_mode` & `blur_radius` (GPU-Native Vertical Framing, `v0.4.0`)** — when placing 16:9 or 4:3 footage with important lyrics/subtitles/full-frame composition onto a `9:16` vertical canvas, set `"fit_mode": "contain_blurred_bg"` on the shot instead of cropping or writing external Python/FFmpeg letterboxing scripts. The WGSL shader renders a 17-tap radial Gaussian bokeh background + 100% uncropped foreground in one GPU pass.
 - **Content-Addressed TTS Cache (`v0.4.0`)** — `--build` automatically caches synthesized voiceover WAV + transcript JSON by 128-bit FNV-1a hash (`tts_cache_hits` / `tts_cache_misses`), so tweaking one beat never re-synthesizes unchanged lines.
 - **`delogos: [...]`** — erase up to **4 simultaneous watermarks/logos per shot** in one WGSL GPU pass (e.g. top-left AI tag + top-right platform watermark).

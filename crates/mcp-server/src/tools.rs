@@ -6110,6 +6110,7 @@ fn tool_list_plugins(args: &Value) -> Result<ToolResult, McpToolError> {
         Some(s) => match s.trim().to_ascii_lowercase().as_str() {
             "tts" => Some(PluginCategory::Tts),
             "delogo" | "watermark" => Some(PluginCategory::Delogo),
+            "media_search" | "media" | "stock" => Some(PluginCategory::MediaSearch),
             other => {
                 return Err(McpToolError::InvalidArg {
                     name: "category",

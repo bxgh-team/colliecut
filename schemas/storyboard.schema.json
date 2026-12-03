@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://raw.githubusercontent.com/johnathonstarkwill-jpg/colliecut/main/schemas/storyboard.schema.json",
+  "$id": "https://raw.githubusercontent.com/bxgh-team/colliecut/main/schemas/storyboard.schema.json",
   "title": "CollieCut Storyboard 2.0",
   "description": "Declarative Git-versionable video storyboard compiled deterministically by CollieCut (colliecut --build / MCP apply_storyboard).",
   "type": "object",
@@ -36,7 +36,18 @@
     },
     "look": {
       "type": "string",
-      "description": "Global film look applied to all shots unless overridden per shot (e.g. golden_hour, kodak_2383, cinematic, fuji_velvia)."
+      "enum": [
+        "none",
+        "warm_film",
+        "golden_hour",
+        "film_print",
+        "teal_and_orange",
+        "pastel",
+        "bleach_bypass",
+        "mono",
+        "cool_night"
+      ],
+      "description": "Global 3D LUT film look applied to all shots unless overridden per shot."
     },
     "exposure": {
       "type": "number",
@@ -53,6 +64,35 @@
       "minimum": 0.0,
       "maximum": 2.5
     },
+    "vignette": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "description": "Global vignette strength applied to all shots unless overridden per shot."
+    },
+    "film_grain": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "description": "Global 35mm film grain strength applied to all shots unless overridden per shot."
+    },
+    "fade_in": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 10.0,
+      "description": "Global fade-in from black at timeline start in seconds."
+    },
+    "fade_out": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 10.0,
+      "description": "Global fade-out to black at timeline end in seconds."
+    },
+    "letterbox": {
+      "type": "string",
+      "enum": ["none", "2.35:1", "2.39:1", "1.85:1"],
+      "description": "Optional widescreen cinema letterbox matte placed above video and below subtitles/titles."
+    },
     "tts": {
       "$ref": "#/definitions/ttsConfig"
     },
@@ -61,6 +101,16 @@
     },
     "captions": {
       "$ref": "#/definitions/captions"
+    },
+    "subtitles": {
+      "$ref": "#/definitions/subtitles"
+    },
+    "title_cards": {
+      "type": "array",
+      "description": "Timeline-level title cards spanning [start, end] seconds independently of beat boundaries.",
+      "items": {
+        "$ref": "#/definitions/titleCard"
+      }
     },
     "normalize_lufs": {
       "type": ["number", "null"],
@@ -177,11 +227,47 @@
       "required": ["text"],
       "properties": {
         "text": { "type": "string" },
+        "font": { "type": "string", "description": "System font family name (e.g. 'Songti SC', 'PingFang SC') or font file path." },
         "size": { "type": "number", "minimum": 12.0, "maximum": 240.0 },
         "x": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
         "y": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
         "bold": { "type": "boolean" },
         "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" }
+      }
+    },
+    "subtitles": {
+      "type": "object",
+      "required": ["path"],
+      "description": "Independent timed subtitle/lyric track loaded from an .srt or .lrc file.",
+      "properties": {
+        "path": { "type": "string" },
+        "font": { "type": "string", "description": "System font family name (e.g. 'Songti SC', 'Kaiti') or font file path." },
+        "size": { "type": "number", "minimum": 16.0, "maximum": 180.0 },
+        "y": { "type": "number", "minimum": 0.05, "maximum": 0.96 },
+        "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "bold": { "type": "boolean" },
+        "fade_in": { "type": "number", "minimum": 0.0, "default": 0.18 },
+        "fade_out": { "type": "number", "minimum": 0.0, "default": 0.18 }
+      }
+    },
+    "titleCard": {
+      "type": "object",
+      "required": ["start", "end", "text"],
+      "properties": {
+        "start": { "type": "number", "minimum": 0.0 },
+        "end": { "type": "number", "minimum": 0.1 },
+        "text": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "font": { "type": "string" },
+        "size": { "type": "number", "minimum": 16.0, "maximum": 240.0 },
+        "subtitle_size": { "type": "number", "minimum": 12.0, "maximum": 140.0 },
+        "x": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
+        "y": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
+        "bold": { "type": "boolean" },
+        "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "subtitle_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "fade_in": { "type": "number", "minimum": 0.0, "default": 0.45 },
+        "fade_out": { "type": "number", "minimum": 0.0, "default": 0.45 }
       }
     },
     "chromaKey": {
@@ -251,7 +337,20 @@
         "x": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
         "y": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
         "zoom": { "type": "string", "enum": ["in", "out", "in_out", "none"] },
-        "look": { "type": "string" },
+        "look": {
+          "type": "string",
+          "enum": [
+            "none",
+            "warm_film",
+            "golden_hour",
+            "film_print",
+            "teal_and_orange",
+            "pastel",
+            "bleach_bypass",
+            "mono",
+            "cool_night"
+          ]
+        },
         "exposure": { "type": "number" },
         "contrast": { "type": "number" },
         "saturation": { "type": "number" },

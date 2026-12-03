@@ -11,7 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use app_egui::agent_cli::{
-    BuildStoryboardOptions, run_build_storyboard, run_contact_sheet, run_doctor, run_inspect_at,
+    BuildStoryboardOptions, run_align_lyrics, run_build_storyboard, run_contact_sheet, run_doctor,
+    run_inspect_at, run_search_media,
     run_install_mcp, run_install_skills, run_patch_clip, run_preview_range, run_setup_tts,
 };
 use app_egui::file_dialog;
@@ -278,6 +279,38 @@ struct Cli {
     /// One-click setup for local SOTA open-source TTS runtimes & plugin manifests (`qwen3`, `kokoro`, `chatterbox`, `edge`, or `all`).
     #[arg(long, value_name = "ENGINE")]
     setup_tts: Option<String>,
+
+    /// Force-align a plain-text lyrics file to a song/audio file using local ASR (WhisperKit / whisper.cpp) and write `.srt` or `.lrc` (combine with `--lyrics`, `--lang`, `--out`).
+    #[arg(long, value_name = "AUDIO")]
+    align_lyrics: Option<PathBuf>,
+
+    /// Plain-text lyrics file path for `--align-lyrics`.
+    #[arg(long, value_name = "LYRICS_TXT")]
+    lyrics: Option<PathBuf>,
+
+    /// Optional language code for `--align-lyrics` (e.g. `zh`, `en`).
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+
+    /// Search and download free stock video footage matching a query (combine with `--provider`, `--orientation`, `--limit`, `--download-dir`, `--out` for candidate contact sheet).
+    #[arg(long, value_name = "QUERY")]
+    search_media: Option<String>,
+
+    /// Stock media provider for `--search-media`: built-in `mixkit` (default) / `pexels`, or any installed `media_search` plugin ID (e.g. `ytdlp_youtube`, `ytdlp_bilibili`).
+    #[arg(long, default_value = "mixkit")]
+    provider: String,
+
+    /// Orientation filter for `--search-media`: `landscape`, `portrait`, or `any`.
+    #[arg(long, default_value = "landscape")]
+    orientation: String,
+
+    /// Maximum number of clips to download for `--search-media` (1..24, default 6).
+    #[arg(long, default_value_t = 6)]
+    limit: usize,
+
+    /// Target directory for clips downloaded by `--search-media`.
+    #[arg(long, value_name = "DIR")]
+    download_dir: Option<PathBuf>,
 }
 
 struct CollieCutApp {
@@ -2534,6 +2567,58 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("CollieCut --preview-range error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(ref audio_path) = cli.align_lyrics {
+        let Some(ref lyrics_path) = cli.lyrics else {
+            eprintln!("CollieCut --align-lyrics error: requires --lyrics <LYRICS_TXT>");
+            return ExitCode::FAILURE;
+        };
+        match run_align_lyrics(
+            audio_path,
+            lyrics_path,
+            cli.lang.as_deref(),
+            cli.out.as_deref(),
+        ) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --align-lyrics error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(ref query) = cli.search_media {
+        let dl_dir = cli
+            .download_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_media_search"));
+        match run_search_media(
+            query,
+            &cli.provider,
+            &cli.orientation,
+            cli.limit,
+            &dl_dir,
+            cli.out.as_deref(),
+        ) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --search-media error: {err}");
                 return ExitCode::FAILURE;
             }
         }

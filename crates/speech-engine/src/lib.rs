@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod cutter;
+pub mod lyrics;
 pub mod plugins;
 pub mod tts;
 pub mod vad;
@@ -11,6 +12,10 @@ pub mod whisper;
 pub use cache::TranscriptCache;
 pub use cutter::{
     TalkingHeadCutOptions, TalkingHeadCutReport, is_filler_word, plan_talking_head_cut,
+};
+pub use lyrics::{
+    AlignedLyricLine, align_lyrics_to_transcript, format_aligned_lrc, format_aligned_srt,
+    parse_clean_lyric_lines,
 };
 pub use plugins::{
     ColliePluginManifest, PluginCategory, PluginRuntime, PluginTransport, PluginVoiceSpec,

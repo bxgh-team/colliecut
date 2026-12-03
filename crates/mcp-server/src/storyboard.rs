@@ -49,15 +49,36 @@ pub struct StoryboardSpec {
     pub contrast: Option<f32>,
     #[serde(default)]
     pub saturation: Option<f32>,
+    /// Global vignette strength `[0.0..1.0]` applied to all shots unless overridden per shot.
+    #[serde(default)]
+    pub vignette: Option<f32>,
+    /// Global 35mm film grain strength `[0.0..1.0]` applied to all shots unless overridden per shot.
+    #[serde(default)]
+    pub film_grain: Option<f32>,
+    /// Global fade-in from black at timeline start (seconds).
+    #[serde(default)]
+    pub fade_in: Option<f64>,
+    /// Global fade-out to black at timeline end (seconds).
+    #[serde(default)]
+    pub fade_out: Option<f64>,
+    /// Optional widescreen cinema letterbox matte: `"2.35:1"`, `"1.85:1"`, or `"none"`.
+    #[serde(default)]
+    pub letterbox: Option<String>,
     /// Default TTS voiceover configuration shared across beats.
     #[serde(default)]
     pub tts: StoryboardTtsConfig,
     /// Optional background music bed placed on `A3`.
     #[serde(default)]
     pub bgm: Option<StoryboardBgm>,
-    /// Karaoke caption styling & toggle.
+    /// Karaoke caption styling & toggle (for TTS voiceover beats).
     #[serde(default)]
     pub captions: Option<StoryboardCaptions>,
+    /// Independent timed subtitle/lyric track loaded from an `.srt` or `.lrc` file.
+    #[serde(default)]
+    pub subtitles: Option<StoryboardSubtitles>,
+    /// Timeline-level title cards (`start`..`end` in seconds) independent of beat boundaries.
+    #[serde(default)]
+    pub title_cards: Vec<StoryboardTitleCard>,
     /// Target integrated loudness in LUFS (e.g. `-14.0`). Set to `null` to skip loudness pass.
     #[serde(default = "default_lufs")]
     pub normalize_lufs: Option<f64>,
@@ -428,6 +449,8 @@ fn default_transition_dur() -> f64 {
 pub struct StoryboardTitle {
     pub text: String,
     #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
     pub size: Option<f32>,
     #[serde(default)]
     pub x: Option<f32>,
@@ -437,6 +460,64 @@ pub struct StoryboardTitle {
     pub bold: Option<bool>,
     #[serde(default)]
     pub color: Option<String>,
+}
+
+/// Independent timed subtitle/lyric track loaded from `.srt` or `.lrc`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardSubtitles {
+    pub path: String,
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub size: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default = "default_sub_fade")]
+    pub fade_in: f64,
+    #[serde(default = "default_sub_fade")]
+    pub fade_out: f64,
+}
+
+fn default_sub_fade() -> f64 {
+    0.18
+}
+
+/// Timeline-level title card spanning `[start, end]` seconds independently of beat cuts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardTitleCard {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub size: Option<f32>,
+    #[serde(default)]
+    pub subtitle_size: Option<f32>,
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub subtitle_color: Option<String>,
+    #[serde(default = "default_title_card_fade")]
+    pub fade_in: f64,
+    #[serde(default = "default_title_card_fade")]
+    pub fade_out: f64,
+}
+
+fn default_title_card_fade() -> f64 {
+    0.45
 }
 
 /// Timing summary for one compiled beat.
@@ -463,6 +544,8 @@ pub struct StoryboardCompileReport {
     pub voiceover_count: usize,
     pub delogo_count: usize,
     pub title_count: usize,
+    #[serde(default)]
+    pub subtitle_count: usize,
     pub overlay_count: usize,
     pub sfx_count: usize,
     #[serde(default)]
@@ -630,6 +713,199 @@ fn secs_to_us(secs: f64) -> Micros {
 
 fn us_to_secs(us: Micros) -> f64 {
     (us as f64) / (MICROS_PER_SEC as f64)
+}
+
+/// Validates a storyboard `look` identifier against [`gpu_compositor::LookId`].
+/// Emits a warning if an unrecognized non-empty look name is passed (preventing silent fallback).
+fn validate_look_name(look: &str, scope: &str, warnings: &mut Vec<String>) {
+    let trimmed = look.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return;
+    }
+    if gpu_compositor::LookId::from_name(trimmed) == gpu_compositor::LookId::None {
+        warnings.push(format!(
+            "{scope}: unknown film look '{trimmed}' (supported: warm_film, golden_hour, film_print, teal_and_orange, pastel, bleach_bypass, mono, cool_night, none)"
+        ));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimedSubtitleCue {
+    start_us: Micros,
+    end_us: Micros,
+    text: String,
+}
+
+fn parse_srt_timestamp_us(raw: &str) -> Option<Micros> {
+    let cleaned = raw.trim().replace(',', ".");
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let hours: f64 = parts[0].trim().parse().ok()?;
+    let mins: f64 = parts[1].trim().parse().ok()?;
+    let secs: f64 = parts[2].trim().parse().ok()?;
+    Some(secs_to_us(hours * 3600.0 + mins * 60.0 + secs))
+}
+
+fn parse_srt_entries(content: &str) -> Vec<TimedSubtitleCue> {
+    let normalized = content.replace("\r\n", "\n");
+    let mut cues = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let mut ts_parts = lines[arrow_idx].split("-->");
+        let Some(start_raw) = ts_parts.next() else {
+            continue;
+        };
+        let Some(end_raw) = ts_parts.next() else {
+            continue;
+        };
+        let Some(start_us) = parse_srt_timestamp_us(start_raw) else {
+            continue;
+        };
+        let Some(end_us) = parse_srt_timestamp_us(end_raw.split_whitespace().next().unwrap_or(end_raw))
+        else {
+            continue;
+        };
+        let text = lines[arrow_idx + 1..].join("\n").trim().to_string();
+        if !text.is_empty() && end_us > start_us {
+            cues.push(TimedSubtitleCue {
+                start_us,
+                end_us,
+                text,
+            });
+        }
+    }
+    cues.sort_by_key(|c| c.start_us);
+    cues
+}
+
+fn parse_lrc_entries(content: &str, total_duration_us: Micros) -> Vec<TimedSubtitleCue> {
+    let mut raw: Vec<(Micros, String)> = Vec::new();
+    for line in content.lines() {
+        let mut rest = line.trim();
+        let mut timestamps = Vec::new();
+        while rest.starts_with('[') {
+            let Some(close) = rest.find(']') else {
+                break;
+            };
+            let tag = &rest[1..close];
+            let mut parts = tag.split(':');
+            if let (Some(m_str), Some(s_str)) = (parts.next(), parts.next())
+                && parts.next().is_none()
+                && let (Ok(mins), Ok(secs)) = (m_str.trim().parse::<f64>(), s_str.trim().parse::<f64>())
+            {
+                timestamps.push(secs_to_us(mins * 60.0 + secs));
+                rest = rest[close + 1..].trim_start();
+                continue;
+            }
+            // Non-timestamp metadata tag like [ti:...], [ar:...], [Verse 1]
+            timestamps.clear();
+            break;
+        }
+        let text = rest.trim().to_string();
+        if !timestamps.is_empty() && !text.is_empty() {
+            for ts in timestamps {
+                raw.push((ts, text.clone()));
+            }
+        }
+    }
+    raw.sort_by_key(|(ts, _)| *ts);
+
+    let mut cues = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let (start_us, ref text) = raw[i];
+        let next_start = raw
+            .get(i + 1)
+            .map(|(t, _)| *t)
+            .unwrap_or_else(|| total_duration_us.max(start_us + 4 * MICROS_PER_SEC));
+        let end_us = next_start
+            .min(start_us.saturating_add(8 * MICROS_PER_SEC))
+            .max(start_us.saturating_add(500_000));
+        cues.push(TimedSubtitleCue {
+            start_us,
+            end_us,
+            text: text.clone(),
+        });
+    }
+    cues
+}
+
+fn parse_subtitle_file(path: &Path, total_duration_us: Micros) -> Result<Vec<TimedSubtitleCue>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read subtitle file '{}': {e}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "lrc" {
+        Ok(parse_lrc_entries(&content, total_duration_us))
+    } else {
+        let srt = parse_srt_entries(&content);
+        if !srt.is_empty() {
+            Ok(srt)
+        } else {
+            Ok(parse_lrc_entries(&content, total_duration_us))
+        }
+    }
+}
+
+/// Generates a cached transparent RGBA PNG with cinema letterbox bars (`"2.35:1"` or `"1.85:1"`).
+fn generate_letterbox_png(
+    width: u32,
+    height: u32,
+    ratio_str: &str,
+    cache_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let trimmed = ratio_str.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "none" || trimmed == "off" {
+        return Ok(None);
+    }
+    let target_aspect: f64 = match trimmed.as_str() {
+        "2.35:1" | "2.35" | "scope" | "cinemascope" => 2.35,
+        "2.39:1" | "2.39" | "anamorphic" => 2.39,
+        "1.85:1" | "1.85" | "flat" => 1.85,
+        _ => return Err(format!("unsupported letterbox ratio '{ratio_str}' (use 2.35:1, 2.39:1, 1.85:1, or none)")),
+    };
+    let canvas_aspect = f64::from(width) / f64::from(height.max(1));
+    if target_aspect <= canvas_aspect + 0.01 {
+        return Ok(None);
+    }
+    let active_h = ((f64::from(width) / target_aspect).round() as u32).min(height);
+    let bar_h = (height.saturating_sub(active_h)) / 2;
+    if bar_h == 0 {
+        return Ok(None);
+    }
+
+    let safe_tag = trimmed.replace([':', '.'], "_");
+    let out_path = cache_dir.join(format!("letterbox_{width}x{height}_{safe_tag}.png"));
+    if out_path.is_file() {
+        return Ok(Some(out_path));
+    }
+    let mut img = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 0]));
+    for y in 0..bar_h {
+        for x in 0..width {
+            img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            img.put_pixel(x, height - 1 - y, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    img.save(&out_path)
+        .map_err(|e| format!("failed to write letterbox PNG '{}': {e}", out_path.display()))?;
+    Ok(Some(out_path))
 }
 
 /// Synthesizes a clean broadcast-ready 48 kHz stereo procedural SFX WAV file for built-in presets
@@ -942,10 +1218,16 @@ pub fn compile_storyboard_into_project(
     let mut tts_cache_misses = 0usize;
     let mut delogo_count = 0usize;
     let mut title_count = 0usize;
+    let mut subtitle_count = 0usize;
     let mut overlay_count = 0usize;
     let mut sfx_count = 0usize;
     let mut warnings: Vec<String> = Vec::new();
     let mut beat_summaries = Vec::with_capacity(spec.beats.len());
+    let mut all_v1_shot_ids: Vec<ClipId> = Vec::new();
+
+    if let Some(ref global_look) = spec.look {
+        validate_look_name(global_look, "storyboard.look", &mut warnings);
+    }
 
     for (idx, beat) in spec.beats.iter().enumerate() {
         let beat_start_us = cursor_us;
@@ -1183,6 +1465,13 @@ pub fn compile_storyboard_into_project(
                 }
 
                 // Color Grade (shot override > global storyboard grade)
+                if let Some(ref shot_look) = shot.look {
+                    validate_look_name(
+                        shot_look,
+                        &format!("beat #{} shot #{}", idx + 1, s_idx + 1),
+                        &mut warnings,
+                    );
+                }
                 let grade = ColorGrade {
                     look: shot
                         .look
@@ -1199,10 +1488,10 @@ pub fn compile_storyboard_into_project(
 
                 // Creative GPU Effects + Multi-Region Delogo (up to 4 simultaneous GPU boxes)
                 let mut fx = ClipEffects::default();
-                if let Some(v) = shot.vignette {
+                if let Some(v) = shot.vignette.or(spec.vignette) {
                     fx.vignette = v.clamp(0.0, 1.0);
                 }
-                if let Some(v) = shot.film_grain {
+                if let Some(v) = shot.film_grain.or(spec.film_grain) {
                     fx.film_grain = v.clamp(0.0, 1.0);
                 }
                 if let Some(v) = shot.corner_radius {
@@ -1310,6 +1599,7 @@ pub fn compile_storyboard_into_project(
             }
 
             shot_clip_ids.push(cid.as_str().to_string());
+            all_v1_shot_ids.push(cid);
             shot_count += 1;
             shot_cursor_us = shot_cursor_us.saturating_add(s_dur_us);
         }
@@ -1329,6 +1619,11 @@ pub fn compile_storyboard_into_project(
             )
         {
             if let Some(tc) = project.clip_mut(&tid) {
+                if let Some(ref font) = title.font
+                    && !font.trim().is_empty()
+                {
+                    tc.text.font_name = font.trim().to_string();
+                }
                 if let Some(sz) = title.size {
                     tc.text.size = sz.clamp(12.0, 240.0);
                 }
@@ -1490,6 +1785,182 @@ pub fn compile_storyboard_into_project(
         cursor_us = beat_end_us;
     }
 
+    // 4b. Global timeline fade-in / fade-out on first/last V1 shots
+    if let Some(fade_in_s) = spec.fade_in
+        && fade_in_s > 0.0
+        && let Some(first_id) = all_v1_shot_ids.first()
+        && let Some(c) = project.clip_mut(first_id)
+    {
+        c.fade_in_us = secs_to_us(fade_in_s);
+        c.clamp_fades();
+    }
+    if let Some(fade_out_s) = spec.fade_out
+        && fade_out_s > 0.0
+        && let Some(last_id) = all_v1_shot_ids.last()
+        && let Some(c) = project.clip_mut(last_id)
+    {
+        c.fade_out_us = secs_to_us(fade_out_s);
+        c.clamp_fades();
+    }
+
+    // 4c. Optional cinema letterbox matte (placed above video shots & overlays, below subtitles/titles)
+    if let Some(ref lb_ratio) = spec.letterbox {
+        match generate_letterbox_png(project.width, project.height, lb_ratio, &sfx_cache_dir) {
+            Ok(Some(lb_path)) => {
+                let lb_asset_id = ensure_imported_asset(project, &lb_path, &mut asset_cache)?;
+                let lb_track_id = project.add_track(TrackKind::Video);
+                let inserted = project.insert_asset_at(&lb_asset_id, Some(&lb_track_id), 0);
+                if let Some(lb_cid) = inserted.first()
+                    && let Some(lbc) = project.clip_mut(lb_cid)
+                {
+                    lbc.duration_us = cursor_us.max(100_000);
+                }
+                overlay_count += 1;
+            }
+            Ok(None) => {}
+            Err(msg) => warnings.push(msg),
+        }
+    }
+
+    // 4d. Optional independent timed subtitle/lyric track (.srt / .lrc) above letterbox
+    if let Some(ref sub_cfg) = spec.subtitles
+        && !sub_cfg.path.trim().is_empty()
+    {
+        let sub_path = resolve_media_path(&sub_cfg.path, base_dir);
+        let cues = parse_subtitle_file(&sub_path, cursor_us)?;
+        if cues.is_empty() {
+            warnings.push(format!(
+                "subtitles file '{}' contained zero timed entries",
+                sub_path.display()
+            ));
+        } else {
+            let sub_track_id = project.add_track(TrackKind::Video);
+            let sub_color = sub_cfg
+                .color
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(Rgba {
+                    r: 0.95,
+                    g: 0.90,
+                    b: 0.78,
+                    a: 0.96,
+                });
+            let sub_size = sub_cfg.size.unwrap_or(46.0).clamp(16.0, 180.0);
+            let sub_y = sub_cfg.y.unwrap_or(0.91).clamp(0.05, 0.96);
+            let sub_bold = sub_cfg.bold.unwrap_or(false);
+            let sub_font = sub_cfg.font.clone().unwrap_or_default();
+            let sub_fade_in = secs_to_us(sub_cfg.fade_in.max(0.0));
+            let sub_fade_out = secs_to_us(sub_cfg.fade_out.max(0.0));
+
+            for cue in cues {
+                let dur_us = cue.end_us.saturating_sub(cue.start_us).max(100_000);
+                if let Some(tid) =
+                    project.insert_text_clip(cue.text, Some(&sub_track_id), cue.start_us, dur_us)
+                    && let Some(tc) = project.clip_mut(&tid)
+                {
+                    if !sub_font.trim().is_empty() {
+                        tc.text.font_name = sub_font.trim().to_string();
+                    }
+                    tc.text.size = sub_size;
+                    tc.text.x = 0.5;
+                    tc.text.y = sub_y;
+                    tc.text.bold = sub_bold;
+                    tc.text.color = sub_color;
+                    tc.fade_in_us = sub_fade_in.min(dur_us / 3);
+                    tc.fade_out_us = sub_fade_out.min(dur_us / 3);
+                    tc.clamp_fades();
+                    subtitle_count += 1;
+                }
+            }
+        }
+    }
+
+    // 4e. Optional timeline-level title cards (independent of beat boundaries)
+    if !spec.title_cards.is_empty() {
+        let title_main_track = project.add_track(TrackKind::Video);
+        let mut title_sub_track = None;
+        for card in &spec.title_cards {
+            let start_us = secs_to_us(card.start.max(0.0));
+            let end_us = secs_to_us(card.end.max(card.start + 0.2));
+            let dur_us = end_us.saturating_sub(start_us).max(200_000);
+            let cx = card.x.unwrap_or(0.5).clamp(0.05, 0.95);
+            let cy = card.y.unwrap_or(0.46).clamp(0.05, 0.95);
+            let font_name = card.font.clone().unwrap_or_default();
+            let main_size = card.size.unwrap_or(82.0).clamp(16.0, 240.0);
+            let main_color = card
+                .color
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(Rgba {
+                    r: 0.96,
+                    g: 0.91,
+                    b: 0.80,
+                    a: 0.96,
+                });
+            let fi = secs_to_us(card.fade_in.max(0.0)).min(dur_us / 3);
+            let fo = secs_to_us(card.fade_out.max(0.0)).min(dur_us / 3);
+
+            if !card.text.trim().is_empty()
+                && let Some(tid) = project.insert_text_clip(
+                    card.text.trim().to_string(),
+                    Some(&title_main_track),
+                    start_us,
+                    dur_us,
+                )
+                && let Some(tc) = project.clip_mut(&tid)
+            {
+                if !font_name.trim().is_empty() {
+                    tc.text.font_name = font_name.trim().to_string();
+                }
+                tc.text.size = main_size;
+                tc.text.x = cx;
+                tc.text.y = cy;
+                tc.text.bold = card.bold.unwrap_or(false);
+                tc.text.color = main_color;
+                tc.fade_in_us = fi;
+                tc.fade_out_us = fo;
+                tc.clamp_fades();
+                title_count += 1;
+            }
+
+            if let Some(ref sub_text) = card.subtitle
+                && !sub_text.trim().is_empty()
+            {
+                let sub_tid_track = title_sub_track
+                    .get_or_insert_with(|| project.add_track(TrackKind::Video))
+                    .clone();
+                if let Some(sid) = project.insert_text_clip(
+                    sub_text.trim().to_string(),
+                    Some(&sub_tid_track),
+                    start_us,
+                    dur_us,
+                ) && let Some(sc) = project.clip_mut(&sid)
+                {
+                    if !font_name.trim().is_empty() {
+                        sc.text.font_name = font_name.trim().to_string();
+                    }
+                    sc.text.size = card.subtitle_size.unwrap_or(34.0).clamp(12.0, 140.0);
+                    sc.text.x = cx;
+                    sc.text.y = (cy + 0.09).clamp(0.08, 0.95);
+                    sc.text.bold = false;
+                    sc.text.color = card
+                        .subtitle_color
+                        .as_deref()
+                        .and_then(parse_hex_color)
+                        .unwrap_or(Rgba {
+                            r: 0.89,
+                            g: 0.83,
+                            b: 0.71,
+                            a: 0.88,
+                        });
+                    sc.fade_in_us = fi;
+                    sc.fade_out_us = fo;
+                    sc.clamp_fades();
+                }
+            }
+        }
+    }
+
     // 5. Optional BGM bed on A3
     if let Some(ref bgm) = spec.bgm {
         let bgm_path = resolve_media_path(&bgm.path, base_dir);
@@ -1616,6 +2087,7 @@ pub fn compile_storyboard_into_project(
         voiceover_count,
         delogo_count,
         title_count,
+        subtitle_count,
         overlay_count,
         sfx_count,
         tts_cache_hits,
@@ -1752,6 +2224,11 @@ mod tests {
             exposure: Some(0.05),
             contrast: Some(1.05),
             saturation: Some(1.1),
+            vignette: None,
+            film_grain: None,
+            fade_in: None,
+            fade_out: None,
+            letterbox: None,
             tts: StoryboardTtsConfig {
                 provider: Some("local_system".to_string()),
                 voice: Some("auto".to_string()),
@@ -1771,6 +2248,8 @@ mod tests {
                 highlight_color: None,
                 box_color: None,
             }),
+            subtitles: None,
+            title_cards: vec![],
             normalize_lufs: Some(-14.0),
             duck_bgm_db: -10.0,
             beats: vec![
@@ -1785,6 +2264,7 @@ mod tests {
                     marker: Some("Beat 1".to_string()),
                     title: Some(StoryboardTitle {
                         text: "CollieCut".to_string(),
+                        font: None,
                         size: Some(64.0),
                         x: Some(0.5),
                         y: Some(0.2),

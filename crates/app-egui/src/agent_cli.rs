@@ -1016,6 +1016,423 @@ pub fn run_setup_tts(engine: &str, custom_plugins_dir: Option<&Path>) -> Result<
     }))
 }
 
+/// Runs `colliecut --align-lyrics <AUDIO> --lyrics <LYRICS.TXT> --out <OUT.SRT|LRC>`.
+pub fn run_align_lyrics(
+    audio_path: &Path,
+    lyrics_path: &Path,
+    lang: Option<&str>,
+    out_path: Option<&Path>,
+) -> Result<Value, String> {
+    if !audio_path.is_file() {
+        return Err(format!("audio file not found: {}", audio_path.display()));
+    }
+    if !lyrics_path.is_file() {
+        return Err(format!("lyrics file not found: {}", lyrics_path.display()));
+    }
+    let lyrics_text = std::fs::read_to_string(lyrics_path)
+        .map_err(|e| format!("failed to read lyrics '{}': {e}", lyrics_path.display()))?;
+    let probed = probe_media(audio_path)
+        .map_err(|e| format!("failed to probe audio '{}': {e}", audio_path.display()))?;
+    let cache = speech_engine::TranscriptCache::default_location();
+    let transcript = speech_engine::transcribe_file(audio_path, lang, &cache, None)
+        .map_err(|e| format!("ASR transcription failed: {e}"))?;
+    let aligned = speech_engine::align_lyrics_to_transcript(
+        &transcript,
+        &lyrics_text,
+        probed.duration_us,
+    );
+    let resolved_out = out_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lyrics_path.with_extension("srt"));
+    ensure_parent_dir(&resolved_out)?;
+    let is_lrc = resolved_out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lrc"));
+    let body = if is_lrc {
+        speech_engine::format_aligned_lrc(&aligned)
+    } else {
+        speech_engine::format_aligned_srt(&aligned)
+    };
+    std::fs::write(&resolved_out, body)
+        .map_err(|e| format!("failed to write '{}': {e}", resolved_out.display()))?;
+
+    let total_chars: usize = aligned.iter().map(|l| l.total_chars).sum();
+    let matched_chars: usize = aligned.iter().map(|l| l.matched_chars).sum();
+    let match_ratio = if total_chars > 0 {
+        (matched_chars as f64) / (total_chars as f64)
+    } else {
+        0.0
+    };
+
+    Ok(json!({
+        "audio": audio_path.display().to_string(),
+        "lyrics": lyrics_path.display().to_string(),
+        "output": resolved_out.display().to_string(),
+        "format": if is_lrc { "lrc" } else { "srt" },
+        "asr_words": transcript.words.len(),
+        "line_count": aligned.len(),
+        "match_ratio": (match_ratio * 1000.0).round() / 1000.0,
+        "lines": aligned.iter().map(|l| json!({
+            "index": l.index,
+            "start_s": (l.start_us as f64) / 1_000_000.0,
+            "end_s": (l.end_us as f64) / 1_000_000.0,
+            "text": l.text,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+fn extract_mixkit_video_ids(html: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let needle = "https://assets.mixkit.co/videos/";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        rest = &rest[pos + needle.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && !ids.contains(&digits) {
+            ids.push(digits);
+        }
+    }
+    ids
+}
+
+fn download_url_bytes(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut req = ureq::get(url).set(
+        "User-Agent",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    );
+    if let Some(auth) = bearer {
+        req = req.set("Authorization", auth);
+    }
+    let resp = req.call().map_err(|e| format!("HTTP GET '{url}' failed: {e}"))?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf)
+        .map_err(|e| format!("failed reading response from '{url}': {e}"))?;
+    Ok(buf)
+}
+
+/// Runs `colliecut --search-media <QUERY>` to retrieve free stock video clips, filter by
+/// orientation, and optionally emit a visual candidate contact sheet.
+pub fn run_search_media(
+    query: &str,
+    provider: &str,
+    orientation: &str,
+    limit: usize,
+    download_dir: &Path,
+    contact_sheet_out: Option<&Path>,
+) -> Result<Value, String> {
+    let limit = limit.clamp(1, 24);
+    std::fs::create_dir_all(download_dir)
+        .map_err(|e| format!("failed to create '{}': {e}", download_dir.display()))?;
+
+    let orient = orientation.trim().to_ascii_lowercase();
+    let matches_orient = |w: u32, h: u32| -> bool {
+        match orient.as_str() {
+            "landscape" | "horizontal" | "16:9" => w > h,
+            "portrait" | "vertical" | "9:16" => h > w,
+            _ => w > 0 && h > 0,
+        }
+    };
+
+    let safe_slug: String = query
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    let prefix = if safe_slug.is_empty() {
+        "clip".to_string()
+    } else {
+        safe_slug.chars().take(24).collect()
+    };
+
+    let mut picked: Vec<(String, PathBuf, u32, u32, f64, String)> = Vec::new();
+    let prov = provider.trim().to_ascii_lowercase();
+
+    if prov == "pexels" {
+        let api_key = std::env::var("PEXELS_API_KEY")
+            .map_err(|_| "PEXELS_API_KEY environment variable is required for --provider pexels".to_string())?;
+        let enc_q = query.trim().replace(' ', "%20");
+        let url = format!(
+            "https://api.pexels.com/videos/search?query={enc_q}&per_page={}",
+            (limit * 2).min(40)
+        );
+        let body = download_url_bytes(&url, Some(&api_key))?;
+        let parsed: Value = serde_json::from_slice(&body)
+            .map_err(|e| format!("invalid Pexels JSON response: {e}"))?;
+        if let Some(videos) = parsed["videos"].as_array() {
+            for v in videos {
+                if picked.len() >= limit {
+                    break;
+                }
+                let vid = v["id"].as_u64().map(|n| n.to_string()).unwrap_or_default();
+                let Some(files) = v["video_files"].as_array() else {
+                    continue;
+                };
+                // Pick best HD mp4 matching orientation
+                let best = files
+                    .iter()
+                    .filter_map(|f| {
+                        let w = f["width"].as_u64()? as u32;
+                        let h = f["height"].as_u64()? as u32;
+                        let link = f["link"].as_str()?;
+                        if matches_orient(w, h) && w <= 1920 {
+                            Some((w, h, link))
+                        } else {
+                            None
+                        }
+                    })
+                    .max_by_key(|(w, _, _)| *w);
+                if let Some((_, _, dl_url)) = best {
+                    let dest = download_dir.join(format!("{prefix}_{vid}.mp4"));
+                    if let Ok(bytes) = download_url_bytes(dl_url, None)
+                        && bytes.len() > 60_000
+                        && std::fs::write(&dest, &bytes).is_ok()
+                        && let Ok(probed) = probe_media(&dest)
+                        && matches_orient(probed.width, probed.height)
+                    {
+                        picked.push((
+                            vid,
+                            dest,
+                            probed.width,
+                            probed.height,
+                            (probed.duration_us as f64) / 1_000_000.0,
+                            dl_url.to_string(),
+                        ));
+                    } else {
+                        let _ = std::fs::remove_file(&dest);
+                    }
+                }
+            }
+        }
+    } else if prov == "mixkit" {
+        // Built-in: Mixkit free stock videos (no API key required)
+        let slug_q = query
+            .trim()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("-");
+        let page_url = format!("https://mixkit.co/free-stock-video/{slug_q}/");
+        let html_bytes = download_url_bytes(&page_url, None)?;
+        let html = String::from_utf8_lossy(&html_bytes);
+        let ids = extract_mixkit_video_ids(&html);
+        for vid in ids {
+            if picked.len() >= limit {
+                break;
+            }
+            let dest = download_dir.join(format!("{prefix}_{vid}.mp4"));
+            let mut saved_url = None;
+            for suffix in ["-720.mp4", "-1080.mp4", "-360.mp4"] {
+                let dl_url = format!("https://assets.mixkit.co/videos/{vid}/{vid}{suffix}");
+                if let Ok(bytes) = download_url_bytes(&dl_url, None)
+                    && bytes.len() > 60_000
+                    && std::fs::write(&dest, &bytes).is_ok()
+                {
+                    saved_url = Some(dl_url);
+                    break;
+                }
+            }
+            if let Some(dl_url) = saved_url {
+                if let Ok(probed) = probe_media(&dest)
+                    && matches_orient(probed.width, probed.height)
+                    && probed.duration_us >= 3_000_000
+                {
+                    picked.push((
+                        vid,
+                        dest,
+                        probed.width,
+                        probed.height,
+                        (probed.duration_us as f64) / 1_000_000.0,
+                        dl_url,
+                    ));
+                } else {
+                    let _ = std::fs::remove_file(&dest);
+                }
+            }
+        }
+    } else {
+        // Pluggable external MediaSearch plugin loaded from CollieCut plugins directory
+        let plugin = all_plugins()
+            .into_iter()
+            .find(|p| {
+                p.category == speech_engine::PluginCategory::MediaSearch
+                    && p.id.eq_ignore_ascii_case(&prov)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "unknown media_search provider '{prov}' (built-in: mixkit, pexels; or install a media_search plugin JSON in {})",
+                    default_plugins_dir().display()
+                )
+            })?;
+        let Some(speech_engine::PluginTransport::Cli {
+            command,
+            args,
+            env,
+        }) = plugin.transport
+        else {
+            return Err(format!(
+                "media_search plugin '{}' must define a `cli` transport",
+                plugin.id
+            ));
+        };
+        let plugin_dir = plugin
+            .source_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| default_plugins_dir().display().to_string());
+        let api_key = plugin
+            .api_key_env
+            .as_deref()
+            .and_then(|k| std::env::var(k).ok())
+            .unwrap_or_default();
+        let subst = |s: &str| -> String {
+            s.replace("{{query}}", query)
+                .replace("{{orientation}}", &orient)
+                .replace("{{limit}}", &limit.to_string())
+                .replace("{{download_dir}}", &download_dir.display().to_string())
+                .replace("{{plugin_dir}}", &plugin_dir)
+                .replace("{{api_key}}", &api_key)
+        };
+        let cmd_resolved = subst(&command);
+        let mut proc = std::process::Command::new(&cmd_resolved);
+        for a in &args {
+            proc.arg(subst(a));
+        }
+        for (k, v) in &env {
+            proc.env(k, subst(v));
+        }
+        let output = proc
+            .output()
+            .map_err(|e| format!("failed to launch media_search plugin '{}': {e}", plugin.id))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "media_search plugin '{}' exited with {}: {}",
+                plugin.id,
+                output.status,
+                stderr.trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+            format!(
+                "media_search plugin '{}' returned invalid JSON: {e} (stdout: {})",
+                plugin.id,
+                stdout.chars().take(240).collect::<String>()
+            )
+        })?;
+        let items = parsed["clips"]
+            .as_array()
+            .or_else(|| parsed.as_array())
+            .ok_or_else(|| {
+                format!(
+                    "media_search plugin '{}' JSON must contain a `clips` array",
+                    plugin.id
+                )
+            })?;
+        for item in items {
+            if picked.len() >= limit {
+                break;
+            }
+            let Some(path_str) = item["path"].as_str() else {
+                continue;
+            };
+            let path = PathBuf::from(path_str);
+            if !path.is_file() {
+                continue;
+            }
+            let id = item["id"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}", picked.len() + 1));
+            let url = item["url"].as_str().unwrap_or_default().to_string();
+            if let Ok(probed) = probe_media(&path)
+                && matches_orient(probed.width, probed.height)
+                && probed.duration_us >= 1_000_000
+            {
+                picked.push((
+                    id,
+                    path,
+                    probed.width,
+                    probed.height,
+                    (probed.duration_us as f64) / 1_000_000.0,
+                    url,
+                ));
+            }
+        }
+    }
+
+    // Optional candidate contact sheet combining mid-frame of every downloaded clip
+    let mut sheet_path_str: Option<String> = None;
+    if let Some(sheet_out) = contact_sheet_out
+        && !picked.is_empty()
+    {
+        ensure_parent_dir(sheet_out)?;
+        let tile_w: u32 = 480;
+        let tile_h: u32 = 270;
+        let cols: u32 = (picked.len() as u32).min(3).max(1);
+        let rows: u32 = ((picked.len() as u32) + cols - 1) / cols;
+        let pad: u32 = 6;
+        let canvas_w = cols * tile_w + (cols + 1) * pad;
+        let canvas_h = rows * tile_h + (rows + 1) * pad;
+        let mut canvas = image::RgbaImage::from_pixel(canvas_w, canvas_h, image::Rgba([16, 16, 16, 255]));
+
+        for (idx, (_, path, _, _, dur_s, _)) in picked.iter().enumerate() {
+            let sample_us = ((dur_s * 0.35).max(0.4) * 1_000_000.0) as i64;
+            if let Ok(sheet) = make_contact_sheet_with_grid(
+                path,
+                MediaKind::Video,
+                1,
+                Some(&[sample_us]),
+                DecodeBackend::Auto,
+                false,
+            ) && let Ok(dyn_img) = image::load_from_memory(&sheet.jpeg)
+            {
+                let resized = image::imageops::resize(
+                    &dyn_img.to_rgba8(),
+                    tile_w,
+                    tile_h,
+                    image::imageops::FilterType::Triangle,
+                );
+                let col = (idx as u32) % cols;
+                let row = (idx as u32) / cols;
+                let ox = pad + col * (tile_w + pad);
+                let oy = pad + row * (tile_h + pad);
+                image::imageops::overlay(&mut canvas, &resized, i64::from(ox), i64::from(oy));
+            }
+        }
+        image::DynamicImage::ImageRgba8(canvas)
+            .to_rgb8()
+            .save(sheet_out)
+            .map_err(|e| format!("failed to write contact sheet '{}': {e}", sheet_out.display()))?;
+        sheet_path_str = Some(sheet_out.display().to_string());
+    }
+
+    Ok(json!({
+        "query": query,
+        "provider": prov,
+        "orientation": orient,
+        "count": picked.len(),
+        "contact_sheet": sheet_path_str,
+        "clips": picked.iter().enumerate().map(|(i, (id, path, w, h, dur, url))| json!({
+            "index": i + 1,
+            "id": id,
+            "path": path.display().to_string(),
+            "width": w,
+            "height": h,
+            "duration_s": (dur * 10.0).round() / 10.0,
+            "url": url,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

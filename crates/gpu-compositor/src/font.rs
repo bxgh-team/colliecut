@@ -272,7 +272,9 @@ fn search_dir_for_family(dir: &Path, needle_compact: &str, depth: usize) -> Opti
             .filter(|c| c.is_ascii_alphanumeric())
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        if compact.contains(needle_compact)
+        let matches = compact.contains(needle_compact)
+            || (compact.len() >= 4 && needle_compact.starts_with(&compact));
+        if matches
             && let Some(found) = try_read_font(&path, 0)
         {
             return Some(found);

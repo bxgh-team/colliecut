@@ -17,6 +17,7 @@ use crate::SpeechError;
 pub enum PluginCategory {
     Tts,
     Delogo,
+    MediaSearch,
 }
 
 /// Execution model of a plugin.
@@ -632,6 +633,50 @@ pub fn builtin_plugin_catalog() -> Vec<ColliePluginManifest> {
             voices: vec![],
             transport: None,
             available: false,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "mixkit".to_string(),
+            name: "Mixkit Free Stock Video (Built-in)".to_string(),
+            name_zh: Some("Mixkit 免版权视频检索（内置免 Key）".to_string()),
+            category: PluginCategory::MediaSearch,
+            version: "1.0.0".to_string(),
+            runtime: PluginRuntime::Builtin,
+            description: "Built-in royalty-free stock video search on Mixkit (zero API key).".to_string(),
+            description_zh: Some("内置 Mixkit 免版权视频检索，无需 API Key，自动按横竖屏过滤并生成候选拼图。".to_string()),
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: Some("https://mixkit.co".to_string()),
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
+            voices: vec![],
+            transport: None,
+            available: true,
+            source_path: None,
+        },
+        ColliePluginManifest {
+            id: "pexels".to_string(),
+            name: "Pexels Stock Video API (Built-in)".to_string(),
+            name_zh: Some("Pexels 官方免版权视频 API（内置）".to_string()),
+            category: PluginCategory::MediaSearch,
+            version: "1.0.0".to_string(),
+            runtime: PluginRuntime::CloudHttp,
+            description: "Official Pexels Video Search API (set PEXELS_API_KEY for high-volume HD stock footage).".to_string(),
+            description_zh: Some("官方 Pexels 视频检索接口（配置 PEXELS_API_KEY 后启用，素材量大且稳定）。".to_string()),
+            requires_api_key: true,
+            api_key_env: Some("PEXELS_API_KEY".to_string()),
+            default_model: None,
+            default_base_url: Some("https://api.pexels.com".to_string()),
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
+            voices: vec![],
+            transport: None,
+            available: std::env::var("PEXELS_API_KEY")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false),
             source_path: None,
         },
     ]

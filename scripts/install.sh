@@ -2,12 +2,12 @@
 # CollieCut Zero-Friction Installer (macOS Apple Silicon & Linux x64)
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/johnathonstarkwill-jpg/colliecut/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/bxgh-team/colliecut/main/scripts/install.sh | sh
 #   COLLIECUT_VERSION=v0.2.0 sh install.sh
 
 set -eu
 
-REPO="johnathonstarkwill-jpg/colliecut"
+REPO="bxgh-team/colliecut"
 VERSION="${COLLIECUT_VERSION:-latest}"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
