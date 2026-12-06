@@ -281,6 +281,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                             }
                                             PluginCategory::MediaSearch => "CLI",
                                             PluginCategory::AudioSeparate => "CLI",
+                                            PluginCategory::MotionRender => "CLI",
                                         };
                                         let btn = egui::Button::new(
                                             RichText::new(btn_label)
@@ -302,7 +303,8 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                                     activate_delogo = Some(p.clone());
                                                 }
                                                 PluginCategory::MediaSearch
-                                                | PluginCategory::AudioSeparate => {}
+                                                | PluginCategory::AudioSeparate
+                                                | PluginCategory::MotionRender => {}
                                             }
                                         }
                                     });
@@ -316,6 +318,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                         PluginCategory::Delogo => "Delogo",
                                         PluginCategory::MediaSearch => "Media",
                                         PluginCategory::AudioSeparate => "Audio",
+                                        PluginCategory::MotionRender => "Motion",
                                     };
                                     paint_pill(ui, cat_txt, TAG_BG, theme::TEXT_MUTED);
                                     paint_pill(

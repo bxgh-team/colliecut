@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use app_egui::agent_cli::{
     BuildStoryboardOptions, run_align_lyrics, run_build_storyboard, run_contact_sheet, run_doctor,
-    run_inspect_at, run_search_media,
+    run_inspect_at, run_render_motion, run_search_media,
     run_install_mcp, run_install_skills, run_patch_clip, run_preview_range, run_setup_tts,
 };
 use app_egui::file_dialog;
@@ -307,6 +307,18 @@ struct Cli {
     /// Global timing offset in milliseconds for `--align-lyrics` (e.g. `-80` for crisp reading lead-in).
     #[arg(long, default_value_t = 0, allow_hyphen_values = true, value_name = "MS")]
     offset_ms: i64,
+
+    /// Render a programmatic motion-graphic clip via an installed `motion_render` plugin (e.g. `remotion_motion`). Combine with `--props` and `--out`.
+    #[arg(long, value_name = "COMPOSITION")]
+    render_motion: Option<String>,
+
+    /// JSON props file path for `--render-motion`.
+    #[arg(long, value_name = "PROPS_JSON")]
+    props: Option<PathBuf>,
+
+    /// Optional explicit `motion_render` plugin ID for `--render-motion` (e.g. `remotion_motion`).
+    #[arg(long, value_name = "PLUGIN_ID")]
+    motion_plugin: Option<String>,
 
     /// Search and download free stock video footage matching a query (combine with `--provider`, `--orientation`, `--limit`, `--download-dir`, `--out` for candidate contact sheet).
     #[arg(long, value_name = "QUERY")]
@@ -2611,6 +2623,35 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("CollieCut --align-lyrics error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(ref composition) = cli.render_motion {
+        let Some(ref props_path) = cli.props else {
+            eprintln!("CollieCut --render-motion error: requires --props <PROPS_JSON>");
+            return ExitCode::FAILURE;
+        };
+        let Some(ref out_path) = cli.out else {
+            eprintln!("CollieCut --render-motion error: requires --out <OUT.MP4>");
+            return ExitCode::FAILURE;
+        };
+        match run_render_motion(
+            composition,
+            props_path,
+            cli.motion_plugin.as_deref(),
+            out_path,
+        ) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --render-motion error: {err}");
                 return ExitCode::FAILURE;
             }
         }

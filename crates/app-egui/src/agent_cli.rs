@@ -1395,6 +1395,35 @@ pub fn run_align_lyrics(
     }))
 }
 
+/// Runs `colliecut --render-motion <COMPOSITION> --props <PROPS_JSON> --out <OUT.MP4>`.
+///
+/// Dispatches to any installed `motion_render` plugin (e.g. `remotion_motion`) so CollieCut can
+/// render programmatic title cards, kinetic typography, data charts, or green-screen overlays
+/// natively from CLI / agent workflows.
+pub fn run_render_motion(
+    composition: &str,
+    props_path: &Path,
+    plugin_id: Option<&str>,
+    out_path: &Path,
+) -> Result<Value, String> {
+    let (used_plugin, rendered) =
+        speech_engine::run_motion_render_plugin(plugin_id, composition, props_path, out_path)
+            .map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&rendered)
+        .map_err(|e| format!("failed to stat rendered motion '{}': {e}", rendered.display()))?;
+    let probed = probe_media(&rendered).ok();
+    Ok(json!({
+        "plugin": used_plugin,
+        "composition": composition,
+        "props": props_path.display().to_string(),
+        "output": rendered.display().to_string(),
+        "bytes": meta.len(),
+        "duration_s": probed.as_ref().map(|p| (p.duration_us as f64) / 1_000_000.0),
+        "width": probed.as_ref().map(|p| p.width),
+        "height": probed.as_ref().map(|p| p.height),
+    }))
+}
+
 fn extract_mixkit_video_ids(html: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let needle = "https://assets.mixkit.co/videos/";
