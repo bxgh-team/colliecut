@@ -14,14 +14,15 @@ pub use cutter::{
     TalkingHeadCutOptions, TalkingHeadCutReport, is_filler_word, plan_talking_head_cut,
 };
 pub use lyrics::{
-    AlignedLyricLine, align_lyrics_to_transcript, format_aligned_lrc, format_aligned_srt,
-    parse_clean_lyric_lines,
+    AlignedLyricLine, align_lyrics_to_transcript, apply_offset_ms, format_aligned_lrc,
+    format_aligned_srt, parse_clean_lyric_lines, refine_line_durations_with_vad,
+    snap_lines_to_vad_onsets,
 };
 pub use plugins::{
     ColliePluginManifest, PluginCategory, PluginRuntime, PluginTransport, PluginVoiceSpec,
     all_plugins, builtin_plugin_catalog, default_plugins_dir, detect_local_neural_binary,
     discover_user_plugins, find_user_plugin, install_plugin_manifest, is_edge_neural_available,
-    plugins_by_category, resolve_tool_binary,
+    plugins_by_category, resolve_tool_binary, run_audio_separate_plugin,
 };
 use thiserror::Error;
 pub use tts::{
@@ -32,9 +33,9 @@ pub use tts::{
 };
 pub use vad::{VadConfig, VadReport, analyze_file_vad, analyze_pcm_vad};
 pub use whisper::{
-    AsrBackendKind, WhisperModelSpec, detect_asr_backend, download_ggml_model,
+    AsrBackendKind, TranscribeOptions, WhisperModelSpec, detect_asr_backend, download_ggml_model,
     load_cached_or_sidecar_transcript, models_dir, parse_whisper_cpp_json, parse_whisperkit_json,
-    transcribe_file,
+    transcribe_file, transcribe_file_with_options,
 };
 
 #[derive(Debug, Error)]

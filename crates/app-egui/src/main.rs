@@ -296,6 +296,18 @@ struct Cli {
     #[arg(long, value_name = "LANG")]
     lang: Option<String>,
 
+    /// Isolate vocals/speech via an installed `audio_separate` plugin before `--align-lyrics` (greatly improves timing on songs or noisy BGM videos).
+    #[arg(long, default_value_t = false)]
+    isolate_vocals: bool,
+
+    /// Optional explicit `audio_separate` plugin ID for `--isolate-vocals` (e.g. `demucs_vocals`).
+    #[arg(long, value_name = "PLUGIN_ID")]
+    separator: Option<String>,
+
+    /// Global timing offset in milliseconds for `--align-lyrics` (e.g. `-80` for crisp reading lead-in).
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true, value_name = "MS")]
+    offset_ms: i64,
+
     /// Search and download free stock video footage matching a query (combine with `--provider`, `--orientation`, `--limit`, `--download-dir`, `--out` for candidate contact sheet).
     #[arg(long, value_name = "QUERY")]
     search_media: Option<String>,
@@ -2586,6 +2598,9 @@ fn main() -> ExitCode {
             lyrics_path,
             cli.lang.as_deref(),
             cli.out.as_deref(),
+            cli.isolate_vocals,
+            cli.separator.as_deref(),
+            cli.offset_ms,
         ) {
             Ok(report) => {
                 println!(

@@ -148,6 +148,20 @@ pub fn load_cached_or_sidecar_transcript(
     Ok(None)
 }
 
+/// Optional tuning parameters for local Whisper transcription and script/lyric alignment.
+#[derive(Debug, Clone, Default)]
+pub struct TranscribeOptions<'a> {
+    pub language: Option<&'a str>,
+    pub preferred_model: Option<&'a Path>,
+    /// Optional conditioning prompt (e.g. script or lyrics excerpt) passed to `--prompt`.
+    pub prompt: Option<&'a str>,
+    /// Enable `whisper.cpp` native cross-attention DTW (`-dtw`) token timestamps when supported.
+    pub enable_dtw: bool,
+    /// Skip on-disk transcript cache lookup (useful when transcribing an isolated vocal stem or
+    /// running a prompted alignment pass).
+    pub bypass_cache: bool,
+}
+
 /// Transcribes `media_path` using (1) disk cache, (2) sidecar `.transcript.json` / `.srt`,
 /// (3) local `whisper-cli` with GGML model, or (4) macOS `whisperkit-cli`.
 pub fn transcribe_file(
@@ -156,20 +170,53 @@ pub fn transcribe_file(
     cache: &TranscriptCache,
     preferred_model: Option<&Path>,
 ) -> Result<Transcript, SpeechError> {
-    if let Some(tr) = load_cached_or_sidecar_transcript(media_path, language, cache)? {
+    transcribe_file_with_options(
+        media_path,
+        &TranscribeOptions {
+            language,
+            preferred_model,
+            prompt: None,
+            enable_dtw: false,
+            bypass_cache: false,
+        },
+        cache,
+    )
+}
+
+/// Transcribes `media_path` with explicit [`TranscribeOptions`] (prompt conditioning, DTW
+/// timestamps, and cache control).
+pub fn transcribe_file_with_options(
+    media_path: &Path,
+    opts: &TranscribeOptions<'_>,
+    cache: &TranscriptCache,
+) -> Result<Transcript, SpeechError> {
+    if !opts.bypass_cache
+        && let Some(tr) = load_cached_or_sidecar_transcript(media_path, opts.language, cache)?
+    {
         return Ok(tr);
     }
 
     // 2. Local Whisper CLI or macOS WhisperKit CLI.
-    match detect_asr_backend(preferred_model) {
+    match detect_asr_backend(opts.preferred_model) {
         AsrBackendKind::WhisperCppCli { binary, model } => {
-            let tr = run_whisper_cpp(&binary, &model, media_path, language)?;
-            let _ = cache.put_for_file(media_path, &tr);
+            let tr = run_whisper_cpp(
+                &binary,
+                &model,
+                media_path,
+                opts.language,
+                opts.prompt,
+                opts.enable_dtw,
+            )?;
+            if !opts.bypass_cache {
+                let _ = cache.put_for_file(media_path, &tr);
+            }
             Ok(tr)
         }
         AsrBackendKind::WhisperKitCli { binary } => {
-            let tr = run_whisperkit(&binary, media_path, language)?;
-            let _ = cache.put_for_file(media_path, &tr);
+            let tr = run_whisperkit(&binary, media_path, opts.language)?;
+            if !opts.bypass_cache {
+                let _ = cache.put_for_file(media_path, &tr);
+            }
             Ok(tr)
         }
         AsrBackendKind::SidecarOnly => Err(SpeechError::NoAsrBackend),
@@ -311,11 +358,42 @@ pub fn parse_whisperkit_json(json_str: &str) -> Result<Transcript, SpeechError> 
     Ok(Transcript { words, language })
 }
 
+fn infer_whisper_cpp_dtw_preset(model: &Path) -> Option<&'static str> {
+    let name = model.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.contains("large-v3-turbo") {
+        Some("large.v3.turbo")
+    } else if name.contains("large-v3") {
+        Some("large.v3")
+    } else if name.contains("medium") {
+        Some("medium")
+    } else if name.contains("small") {
+        Some("small")
+    } else if name.contains("base") {
+        Some("base")
+    } else if name.contains("tiny") {
+        Some("tiny")
+    } else {
+        None
+    }
+}
+
+fn sanitize_whisper_prompt(prompt: &str) -> String {
+    let cleaned: String = prompt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('['))
+        .collect::<Vec<_>>()
+        .join(" ");
+    cleaned.chars().take(160).collect()
+}
+
 fn run_whisper_cpp(
     binary: &Path,
     model: &Path,
     media_path: &Path,
     language: Option<&str>,
+    prompt: Option<&str>,
+    enable_dtw: bool,
 ) -> Result<Transcript, SpeechError> {
     // Decode audio cleanly via audio-engine and downsample 48k stereo -> 16k mono 16-bit WAV.
     let pcm_48k = audio_engine::decode_audio_48k_stereo(media_path)
@@ -340,6 +418,15 @@ fn run_whisper_cpp(
         "-of",
         out_prefix.to_str().unwrap_or_default(),
     ]);
+    if enable_dtw && let Some(preset) = infer_whisper_cpp_dtw_preset(model) {
+        cmd.args(["-dtw", preset]);
+    }
+    if let Some(p) = prompt {
+        let s = sanitize_whisper_prompt(p);
+        if !s.is_empty() {
+            cmd.args(["--prompt", &s]);
+        }
+    }
     if let Some(lang) = language
         && !lang.is_empty()
     {
@@ -377,6 +464,8 @@ fn run_whisperkit(
         "--audio-path",
         media_path.to_str().unwrap_or_default(),
         "--word-timestamps",
+        "--chunking-strategy",
+        "none",
         "--report",
         "--report-path",
         tmp_dir.to_str().unwrap_or_default(),

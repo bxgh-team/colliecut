@@ -280,6 +280,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                                 tr(lang, TextKey::PluginUseDelogoBtn)
                                             }
                                             PluginCategory::MediaSearch => "CLI",
+                                            PluginCategory::AudioSeparate => "CLI",
                                         };
                                         let btn = egui::Button::new(
                                             RichText::new(btn_label)
@@ -300,7 +301,8 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                                 PluginCategory::Delogo => {
                                                     activate_delogo = Some(p.clone());
                                                 }
-                                                PluginCategory::MediaSearch => {}
+                                                PluginCategory::MediaSearch
+                                                | PluginCategory::AudioSeparate => {}
                                             }
                                         }
                                     });
@@ -313,6 +315,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                         PluginCategory::Tts => "TTS",
                                         PluginCategory::Delogo => "Delogo",
                                         PluginCategory::MediaSearch => "Media",
+                                        PluginCategory::AudioSeparate => "Audio",
                                     };
                                     paint_pill(ui, cat_txt, TAG_BG, theme::TEXT_MUTED);
                                     paint_pill(

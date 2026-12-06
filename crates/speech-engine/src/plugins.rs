@@ -18,6 +18,7 @@ pub enum PluginCategory {
     Tts,
     Delogo,
     MediaSearch,
+    AudioSeparate,
 }
 
 /// Execution model of a plugin.
@@ -714,6 +715,91 @@ pub fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> String 
         out = out.replace(&format!("{{{{{k}}}}}"), v);
     }
     out
+}
+
+/// Runs a registered [`PluginCategory::AudioSeparate`] CLI plugin (e.g. Demucs vocal/speech
+/// isolation or custom denoiser) to produce a clean isolated speech/vocal WAV at `out_wav`.
+///
+/// Template variables exposed to plugin args: `{{input}}`, `{{out}}`.
+pub fn run_audio_separate_plugin(
+    plugin_id: Option<&str>,
+    input_audio: &Path,
+    out_wav: &Path,
+) -> Result<(String, PathBuf), SpeechError> {
+    if !input_audio.is_file() {
+        return Err(SpeechError::MissingFile(input_audio.display().to_string()));
+    }
+    let candidates: Vec<ColliePluginManifest> = plugins_by_category(PluginCategory::AudioSeparate)
+        .into_iter()
+        .filter(|p| p.transport.is_some())
+        .collect();
+    let plugin = if let Some(req_id) = plugin_id.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates
+            .into_iter()
+            .find(|p| p.id.eq_ignore_ascii_case(req_id))
+            .ok_or_else(|| {
+                SpeechError::Audio(format!(
+                    "audio_separate plugin '{req_id}' not found in {}",
+                    default_plugins_dir().display()
+                ))
+            })?
+    } else {
+        candidates.into_iter().next().ok_or_else(|| {
+            SpeechError::Audio(format!(
+                "no audio_separate plugin installed in {}",
+                default_plugins_dir().display()
+            ))
+        })?
+    };
+
+    let Some(PluginTransport::Cli { command, args, env }) = plugin.transport else {
+        return Err(SpeechError::Audio(format!(
+            "audio_separate plugin '{}' requires CLI transport",
+            plugin.id
+        )));
+    };
+    if let Some(parent) = out_wav.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut vars = BTreeMap::new();
+    vars.insert("input", input_audio.display().to_string());
+    vars.insert("out", out_wav.display().to_string());
+    vars.insert("plugin_dir", default_plugins_dir().display().to_string());
+
+    let resolved_cmd =
+        resolve_tool_binary(&[command.as_str()]).unwrap_or_else(|| PathBuf::from(&command));
+    let mut cmd = Command::new(&resolved_cmd);
+    for arg in &args {
+        cmd.arg(render_template(arg, &vars));
+    }
+    for (k, v) in &env {
+        cmd.env(k, render_template(v, &vars));
+    }
+    let output = cmd.output().map_err(|e| {
+        SpeechError::Audio(format!(
+            "failed to spawn audio_separate plugin '{}' ({}): {e}",
+            plugin.id,
+            resolved_cmd.display()
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SpeechError::Audio(format!(
+            "audio_separate plugin '{}' exited {}: {}",
+            plugin.id,
+            output.status,
+            stderr.trim()
+        )));
+    }
+    if !out_wav.is_file() {
+        return Err(SpeechError::Audio(format!(
+            "audio_separate plugin '{}' succeeded but did not write '{}'",
+            plugin.id,
+            out_wav.display()
+        )));
+    }
+    Ok((plugin.id, out_wav.to_path_buf()))
 }
 
 #[cfg(test)]

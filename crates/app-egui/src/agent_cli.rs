@@ -1239,11 +1239,20 @@ pub fn run_setup_tts(engine: &str, custom_plugins_dir: Option<&Path>) -> Result<
 }
 
 /// Runs `colliecut --align-lyrics <AUDIO> --lyrics <LYRICS.TXT> --out <OUT.SRT|LRC>`.
+///
+/// General-purpose script/lyric alignment pipeline using CollieCut's unified Whisper backbone:
+/// 1. Optional speech/vocal isolation via any installed `AudioSeparate` plugin (`--isolate-vocals`).
+/// 2. Local Whisper (`whisper-cli -dtw` / `whisperkit-cli`) conditioned with `--prompt`.
+/// 3. Exact-anchor monotonic DP alignment (resistant to mismatched ASR garbage).
+/// 4. Pure-Rust VAD acoustic onset snapping (`vad.rs`) + optional `--offset-ms` shift.
 pub fn run_align_lyrics(
     audio_path: &Path,
     lyrics_path: &Path,
     lang: Option<&str>,
     out_path: Option<&Path>,
+    isolate_vocals: bool,
+    separator_plugin: Option<&str>,
+    offset_ms: i64,
 ) -> Result<Value, String> {
     if !audio_path.is_file() {
         return Err(format!("audio file not found: {}", audio_path.display()));
@@ -1255,14 +1264,83 @@ pub fn run_align_lyrics(
         .map_err(|e| format!("failed to read lyrics '{}': {e}", lyrics_path.display()))?;
     let probed = probe_media(audio_path)
         .map_err(|e| format!("failed to probe audio '{}': {e}", audio_path.display()))?;
+
+    let mut used_separator: Option<String> = None;
+    let mut separator_cache_hit = false;
+    let active_audio: PathBuf = if isolate_vocals || separator_plugin.is_some() {
+        let sep_tag = separator_plugin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let meta = std::fs::metadata(audio_path)
+            .map_err(|e| format!("failed to stat audio '{}': {e}", audio_path.display()))?;
+        let mtime_s = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        audio_path.to_string_lossy().hash(&mut hasher);
+        meta.len().hash(&mut hasher);
+        mtime_s.hash(&mut hasher);
+        sep_tag.hash(&mut hasher);
+        let stem_cache_dir = speech_engine::default_plugins_dir()
+            .parent()
+            .map(|p| p.join("cache").join("vocals"))
+            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_vocals_cache"));
+        let cached_stem = stem_cache_dir.join(format!("{:016x}_{sep_tag}.wav", hasher.finish()));
+        if cached_stem.is_file() {
+            separator_cache_hit = true;
+            used_separator = Some(sep_tag.to_string());
+            cached_stem
+        } else {
+            let (plugin_id, out_wav) = speech_engine::run_audio_separate_plugin(
+                separator_plugin,
+                audio_path,
+                &cached_stem,
+            )
+            .map_err(|e| format!("audio separation failed: {e}"))?;
+            used_separator = Some(plugin_id);
+            out_wav
+        }
+    } else {
+        audio_path.to_path_buf()
+    };
+
     let cache = speech_engine::TranscriptCache::default_location();
-    let transcript = speech_engine::transcribe_file(audio_path, lang, &cache, None)
+    let opts = speech_engine::TranscribeOptions {
+        language: lang,
+        preferred_model: None,
+        prompt: Some(&lyrics_text),
+        enable_dtw: true,
+        bypass_cache: false,
+    };
+    let transcript = speech_engine::transcribe_file_with_options(&active_audio, &opts, &cache)
         .map_err(|e| format!("ASR transcription failed: {e}"))?;
-    let aligned = speech_engine::align_lyrics_to_transcript(
+
+    let mut aligned = speech_engine::align_lyrics_to_transcript(
         &transcript,
         &lyrics_text,
         probed.duration_us,
     );
+
+    // Refine line start boundaries onto real acoustic speech/vocal onsets AND extend truncated
+    // ends / un-squeeze sub-second flash lines via pure-Rust VAD
+    let vad_spans = speech_engine::analyze_file_vad(
+        &active_audio,
+        &speech_engine::VadConfig::default(),
+    )
+    .map(|r| r.speech_spans)
+    .unwrap_or_default();
+    let vad_snapped_lines = speech_engine::snap_lines_to_vad_onsets(&mut aligned, &vad_spans);
+    speech_engine::refine_line_durations_with_vad(&mut aligned, &vad_spans, probed.duration_us);
+
+    if offset_ms != 0 {
+        speech_engine::apply_offset_ms(&mut aligned, offset_ms, probed.duration_us);
+    }
+
     let resolved_out = out_path
         .map(PathBuf::from)
         .unwrap_or_else(|| lyrics_path.with_extension("srt"));
@@ -1286,19 +1364,32 @@ pub fn run_align_lyrics(
     } else {
         0.0
     };
+    let low_confidence_lines: Vec<usize> = aligned
+        .iter()
+        .filter(|l| l.is_low_confidence())
+        .map(|l| l.index)
+        .collect();
 
     Ok(json!({
         "audio": audio_path.display().to_string(),
         "lyrics": lyrics_path.display().to_string(),
         "output": resolved_out.display().to_string(),
         "format": if is_lrc { "lrc" } else { "srt" },
+        "isolated_vocals": used_separator.is_some(),
+        "separator_plugin": used_separator,
+        "separator_cache_hit": separator_cache_hit,
+        "vad_snapped_lines": vad_snapped_lines,
+        "offset_ms": offset_ms,
         "asr_words": transcript.words.len(),
         "line_count": aligned.len(),
         "match_ratio": (match_ratio * 1000.0).round() / 1000.0,
+        "low_confidence_lines": low_confidence_lines,
         "lines": aligned.iter().map(|l| json!({
             "index": l.index,
             "start_s": (l.start_us as f64) / 1_000_000.0,
             "end_s": (l.end_us as f64) / 1_000_000.0,
+            "confidence": (l.confidence() * 100.0).round() / 100.0,
+            "low_confidence": l.is_low_confidence(),
             "text": l.text,
         })).collect::<Vec<_>>(),
     }))

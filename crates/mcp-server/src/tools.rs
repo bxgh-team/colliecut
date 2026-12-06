@@ -6111,6 +6111,7 @@ fn tool_list_plugins(args: &Value) -> Result<ToolResult, McpToolError> {
             "tts" => Some(PluginCategory::Tts),
             "delogo" | "watermark" => Some(PluginCategory::Delogo),
             "media_search" | "media" | "stock" => Some(PluginCategory::MediaSearch),
+            "audio_separate" | "vocals" | "denoise" => Some(PluginCategory::AudioSeparate),
             other => {
                 return Err(McpToolError::InvalidArg {
                     name: "category",
