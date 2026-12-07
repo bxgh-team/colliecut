@@ -2,6 +2,28 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.6.0] - 2026-12-07
+
+### Added
+- **GPU Effects, Transitions & Text Animation Pack (`gpu-compositor`, `timeline-engine`, `app-egui`, `mcp-server`)**:
+  - Expanded real-time WGSL GPU transitions from 3 to **10**: `CrossDissolve`, `WhipPan`, `ZoomBlur`, `FlashWhite`, `DipToBlack`, `SlideLeft`, `SlideUp`, `GlitchCut`, `LightLeak`, and `CircleReveal` (unified across GUI, `storyboard.json`, and MCP tools).
+  - Added **6 real-time WGSL atmosphere FX** (`bloom`, `light_leak`, `chromatic_aberration`, `glitch`, `camera_shake`, `vhs`) with 8 one-click presets and live intensity sliders.
+  - Added **6 native GPU text/subtitle animations** (`None`, `FadeUp`, `PopBounce`, `SlideLeft`, `BlurReveal`, `ZoomIn`).
+  - Added a dedicated left-dock **Effects / FX** preset panel (`Media` / `FX` / `Subtitles` 3-tab dock).
+- **Manual Subtitle Editor Panel (`app-egui`)**:
+  - Chronological subtitle list synced bidirectionally with the timeline and monitor: click any timestamp to seek & select, inline text editing, surgical `±0.1s` nudge and `[` / `]` playhead In/Out snap buttons, batch time-shift (`±ms`), one-click style sync across all subtitles, and lossless `.srt` import/export.
+- **Pluggable Motion Graphics (`PluginCategory::MotionRender` & `--render-motion`)**:
+  - General-purpose `motion_render` plugin architecture + `colliecut --render-motion <COMPOSITION> --props <PROPS_JSON> --out <OUT.MP4>` CLI for integrating external motion-graphics engines (e.g., Remotion).
+- **Upgraded Vocal Isolation & Lyric Alignment (`speech-engine`)**:
+  - Added `PluginCategory::AudioSeparate` (e.g., Demucs vocal separation with fingerprinted stem caching), exact-anchor DP lyric alignment with CJK Traditional/digit normalization, and pure-Rust VAD onset/tail duration refinement.
+
+### Fixed
+- **Open Project Dialog & Smart Drag-and-Drop (`app-egui`)**:
+  - Open Project dialog now defaults to the active project directory or `~/Movies/CollieCut` and filters `.ccut.json` / `.json` files on macOS/Windows/Linux.
+  - Drag-and-drop now automatically routes `.ccut.json` projects, `storyboard.json` files, `.srt` subtitle files, project folders (auto-opening contained `.ccut.json` / `storyboard.json`), and media folders (recursively importing supported media).
+
+---
+
 ## [0.5.1] - 2026-12-03
 
 ### Added
