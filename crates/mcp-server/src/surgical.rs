@@ -522,25 +522,18 @@ pub fn apply_clip_patch(project: &mut Project, patch: &ClipPatchSpec) -> Result<
 
         if let Some(ref tr_in) = patch.transition_in {
             let dur_us = s_to_us(patch.transition_duration_s.unwrap_or(0.35).clamp(0.05, 3.0));
-            clip.transition_in = match tr_in.trim().to_ascii_lowercase().as_str() {
-                "none" | "off" | "" => None,
-                "dissolve" | "cross_dissolve" | "fade" => Some(Transition {
-                    kind: TransitionKind::CrossDissolve,
+            let tr_norm = tr_in.trim().to_ascii_lowercase();
+            clip.transition_in = if matches!(tr_norm.as_str(), "none" | "off" | "") {
+                None
+            } else if let Some(kind) = TransitionKind::from_slug(&tr_norm) {
+                Some(Transition {
+                    kind,
                     duration_us: dur_us,
-                }),
-                "whip_pan" | "whip" => Some(Transition {
-                    kind: TransitionKind::WhipPan,
-                    duration_us: dur_us,
-                }),
-                "zoom_blur" | "zoom" => Some(Transition {
-                    kind: TransitionKind::ZoomBlur,
-                    duration_us: dur_us,
-                }),
-                other => {
-                    return Err(format!(
-                        "unknown transition_in '{other}' (use dissolve, whip_pan, zoom_blur, or none)"
-                    ));
-                }
+                })
+            } else {
+                return Err(format!(
+                    "unknown transition_in '{tr_in}' (use dissolve, whip_pan, zoom_blur, flash_white, dip_to_black, slide_left, slide_up, glitch_cut, light_leak, circle_reveal, or none)"
+                ));
             };
             updated.push("transition_in".to_string());
         }

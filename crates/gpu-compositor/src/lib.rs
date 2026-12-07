@@ -194,6 +194,20 @@ pub struct LayerEffects {
     pub extra_delogo_rects: [[f32; 4]; 3],
     /// Mode (`0..3` as `f32`) and feather `[0.001..0.08]` for each of the 3 extra slots: `[mode, feather, 0, 0]`.
     pub extra_delogo_params: [[f32; 4]; 3],
+    /// Dreamy highlight bloom / soft halation glow `[0.0, 1.0]`.
+    pub bloom: f32,
+    /// Radial lens chromatic aberration `[0.0, 1.0]`.
+    pub chromatic_aberration: f32,
+    /// Digital glitch RGB split + scanline tear `[0.0, 1.0]`.
+    pub glitch: f32,
+    /// Warm animated analog lens light leak `[0.0, 1.0]`.
+    pub light_leak: f32,
+    /// Organic handheld camera micro-shake `[0.0, 1.0]`.
+    pub camera_shake: f32,
+    /// Retro VHS / CRT scanlines `[0.0, 1.0]`.
+    pub vhs: f32,
+    /// Timeline / clip elapsed seconds for deterministic animated FX.
+    pub time_sec: f32,
 }
 
 impl Default for LayerEffects {
@@ -217,6 +231,13 @@ impl Default for LayerEffects {
             delogo_feather: 0.012,
             extra_delogo_rects: [[0.0; 4]; 3],
             extra_delogo_params: [[0.0; 4]; 3],
+            bloom: 0.0,
+            chromatic_aberration: 0.0,
+            glitch: 0.0,
+            light_leak: 0.0,
+            camera_shake: 0.0,
+            vhs: 0.0,
+            time_sec: 0.0,
         }
     }
 }
@@ -366,8 +387,10 @@ struct LayerUniforms {
 
     extra_delogo_rects: [[f32; 4]; 3],
     extra_delogo_params: [[f32; 4]; 3],
-    /// `[blur_radius, 0, 0, 0]` — 16-byte aligned WGSL blur controls.
+    /// `[blur_radius, camera_shake, vhs, time_sec]` — 16-byte aligned WGSL motion/blur controls.
     blur_params: [f32; 4],
+    /// `[bloom, chromatic_aberration, glitch, light_leak]` — 16-byte aligned creative FX controls.
+    creative_fx: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1316,7 +1339,22 @@ impl GpuCompositor {
                         0.0,
                     ]
                 }),
-                blur_params: [fx.blur_radius.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                blur_params: [
+                    fx.blur_radius.clamp(0.0, 1.0),
+                    fx.camera_shake.clamp(0.0, 1.0),
+                    fx.vhs.clamp(0.0, 1.0),
+                    if fx.time_sec.is_finite() {
+                        fx.time_sec
+                    } else {
+                        0.0
+                    },
+                ],
+                creative_fx: [
+                    fx.bloom.clamp(0.0, 1.0),
+                    fx.chromatic_aberration.clamp(0.0, 1.0),
+                    fx.glitch.clamp(0.0, 1.0),
+                    fx.light_leak.clamp(0.0, 1.0),
+                ],
             };
 
             let slot = &self.layer_slots[slot_idx];
@@ -1451,7 +1489,7 @@ mod tests {
 
     #[test]
     fn layer_uniforms_matches_wgsl_16_byte_alignment() {
-        assert_eq!(std::mem::size_of::<LayerUniforms>(), 256);
+        assert_eq!(std::mem::size_of::<LayerUniforms>(), 272);
         assert_eq!(std::mem::size_of::<LayerUniforms>() % 16, 0);
     }
 }

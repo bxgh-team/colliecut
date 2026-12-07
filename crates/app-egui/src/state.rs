@@ -40,7 +40,16 @@ pub enum EditTool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftPanelTab {
     Media,
+    Effects,
     Subtitles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectsFilterTab {
+    All,
+    Transitions,
+    Atmosphere,
+    TextAnim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +259,7 @@ pub struct EditorState {
 
     // Left-panel tab & Manual Subtitle Editor state
     pub left_panel_tab: LeftPanelTab,
+    pub effects_filter_tab: EffectsFilterTab,
     pub subtitle_search_query: String,
     pub subtitle_shift_ms_input: String,
     pub subtitle_editing_clip: Option<ClipId>,
@@ -365,6 +375,7 @@ impl EditorState {
             bg_task_running: None,
             proxy_ready_assets: HashSet::new(),
             left_panel_tab: LeftPanelTab::Media,
+            effects_filter_tab: EffectsFilterTab::All,
             subtitle_search_query: String::new(),
             subtitle_shift_ms_input: "100".to_string(),
             subtitle_editing_clip: None,
@@ -1240,6 +1251,7 @@ impl EditorState {
                     c.text.color = template_style.color;
                     c.text.x = template_style.x;
                     c.text.y = template_style.y;
+                    c.text.animation = template_style.animation;
                     c.fade_in_us = fade_in;
                     c.fade_out_us = fade_out;
                 }

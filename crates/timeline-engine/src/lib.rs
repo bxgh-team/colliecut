@@ -524,14 +524,60 @@ impl TimelineDecoderPool {
                 }
                 ClipKind::Text => {
                     let raster = self.text_rasterizer.rasterize(&clip.text, canvas_w, canvas_h);
+                    let local_s = (timeline_t_us.saturating_sub(clip.start_us) as f32) / 1_000_000.0;
+                    let clip_dur_s = (clip.duration_us.max(100_000) as f32) / 1_000_000.0;
+                    let mut text_opacity = active.opacity;
+                    let mut text_transform = LayerTransform::default();
+                    let mut text_fx = LayerEffects::default();
+                    match clip.text.animation {
+                        project_model::TextAnimation::None => {}
+                        project_model::TextAnimation::FadeUp => {
+                            let p = (local_s / 0.35).clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - p).powi(3);
+                            text_opacity *= ease;
+                            text_transform.offset_y = (1.0 - ease) * 0.045;
+                        }
+                        project_model::TextAnimation::PopBounce => {
+                            let p = (local_s / 0.38).clamp(0.0, 1.0);
+                            let ease_op = (local_s / 0.14).clamp(0.0, 1.0);
+                            // Overshoot spring curve peaking ~1.08 around p=0.6
+                            let scale = if p < 0.65 {
+                                let k = p / 0.65;
+                                0.62 + (1.08 - 0.62) * (1.0 - (1.0 - k).powi(3))
+                            } else {
+                                let k = (p - 0.65) / 0.35;
+                                1.08 - 0.08 * (1.0 - (1.0 - k).powi(2))
+                            };
+                            text_opacity *= ease_op;
+                            text_transform.scale = scale;
+                        }
+                        project_model::TextAnimation::SlideLeft => {
+                            let p = (local_s / 0.35).clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - p).powi(3);
+                            text_opacity *= ease;
+                            text_transform.offset_x = (1.0 - ease) * 0.12;
+                        }
+                        project_model::TextAnimation::BlurReveal => {
+                            let p = (local_s / 0.42).clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - p).powi(2);
+                            text_opacity *= ease;
+                            text_fx.blur_radius = (1.0 - ease) * 0.55;
+                        }
+                        project_model::TextAnimation::ZoomIn => {
+                            let fade = (local_s / 0.30).clamp(0.0, 1.0);
+                            let drift = (local_s / clip_dur_s).clamp(0.0, 1.0);
+                            text_opacity *= fade;
+                            text_transform.scale = 0.90 + drift * 0.12;
+                        }
+                    }
                     layers.push(ResolvedLayer {
                         source: ResolvedLayerSource::Text(raster),
-                        opacity: active.opacity,
+                        opacity: text_opacity,
                         look: LookId::None,
                         grade: BasicGrade::default(),
-                        transform: LayerTransform::default(),
+                        transform: text_transform,
                         apply_aspect_fit: false,
-                        effects: LayerEffects::default(),
+                        effects: text_fx,
                         log_profile: LogProfile::None,
                         custom_lut_path: None,
                     });
@@ -601,6 +647,7 @@ fn resolve_clip_effects_and_pipeline(
 ) -> (LayerEffects, LogProfile, Option<String>) {
     let local_us = timeline_t_us.saturating_sub(clip.start_us);
     let mut fx = LayerEffects::default();
+    fx.time_sec = (timeline_t_us.max(0) as f32) / 1_000_000.0;
 
     if let Some(ref e) = clip.effects {
         fx.rotation_rad = e.rotation_deg.to_radians();
@@ -609,6 +656,12 @@ fn resolve_clip_effects_and_pipeline(
         fx.grain_seed = ((timeline_t_us / 16_667) % 10_000) as f32;
         fx.corner_radius = e.corner_radius;
         fx.blur_radius = e.blur_radius;
+        fx.bloom = e.bloom;
+        fx.chromatic_aberration = e.chromatic_aberration;
+        fx.glitch = e.glitch;
+        fx.light_leak = e.light_leak;
+        fx.camera_shake = e.camera_shake;
+        fx.vhs = e.vhs;
         fx.chroma_key_enabled = e.chroma_key_enabled;
         fx.chroma_key_rgb = [
             e.chroma_key_color.r,
@@ -636,11 +689,7 @@ fn resolve_clip_effects_and_pipeline(
     }
 
     if let Some((kind, p)) = active_transition {
-        fx.transition_mode = match kind {
-            TransitionKind::CrossDissolve => 0,
-            TransitionKind::WhipPan => 1,
-            TransitionKind::ZoomBlur => 2,
-        };
+        fx.transition_mode = kind.shader_id();
         fx.transition_progress = p;
     }
 

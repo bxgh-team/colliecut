@@ -241,6 +241,7 @@ fn cjk_and_english_text_rasterizer_and_preview_offscreen_parity() {
         color: Rgba::WHITE,
         x: 0.5,
         y: 0.5,
+        ..TextStyle::default()
     };
 
     let rt1 = rasterizer.rasterize(&style, 640, 360);

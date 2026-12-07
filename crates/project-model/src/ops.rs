@@ -1239,7 +1239,7 @@ impl Project {
         }
 
         match transition.kind {
-            TransitionKind::CrossDissolve | TransitionKind::WhipPan | TransitionKind::ZoomBlur => {
+            _ => {
                 let min_span = self.fps.frame_duration_us().max(1);
                 let want = transition
                     .duration_us

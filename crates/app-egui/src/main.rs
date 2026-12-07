@@ -2366,22 +2366,23 @@ impl eframe::App for CollieCutApp {
                 let zh = self.state.lang == Lang::ZhCn;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let half_w = ((ui.available_width() - 4.0) * 0.5).max(70.0);
+                    let tab_w = ((ui.available_width() - 8.0) / 3.0).max(52.0);
                     let media_active = self.state.left_panel_tab == LeftPanelTab::Media;
+                    let fx_active = self.state.left_panel_tab == LeftPanelTab::Effects;
                     let sub_active = self.state.left_panel_tab == LeftPanelTab::Subtitles;
 
                     if ui
                         .add(
                             egui::Button::new(
                                 egui::RichText::new(if zh { "媒体库" } else { "Media" })
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(if media_active {
                                         egui::Color32::WHITE
                                     } else {
                                         theme::TEXT_MUTED
                                     }),
                             )
-                            .min_size(egui::Vec2::new(half_w, 24.0))
+                            .min_size(egui::Vec2::new(tab_w, 24.0))
                             .fill(if media_active {
                                 theme::ACCENT
                             } else {
@@ -2395,29 +2396,54 @@ impl eframe::App for CollieCutApp {
                         self.state.left_panel_tab = LeftPanelTab::Media;
                     }
 
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(if zh { "特效" } else { "FX" })
+                                    .size(11.0)
+                                    .color(if fx_active {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            )
+                            .min_size(egui::Vec2::new(tab_w, 24.0))
+                            .fill(if fx_active {
+                                theme::ACCENT
+                            } else {
+                                theme::BG_SURFACE
+                            })
+                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(egui::CornerRadius::same(5)),
+                        )
+                        .clicked()
+                    {
+                        self.state.left_panel_tab = LeftPanelTab::Effects;
+                    }
+
                     let sub_label = if zh {
                         if sub_count > 0 {
-                            format!("字幕 ({sub_count})")
+                            format!("字幕({sub_count})")
                         } else {
                             "字幕".to_string()
                         }
                     } else if sub_count > 0 {
-                        format!("Subtitles ({sub_count})")
+                        format!("Sub({sub_count})")
                     } else {
-                        "Subtitles".to_string()
+                        "Sub".to_string()
                     };
                     if ui
                         .add(
                             egui::Button::new(
                                 egui::RichText::new(sub_label)
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(if sub_active {
                                         egui::Color32::WHITE
                                     } else {
                                         theme::TEXT_MUTED
                                     }),
                             )
-                            .min_size(egui::Vec2::new(half_w, 24.0))
+                            .min_size(egui::Vec2::new(tab_w, 24.0))
                             .fill(if sub_active {
                                 theme::ACCENT
                             } else {
@@ -2442,6 +2468,9 @@ impl eframe::App for CollieCutApp {
                             &mut actions,
                             &mut self.ui_anchors,
                         );
+                    }
+                    LeftPanelTab::Effects => {
+                        ui::effects_panel::show(ui, &mut self.state);
                     }
                     LeftPanelTab::Subtitles => {
                         ui::subtitle_panel::show(ui, &mut self.state, &mut actions);

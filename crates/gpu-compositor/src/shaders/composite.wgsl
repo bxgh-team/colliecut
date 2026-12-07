@@ -65,8 +65,10 @@ struct LayerUniforms {
     // Up to 3 additional simultaneous GPU watermark removal regions (4 total)
     extra_delogo_rects: array<vec4<f32>, 3>,
     extra_delogo_params: array<vec4<f32>, 3>,
-    // [blur_radius, 0, 0, 0]
+    // [blur_radius, camera_shake, vhs, time_sec]
     blur_params: vec4<f32>,
+    // [bloom, chromatic_aberration, glitch, light_leak]
+    creative_fx: vec4<f32>,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -426,9 +428,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         * vec2<f32>(params.uv_scale_x, params.uv_scale_y)
         + vec2<f32>(0.5, 0.5);
 
-    // Phase 7 Creative Transitions (WhipPan horizontal motion slide / ZoomBlur radial push)
+    // Organic Handheld / Beat Camera Micro-Shake (with slight overscan so edges stay clean).
+    let fx_shake = params.blur_params.y;
+    let fx_time = params.blur_params.w;
+    if (fx_shake > 0.001) {
+        let s_amp = clamp(fx_shake, 0.0, 1.0) * 0.022;
+        let sx = (sin(fx_time * 13.7) * 0.6 + sin(fx_time * 29.3 + 1.1) * 0.4) * s_amp;
+        let sy = (cos(fx_time * 11.3 + 0.5) * 0.6 + cos(fx_time * 23.9) * 0.4) * s_amp;
+        let overscan = 1.0 - s_amp * 2.2;
+        sample_uv = (sample_uv - vec2<f32>(0.5)) * overscan + vec2<f32>(0.5) + vec2<f32>(sx, sy);
+    }
+
+    // Creative GPU Transitions (modes 0..9).
     let tr_p = clamp(params.transition_progress, 0.0, 1.0);
     let tr_blur_amt = sin(tr_p * 3.14159265);
+    var tr_mask_alpha = 1.0;
     if (params.transition_mode == 1u) {
         // WhipPan: incoming slides in from right with smooth ease-out.
         let ease = 1.0 - (1.0 - tr_p) * (1.0 - tr_p);
@@ -437,12 +451,44 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         // ZoomBlur: dynamic zoom-in punch during transition.
         let zoom_factor = mix(0.72, 1.0, tr_p);
         sample_uv = (sample_uv - vec2<f32>(0.5)) * zoom_factor + vec2<f32>(0.5);
+    } else if (params.transition_mode == 5u) {
+        // SlideLeft: crisp cubic ease-out push from the right.
+        let inv = 1.0 - tr_p;
+        let ease = 1.0 - inv * inv * inv;
+        sample_uv.x = sample_uv.x - (1.0 - ease);
+    } else if (params.transition_mode == 6u) {
+        // SlideUp: smooth cubic ease-out slide up from the bottom.
+        let inv = 1.0 - tr_p;
+        let ease = 1.0 - inv * inv * inv;
+        sample_uv.y = sample_uv.y - (1.0 - ease);
+    } else if (params.transition_mode == 7u) {
+        // GlitchCut: horizontal band tear jitter peaking at transition midpoint.
+        let band = floor(sample_uv.y * 28.0);
+        let j = (hash12(vec2<f32>(band, floor(tr_p * 24.0))) - 0.5) * 0.14 * tr_blur_amt;
+        sample_uv.x = sample_uv.x + j;
+    } else if (params.transition_mode == 9u) {
+        // CircleReveal: smooth radial iris reveal from canvas center.
+        let d_iris = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0));
+        let max_r = length(vec2<f32>(0.5 * aspect, 0.5)) + 0.06;
+        let radius = tr_p * max_r;
+        tr_mask_alpha = 1.0 - smoothstep(radius - 0.04, radius + 0.04, d_iris);
+    }
+
+    // Continuous Glitch horizontal tear jitter when creative_fx.z > 0.
+    let fx_glitch = clamp(params.creative_fx.z, 0.0, 1.0);
+    if (fx_glitch > 0.001) {
+        let g_band = floor(sample_uv.y * 32.0);
+        let g_tick = floor(fx_time * 18.0);
+        let g_rnd = hash12(vec2<f32>(g_band, g_tick));
+        if (g_rnd > 1.0 - fx_glitch * 0.35) {
+            sample_uv.x = sample_uv.x + (g_rnd - 0.85) * 0.18 * fx_glitch;
+        }
     }
 
     let in_bounds = sample_uv.x >= 0.0 && sample_uv.x <= 1.0
         && sample_uv.y >= 0.0 && sample_uv.y <= 1.0;
 
-    // Sample primary source (plus directional/radial 3-tap blur when WhipPan / ZoomBlur active).
+    // Sample primary source (plus directional/radial blur or RGB split when transitions/FX active).
     var sampled = sample_source_sdr(sample_uv);
     if (params.transition_mode == 1u && tr_blur_amt > 0.02) {
         let dx = vec2<f32>(0.028 * tr_blur_amt, 0.0);
@@ -454,6 +500,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let s1 = sample_source_sdr(sample_uv - radial);
         let s2 = sample_source_sdr(sample_uv + radial);
         sampled = sampled * 0.5 + (s1 + s2) * 0.25;
+    } else if (params.transition_mode == 7u && tr_blur_amt > 0.02) {
+        let split = vec2<f32>(0.022 * tr_blur_amt, 0.0);
+        let sr = sample_source_sdr(sample_uv + split).r;
+        let sb = sample_source_sdr(sample_uv - split).b;
+        sampled = vec4<f32>(sr, sampled.g, sb, sampled.a);
+    }
+
+    // Radial Lens Chromatic Aberration & Continuous Glitch RGB Split.
+    let fx_ca = clamp(params.creative_fx.y, 0.0, 1.0);
+    if ((fx_ca > 0.001 || fx_glitch > 0.001) && in_bounds) {
+        let radial_ca = (sample_uv - vec2<f32>(0.5)) * (fx_ca * 0.022)
+            + vec2<f32>(fx_glitch * 0.012 * sin(fx_time * 31.0), 0.0);
+        let r_ch = sample_source_sdr(clamp(sample_uv + radial_ca, vec2<f32>(0.0), vec2<f32>(1.0))).r;
+        let b_ch = sample_source_sdr(clamp(sample_uv - radial_ca, vec2<f32>(0.0), vec2<f32>(1.0))).b;
+        sampled = vec4<f32>(r_ch, sampled.g, b_ch, sampled.a);
     }
 
     // Native GPU 17-tap multi-ring radial Gaussian bokeh blur (powers ContainBlurredBg vertical framing).
@@ -550,6 +611,56 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         graded = mix(graded, lut_rgb, clamp(params.lut_intensity, 0.0, 1.0));
     }
 
+    // Dreamy Highlight Bloom / Soft Halation Glow.
+    let fx_bloom = clamp(params.creative_fx.x, 0.0, 1.0);
+    if (fx_bloom > 0.001 && in_bounds) {
+        let br = 0.012 + fx_bloom * 0.014;
+        var glow = vec3<f32>(0.0);
+        let offs = array<vec2<f32>, 8>(
+            vec2<f32>( br, 0.0), vec2<f32>(-br, 0.0),
+            vec2<f32>(0.0,  br), vec2<f32>(0.0, -br),
+            vec2<f32>( br * 0.707,  br * 0.707), vec2<f32>(-br * 0.707,  br * 0.707),
+            vec2<f32>( br * 0.707, -br * 0.707), vec2<f32>(-br * 0.707, -br * 0.707),
+        );
+        for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
+            let s_b = sample_source_sdr(clamp(sample_uv + offs[bi], vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+            let lum_b = dot(s_b, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let hi = smoothstep(0.52, 0.95, lum_b);
+            glow = glow + s_b * hi;
+        }
+        glow = (glow / 8.0) * vec3<f32>(1.05, 0.98, 0.90);
+        graded = clamp(graded + glow * fx_bloom * 0.72, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // Warm Animated Analog Lens Light-Leak Wash (continuous FX or LightLeak transition mode 8).
+    let leak_strength = max(
+        clamp(params.creative_fx.w, 0.0, 1.0),
+        select(0.0, tr_blur_amt * 0.95, params.transition_mode == 8u),
+    );
+    if (leak_strength > 0.001) {
+        let drift_x = 0.22 + 0.56 * (0.5 + 0.5 * sin(fx_time * 0.75 + tr_p * 3.14159));
+        let drift_y = 0.28 + 0.36 * (0.5 + 0.5 * cos(fx_time * 0.55));
+        let d_leak = length((sample_uv - vec2<f32>(drift_x, drift_y)) * vec2<f32>(0.9, 1.25));
+        let halo = exp(-d_leak * d_leak * 3.8);
+        let warm_tint = mix(vec3<f32>(1.0, 0.42, 0.16), vec3<f32>(1.0, 0.82, 0.45), clamp(sample_uv.x, 0.0, 1.0));
+        graded = clamp(graded + warm_tint * halo * leak_strength * 0.65, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // Retro VHS / CRT Scanlines.
+    let fx_vhs = clamp(params.blur_params.z, 0.0, 1.0);
+    if (fx_vhs > 0.001) {
+        let scan = 0.5 + 0.5 * sin(in.pos.y * 1.85 + fx_time * 8.0);
+        let scan_mul = 1.0 - fx_vhs * 0.18 * scan;
+        graded = clamp(graded * scan_mul + vec3<f32>(0.02, 0.005, 0.025) * fx_vhs, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // FlashWhite (mode 3) & DipToBlack (mode 4) tonal transitions.
+    if (params.transition_mode == 3u && tr_blur_amt > 0.001) {
+        graded = mix(graded, vec3<f32>(1.0, 0.99, 0.97), clamp(tr_blur_amt * 0.92, 0.0, 1.0));
+    } else if (params.transition_mode == 4u && tr_blur_amt > 0.001) {
+        graded = graded * (1.0 - clamp(tr_blur_amt * 0.98, 0.0, 1.0));
+    }
+
     // Organic animated Film Grain.
     if (params.film_grain > 0.001) {
         let noise = hash12(in.pos.xy + vec2<f32>(params.grain_seed * 137.0, params.grain_seed * 293.0)) - 0.5;
@@ -571,6 +682,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         );
     }
 
-    let alpha = select(0.0, clamp(src_alpha * params.opacity, 0.0, 1.0), in_bounds);
+    let alpha = select(0.0, clamp(src_alpha * tr_mask_alpha * params.opacity, 0.0, 1.0), in_bounds);
     return vec4<f32>(graded * alpha, alpha);
 }

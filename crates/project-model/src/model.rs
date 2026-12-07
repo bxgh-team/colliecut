@@ -327,6 +327,50 @@ impl ClipTransform {
     }
 }
 
+/// Built-in real-time GPU entrance/motion animation for native `ClipKind::Text` clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAnimation {
+    #[default]
+    None,
+    /// Smooth upward float + opacity fade-in.
+    FadeUp,
+    /// Energetic spring pop-in with gentle overshoot bounce.
+    PopBounce,
+    /// Crisp eased horizontal slide-in from the right.
+    SlideLeft,
+    /// Soft focus-in blur reveal.
+    BlurReveal,
+    /// Slow cinematic scale-in drift.
+    ZoomIn,
+}
+
+impl TextAnimation {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::FadeUp,
+        Self::PopBounce,
+        Self::SlideLeft,
+        Self::BlurReveal,
+        Self::ZoomIn,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::FadeUp => "fade_up",
+            Self::PopBounce => "pop_bounce",
+            Self::SlideLeft => "slide_left",
+            Self::BlurReveal => "blur_reveal",
+            Self::ZoomIn => "zoom_in",
+        }
+    }
+}
+
 /// Typography and normalized screen placement for text title clips.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
@@ -347,6 +391,9 @@ pub struct TextStyle {
     /// Normalized vertical center `[0.0, 1.0]`.
     #[serde(default = "default_half_f32")]
     pub y: f32,
+    /// Optional real-time GPU entrance/motion animation.
+    #[serde(default, skip_serializing_if = "TextAnimation::is_default")]
+    pub animation: TextAnimation,
 }
 
 impl Default for TextStyle {
@@ -359,6 +406,7 @@ impl Default for TextStyle {
             color: Rgba::WHITE,
             x: 0.5,
             y: 0.5,
+            animation: TextAnimation::None,
         }
     }
 }
@@ -373,6 +421,81 @@ pub enum TransitionKind {
     WhipPan,
     /// Dynamic radial zoom-blur push transition.
     ZoomBlur,
+    /// Bright cinematic white flash peaking at the cut midpoint.
+    FlashWhite,
+    /// Classic film dip-to-black between scenes.
+    DipToBlack,
+    /// Clean eased horizontal push-in from the right.
+    SlideLeft,
+    /// Clean eased vertical slide-up reveal from the bottom.
+    SlideUp,
+    /// Digital RGB split & horizontal tear glitch cut.
+    GlitchCut,
+    /// Warm golden-amber analog lens light-leak wash.
+    LightLeak,
+    /// Smooth radial iris circle reveal from the center.
+    CircleReveal,
+}
+
+impl TransitionKind {
+    pub const ALL: [Self; 10] = [
+        Self::CrossDissolve,
+        Self::WhipPan,
+        Self::ZoomBlur,
+        Self::FlashWhite,
+        Self::DipToBlack,
+        Self::SlideLeft,
+        Self::SlideUp,
+        Self::GlitchCut,
+        Self::LightLeak,
+        Self::CircleReveal,
+    ];
+
+    pub fn shader_id(self) -> u32 {
+        match self {
+            Self::CrossDissolve => 0,
+            Self::WhipPan => 1,
+            Self::ZoomBlur => 2,
+            Self::FlashWhite => 3,
+            Self::DipToBlack => 4,
+            Self::SlideLeft => 5,
+            Self::SlideUp => 6,
+            Self::GlitchCut => 7,
+            Self::LightLeak => 8,
+            Self::CircleReveal => 9,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::CrossDissolve => "dissolve",
+            Self::WhipPan => "whip_pan",
+            Self::ZoomBlur => "zoom_blur",
+            Self::FlashWhite => "flash_white",
+            Self::DipToBlack => "dip_to_black",
+            Self::SlideLeft => "slide_left",
+            Self::SlideUp => "slide_up",
+            Self::GlitchCut => "glitch_cut",
+            Self::LightLeak => "light_leak",
+            Self::CircleReveal => "circle_reveal",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dissolve" | "cross_dissolve" | "fade" => Some(Self::CrossDissolve),
+            "whip_pan" | "whip" => Some(Self::WhipPan),
+            "zoom_blur" | "zoom" => Some(Self::ZoomBlur),
+            "flash_white" | "flash" => Some(Self::FlashWhite),
+            "dip_to_black" | "dip_black" | "black" => Some(Self::DipToBlack),
+            "slide_left" | "slide" => Some(Self::SlideLeft),
+            "slide_up" => Some(Self::SlideUp),
+            "glitch_cut" | "glitch" => Some(Self::GlitchCut),
+            "light_leak" | "leak" => Some(Self::LightLeak),
+            "circle_reveal" | "iris" => Some(Self::CircleReveal),
+            _ => None,
+        }
+    }
 }
 
 /// Camera Log input transfer profile converted analytically into Rec.709 before grading/LUTs.
@@ -646,6 +769,24 @@ pub struct ClipEffects {
         with = "serde_extra_delogos"
     )]
     pub extra_delogos: [Option<DelogoRegion>; 3],
+    /// Dreamy highlight bloom / soft halation glow strength in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub bloom: f32,
+    /// Radial lens chromatic aberration (RGB dispersion) strength in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub chromatic_aberration: f32,
+    /// Digital glitch RGB split + horizontal scanline jitter in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub glitch: f32,
+    /// Warm animated analog lens light-leak wash in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub light_leak: f32,
+    /// Organic handheld / beat camera micro-shake intensity in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub camera_shake: f32,
+    /// Retro CRT / VHS scanlines + subtle chroma bleed in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub vhs: f32,
 }
 
 impl Default for ClipEffects {
@@ -663,6 +804,12 @@ impl Default for ClipEffects {
             chroma_key_softness: default_chroma_softness(),
             delogo: None,
             extra_delogos: [None; 3],
+            bloom: 0.0,
+            chromatic_aberration: 0.0,
+            glitch: 0.0,
+            light_leak: 0.0,
+            camera_shake: 0.0,
+            vhs: 0.0,
         }
     }
 }

@@ -1594,14 +1594,7 @@ pub fn compile_storyboard_into_project(
 
                 // Incoming Transition
                 if let Some(ref tr_spec) = shot.transition {
-                    let kind = match tr_spec.kind.trim().to_ascii_lowercase().as_str() {
-                        "whip_pan" | "whip" => Some(TransitionKind::WhipPan),
-                        "zoom_blur" | "zoom" => Some(TransitionKind::ZoomBlur),
-                        "dissolve" | "cross_dissolve" | "fade" => {
-                            Some(TransitionKind::CrossDissolve)
-                        }
-                        _ => None,
-                    };
+                    let kind = TransitionKind::from_slug(&tr_spec.kind);
                     if let Some(kind) = kind {
                         c.transition_in = Some(Transition {
                             kind,

@@ -1967,11 +1967,7 @@ fn tool_get_project(
             });
             let transition_in = c.transition_in.as_ref().map(|tr| {
                 json!({
-                    "kind": match tr.kind {
-                        TransitionKind::CrossDissolve => "dissolve",
-                        TransitionKind::WhipPan => "whip_pan",
-                        TransitionKind::ZoomBlur => "zoom_blur",
-                    },
+                    "kind": tr.kind.slug(),
                     "duration": us_to_secs(tr.duration_us),
                 })
             });
@@ -3953,41 +3949,33 @@ fn tool_set_transition(
             )));
         }
 
-        let new_transition = match kind_raw.as_str() {
-            "none" => None,
-            "dissolve" | "cross_dissolve" => Some(Transition {
-                kind: TransitionKind::CrossDissolve,
-                duration_us: req_dur.unwrap_or(DEFAULT_TRANSITION_DURATION_US).max(min_dur),
-            }),
-            "whip_pan" | "whip" => Some(Transition {
-                kind: TransitionKind::WhipPan,
-                duration_us: req_dur.unwrap_or(400_000).max(min_dur),
-            }),
-            "zoom_blur" | "zoom" => Some(Transition {
-                kind: TransitionKind::ZoomBlur,
-                duration_us: req_dur.unwrap_or(400_000).max(min_dur),
-            }),
-            other => {
-                return Err(McpToolError::InvalidArg {
-                    name: "kind",
-                    message: format!(
-                        "unsupported transition kind '{other}' (use dissolve, whip_pan, zoom_blur, or none)"
-                    ),
-                });
-            }
+        let new_transition = if kind_raw == "none" {
+            None
+        } else if let Some(kind) = TransitionKind::from_slug(&kind_raw) {
+            let default_dur = if kind == TransitionKind::CrossDissolve {
+                DEFAULT_TRANSITION_DURATION_US
+            } else {
+                400_000
+            };
+            Some(Transition {
+                kind,
+                duration_us: req_dur.unwrap_or(default_dur).max(min_dur),
+            })
+        } else {
+            return Err(McpToolError::InvalidArg {
+                name: "kind",
+                message: format!(
+                    "unsupported transition kind '{kind_raw}' (use dissolve, whip_pan, zoom_blur, flash_white, dip_to_black, slide_left, slide_up, glitch_cut, light_leak, circle_reveal, or none)"
+                ),
+            });
         };
 
         let clip = project.clip_mut(&clip_id).expect("clip exists");
         clip.transition_in = new_transition;
 
         let tr_json = clip.transition_in.map(|tr| {
-            let kind_str = match tr.kind {
-                TransitionKind::CrossDissolve => "dissolve",
-                TransitionKind::WhipPan => "whip_pan",
-                TransitionKind::ZoomBlur => "zoom_blur",
-            };
             json!({
-                "kind": kind_str,
+                "kind": tr.kind.slug(),
                 "duration": us_to_secs(tr.duration_us),
             })
         });
