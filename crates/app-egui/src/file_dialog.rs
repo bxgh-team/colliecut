@@ -266,42 +266,103 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileNames -join "`n" }
     }
 }
 
-/// Opens a native file picker to open an existing `.ccut.json` project.
+/// Resolves the best starting directory for the Open Project dialog:
+/// 1. Parent directory of the currently open project (if any and existing),
+/// 2. `~/Movies/CollieCut` (CollieCut's standard project workspace, if existing),
+/// 3. `~/Movies` (if existing).
+pub fn default_projects_dir(current_project_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(parent) = current_project_path.and_then(Path::parent)
+        && parent.is_dir()
+    {
+        return Some(parent.to_path_buf());
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let colliecut_dir = PathBuf::from(&home).join("Movies").join("CollieCut");
+        if colliecut_dir.is_dir() {
+            return Some(colliecut_dir);
+        }
+        let movies_dir = PathBuf::from(&home).join("Movies");
+        if movies_dir.is_dir() {
+            return Some(movies_dir);
+        }
+    }
+    None
+}
+
+/// Opens a native file picker to open an existing `.ccut.json` project or `storyboard.json`.
 pub fn pick_open_project() -> Option<PathBuf> {
+    let initial = default_projects_dir(None);
+    pick_open_project_in(initial.as_deref())
+}
+
+/// Opens a native file picker starting in `initial_dir` (when provided and existing).
+pub fn pick_open_project_in(initial_dir: Option<&Path>) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        let script = r#"return POSIX path of (choose file with prompt "Open CollieCut Project")"#;
-        run_dialog_command("osascript", &["-e", script]).map(PathBuf::from)
+        if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+            let dir_str = dir.to_string_lossy().into_owned();
+            let script = r#"
+set defLoc to POSIX file (system attribute "COLLIECUT_DEFAULT_DIR")
+return POSIX path of (choose file with prompt "Open CollieCut Project" of type {"public.json", "json"} default location defLoc)
+"#;
+            run_dialog_command_with_env(
+                "osascript",
+                &["-e", script],
+                &[("COLLIECUT_DEFAULT_DIR", dir_str.as_str())],
+            )
+            .map(PathBuf::from)
+        } else {
+            let script = r#"return POSIX path of (choose file with prompt "Open CollieCut Project" of type {"public.json", "json"})"#;
+            run_dialog_command("osascript", &["-e", script]).map(PathBuf::from)
+        }
     }
 
     #[cfg(target_os = "windows")]
     {
+        let init_dir = initial_dir
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let ps = wrap_windows_ps_utf8(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
 $d.Title = 'Open CollieCut Project'
 $d.Filter = 'CollieCut Project (*.ccut.json;*.json)|*.ccut.json;*.json|All Files|*.*'
+if ($env:COLLIECUT_DEFAULT_DIR) { $d.InitialDirectory = $env:COLLIECUT_DEFAULT_DIR }
 if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 "#,
         );
-        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps])
-            .map(PathBuf::from)
+        run_dialog_command_with_env(
+            "powershell",
+            &["-NoProfile", "-STA", "-Command", &ps],
+            &[("COLLIECUT_DEFAULT_DIR", init_dir.as_str())],
+        )
+        .map(PathBuf::from)
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        if let Some(stdout) = run_dialog_command(
-            "zenity",
-            &[
-                "--file-selection",
-                "--title=Open CollieCut Project",
-                "--file-filter=CollieCut Project | *.ccut.json *.json",
-            ],
-        ) {
+        let filename_arg = initial_dir
+            .filter(|p| p.is_dir())
+            .map(|p| format!("--filename={}/", p.to_string_lossy()));
+        let mut zenity_args = vec![
+            "--file-selection".to_string(),
+            "--title=Open CollieCut Project".to_string(),
+            "--file-filter=CollieCut Project | *.ccut.json *.json".to_string(),
+        ];
+        if let Some(ref f) = filename_arg {
+            zenity_args.push(f.clone());
+        }
+        let zenity_refs: Vec<&str> = zenity_args.iter().map(String::as_str).collect();
+        if let Some(stdout) = run_dialog_command("zenity", &zenity_refs) {
             return Some(PathBuf::from(stdout));
         }
-        run_dialog_command("kdialog", &["--getopenfilename", ".", "*.ccut.json *.json"])
+        let kdir = initial_dir
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".to_string());
+        run_dialog_command("kdialog", &["--getopenfilename", &kdir, "*.ccut.json *.json"])
             .map(PathBuf::from)
     }
 }
@@ -402,6 +463,67 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
             return Some(PathBuf::from(stdout));
         }
         run_dialog_command("kdialog", &["--getopenfilename", ".", "*.srt"]).map(PathBuf::from)
+    }
+}
+
+/// Opens a native save-file dialog for exporting timeline subtitles as `.srt`.
+pub fn pick_save_srt(default_name: &str) -> Option<PathBuf> {
+    let suggested = default_file_name_with_ext(default_name, "srt");
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set defName to system attribute "COLLIECUT_DEFAULT_NAME"
+return POSIX path of (choose file name with prompt "Export SRT Subtitles" default name defName)
+"#;
+        run_dialog_command_with_env(
+            "osascript",
+            &["-e", script],
+            &[("COLLIECUT_DEFAULT_NAME", suggested.as_str())],
+        )
+        .map(|p| ensure_extension(PathBuf::from(p), "srt"))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = wrap_windows_ps_utf8(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.SaveFileDialog
+$d.Title = 'Export SRT Subtitles'
+$d.FileName = $env:COLLIECUT_DEFAULT_NAME
+$d.Filter = 'SubRip Subtitles (*.srt)|*.srt|All Files|*.*'
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#,
+        );
+        run_dialog_command_with_env(
+            "powershell",
+            &["-NoProfile", "-STA", "-Command", &ps],
+            &[("COLLIECUT_DEFAULT_NAME", suggested.as_str())],
+        )
+        .map(|p| ensure_extension(PathBuf::from(p), "srt"))
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Export SRT Subtitles",
+                &format!("--filename={suggested}"),
+                "--file-filter=SubRip Subtitles | *.srt",
+            ],
+        ) {
+            return Some(ensure_extension(PathBuf::from(stdout), "srt"));
+        }
+        run_dialog_command(
+            "kdialog",
+            &["--getsavefilename", &suggested, "*.srt"],
+        )
+        .map(|p| ensure_extension(PathBuf::from(p), "srt"))
     }
 }
 

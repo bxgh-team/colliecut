@@ -8,6 +8,7 @@ pub mod media_bin;
 pub mod monitor;
 pub mod plugins_modal;
 pub mod settings_modal;
+pub mod subtitle_panel;
 pub mod timeline;
 pub mod top_bar;
 pub mod tts_modal;
@@ -41,6 +42,8 @@ pub struct UiActions {
     pub quick_delogo: bool,
     pub transcribe_selected_clip: bool,
     pub import_srt_for_selected: bool,
+    pub import_timeline_srt: bool,
+    pub export_timeline_srt: bool,
     pub download_whisper_model: bool,
     pub generate_proxies: bool,
     pub download_media_url: Option<String>,

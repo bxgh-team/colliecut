@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use audio_engine::{apply_dialogue_ducking, decode_audio_48k_stereo};
 use magic_agent::{MagicConfig, MagicMode, MagicOutcome, MagicPointers, ProbeReport};
-use mcp_server::MediaNotesStore;
+use mcp_server::{MediaNotesStore, StoryboardSpec, compile_storyboard_into_project};
 use media_engine::{
     DecodeBackend, ExportCodec, ExportQuality, ExportReport, PreviewScale, RgbaFrame, ScrubCache,
     extract_waveform_peaks, load_image_rgba, probe_media,
@@ -35,6 +35,12 @@ pub const MAX_ZOOM_PX_PER_SEC: f32 = 600.0;
 pub enum EditTool {
     Select,
     Blade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftPanelTab {
+    Media,
+    Subtitles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +247,13 @@ pub struct EditorState {
     pub review_pin_draft: String,
     pub bg_task_running: Option<String>,
     pub proxy_ready_assets: HashSet<AssetId>,
+
+    // Left-panel tab & Manual Subtitle Editor state
+    pub left_panel_tab: LeftPanelTab,
+    pub subtitle_search_query: String,
+    pub subtitle_shift_ms_input: String,
+    pub subtitle_editing_clip: Option<ClipId>,
+    pub subtitle_editing_buf: String,
 }
 
 impl Default for EditorState {
@@ -351,6 +364,11 @@ impl EditorState {
             review_pin_draft: String::new(),
             bg_task_running: None,
             proxy_ready_assets: HashSet::new(),
+            left_panel_tab: LeftPanelTab::Media,
+            subtitle_search_query: String::new(),
+            subtitle_shift_ms_input: "100".to_string(),
+            subtitle_editing_clip: None,
+            subtitle_editing_buf: String::new(),
         }
     }
 
@@ -803,6 +821,61 @@ impl EditorState {
         Ok(())
     }
 
+    /// Compiles a declarative `storyboard.json` into a timeline and opens it in the editor.
+    pub fn open_storyboard(&mut self, path: &Path) -> Result<(), String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read storyboard '{}': {e}", path.display()))?;
+        let spec: StoryboardSpec = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid storyboard JSON '{}': {e}", path.display()))?;
+        let base_dir = path.parent();
+        let tts_cache = base_dir
+            .unwrap_or_else(|| Path::new("."))
+            .join(".colliecut_tts_cache");
+        let mut project = Project::new("CollieCut Storyboard");
+        compile_storyboard_into_project(&mut project, &spec, base_dir, Some(&tts_cache))?;
+
+        self.cancel_drag_edit();
+        self.history = ProjectHistory::new(project);
+        self.project_path = None;
+        self.selected_clips.clear();
+        self.playhead_us = 0;
+        self.playing = false;
+        self.is_scrubbing = false;
+        self.scroll_x_px = 0.0;
+        self.show_inspector = false;
+        self.selected_asset = None;
+        self.asset_cache.clear();
+
+        let assets = self.history.current().assets.clone();
+        for asset in &assets {
+            self.asset_cache.load_asset_extras(asset);
+        }
+        self.refresh_asset_notes_from_default();
+        self.project_revision_synced = u64::MAX;
+        self.bump_live_revision();
+        self.status_message = Some(tr(self.lang, TextKey::StatusProjectOpened).to_string());
+        Ok(())
+    }
+
+    /// Opens either a `.ccut.json` CollieCut project or a declarative `storyboard.json` file.
+    pub fn open_project_or_storyboard(&mut self, path: &Path) -> Result<(), String> {
+        match self.open_project(path) {
+            Ok(()) => Ok(()),
+            Err(proj_err) => {
+                let is_json = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                if is_json {
+                    self.open_storyboard(path)
+                        .map_err(|sb_err| format!("{proj_err}; {sb_err}"))
+                } else {
+                    Err(proj_err.to_string())
+                }
+            }
+        }
+    }
+
     /// Saves to `self.project_path` if already set; returns `Ok(false)` when a Save As path is needed.
     pub fn save_project(&mut self) -> Result<bool, ProjectIoError> {
         let Some(path) = self.project_path.clone() else {
@@ -982,6 +1055,344 @@ impl EditorState {
             self.show_inspector = true;
         }
         created
+    }
+
+    /// Returns all `ClipKind::Text` clips sorted chronologically by `(start_us, id)`.
+    pub fn subtitle_clips_sorted(&self) -> Vec<(ClipId, Micros, Micros, String, TrackId)> {
+        let mut items: Vec<(ClipId, Micros, Micros, String, TrackId)> = self
+            .active_project()
+            .clips
+            .iter()
+            .filter(|c| c.kind == project_model::ClipKind::Text)
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.start_us,
+                    c.duration_us,
+                    c.text.text.clone(),
+                    c.track_id.clone(),
+                )
+            })
+            .collect();
+        items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        items
+    }
+
+    /// Updates a subtitle clip's text content as an atomic Undo step (no-op if unchanged).
+    pub fn update_subtitle_text(&mut self, clip_id: &ClipId, new_text: String) -> bool {
+        let unchanged = self
+            .active_project()
+            .clip(clip_id)
+            .is_some_and(|c| c.text.text == new_text);
+        if unchanged {
+            return false;
+        }
+        let cid = clip_id.clone();
+        self.commit_edit("Edit Subtitle Text", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.text = new_text;
+            }
+        });
+        true
+    }
+
+    /// Nudges a subtitle clip's start and/or end timestamp (clamped to `start >= 0`, `dur >= 0.1s`).
+    pub fn nudge_subtitle_timing(
+        &mut self,
+        clip_id: &ClipId,
+        delta_start_us: Micros,
+        delta_end_us: Micros,
+    ) -> bool {
+        const MIN_SUB_DUR_US: Micros = 100_000;
+        let Some((old_start, old_dur)) = self
+            .active_project()
+            .clip(clip_id)
+            .map(|c| (c.start_us, c.duration_us))
+        else {
+            return false;
+        };
+        let old_end = old_start + old_dur;
+        let new_start = (old_start + delta_start_us).max(0);
+        let new_end = (old_end + delta_end_us).max(new_start + MIN_SUB_DUR_US);
+        let new_dur = new_end - new_start;
+        if new_start == old_start && new_dur == old_dur {
+            return false;
+        }
+        let cid = clip_id.clone();
+        self.commit_edit("Adjust Subtitle Timing", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.start_us = new_start;
+                c.duration_us = new_dur;
+            }
+        });
+        true
+    }
+
+    /// Snaps a subtitle clip's start time to the current playhead.
+    pub fn set_subtitle_start_to_playhead(&mut self, clip_id: &ClipId) -> bool {
+        const MIN_SUB_DUR_US: Micros = 100_000;
+        let playhead = self.playhead_us.max(0);
+        let Some((old_start, old_dur)) = self
+            .active_project()
+            .clip(clip_id)
+            .map(|c| (c.start_us, c.duration_us))
+        else {
+            return false;
+        };
+        let old_end = old_start + old_dur;
+        let (new_start, new_dur) = if playhead + MIN_SUB_DUR_US <= old_end {
+            (playhead, old_end - playhead)
+        } else {
+            (playhead, old_dur.max(MIN_SUB_DUR_US))
+        };
+        if new_start == old_start && new_dur == old_dur {
+            return false;
+        }
+        let cid = clip_id.clone();
+        self.commit_edit("Snap Subtitle Start to Playhead", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.start_us = new_start;
+                c.duration_us = new_dur;
+            }
+        });
+        true
+    }
+
+    /// Snaps a subtitle clip's end time to the current playhead (when playhead is after start + 0.1s).
+    pub fn set_subtitle_end_to_playhead(&mut self, clip_id: &ClipId) -> bool {
+        const MIN_SUB_DUR_US: Micros = 100_000;
+        let playhead = self.playhead_us.max(0);
+        let Some((old_start, old_dur)) = self
+            .active_project()
+            .clip(clip_id)
+            .map(|c| (c.start_us, c.duration_us))
+        else {
+            return false;
+        };
+        if playhead < old_start + MIN_SUB_DUR_US {
+            return false;
+        }
+        let new_dur = playhead - old_start;
+        if new_dur == old_dur {
+            return false;
+        }
+        let cid = clip_id.clone();
+        self.commit_edit("Snap Subtitle End to Playhead", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.duration_us = new_dur;
+            }
+        });
+        true
+    }
+
+    /// Shifts every `ClipKind::Text` clip on the timeline by `delta_ms` in one atomic Undo step.
+    pub fn shift_all_subtitles_ms(&mut self, delta_ms: i64) -> usize {
+        if delta_ms == 0 {
+            return 0;
+        }
+        let delta_us = delta_ms.saturating_mul(1_000);
+        let count = self
+            .active_project()
+            .clips
+            .iter()
+            .filter(|c| c.kind == project_model::ClipKind::Text)
+            .count();
+        if count == 0 {
+            return 0;
+        }
+        self.commit_edit("Shift All Subtitles", |p| {
+            for c in &mut p.clips {
+                if c.kind == project_model::ClipKind::Text {
+                    c.start_us = (c.start_us + delta_us).max(0);
+                }
+            }
+        });
+        count
+    }
+
+    /// Copies typography, color, position, and fade timing from `source_clip_id` to all other
+    /// `ClipKind::Text` clips in one atomic Undo step.
+    pub fn sync_subtitle_style_to_all(&mut self, source_clip_id: &ClipId) -> usize {
+        let Some((template_style, fade_in, fade_out)) = self
+            .active_project()
+            .clip(source_clip_id)
+            .filter(|c| c.kind == project_model::ClipKind::Text)
+            .map(|c| (c.text.clone(), c.fade_in_us, c.fade_out_us))
+        else {
+            return 0;
+        };
+        let other_count = self
+            .active_project()
+            .clips
+            .iter()
+            .filter(|c| c.kind == project_model::ClipKind::Text && c.id != *source_clip_id)
+            .count();
+        if other_count == 0 {
+            return 0;
+        }
+        let src_id = source_clip_id.clone();
+        self.commit_edit("Sync Subtitle Style to All", |p| {
+            for c in &mut p.clips {
+                if c.kind == project_model::ClipKind::Text && c.id != src_id {
+                    c.text.font_name = template_style.font_name.clone();
+                    c.text.bold = template_style.bold;
+                    c.text.size = template_style.size;
+                    c.text.color = template_style.color;
+                    c.text.x = template_style.x;
+                    c.text.y = template_style.y;
+                    c.fade_in_us = fade_in;
+                    c.fade_out_us = fade_out;
+                }
+            }
+        });
+        other_count
+    }
+
+    /// Adds a new subtitle clip at the current playhead, inheriting style and track from an
+    /// existing subtitle clip if available (otherwise using crisp lower-third subtitle defaults).
+    pub fn add_subtitle_at_playhead(&mut self) -> Option<ClipId> {
+        let start = self.playhead_us.max(0);
+        let template = self
+            .selected_clips
+            .iter()
+            .find_map(|id| {
+                self.active_project()
+                    .clip(id)
+                    .filter(|c| c.kind == project_model::ClipKind::Text)
+            })
+            .or_else(|| {
+                self.active_project()
+                    .clips
+                    .iter()
+                    .find(|c| c.kind == project_model::ClipKind::Text)
+            })
+            .map(|c| (c.track_id.clone(), c.text.clone(), c.fade_in_us, c.fade_out_us));
+
+        let target_track = template.as_ref().map(|t| t.0.clone()).or_else(|| {
+            self.active_project()
+                .tracks(TrackKind::Video)
+                .into_iter()
+                .rev()
+                .find(|t| !t.locked)
+                .map(|t| t.id.clone())
+        })?;
+
+        let default_label = match self.lang {
+            Lang::ZhCn => "新字幕",
+            Lang::En => "New subtitle",
+        };
+        let mut clip_id = None;
+        self.commit_edit("Add Subtitle", |p| {
+            let mut clip = project_model::Clip::new(
+                target_track,
+                project_model::ClipKind::Text,
+                None,
+                start,
+                2_500_000,
+            );
+            if let Some((_, style, fi, fo)) = template {
+                clip.text = style;
+                clip.fade_in_us = fi;
+                clip.fade_out_us = fo;
+            } else {
+                clip.text.size = 44.0;
+                clip.text.x = 0.5;
+                clip.text.y = 0.85;
+            }
+            clip.text.text = default_label.to_string();
+            clip_id = Some(clip.id.clone());
+            p.clips.push(clip);
+        });
+        if let Some(ref cid) = clip_id {
+            self.select_clip(cid, false, true);
+        }
+        clip_id
+    }
+
+    /// Deletes a single subtitle clip by ID as an atomic Undo step.
+    pub fn delete_subtitle_clip(&mut self, clip_id: &ClipId) -> bool {
+        if self.active_project().clip(clip_id).is_none() {
+            return false;
+        }
+        let cid = clip_id.clone();
+        self.commit_edit("Delete Subtitle", |p| {
+            p.clips.retain(|c| c.id != cid);
+        });
+        if self.subtitle_editing_clip.as_ref() == Some(clip_id) {
+            self.subtitle_editing_clip = None;
+            self.subtitle_editing_buf.clear();
+        }
+        true
+    }
+
+    /// Parses standard `.srt` cues and inserts them as editable `ClipKind::Text` clips on the
+    /// timeline in one atomic Undo step.
+    pub fn import_srt_as_text_clips(&mut self, srt_content: &str) -> usize {
+        let cues = parse_srt_cues_lossless(srt_content);
+        if cues.is_empty() {
+            return 0;
+        }
+        let template = self
+            .active_project()
+            .clips
+            .iter()
+            .find(|c| c.kind == project_model::ClipKind::Text)
+            .map(|c| (c.track_id.clone(), c.text.clone(), c.fade_in_us, c.fade_out_us));
+
+        let target_track = template.as_ref().map(|t| t.0.clone()).or_else(|| {
+            self.active_project()
+                .tracks(TrackKind::Video)
+                .into_iter()
+                .rev()
+                .find(|t| !t.locked)
+                .map(|t| t.id.clone())
+        });
+        let Some(track_id) = target_track else {
+            return 0;
+        };
+
+        let imported = cues.len();
+        self.commit_edit("Import SRT Subtitles", |p| {
+            for (start_us, end_us, text) in cues {
+                let dur = (end_us - start_us).max(100_000);
+                let mut clip = project_model::Clip::new(
+                    track_id.clone(),
+                    project_model::ClipKind::Text,
+                    None,
+                    start_us.max(0),
+                    dur,
+                );
+                if let Some((_, ref style, fi, fo)) = template {
+                    clip.text = style.clone();
+                    clip.fade_in_us = fi;
+                    clip.fade_out_us = fo;
+                } else {
+                    clip.text.size = 44.0;
+                    clip.text.x = 0.5;
+                    clip.text.y = 0.85;
+                }
+                clip.text.text = text;
+                p.clips.push(clip);
+            }
+        });
+        imported
+    }
+
+    /// Serializes all timeline `ClipKind::Text` clips chronologically to standard `.srt` format.
+    pub fn export_text_clips_as_srt(&self) -> String {
+        let items = self.subtitle_clips_sorted();
+        let mut out = String::new();
+        for (idx, (_, start_us, dur_us, text, _)) in items.iter().enumerate() {
+            let end_us = *start_us + (*dur_us).max(100_000);
+            out.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                idx + 1,
+                format_srt_timestamp(*start_us),
+                format_srt_timestamp(end_us),
+                text.trim()
+            ));
+        }
+        out
     }
 
     pub fn add_solid_at_playhead(&mut self) -> Option<ClipId> {
@@ -1387,6 +1798,193 @@ fn normalize_media_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn parse_srt_ts_us(raw: &str) -> Option<Micros> {
+    let clean = raw.trim().replace('.', ",");
+    let (hms, ms_str) = clean.split_once(',')?;
+    let mut parts = hms.split(':');
+    let h: i64 = parts.next()?.trim().parse().ok()?;
+    let m: i64 = parts.next()?.trim().parse().ok()?;
+    let s: i64 = parts.next()?.trim().parse().ok()?;
+    let ms: i64 = ms_str
+        .trim()
+        .chars()
+        .take(3)
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    Some(((h * 3600 + m * 60 + s) * 1_000 + ms) * 1_000)
+}
+
+/// Parses `.srt` blocks losslessly into `(start_us, end_us, text)` tuples.
+pub fn parse_srt_cues_lossless(content: &str) -> Vec<(Micros, Micros, String)> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let Some((lhs, rhs)) = lines[arrow_idx].split_once("-->") else {
+            continue;
+        };
+        let Some(start_us) = parse_srt_ts_us(lhs) else {
+            continue;
+        };
+        let Some(end_us) = parse_srt_ts_us(rhs.split_whitespace().next().unwrap_or(rhs)) else {
+            continue;
+        };
+        let text = lines[arrow_idx + 1..].join("\n").trim().to_string();
+        if !text.is_empty() {
+            out.push((start_us, end_us.max(start_us + 100_000), text));
+        }
+    }
+    out
+}
+
+/// Formats microseconds as `HH:MM:SS,mmm` for `.srt` export.
+pub fn format_srt_timestamp(us: Micros) -> String {
+    let total_ms = (us.max(0) / 1_000) as u64;
+    let ms = total_ms % 1_000;
+    let total_s = total_ms / 1_000;
+    let s = total_s % 60;
+    let total_m = total_s / 60;
+    let m = total_m % 60;
+    let h = total_m / 60;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+/// Resolved intent when the user drags and drops files or folders onto the CollieCut window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DroppedAction {
+    /// Open a `.ccut.json` project or `storyboard.json` file (either dropped directly or found inside a dropped project folder).
+    OpenProject(PathBuf),
+    /// Import an `.srt` subtitle file directly onto the timeline as editable subtitle clips.
+    ImportSrt(PathBuf),
+    /// Import one or more media files (expanded from any dropped non-project media folders).
+    ImportMedia(Vec<PathBuf>),
+    /// Nothing openable or importable was found.
+    None,
+}
+
+fn is_ccut_project_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".ccut.json"))
+}
+
+fn is_json_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+fn is_media_extension(path: &Path) -> bool {
+    const MEDIA_EXTS: &[&str] = &[
+        "mp4", "mov", "mkv", "webm", "m4v", "avi", "ts", "mts", "m2ts", "flv", "wmv",
+        "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aiff", "aif",
+        "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff",
+    ];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA_EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+}
+
+fn collect_media_in_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for entry in entries {
+        if entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        if entry.is_dir() {
+            collect_media_in_dir(&entry, depth + 1, out);
+        } else if entry.is_file() && is_media_extension(&entry) {
+            out.push(entry);
+        }
+    }
+}
+
+/// Classifies dropped paths so `.ccut.json` files, `storyboard.json` files, and project folders
+/// open directly as projects, while media files and media folders import cleanly into the bin.
+pub fn classify_dropped_paths(paths: &[PathBuf]) -> DroppedAction {
+    if paths.is_empty() {
+        return DroppedAction::None;
+    }
+
+    // 1. Explicit `.ccut.json` project file takes top priority.
+    if let Some(proj) = paths.iter().find(|p| is_ccut_project_file(p)) {
+        return DroppedAction::OpenProject(proj.clone());
+    }
+
+    // 2. Any dropped `.json` file (e.g., `storyboard.json` or renamed project JSON).
+    if let Some(json) = paths.iter().find(|p| is_json_file(p)) {
+        return DroppedAction::OpenProject(json.clone());
+    }
+
+    // 2b. Dropped `.srt` subtitle file imports directly onto the timeline.
+    if let Some(srt) = paths.iter().find(|p| {
+        p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+    }) {
+        return DroppedAction::ImportSrt(srt.clone());
+    }
+
+    // 3. Dropped directory containing a `.ccut.json` project or `storyboard.json`.
+    for dir in paths.iter().filter(|p| p.is_dir()) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            entries.sort();
+            if let Some(proj) = entries.iter().find(|p| is_ccut_project_file(p)) {
+                return DroppedAction::OpenProject(proj.clone());
+            }
+            if let Some(sb) = entries.iter().find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("storyboard.json"))
+            }) {
+                return DroppedAction::OpenProject(sb.clone());
+            }
+        }
+    }
+
+    // 4. Otherwise expand dropped media folders and collect regular media files.
+    let mut media = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            collect_media_in_dir(path, 0, &mut media);
+        } else if path.is_file() {
+            media.push(path.clone());
+        }
+    }
+
+    if media.is_empty() {
+        DroppedAction::None
+    } else {
+        DroppedAction::ImportMedia(media)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,5 +2226,149 @@ mod tests {
         assert_eq!(val["pins"].as_array().unwrap().len(), 2);
         assert_eq!(val["pins"][0]["time_s"], 0.5);
         assert_eq!(val["pins"][1]["time_s"], 2.0);
+    }
+
+    #[test]
+    fn classify_dropped_paths_handles_projects_storyboards_and_folders() {
+        let base = std::env::temp_dir().join(format!("colliecut_drop_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_dir = base.join("my_mv");
+        let sb_dir = base.join("sb_only");
+        let media_dir = base.join("footage");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let ccut = proj_dir.join("demo.ccut.json");
+        let sb_in_proj = proj_dir.join("storyboard.json");
+        let sb_only = sb_dir.join("storyboard.json");
+        let img = media_dir.join("frame.png");
+        let ignored = media_dir.join("notes.txt");
+
+        std::fs::write(&ccut, "{}").unwrap();
+        std::fs::write(&sb_in_proj, "{}").unwrap();
+        std::fs::write(&sb_only, "{}").unwrap();
+        std::fs::write(&img, TINY_PNG).unwrap();
+        std::fs::write(&ignored, "hello").unwrap();
+
+        // 1. Direct `.ccut.json` file opens as project
+        assert_eq!(
+            classify_dropped_paths(&[ccut.clone()]),
+            DroppedAction::OpenProject(ccut.clone())
+        );
+
+        // 2. Direct `storyboard.json` file opens as project/storyboard
+        assert_eq!(
+            classify_dropped_paths(&[sb_only.clone()]),
+            DroppedAction::OpenProject(sb_only.clone())
+        );
+
+        // 3. Dropped project folder prefers `.ccut.json` over `storyboard.json`
+        assert_eq!(
+            classify_dropped_paths(&[proj_dir.clone()]),
+            DroppedAction::OpenProject(ccut.clone())
+        );
+
+        // 4. Dropped folder with only `storyboard.json` opens it
+        assert_eq!(
+            classify_dropped_paths(&[sb_dir.clone()]),
+            DroppedAction::OpenProject(sb_only.clone())
+        );
+
+        // 5. Dropped media-only folder expands to media files (skipping non-media `.txt`)
+        assert_eq!(
+            classify_dropped_paths(&[media_dir.clone()]),
+            DroppedAction::ImportMedia(vec![img.clone()])
+        );
+
+        // 6. `open_project_or_storyboard` compiles and opens a real `storyboard.json`
+        let real_sb = sb_dir.join("valid_storyboard.json");
+        std::fs::write(
+            &real_sb,
+            format!(
+                r#"{{
+                    "name": "Dropped Storyboard",
+                    "aspect": "16:9",
+                    "fps": 24,
+                    "beats": [{{
+                        "duration": 2.0,
+                        "shots": [{{ "path": "{}" }}]
+                    }}]
+                }}"#,
+                img.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let mut state = EditorState::new();
+        state
+            .open_project_or_storyboard(&real_sb)
+            .expect("storyboard should compile and open");
+        assert_eq!(state.active_project().name, "Dropped Storyboard");
+        assert!(!state.active_project().clips.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn subtitle_editor_roundtrip_timing_shift_style_sync_and_srt_export() {
+        let mut state = EditorState::new();
+        let srt = "1\n00:00:01,000 --> 00:00:03,500\n你看我的房间有多大\n\n2\n00:00:04,000 --> 00:00:06,200\n能把整个世界都装下\n";
+        assert_eq!(state.import_srt_as_text_clips(srt), 2);
+
+        let list = state.subtitle_clips_sorted();
+        assert_eq!(list.len(), 2);
+        let id1 = list[0].0.clone();
+        let id2 = list[1].0.clone();
+        assert_eq!(list[0].1, 1_000_000);
+        assert_eq!(list[0].2, 2_500_000);
+        assert_eq!(list[0].3, "你看我的房间有多大");
+
+        // Inline text edit
+        assert!(state.update_subtitle_text(&id1, "你看我的房间有多大呀".to_string()));
+        assert_eq!(
+            state.active_project().clip(&id1).unwrap().text.text,
+            "你看我的房间有多大呀"
+        );
+
+        // Nudge start +0.1s and snap end to playhead (3.0s)
+        assert!(state.nudge_subtitle_timing(&id1, 100_000, 0));
+        assert_eq!(state.active_project().clip(&id1).unwrap().start_us, 1_100_000);
+        state.playhead_us = 3_000_000;
+        assert!(state.set_subtitle_end_to_playhead(&id1));
+        assert_eq!(
+            state.active_project().clip(&id1).unwrap().duration_us,
+            1_900_000
+        );
+
+        // Batch shift all subtitles by +200ms
+        assert_eq!(state.shift_all_subtitles_ms(200), 2);
+        assert_eq!(state.active_project().clip(&id1).unwrap().start_us, 1_300_000);
+        assert_eq!(state.active_project().clip(&id2).unwrap().start_us, 4_200_000);
+
+        // Sync style from clip 1 to clip 2
+        let id1_c = id1.clone();
+        state.commit_edit("Style Sub 1", |p| {
+            let c = p.clip_mut(&id1_c).unwrap();
+            c.text.size = 56.0;
+            c.text.y = 0.88;
+        });
+        assert_eq!(state.sync_subtitle_style_to_all(&id1), 1);
+        let c2 = state.active_project().clip(&id2).unwrap();
+        assert!((c2.text.size - 56.0).abs() < 1e-4);
+        assert!((c2.text.y - 0.88).abs() < 1e-4);
+        assert_eq!(c2.text.text, "能把整个世界都装下");
+
+        // Export SRT preserves updated text and timestamps
+        let exported = state.export_text_clips_as_srt();
+        assert!(exported.contains("00:00:01,300 --> 00:00:03,200"));
+        assert!(exported.contains("你看我的房间有多大呀"));
+        assert!(exported.contains("00:00:04,200 --> 00:00:06,400"));
+        assert!(exported.contains("能把整个世界都装下"));
+
+        // Delete & undo
+        assert!(state.delete_subtitle_clip(&id2));
+        assert_eq!(state.subtitle_clips_sorted().len(), 1);
+        assert!(state.undo());
+        assert_eq!(state.subtitle_clips_sorted().len(), 2);
     }
 }

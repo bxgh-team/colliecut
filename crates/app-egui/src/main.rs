@@ -3,7 +3,7 @@
     windows_subsystem = "windows"
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -22,7 +22,9 @@ use app_egui::headless::{
 };
 use app_egui::i18n::{Lang, TextKey, tr};
 use app_egui::shortcuts;
-use app_egui::state::{EditorState, ExportUiState};
+use app_egui::state::{
+    DroppedAction, EditorState, ExportUiState, LeftPanelTab, classify_dropped_paths,
+};
 use app_egui::theme;
 use app_egui::ui::export_modal::{
     ExportJob, codec_extension, update_export_path_extension,
@@ -63,6 +65,8 @@ enum PendingDialogResult {
     ImportMedia(Vec<PathBuf>),
     BrowseExport(Option<PathBuf>),
     ImportSrt(AssetId, Option<PathBuf>),
+    ImportTimelineSrt(Option<PathBuf>),
+    ExportTimelineSrt(Option<PathBuf>),
     ImportPlugin(Option<PathBuf>),
     PickTtsRefAudio(Option<PathBuf>),
 }
@@ -1004,15 +1008,75 @@ impl CollieCutApp {
         }
     }
 
+    fn open_project_in_gui(&mut self, path: &Path) {
+        self.cancel_magic_show();
+        self.pause_playback();
+        self.timeline_interaction.cancel_drag(&mut self.state);
+        match self.state.open_project_or_storyboard(path) {
+            Ok(()) => {
+                self.renderer.clear_thumbnails();
+                self.timeline_interaction.clear_textures();
+                self.renderer.invalidate_preview();
+                self.mark_thumbs_pending();
+                self.playback.seek(0);
+                self.mark_preview_pending();
+                if let Some(ref p) = self.state.project_path {
+                    self.last_watched_path = Some(p.clone());
+                    self.last_watched_mtime = std::fs::metadata(p)
+                        .ok()
+                        .and_then(|m| m.modified().ok());
+                }
+            }
+            Err(err) => {
+                self.state.status_message = Some(format!(
+                    "{}: {err}",
+                    tr(self.state.lang, TextKey::StatusProjectOpenFailed)
+                ));
+            }
+        }
+    }
+
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let paths: Vec<PathBuf> = ctx
             .input(|i| i.raw.dropped_files.clone())
             .into_iter()
             .filter_map(|f| f.path)
             .collect();
-        if !paths.is_empty() && self.state.import_media_paths(&paths) > 0 {
-            self.cancel_magic_show();
-            self.mark_thumbs_pending();
+        if paths.is_empty() {
+            return;
+        }
+        match classify_dropped_paths(&paths) {
+            DroppedAction::OpenProject(project_path) => {
+                self.open_project_in_gui(&project_path);
+            }
+            DroppedAction::ImportSrt(srt_path) => match std::fs::read_to_string(&srt_path) {
+                Ok(raw) => {
+                    let count = self.state.import_srt_as_text_clips(&raw);
+                    self.state.status_message = Some(match self.state.lang {
+                        Lang::ZhCn => format!("已导入 {count} 条字幕到时间线"),
+                        Lang::En => format!("Imported {count} subtitles onto timeline"),
+                    });
+                    if count > 0 {
+                        self.state.left_panel_tab = LeftPanelTab::Subtitles;
+                        self.mark_preview_pending();
+                    }
+                }
+                Err(err) => {
+                    self.state.status_message = Some(format!("SRT import failed: {err}"));
+                }
+            },
+            DroppedAction::ImportMedia(media_paths) => {
+                if self.state.import_media_paths(&media_paths) > 0 {
+                    self.cancel_magic_show();
+                    self.mark_thumbs_pending();
+                }
+            }
+            DroppedAction::None => {
+                self.state.status_message = Some(format!(
+                    "{}: no project or media files found",
+                    tr(self.state.lang, TextKey::StatusProjectOpenFailed)
+                ));
+            }
         }
     }
 
@@ -1140,25 +1204,7 @@ impl CollieCutApp {
 
         match result {
             PendingDialogResult::OpenProject(Some(path)) => {
-                self.cancel_magic_show();
-                self.pause_playback();
-                self.timeline_interaction.cancel_drag(&mut self.state);
-                match self.state.open_project(&path) {
-                    Ok(()) => {
-                        self.renderer.clear_thumbnails();
-                        self.timeline_interaction.clear_textures();
-                        self.renderer.invalidate_preview();
-                        self.mark_thumbs_pending();
-                        self.playback.seek(0);
-                        self.mark_preview_pending();
-                    }
-                    Err(err) => {
-                        self.state.status_message = Some(format!(
-                            "{}: {err}",
-                            tr(self.state.lang, TextKey::StatusProjectOpenFailed)
-                        ));
-                    }
-                }
+                self.open_project_in_gui(&path);
             }
             PendingDialogResult::OpenProject(None) => {
                 // User canceled Open dialog: preserve current project and edits completely untouched.
@@ -1212,6 +1258,40 @@ impl CollieCutApp {
                 }
             }
             PendingDialogResult::ImportSrt(_, None) => {}
+            PendingDialogResult::ImportTimelineSrt(Some(srt_path)) => {
+                match std::fs::read_to_string(&srt_path) {
+                    Ok(raw) => {
+                        let count = self.state.import_srt_as_text_clips(&raw);
+                        self.state.status_message = Some(match self.state.lang {
+                            Lang::ZhCn => format!("已导入 {count} 条字幕到时间线"),
+                            Lang::En => format!("Imported {count} subtitles onto timeline"),
+                        });
+                        if count > 0 {
+                            self.state.left_panel_tab = LeftPanelTab::Subtitles;
+                            self.mark_preview_pending();
+                        }
+                    }
+                    Err(err) => {
+                        self.state.status_message = Some(format!("SRT import failed: {err}"));
+                    }
+                }
+            }
+            PendingDialogResult::ImportTimelineSrt(None) => {}
+            PendingDialogResult::ExportTimelineSrt(Some(out_path)) => {
+                let content = self.state.export_text_clips_as_srt();
+                match std::fs::write(&out_path, content) {
+                    Ok(()) => {
+                        self.state.status_message = Some(match self.state.lang {
+                            Lang::ZhCn => format!("已导出字幕到 {}", out_path.display()),
+                            Lang::En => format!("Exported SRT to {}", out_path.display()),
+                        });
+                    }
+                    Err(err) => {
+                        self.state.status_message = Some(format!("SRT export failed: {err}"));
+                    }
+                }
+            }
+            PendingDialogResult::ExportTimelineSrt(None) => {}
             PendingDialogResult::ImportPlugin(Some(path)) => match install_plugin_manifest(&path) {
                 Ok(manifest) => {
                     self.state.refresh_plugins();
@@ -1355,8 +1435,11 @@ impl CollieCutApp {
             if self.state.is_dragging_edit() {
                 self.state.finish_drag_edit("Edit");
             }
-            self.pending_dialog = PendingFileDialog::spawn(|| {
-                PendingDialogResult::OpenProject(file_dialog::pick_open_project())
+            let initial_dir = file_dialog::default_projects_dir(self.state.project_path.as_deref());
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::OpenProject(file_dialog::pick_open_project_in(
+                    initial_dir.as_deref(),
+                ))
             });
         }
 
@@ -1483,6 +1566,17 @@ impl CollieCutApp {
         {
             self.pending_dialog = PendingFileDialog::spawn(move || {
                 PendingDialogResult::ImportSrt(aid, file_dialog::pick_srt_file())
+            });
+        }
+        if actions.import_timeline_srt && self.pending_dialog.is_none() {
+            self.pending_dialog = PendingFileDialog::spawn(|| {
+                PendingDialogResult::ImportTimelineSrt(file_dialog::pick_srt_file())
+            });
+        }
+        if actions.export_timeline_srt && self.pending_dialog.is_none() {
+            let default_name = self.state.active_project().name.clone();
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::ExportTimelineSrt(file_dialog::pick_save_srt(&default_name))
             });
         }
         if actions.download_whisper_model {
@@ -2249,12 +2343,12 @@ impl eframe::App for CollieCutApp {
             timeline_resp.response.rect,
         );
 
-        // 3. Left Media Library (~245px)
+        // 3. Left Dock: Media Library / Manual Subtitle Editor (~255px, resizable up to 440px)
         let media_resp = egui::SidePanel::left("media_bin")
             .resizable(true)
-            .default_width(245.0)
-            .min_width(200.0)
-            .max_width(340.0)
+            .default_width(255.0)
+            .min_width(210.0)
+            .max_width(440.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_PANEL)
@@ -2262,13 +2356,97 @@ impl eframe::App for CollieCutApp {
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
-                ui::media_bin::show(
-                    ui,
-                    &mut self.state,
-                    &mut self.renderer,
-                    &mut actions,
-                    &mut self.ui_anchors,
-                );
+                let sub_count = self
+                    .state
+                    .active_project()
+                    .clips
+                    .iter()
+                    .filter(|c| c.kind == project_model::ClipKind::Text)
+                    .count();
+                let zh = self.state.lang == Lang::ZhCn;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let half_w = ((ui.available_width() - 4.0) * 0.5).max(70.0);
+                    let media_active = self.state.left_panel_tab == LeftPanelTab::Media;
+                    let sub_active = self.state.left_panel_tab == LeftPanelTab::Subtitles;
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(if zh { "媒体库" } else { "Media" })
+                                    .size(11.5)
+                                    .color(if media_active {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            )
+                            .min_size(egui::Vec2::new(half_w, 24.0))
+                            .fill(if media_active {
+                                theme::ACCENT
+                            } else {
+                                theme::BG_SURFACE
+                            })
+                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(egui::CornerRadius::same(5)),
+                        )
+                        .clicked()
+                    {
+                        self.state.left_panel_tab = LeftPanelTab::Media;
+                    }
+
+                    let sub_label = if zh {
+                        if sub_count > 0 {
+                            format!("字幕 ({sub_count})")
+                        } else {
+                            "字幕".to_string()
+                        }
+                    } else if sub_count > 0 {
+                        format!("Subtitles ({sub_count})")
+                    } else {
+                        "Subtitles".to_string()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(sub_label)
+                                    .size(11.5)
+                                    .color(if sub_active {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            )
+                            .min_size(egui::Vec2::new(half_w, 24.0))
+                            .fill(if sub_active {
+                                theme::ACCENT
+                            } else {
+                                theme::BG_SURFACE
+                            })
+                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(egui::CornerRadius::same(5)),
+                        )
+                        .clicked()
+                    {
+                        self.state.left_panel_tab = LeftPanelTab::Subtitles;
+                    }
+                });
+                ui.add_space(6.0);
+
+                match self.state.left_panel_tab {
+                    LeftPanelTab::Media => {
+                        ui::media_bin::show(
+                            ui,
+                            &mut self.state,
+                            &mut self.renderer,
+                            &mut actions,
+                            &mut self.ui_anchors,
+                        );
+                    }
+                    LeftPanelTab::Subtitles => {
+                        ui::subtitle_panel::show(ui, &mut self.state, &mut actions);
+                    }
+                }
             });
         self.ui_anchors.media_bin_rect = Some(media_resp.response.rect);
         theme::paint_top_specular_hairline(
