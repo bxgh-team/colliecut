@@ -264,6 +264,7 @@ pub struct EditorState {
     pub subtitle_shift_ms_input: String,
     pub subtitle_editing_clip: Option<ClipId>,
     pub subtitle_editing_buf: String,
+    pub group_speed_factor: f32,
 }
 
 impl Default for EditorState {
@@ -380,6 +381,7 @@ impl EditorState {
             subtitle_shift_ms_input: "100".to_string(),
             subtitle_editing_clip: None,
             subtitle_editing_buf: String::new(),
+            group_speed_factor: 1.5,
         }
     }
 

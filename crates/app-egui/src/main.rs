@@ -2483,8 +2483,8 @@ impl eframe::App for CollieCutApp {
             media_resp.response.rect,
         );
 
-        // 4. Right Collapsible Inspector (~265px, shown ONLY when open AND a clip is inspected)
-        if self.state.show_inspector && ui::inspector::inspected_clip_id(&self.state).is_some() {
+        // 4. Right Collapsible Inspector (~265px, shown for single clip OR multi-clip segment selection)
+        if self.state.show_inspector && ui::inspector::has_inspector_content(&self.state) {
             let inspector_resp = egui::SidePanel::right("inspector")
                 .resizable(true)
                 .default_width(265.0)

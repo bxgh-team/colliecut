@@ -1081,3 +1081,53 @@ fn io_recovers_parent_relative_paths_and_rejects_malformed_json() {
 
     let _ = fs::remove_dir_all(&root_b);
 }
+
+#[test]
+fn image_speed_and_group_segment_speed_preserve_sync_and_ripple() {
+    let mut p = Project::new("Group Speed Test");
+    let v1 = p.video_tracks[0].id.clone();
+
+    let vid_asset = p.add_asset(sample_video_asset("a.mp4", 4 * MICROS_PER_SEC, false));
+    let img_asset = p.add_asset(MediaAsset {
+        id: AssetId::new(),
+        path: "/tmp/still.jpg".to_string(),
+        relative_path: None,
+        name: "still.jpg".to_string(),
+        kind: MediaKind::Image,
+        duration_us: 4 * MICROS_PER_SEC,
+        width: 1920,
+        height: 1080,
+        fps: FrameRate { num: 24, den: 1 },
+        has_audio: false,
+    });
+
+    // Place: [vid 0..4s] [img 4..8s] [trailing vid 8..12s]
+    let c_vid = p.insert_asset_at(&vid_asset, Some(&v1), 0)[0].clone();
+    let c_img = p.insert_asset_at(&img_asset, Some(&v1), 4 * MICROS_PER_SEC)[0].clone();
+    let c_tail = p.insert_asset_at(&vid_asset, Some(&v1), 8 * MICROS_PER_SEC)[0].clone();
+
+    // 1. Single Image clip speed: 2.0x halves 4s -> 2s, and 1.0x restores 4s!
+    assert!(p.set_clip_speed(&c_img, 2.0));
+    assert_eq!(p.clip(&c_img).unwrap().duration_us, 2 * MICROS_PER_SEC);
+    assert!((p.clip(&c_img).unwrap().speed - 2.0).abs() < 1e-6);
+    assert_eq!(p.clip(&c_tail).unwrap().start_us, 6 * MICROS_PER_SEC);
+
+    assert!(p.set_clip_speed(&c_img, 1.0));
+    assert_eq!(p.clip(&c_img).unwrap().duration_us, 4 * MICROS_PER_SEC);
+    assert_eq!(p.clip(&c_tail).unwrap().start_us, 8 * MICROS_PER_SEC);
+
+    // 2. Group segment speed: select [c_vid (0..4s), c_img (4..8s)] and scale by 2.0x ->
+    //    c_vid becomes 0..2s (2x), c_img becomes 2..4s (2x), c_tail ripples cleanly to 4..8s!
+    let group = HashSet::from([c_vid.clone(), c_img.clone()]);
+    assert!(p.scale_clips_group_speed(&group, 2.0));
+    assert_eq!(p.clip(&c_vid).unwrap().start_us, 0);
+    assert_eq!(p.clip(&c_vid).unwrap().duration_us, 2 * MICROS_PER_SEC);
+    assert!((p.clip(&c_vid).unwrap().speed - 2.0).abs() < 1e-6);
+
+    assert_eq!(p.clip(&c_img).unwrap().start_us, 2 * MICROS_PER_SEC);
+    assert_eq!(p.clip(&c_img).unwrap().duration_us, 2 * MICROS_PER_SEC);
+    assert!((p.clip(&c_img).unwrap().speed - 2.0).abs() < 1e-6);
+
+    assert_eq!(p.clip(&c_tail).unwrap().start_us, 4 * MICROS_PER_SEC);
+    assert_eq!(p.clip(&c_tail).unwrap().duration_us, 4 * MICROS_PER_SEC);
+}

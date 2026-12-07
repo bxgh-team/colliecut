@@ -1075,10 +1075,10 @@ impl Project {
                 .filter(|(_, c)| c.track_id == tid)
                 .map(|(idx, _)| idx)
                 .collect();
-            if !order
-                .iter()
-                .any(|&i| targets.contains(&self.clips[i].id) && self.clips[i].kind.uses_source())
-            {
+            if !order.iter().any(|&i| {
+                targets.contains(&self.clips[i].id)
+                    && (self.clips[i].kind.uses_source() || self.clips[i].kind == ClipKind::Image)
+            }) {
                 continue;
             }
             order.sort_by_key(|&i| self.clips[i].start_us);
@@ -1099,7 +1099,23 @@ impl Project {
                         self.clips[i].start_us.saturating_add(shift).max(0);
                     shift = shift.saturating_add(new_dur - old_dur);
                     changed = true;
+                } else if is_target && self.clips[i].kind == ClipKind::Image {
+                    let old_speed = self.clips[i].clamped_speed();
+                    let old_dur = self.clips[i].duration_us;
+                    let base_dur_us = (old_dur as f64) * old_speed;
+                    self.clips[i].speed = speed;
+                    let raw_dur = (base_dur_us / speed).round() as Micros;
+                    let new_dur = self.snap_frame_us(raw_dur).max(min_dur);
+                    self.clips[i].duration_us = new_dur;
+                    self.clips[i].clamp_fades();
+                    self.clips[i].start_us =
+                        self.clips[i].start_us.saturating_add(shift).max(0);
+                    shift = shift.saturating_add(new_dur - old_dur);
+                    changed = true;
                 } else if is_target {
+                    self.clips[i].start_us =
+                        self.clips[i].start_us.saturating_add(shift).max(0);
+                } else if shift != 0 {
                     self.clips[i].start_us =
                         self.clips[i].start_us.saturating_add(shift).max(0);
                 }
@@ -1115,6 +1131,114 @@ impl Project {
     /// Convenience wrapper around [`Project::set_clips_speed`] for a single clip.
     pub fn set_clip_speed(&mut self, clip_id: &ClipId, new_speed: f64) -> bool {
         self.set_clips_speed(&HashSet::from([clip_id.clone()]), new_speed)
+    }
+
+    /// Applies a relative group speed multiplier (`factor`, e.g. `2.0` = 2x faster, `0.5` = half speed)
+    /// across an entire multi-clip selection (Video, Audio, Image, Solid, and Text), scaling each
+    /// clip's speed, duration, and relative offset from the selection's earliest start so internal
+    /// sync is preserved with zero gaps or overlaps, and rippling downstream clips on affected tracks.
+    pub fn scale_clips_group_speed(&mut self, ids: &HashSet<ClipId>, factor: f64) -> bool {
+        if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() < 1e-6 {
+            return false;
+        }
+        let expanded = self.linked_clip_ids(ids);
+        let targets = self.unlocked_clip_ids(&expanded);
+        if targets.is_empty() {
+            return false;
+        }
+
+        let origin_us = self
+            .clips
+            .iter()
+            .filter(|c| targets.contains(&c.id))
+            .map(|c| c.start_us)
+            .min()
+            .unwrap_or(0);
+        let old_group_end_us = self
+            .clips
+            .iter()
+            .filter(|c| targets.contains(&c.id))
+            .map(|c| c.end_us())
+            .max()
+            .unwrap_or(origin_us);
+
+        let min_dur = self.min_clip_duration_us();
+        let mut affected_tracks: HashSet<TrackId> = HashSet::new();
+        let mut new_group_end_us = origin_us;
+        let mut changed = false;
+
+        for idx in 0..self.clips.len() {
+            if !targets.contains(&self.clips[idx].id) {
+                continue;
+            }
+            let tid = self.clips[idx].track_id.clone();
+            affected_tracks.insert(tid);
+            let old_start = self.clips[idx].start_us;
+            let rel_start = old_start.saturating_sub(origin_us);
+            let scaled_rel = ((rel_start as f64) / factor).round() as Micros;
+            let new_start = self.snap_frame_us(origin_us.saturating_add(scaled_rel)).max(0);
+
+            let old_speed = self.clips[idx].clamped_speed();
+            let old_dur = self.clips[idx].duration_us;
+            let kind = self.clips[idx].kind;
+            let (next_speed, raw_dur) = if kind.uses_source() {
+                let source_span = self.clips[idx].source_span_us();
+                let ns = (old_speed * factor).clamp(Clip::MIN_SPEED, Clip::MAX_SPEED);
+                self.clips[idx].speed = ns;
+                (ns, self.clips[idx].timeline_span_for_source_us(source_span))
+            } else if kind == ClipKind::Image {
+                let ns = (old_speed * factor).clamp(Clip::MIN_SPEED, Clip::MAX_SPEED);
+                let eff_ratio = ns / old_speed.max(1e-6);
+                self.clips[idx].speed = ns;
+                (ns, ((old_dur as f64) / eff_ratio).round() as Micros)
+            } else {
+                (old_speed, ((old_dur as f64) / factor).round() as Micros)
+            };
+            let new_dur = self.snap_frame_us(raw_dur).max(min_dur);
+
+            if new_start != old_start || new_dur != old_dur || (next_speed - old_speed).abs() > 1e-6
+            {
+                self.clips[idx].start_us = new_start;
+                self.clips[idx].duration_us = new_dur;
+                self.clips[idx].clamp_fades();
+                changed = true;
+            }
+            new_group_end_us = new_group_end_us.max(self.clips[idx].end_us());
+        }
+
+        if !changed {
+            return false;
+        }
+
+        // Ripple non-selected downstream clips on affected unlocked tracks and enforce non-overlap.
+        let group_delta = new_group_end_us - old_group_end_us;
+        for tid in affected_tracks {
+            if self.is_track_locked(&tid) {
+                continue;
+            }
+            let mut order: Vec<usize> = self
+                .clips
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.track_id == tid)
+                .map(|(idx, _)| idx)
+                .collect();
+            order.sort_by_key(|&i| self.clips[i].start_us);
+
+            let mut prev_end: Micros = 0;
+            for i in order {
+                if !targets.contains(&self.clips[i].id) && self.clips[i].start_us >= old_group_end_us
+                {
+                    self.clips[i].start_us =
+                        self.clips[i].start_us.saturating_add(group_delta).max(0);
+                }
+                if self.clips[i].start_us < prev_end {
+                    self.clips[i].start_us = prev_end;
+                }
+                prev_end = self.clips[i].end_us();
+            }
+        }
+        true
     }
 
     /// Returns a new [`Project`] cropped to `[start_us, end_us)` shifted to start at `0`.

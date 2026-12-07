@@ -163,10 +163,28 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     show_with_actions(ui, state, &mut ignored);
 }
 
+/// Returns `true` when the right Inspector panel has content to show (either a single clip /
+/// linked pair OR a multi-clip segment selection for group speed & batch controls).
+pub fn has_inspector_content(state: &EditorState) -> bool {
+    if inspected_clip_id(state).is_some() {
+        return true;
+    }
+    let project = state.active_project();
+    state
+        .selected_clips
+        .iter()
+        .filter(|id| project.clip(id).is_some())
+        .count()
+        >= 2
+}
+
 /// Renders the right collapsible Inspector panel and emits deferred [`UiActions`] (such as ASR
 /// transcription, SRT import, or Whisper model download).
 pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions) {
     let Some(clip_id) = inspected_clip_id(state) else {
+        if has_inspector_content(state) {
+            render_multi_selection_inspector(ui, state);
+        }
         return;
     };
     let lang = state.lang;
@@ -258,8 +276,8 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 
-            // 1. Playback (Video / Audio)
-            if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+            // 1. Playback / Speed (Video / Audio / Image)
+            if matches!(clip.kind, ClipKind::Video | ClipKind::Audio | ClipKind::Image) {
                 section_header(ui, tr(lang, TextKey::SectionPlayback), None);
                 render_playback_section(
                     ui,
@@ -886,10 +904,16 @@ fn render_playback_section(
         },
     );
 
-    // Quick speed chips (0.5x / 1x / 2x)
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (label, spd) in [("0.5x", 0.5_f64), ("1x", 1.0_f64), ("2x", 2.0_f64)] {
+    // Quick speed chips (0.5x / 1x / 1.5x / 2x / 4x)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for (label, spd) in [
+            ("0.5x", 0.5_f64),
+            ("1x", 1.0_f64),
+            ("1.5x", 1.5_f64),
+            ("2x", 2.0_f64),
+            ("4x", 4.0_f64),
+        ] {
             let active = (current_speed - spd).abs() < 0.01;
             let btn = egui::Button::new(RichText::new(label).size(11.0).color(if active {
                 theme::ACCENT
@@ -915,12 +939,23 @@ fn render_playback_section(
         }
     });
 
-    // Speed Ramp, Reverse & Freeze Frame controls (Phase 5)
-    let (has_ramp, is_reversed, is_video) = state
+    // Speed Ramp, Reverse & Freeze Frame controls (Video / Audio only; Images only use Speed)
+    let (has_ramp, is_reversed, is_video, is_image) = state
         .active_project()
         .clip(clip_id)
-        .map(|c| (c.speed_ramp.is_some(), c.reversed, c.kind == ClipKind::Video))
-        .unwrap_or((false, false, false));
+        .map(|c| {
+            (
+                c.speed_ramp.is_some(),
+                c.reversed,
+                c.kind == ClipKind::Video,
+                c.kind == ClipKind::Image,
+            )
+        })
+        .unwrap_or((false, false, false, false));
+
+    if is_image {
+        return;
+    }
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -2460,5 +2495,157 @@ fn fade_curve_label(lang: Lang, curve: FadeCurve) -> &'static str {
         FadeCurve::EaseIn => tr(lang, TextKey::FadeCurveEaseIn),
         FadeCurve::EaseOut => tr(lang, TextKey::FadeCurveEaseOut),
         FadeCurve::Smooth => tr(lang, TextKey::FadeCurveSmooth),
+    }
+}
+
+/// Renders the multi-clip segment inspector when 2 or more clips are selected,
+/// allowing one-click Group Speed scaling across Video, Audio, Image, Solid, and Text clips.
+fn render_multi_selection_inspector(ui: &mut egui::Ui, state: &mut EditorState) {
+    let zh = state.lang == Lang::ZhCn;
+    let (count, start_us, end_us, fps) = {
+        let p = state.active_project();
+        let selected: Vec<&project_model::Clip> = state
+            .selected_clips
+            .iter()
+            .filter_map(|id| p.clip(id))
+            .collect();
+        let lo = selected.iter().map(|c| c.start_us).min().unwrap_or(0);
+        let hi = selected.iter().map(|c| c.end_us()).max().unwrap_or(lo);
+        (selected.len(), lo, hi, p.fps)
+    };
+    let span_s = (end_us - start_us).max(0) as f64 / MICROS_PER_SEC as f64;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if zh {
+                format!("已选 {count} 个片段")
+            } else {
+                format!("{count} Clips Selected")
+            })
+            .size(13.5)
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+        );
+    });
+    ui.label(
+        RichText::new(format!(
+            "{} → {}  ({span_s:.2}s)",
+            EditorState::format_timecode(start_us, fps),
+            EditorState::format_timecode(end_us, fps),
+        ))
+        .size(10.5)
+        .monospace()
+        .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    section_header(
+        ui,
+        if zh {
+            "整段整体倍速"
+        } else {
+            "Segment Group Speed"
+        },
+        None,
+    );
+    ui.label(
+        RichText::new(if zh {
+            "同步缩放选中区域内的视频、音频、图片与文字，自动保持相对对齐并波纹顺移后续片段"
+        } else {
+            "Proportionally scales video, audio, images & text in the selection while preserving sync"
+        })
+        .size(10.5)
+        .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(6.0);
+
+    // Quick relative multiplier chips
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for (label, factor) in [
+            ("0.5x", 0.5_f64),
+            ("0.75x", 0.75_f64),
+            ("1.25x", 1.25_f64),
+            ("1.5x", 1.5_f64),
+            ("2x", 2.0_f64),
+            ("3x", 3.0_f64),
+            ("4x", 4.0_f64),
+        ] {
+            let btn = egui::Button::new(RichText::new(label).size(11.0).color(theme::TEXT_PRIMARY))
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(4));
+            if ui.add(btn).clicked() {
+                let ids = state.selected_clips.clone();
+                state.commit_edit(format!("Group Speed {label}"), |p| {
+                    p.scale_clips_group_speed(&ids, factor);
+                });
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+
+    // Custom multiplier slider + Apply button
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if zh { "倍率" } else { "Factor" })
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.add(
+            egui::Slider::new(&mut state.group_speed_factor, 0.25..=4.0)
+                .step_by(0.05)
+                .suffix("x"),
+        );
+    });
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        let apply_lbl = if zh {
+            format!("应用 {:.2}x 整体倍速", state.group_speed_factor)
+        } else {
+            format!("Apply {:.2}x Group Speed", state.group_speed_factor)
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(apply_lbl).size(11.5).color(Color32::WHITE))
+                    .fill(theme::ACCENT)
+                    .corner_radius(CornerRadius::same(5)),
+            )
+            .clicked()
+        {
+            let ids = state.selected_clips.clone();
+            let factor = f64::from(state.group_speed_factor);
+            state.commit_edit(format!("Group Speed {factor:.2}x"), |p| {
+                p.scale_clips_group_speed(&ids, factor);
+            });
+        }
+    });
+
+    ui.add_space(6.0);
+    if ui
+        .add(
+            egui::Button::new(
+                RichText::new(if zh {
+                    "重置选中片段速度为 1.0x"
+                } else {
+                    "Reset Selected Speed to 1.0x"
+                })
+                .size(11.0)
+                .color(theme::TEXT_PRIMARY),
+            )
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(5)),
+        )
+        .clicked()
+    {
+        let ids = state.selected_clips.clone();
+        state.commit_edit("Reset Group Speed 1.0x", |p| {
+            p.set_clips_speed(&ids, 1.0);
+        });
     }
 }
