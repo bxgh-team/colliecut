@@ -760,7 +760,90 @@ fn render_transport_bar(
         if compact_mark_btn(ui, "[", has_in, tr(lang, TextKey::SetInPoint)).clicked() {
             actions.set_in_point = true;
         }
+
+        // Live Audio VU Level Meter (computed from active audible clip waveforms × gain × fades)
+        ui.add_space(6.0);
+        paint_live_vu_meter(ui, state);
     });
+}
+
+/// Computes instantaneous audible mix level in `[0.0, 1.2]` at `state.playhead_us` using cached
+/// waveform envelopes × clip gain × fade envelope across all unmuted audible audio clips.
+fn compute_live_audio_level(state: &EditorState) -> f32 {
+    let project = state.active_project();
+    let t_us = state.playhead_us;
+    let mut combined: f32 = 0.0;
+    for active in project.audible_audio_clips() {
+        if t_us < active.start_us || t_us >= active.start_us.saturating_add(active.duration_us) {
+            continue;
+        }
+        let Some(asset) = project.asset(&active.asset_id) else {
+            continue;
+        };
+        let Some(peaks) = state.asset_cache.waveforms.get(&active.asset_id) else {
+            continue;
+        };
+        if peaks.is_empty() || asset.duration_us <= 0 {
+            continue;
+        }
+        let local_us = t_us.saturating_sub(active.start_us);
+        let src_t = active
+            .source_start_us
+            .saturating_add(((local_us as f64) * active.speed).round() as Micros);
+        let frac = (src_t.clamp(0, asset.duration_us) as f64) / (asset.duration_us as f64);
+        let idx = ((frac * (peaks.len() as f64)) as usize).min(peaks.len() - 1);
+        let mut fade_mul = 1.0_f32;
+        if active.fade_in_us > 0 && local_us < active.fade_in_us {
+            fade_mul *= (local_us as f32 / active.fade_in_us as f32).clamp(0.0, 1.0);
+        }
+        let rem_us = active.duration_us.saturating_sub(local_us);
+        if active.fade_out_us > 0 && rem_us < active.fade_out_us {
+            fade_mul *= (rem_us as f32 / active.fade_out_us as f32).clamp(0.0, 1.0);
+        }
+        let sample_amp = peaks[idx] * active.gain_linear * fade_mul;
+        combined = (combined * combined + sample_amp * sample_amp).sqrt();
+    }
+    combined.clamp(0.0, 1.25)
+}
+
+fn paint_live_vu_meter(ui: &mut egui::Ui, state: &EditorState) {
+    let level = compute_live_audio_level(state);
+    let db = if level > 1e-4 {
+        (20.0 * level.log10()).clamp(-60.0, 6.0)
+    } else {
+        -60.0
+    };
+    let norm = ((db + 48.0) / 48.0).clamp(0.0, 1.0);
+    let segments = 12usize;
+    let lit = ((norm * segments as f32).round() as usize).min(segments);
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(66.0, 12.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(18, 19, 24));
+    let seg_gap = 1.5;
+    let inner = rect.shrink2(Vec2::new(2.0, 2.0));
+    let seg_w = ((inner.width() - seg_gap * (segments as f32 - 1.0)) / segments as f32).max(2.0);
+    for i in 0..segments {
+        let x0 = inner.min.x + i as f32 * (seg_w + seg_gap);
+        let seg_rect = Rect::from_min_size(pos2(x0, inner.min.y), Vec2::new(seg_w, inner.height()));
+        let active = i < lit;
+        let col = if !active {
+            Color32::from_rgb(38, 40, 48)
+        } else if i >= segments - 2 {
+            Color32::from_rgb(235, 78, 72) // Red peak / clip zone (> -6 dBFS)
+        } else if i >= segments - 5 {
+            Color32::from_rgb(240, 186, 62) // Amber (-16..-6 dBFS)
+        } else {
+            Color32::from_rgb(68, 204, 130) // Green nominal
+        };
+        painter.rect_filled(seg_rect, CornerRadius::same(1), col);
+    }
+    let tip = if state.lang == Lang::ZhCn {
+        format!("实时音频电平：{db:.1} dBFS")
+    } else {
+        format!("Live Audio Level: {db:.1} dBFS")
+    };
+    resp.on_hover_text(tip);
 }
 
 fn scale_mode_label(lang: Lang, mode: ScaleMode) -> &'static str {

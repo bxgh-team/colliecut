@@ -11,9 +11,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use app_egui::agent_cli::{
-    BuildStoryboardOptions, run_align_lyrics, run_build_storyboard, run_contact_sheet, run_doctor,
-    run_inspect_at, run_render_motion, run_search_media,
-    run_install_mcp, run_install_skills, run_patch_clip, run_preview_range, run_setup_tts,
+    BuildStoryboardOptions, run_align_lyrics, run_audit_media, run_build_storyboard,
+    run_contact_sheet, run_doctor, run_inspect_at, run_install_mcp, run_install_skills,
+    run_patch_clip, run_preview_range, run_render_motion, run_search_media, run_setup_tts,
 };
 use app_egui::file_dialog;
 use app_egui::headless::{
@@ -40,7 +40,7 @@ use app_egui::ui::settings_modal::{ProbeJob, validate_magic_config};
 use app_egui::ui::timeline::TimelineInteraction;
 use app_egui::ui::tts_modal::TtsJob;
 use app_egui::ui::{self, UiActions};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use magic_agent::{MagicMode, MagicOutcome, MagicProgressEvent};
 use mcp_server::{McpHttpServer, MediaNotesStore, PlaybackCommand, SharedProjectHost};
@@ -145,9 +145,98 @@ impl PendingFileDialog {
     }
 }
 
+#[derive(Debug, Subcommand)]
+enum CliCommand {
+    /// Compile a declarative `storyboard.json` into a timeline, project, and/or rendered MP4.
+    Build {
+        storyboard: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        render: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        save_out: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        cover: Option<PathBuf>,
+        #[arg(long)]
+        critique_fix: bool,
+        #[arg(long)]
+        smart_render: bool,
+        #[arg(long, value_name = "MODE", default_value = "headless")]
+        gui_mode: String,
+    },
+    /// Surgically patch a clip in a `.ccut.json` project and optionally notify a `--watch` GUI.
+    Patch {
+        project: PathBuf,
+        patch: String,
+        #[arg(long, value_name = "MODE", default_value = "headless")]
+        gui_mode: String,
+    },
+    /// Inspect active clips/captions/markers at a timestamp (and optionally render a GPU frame).
+    Inspect {
+        project: PathBuf,
+        time_s: f64,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Force-align plain-text lyrics to audio/song using local ASR and optional vocal isolation.
+    AlignLyrics {
+        audio: PathBuf,
+        #[arg(long, value_name = "LYRICS_TXT")]
+        lyrics: PathBuf,
+        #[arg(long, value_name = "LANG")]
+        lang: Option<String>,
+        #[arg(long, default_value_t = false)]
+        isolate_vocals: bool,
+        #[arg(long, value_name = "PLUGIN_ID")]
+        separator: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        offset_ms: i64,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Render a programmatic motion-graphic clip via an installed `motion_render` plugin (e.g. Remotion).
+    Motion {
+        composition: String,
+        #[arg(long, value_name = "PROPS_JSON")]
+        props: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        #[arg(long, value_name = "PLUGIN_ID")]
+        plugin: Option<String>,
+    },
+    /// Search and download stock or external video footage with contact sheet preview.
+    SearchMedia {
+        query: String,
+        #[arg(long, default_value = "mixkit")]
+        provider: String,
+        #[arg(long, default_value = "landscape")]
+        orientation: String,
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+        #[arg(long, value_name = "DIR")]
+        download_dir: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// One-stop AI QC audit: probes metadata, measures audio RMS/peak dBFS, and generates a visual contact sheet.
+    Audit {
+        media: PathBuf,
+        #[arg(long, default_value_t = 9)]
+        count: usize,
+        #[arg(long)]
+        grid: bool,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Print structured JSON diagnostics (GPU, ASR, plugins, skills).
+    Doctor,
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "colliecut", about = "CollieCut Minimalist Video Editor")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+
     /// Optional path to a `.ccut.json` project file to open on startup.
     #[arg(long, value_name = "PATH")]
     project: Option<PathBuf>,
@@ -2624,7 +2713,131 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+
+    // Normalize ergonomic subcommands (`colliecut build/patch/inspect/align-lyrics/motion/search-media/audit/doctor`)
+    // into the unified CLI flags so both modern subcommands and legacy `--flags` share one code path.
+    if let Some(cmd) = cli.command.take() {
+        match cmd {
+            CliCommand::Build {
+                storyboard,
+                render,
+                save_out,
+                cover,
+                critique_fix,
+                smart_render,
+                gui_mode,
+            } => {
+                cli.build = Some(storyboard);
+                if render.is_some() {
+                    cli.render = render;
+                }
+                if save_out.is_some() {
+                    cli.save_out = save_out;
+                }
+                if cover.is_some() {
+                    cli.cover = cover;
+                }
+                cli.critique_fix |= critique_fix;
+                cli.smart_render |= smart_render;
+                cli.gui_mode = gui_mode;
+            }
+            CliCommand::Patch {
+                project,
+                patch,
+                gui_mode,
+            } => {
+                cli.project = Some(project);
+                cli.patch = Some(patch);
+                cli.gui_mode = gui_mode;
+            }
+            CliCommand::Inspect {
+                project,
+                time_s,
+                out,
+            } => {
+                cli.project = Some(project);
+                cli.inspect_at = Some(time_s);
+                if out.is_some() {
+                    cli.out = out;
+                }
+            }
+            CliCommand::AlignLyrics {
+                audio,
+                lyrics,
+                lang,
+                isolate_vocals,
+                separator,
+                offset_ms,
+                out,
+            } => {
+                cli.align_lyrics = Some(audio);
+                cli.lyrics = Some(lyrics);
+                cli.lang = lang;
+                cli.isolate_vocals = isolate_vocals;
+                cli.separator = separator;
+                cli.offset_ms = offset_ms;
+                cli.out = out;
+            }
+            CliCommand::Motion {
+                composition,
+                props,
+                out,
+                plugin,
+            } => {
+                cli.render_motion = Some(composition);
+                cli.props = Some(props);
+                cli.out = Some(out);
+                cli.motion_plugin = plugin;
+            }
+            CliCommand::SearchMedia {
+                query,
+                provider,
+                orientation,
+                limit,
+                download_dir,
+                out,
+            } => {
+                cli.search_media = Some(query);
+                cli.provider = provider;
+                cli.orientation = orientation;
+                cli.limit = limit;
+                cli.download_dir = download_dir;
+                cli.out = out;
+            }
+            CliCommand::Audit {
+                media,
+                count,
+                grid,
+                out,
+            } => {
+                let out_path = out.unwrap_or_else(|| {
+                    let stem = media
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "audit".to_string());
+                    media.with_file_name(format!("{stem}.audit.jpg"))
+                });
+                match run_audit_media(&media, count, grid, &out_path) {
+                    Ok(report) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("CollieCut audit error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            CliCommand::Doctor => {
+                cli.doctor = true;
+            }
+        }
+    }
 
     if cli.mcp {
         if let Err(err) =

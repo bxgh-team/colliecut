@@ -1775,6 +1775,96 @@ pub fn run_search_media(
     }))
 }
 
+/// One-stop AI QC audit command (`colliecut audit <MEDIA> [--count 9] [--grid] [--out audit.jpg]`):
+/// probes container/codec metadata, generates a timestamped visual contact sheet, measures audio
+/// RMS/peak dBFS (flagging silent or clipped renders), and returns structured JSON.
+pub fn run_audit_media(
+    media_path: &Path,
+    count: usize,
+    grid: bool,
+    out_path: &Path,
+) -> Result<Value, String> {
+    if !media_path.is_file() {
+        return Err(format!("media file not found: '{}'", media_path.display()));
+    }
+    let info = media_engine::probe_media(media_path)
+        .map_err(|e| format!("failed to probe '{}': {e}", media_path.display()))?;
+    let duration_s = (info.duration_us as f64) / 1_000_000.0;
+    let fps = if info.fps.den > 0 {
+        f64::from(info.fps.num) / f64::from(info.fps.den)
+    } else {
+        0.0
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    let sheet_report = run_contact_sheet(media_path, count.clamp(1, 12), grid, out_path)?;
+    let sheet_path = sheet_report["out"].as_str().map(str::to_string);
+
+    let (audio_peak_dbfs, audio_rms_dbfs) = if info.has_audio {
+        match audio_engine::decode_audio_48k_stereo(media_path) {
+            Ok(pcm) if !pcm.is_empty() => {
+                let mut peak: f32 = 0.0;
+                let mut sum_sq: f64 = 0.0;
+                for &s in &pcm {
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    sum_sq += f64::from(s) * f64::from(s);
+                }
+                let rms = (sum_sq / (pcm.len() as f64)).sqrt() as f32;
+                let peak_db = if peak > 1e-6 {
+                    (20.0 * peak.log10() * 10.0).round() / 10.0
+                } else {
+                    -96.0
+                };
+                let rms_db = if rms > 1e-6 {
+                    (20.0 * rms.log10() * 10.0).round() / 10.0
+                } else {
+                    -96.0
+                };
+                if rms_db <= -55.0 {
+                    warnings.push("audio track appears silent or near-silent (<= -55 dBFS RMS)".to_string());
+                }
+                if peak_db >= -0.2 {
+                    warnings.push("audio peak approaches 0 dBFS clipping (>= -0.2 dBFS)".to_string());
+                }
+                (Some(peak_db), Some(rms_db))
+            }
+            Ok(_) => {
+                warnings.push("audio stream decoded zero samples".to_string());
+                (None, None)
+            }
+            Err(e) => {
+                warnings.push(format!("audio audit skipped: {e}"));
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let file_bytes = std::fs::metadata(media_path).map(|m| m.len()).unwrap_or(0);
+    if duration_s <= 0.05 {
+        warnings.push("video duration is near zero".to_string());
+    }
+
+    Ok(json!({
+        "path": media_path.display().to_string(),
+        "bytes": file_bytes,
+        "width": info.width,
+        "height": info.height,
+        "fps": (fps * 100.0).round() / 100.0,
+        "duration_s": (duration_s * 100.0).round() / 100.0,
+        "has_audio": info.has_audio,
+        "audio_peak_dbfs": audio_peak_dbfs,
+        "audio_rms_dbfs": audio_rms_dbfs,
+        "contact_sheet": sheet_path,
+        "warnings": warnings,
+        "ok": warnings.is_empty(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
