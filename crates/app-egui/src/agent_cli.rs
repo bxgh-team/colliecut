@@ -1797,22 +1797,22 @@ pub fn run_audit_media(
     };
 
     let mut warnings: Vec<String> = Vec::new();
-    let sheet_report = run_contact_sheet(media_path, count.clamp(1, 12), grid, out_path)?;
-    let sheet_path = sheet_report["out"].as_str().map(str::to_string);
+    let _ = run_contact_sheet(media_path, count.clamp(1, 12), grid, out_path)?;
+    let sheet_path = out_path.is_file().then(|| out_path.display().to_string());
 
     let (audio_peak_dbfs, audio_rms_dbfs) = if info.has_audio {
         match audio_engine::decode_audio_48k_stereo(media_path) {
             Ok(pcm) if !pcm.is_empty() => {
-                let mut peak: f32 = 0.0;
+                let mut peak: f64 = 0.0;
                 let mut sum_sq: f64 = 0.0;
                 for &s in &pcm {
-                    let a = s.abs();
+                    let a = f64::from(s).abs();
                     if a > peak {
                         peak = a;
                     }
-                    sum_sq += f64::from(s) * f64::from(s);
+                    sum_sq += a * a;
                 }
-                let rms = (sum_sq / (pcm.len() as f64)).sqrt() as f32;
+                let rms = (sum_sq / (pcm.len() as f64)).sqrt();
                 let peak_db = if peak > 1e-6 {
                     (20.0 * peak.log10() * 10.0).round() / 10.0
                 } else {
