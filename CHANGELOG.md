@@ -2,6 +2,32 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.6.2] - 2026-12-08
+
+### Architecture & Refactoring
+- **Modularized MCP Tools & Timeline UI (`mcp-server`, `app-egui`)**:
+  - Split the 6,292-line `crates/mcp-server/src/tools.rs` monolith into 7 cohesive modules (`mod`, `host`, `schema`, `helpers`, `handlers_media`, `handlers_timeline`, `handlers_pro`).
+  - Split the 3,629-line `crates/app-egui/src/ui/timeline.rs` monolith into 5 focused modules (`mod`, `math`, `toolbar_and_ruler`, `lanes`, `render_clip`).
+- **4-Surface AI Schema Parity & E2E Coverage (`mcp-server`, `app-egui`, `schemas/`)**:
+  - Unified all 10 GPU transitions, 6 atmosphere FX (`bloom`, `light_leak`, `chromatic_aberration`, `glitch`, `camera_shake`, `vhs`), and 6 text animations across `storyboard.rs`, `schemas/storyboard.schema.json`, `surgical.rs`, and MCP tools.
+  - Added automated `schema_parity_tests` locking JSON schema/parser parity and achieved 62/62 MCP HTTP E2E tool coverage.
+
+### Added
+- **Idiomatic Clap Subcommands & One-Stop `colliecut audit` QC (`app-egui`)**:
+  - Added 8 ergonomic subcommands (`build`, `patch`, `inspect`, `align-lyrics`, `motion`, `search-media`, `audit`, `doctor`) while keeping full backward compatibility with legacy `--flag` invocations.
+  - Added `colliecut audit <project.ccut.json> [--out-sheet ...]` to run structural checks, missing-asset checks, timeline gap/overlap audits, subtitle collision detection, exact `f64` peak/RMS dBFS audio loudness measurement, and optional contact-sheet generation in one JSON command.
+- **Manual Editing Ergonomics Upgrade (`app-egui`, `project-model`)**:
+  - **Timeline Box Selection, Clipboard & Context Menu**: Drag empty timeline space for rectangular marquee selection, copy/paste clips (`Cmd+C` / `Cmd+V`), Paste FX & Grade Attributes (`Cmd+Shift+V`), Select All (`Cmd+A`), Select Forward from Playhead (`A`), and right-click clip context menu.
+  - **Direct Transition-Duration Drag Handles**: Drag the glowing right edge of any clip's incoming transition directly on the timeline to adjust transition duration with coalesced Undo.
+  - **Real-Time Stereo VU Audio Level Meter**: Added a 12-segment green/amber/red stereo audio level meter to the preview monitor transport bar.
+  - **Persistent Recent Projects**: Persists up to 10 recently opened/saved `.ccut.json` and `storyboard.json` paths, surfaced in the top-bar **Recent ▾** dropdown and as quick-open pills on the empty-canvas welcome hero.
+  - **Draggable Timeline Keyframe Diamonds & Context Actions**: Gold keyframe span rail + directly draggable keyframe diamonds along the bottom of clips (frame-snapped + playhead magnetic snap + live timestamp pill + coalesced Undo), plus right-click **Add Keyframe at Playhead** and **Clear Keyframes**.
+
+### Fixed
+- Fixed `ClipEffects::is_identity()` in `project-model` to check all 6 atmosphere FX fields so atmosphere-only effects are never dropped during serialization or GPU compositing.
+
+---
+
 ## [0.6.1] - 2026-12-08
 
 ### Added
