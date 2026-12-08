@@ -221,9 +221,29 @@
       "type": "object",
       "required": ["kind"],
       "properties": {
-        "kind": { "type": "string", "enum": ["dissolve", "whip_pan", "zoom_blur"] },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "dissolve",
+            "whip_pan",
+            "zoom_blur",
+            "flash_white",
+            "dip_to_black",
+            "slide_left",
+            "slide_up",
+            "glitch_cut",
+            "light_leak",
+            "circle_reveal"
+          ]
+        },
         "duration": { "type": "number", "minimum": 0.05, "maximum": 3.0, "default": 0.35 }
       }
+    },
+    "textAnimation": {
+      "type": "string",
+      "enum": ["none", "fade_up", "pop_bounce", "slide_left", "blur_reveal", "zoom_in"],
+      "default": "none",
+      "description": "Real-time GPU text entrance/motion animation."
     },
     "title": {
       "type": "object",
@@ -235,7 +255,8 @@
         "x": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
         "y": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
         "bold": { "type": "boolean" },
-        "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" }
+        "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "animation": { "$ref": "#/definitions/textAnimation" }
       }
     },
     "subtitles": {
@@ -249,6 +270,7 @@
         "y": { "type": "number", "minimum": 0.05, "maximum": 0.96 },
         "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
         "bold": { "type": "boolean" },
+        "animation": { "$ref": "#/definitions/textAnimation" },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.18 },
         "fade_out": { "type": "number", "minimum": 0.0, "default": 0.18 }
       }
@@ -376,6 +398,12 @@
         "saturation": { "type": "number" },
         "vignette": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "film_grain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "bloom": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Dreamy highlight bloom / soft halation glow strength." },
+        "chromatic_aberration": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Radial lens RGB dispersion strength." },
+        "glitch": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Digital RGB split & scanline tear glitch strength." },
+        "light_leak": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Warm animated analog lens light-leak strength." },
+        "camera_shake": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Organic handheld camera micro-shake intensity." },
+        "vhs": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Retro CRT / VHS scanlines strength." },
         "corner_radius": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
         "blur_radius": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Normalized 17-tap radial Gaussian blur strength." },
         "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"], "default": "fit", "description": "Canvas framing mode; use contain_blurred_bg for uncropped horizontal footage on 9:16 vertical canvases." },

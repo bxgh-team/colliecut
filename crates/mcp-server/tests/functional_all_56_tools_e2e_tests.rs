@@ -1144,6 +1144,58 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
     assert_eq!(sb_res["delogo_count"], 1);
     assert_eq!(sb_res["title_count"], 1);
 
+    // 60. inspect_at — inspect active clips/markers at t=0.5s
+    let (insp_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "inspect_at",
+        json!({ "time_s": 0.5 }),
+    );
+    assert!(
+        insp_res["clips"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "inspect_at should report active clips at 0.5s"
+    );
+
+    // 61. patch_clip — surgically patch V1 clip at t=0.5s with new GPU atmosphere FX
+    let (patch_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "patch_clip",
+        json!({
+            "time_s": 0.5,
+            "track": "V1",
+            "bloom": 0.45,
+            "light_leak": 0.30
+        }),
+    );
+    assert!(
+        patch_res["updated_fields"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "bloom")),
+        "patch_clip should report updated bloom field"
+    );
+
+    // 62. preview_range — fast localized 0.0..0.5s MP4 preview render
+    let prev_path = out_mp4.parent().unwrap().join("preview_0_05.mp4");
+    let (prev_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "preview_range",
+        json!({
+            "start_s": 0.0,
+            "end_s": 0.5,
+            "output_path": prev_path.to_string_lossy(),
+            "quality": "web"
+        }),
+    );
+    assert!(prev_res["frames"].as_u64().unwrap_or(0) > 0);
+    assert!(prev_path.is_file());
+
     // Final check: every single tool in tools/list was exercised cleanly!
     let missing: Vec<String> = catalog_names.difference(&called_tools).cloned().collect();
     assert!(

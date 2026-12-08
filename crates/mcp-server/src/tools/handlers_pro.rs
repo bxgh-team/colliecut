@@ -1,0 +1,1890 @@
+#[allow(unused_imports)]
+use super::*;
+
+pub(super) fn parse_optional_hex_color(
+    args: &Value,
+    name: &'static str,
+) -> Result<Option<Rgba>, McpToolError> {
+    let Some(raw) = opt_str(args, name)? else {
+        return Ok(None);
+    };
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() != 6 && s.len() != 8 {
+        return Err(McpToolError::InvalidArg {
+            name,
+            message: format!("expected #RRGGBB or #RRGGBBAA hex color, got '{raw}'"),
+        });
+    }
+    let parse_byte = |i: usize| -> Result<f32, McpToolError> {
+        u8::from_str_radix(&s[i..i + 2], 16)
+            .map(|b| b as f32 / 255.0)
+            .map_err(|_| McpToolError::InvalidArg {
+                name,
+                message: format!("invalid hex color '{raw}'"),
+            })
+    };
+    let r = parse_byte(0)?;
+    let g = parse_byte(2)?;
+    let b = parse_byte(4)?;
+    let a = if s.len() == 8 { parse_byte(6)? } else { 1.0 };
+    Ok(Some(Rgba::new(r, g, b, a)))
+}
+
+pub(super) fn tool_get_transcript(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let asset_id_str = req_str(args, "asset_id")?.trim();
+    let asset_id = AssetId::from(asset_id_str.to_string());
+    let language = opt_str(args, "language")?.map(str::to_string);
+    let srt_text = opt_str(args, "srt_text")?.map(str::to_string);
+    let include_vad = opt_bool(args, "include_vad")?.unwrap_or(true);
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let asset = ctx
+        .project
+        .asset(&asset_id)
+        .ok_or_else(|| McpToolError::OperationFailed(format!("asset '{asset_id_str}' not found")))?
+        .clone();
+
+    let cache = match ctx.cache_dir.as_ref() {
+        Some(dir) => TranscriptCache::at_dir(dir.join("transcripts")),
+        None => TranscriptCache::default_location(),
+    };
+
+    let (transcript_opt, asr_note) = if let Some(raw_srt) = srt_text {
+        let tr = parse_srt(&raw_srt, language.as_deref().unwrap_or("auto"));
+        if Path::new(&asset.path).is_file() {
+            let _ = cache.put_for_file(Path::new(&asset.path), &tr);
+        }
+        (Some(tr), None)
+    } else if let Some(existing) = ctx.project.asset_transcripts.get(&asset_id)
+        && !existing.is_empty()
+    {
+        (Some(existing.clone()), None)
+    } else {
+        match transcribe_file(Path::new(&asset.path), language.as_deref(), &cache, None) {
+            Ok(tr) => (Some(tr), None),
+            Err(err) => (None, Some(err.to_string())),
+        }
+    };
+
+    if let Some(ref tr) = transcript_opt {
+        mutate_active(host, draft_token, "Attach transcript", |project, _| {
+            project.set_asset_transcript(asset_id.clone(), tr.clone());
+            Ok((true, ()))
+        })?;
+    }
+
+    let vad = if include_vad && Path::new(&asset.path).is_file() {
+        analyze_file_vad(Path::new(&asset.path), &VadConfig::default()).ok()
+    } else {
+        None
+    };
+
+    let (lang, full_text, words_json, sentences_json, speech_spans_json) =
+        if let Some(ref tr) = transcript_opt {
+            let words: Vec<Value> = tr
+                .words
+                .iter()
+                .map(|w| {
+                    json!({
+                        "start": us_to_secs(w.start_us),
+                        "end": us_to_secs(w.end_us),
+                        "text": w.text,
+                    })
+                })
+                .collect();
+            let sentences: Vec<Value> = tr
+                .sentences(750_000)
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "start": us_to_secs(s.start_us),
+                        "end": us_to_secs(s.end_us),
+                        "text": s.text,
+                    })
+                })
+                .collect();
+            let spans: Vec<Value> = tr
+                .speech_spans(450_000)
+                .into_iter()
+                .map(|sp| {
+                    json!({
+                        "start": us_to_secs(sp.start_us),
+                        "end": us_to_secs(sp.end_us),
+                    })
+                })
+                .collect();
+            (tr.language.clone(), tr.full_text(), words, sentences, spans)
+        } else {
+            (String::new(), String::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
+    let vad_silences: Vec<Value> = vad
+        .as_ref()
+        .map(|v| {
+            v.silence_spans
+                .iter()
+                .map(|s| json!({ "start": us_to_secs(s.start_us), "end": us_to_secs(s.end_us) }))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ToolResult::json(&json!({
+        "asset_id": asset.id.as_str(),
+        "name": asset.name,
+        "has_transcript": transcript_opt.is_some(),
+        "language": lang,
+        "full_text": full_text,
+        "word_count": words_json.len(),
+        "words": words_json,
+        "sentences": sentences_json,
+        "speech_spans": speech_spans_json,
+        "vad_silences": vad_silences,
+        "asr_note": asr_note,
+    })))
+}
+
+pub(super) fn tool_set_captions(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let enabled = opt_bool(args, "enabled")?;
+    let hidden = opt_bool(args, "hidden")?;
+    let preset = match opt_str(args, "preset")? {
+        Some(raw) => Some(CaptionPreset::from_name(raw).ok_or_else(|| McpToolError::InvalidArg {
+            name: "preset",
+            message: format!(
+                "unknown caption preset '{raw}' (supported: default, cinema_minimal, viral_pop, clean_box, editorial_gold)"
+            ),
+        })?),
+        None => None,
+    };
+    let size = opt_f64(args, "size")?;
+    let y = opt_f64(args, "y")?;
+    let highlight = opt_bool(args, "highlight")?;
+    let outline = opt_bool(args, "outline")?;
+    let text_color = parse_optional_hex_color(args, "text_color")?;
+    let highlight_color = parse_optional_hex_color(args, "highlight_color")?;
+    let outline_color = parse_optional_hex_color(args, "outline_color")?;
+    let export_srt_path = opt_str(args, "export_srt_path")?.map(PathBuf::from);
+    let export_ass_path = opt_str(args, "export_ass_path")?.map(PathBuf::from);
+    let clip_ids_arg: Option<Vec<ClipId>> = args
+        .get("clip_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| ClipId::from(s.to_string()))
+                .collect()
+        });
+
+    let fix_arg = if let Some(fix_obj) = args.get("fix") {
+        let aid = req_str(fix_obj, "asset_id")?.trim().to_string();
+        let start_s = req_f64(fix_obj, "source_start_s")?;
+        let text = opt_str(fix_obj, "text")?.unwrap_or("").to_string();
+        let merged = opt_bool(fix_obj, "merged")?.unwrap_or(false);
+        Some((
+            AssetId::from(aid),
+            CaptionFix {
+                source_start_us: non_neg_secs_to_us("fix.source_start_s", start_s)?,
+                text,
+                merged,
+            },
+        ))
+    } else {
+        None
+    };
+
+    let (enabled_out, hidden_out, blocks, style_out, width, height) =
+        mutate_active(host, draft_token, "Set captions", |project, _| {
+            if let Some((aid, fix)) = fix_arg.clone() {
+                project.set_caption_fix(aid, fix);
+            }
+            if enabled == Some(false) {
+                project.disable_captions();
+            } else {
+                let any_style = preset.is_some()
+                    || size.is_some()
+                    || y.is_some()
+                    || highlight.is_some()
+                    || outline.is_some()
+                    || text_color.is_some()
+                    || highlight_color.is_some()
+                    || outline_color.is_some();
+                if enabled == Some(true) || (project.captions.is_none() && (any_style || hidden.is_some() || clip_ids_arg.is_some())) {
+                    project.enable_captions(None);
+                }
+                if let Some(ref mut track) = project.captions {
+                    if let Some(p) = preset {
+                        track.style = CaptionStyle::from_preset(p);
+                    }
+                    if let Some(h) = hidden {
+                        track.hidden = h;
+                    }
+                    if let Some(sz) = size {
+                        track.style.size = sz as f32;
+                    }
+                    if let Some(yv) = y {
+                        track.style.y = yv as f32;
+                    }
+                    if let Some(hl) = highlight {
+                        track.style.highlight = hl;
+                    }
+                    if let Some(ol) = outline {
+                        track.style.outline = ol;
+                    }
+                    if let Some(tc) = text_color {
+                        track.style.text_color = tc;
+                    }
+                    if let Some(hc) = highlight_color {
+                        track.style.highlight_color = hc;
+                    }
+                    if let Some(oc) = outline_color {
+                        track.style.outline_color = oc;
+                    }
+                    track.style = track.style.clamped();
+                }
+                if let Some(ref cids) = clip_ids_arg {
+                    let set: HashSet<&ClipId> = cids.iter().collect();
+                    for c in &mut project.clips {
+                        c.captioned = set.contains(&c.id);
+                    }
+                }
+            }
+            let blocks = derive_caption_blocks(project);
+            let tr = project.captions.clone();
+            Ok((
+                true,
+                (
+                    tr.is_some(),
+                    tr.as_ref().is_some_and(|t| t.hidden),
+                    blocks,
+                    tr.map(|t| t.style).unwrap_or_default(),
+                    project.width,
+                    project.height,
+                ),
+            ))
+        })?;
+
+    let mut srt_exported = None;
+    if let Some(path) = export_srt_path {
+        let srt = export_srt(&blocks);
+        std::fs::write(&path, srt).map_err(|e| {
+            McpToolError::OperationFailed(format!("failed to write SRT {}: {e}", path.display()))
+        })?;
+        srt_exported = Some(path.display().to_string());
+    }
+    let mut ass_exported = None;
+    if let Some(path) = export_ass_path {
+        let ass = export_ass(&blocks, &style_out, width, height);
+        std::fs::write(&path, ass).map_err(|e| {
+            McpToolError::OperationFailed(format!("failed to write ASS {}: {e}", path.display()))
+        })?;
+        ass_exported = Some(path.display().to_string());
+    }
+
+    let preview: Vec<Value> = blocks
+        .iter()
+        .take(20)
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "start": us_to_secs(b.start_us),
+                "end": us_to_secs(b.end_us),
+                "text": b.text(),
+            })
+        })
+        .collect();
+
+    Ok(ToolResult::json(&json!({
+        "enabled": enabled_out,
+        "hidden": hidden_out,
+        "block_count": blocks.len(),
+        "blocks_preview": preview,
+        "srt_exported": srt_exported,
+        "ass_exported": ass_exported,
+    })))
+}
+
+pub(super) fn tool_cut_silences(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let remove_silences = opt_bool(args, "remove_silences")?.unwrap_or(true);
+    let remove_fillers = opt_bool(args, "remove_fillers")?.unwrap_or(true);
+    let min_silence_s = opt_f64(args, "min_silence_s")?.unwrap_or(0.45);
+    let pad_s = opt_f64(args, "pad_s")?.unwrap_or(0.08);
+    let enable_captions = opt_bool(args, "enable_captions")?.unwrap_or(false);
+    let keep_phrase = opt_str(args, "keep_phrase")?.map(str::to_string);
+
+    let opts = TalkingHeadCutOptions {
+        remove_silences,
+        remove_fillers,
+        min_silence_us: non_neg_secs_to_us("min_silence_s", min_silence_s)?,
+        pad_us: non_neg_secs_to_us("pad_s", pad_s)?,
+        enable_captions,
+        keep_phrase,
+    };
+
+    let (report, dur_us) = mutate_active(host, draft_token, "Cut silences", |project, _| {
+        let vad_cfg = VadConfig {
+            min_silence_us: opts.min_silence_us,
+            pad_us: opts.pad_us,
+            ..VadConfig::default()
+        };
+        let rep = plan_talking_head_cut(
+            project,
+            &opts,
+            Some(|p: &Path| analyze_file_vad(p, &vad_cfg).ok()),
+        );
+        Ok((true, (rep, project.duration_us())))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "removed_silence_s": us_to_secs(report.removed_silence_us),
+        "removed_filler_count": report.removed_filler_count,
+        "kept_segments": report.kept_segments,
+        "captions_enabled": report.captions_enabled,
+        "timeline_duration_s": us_to_secs(dur_us),
+    })))
+}
+
+pub(super) fn tool_export_video(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let raw_output = req_str(args, "output_path")?.trim();
+    if raw_output.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "output_path",
+            message: "output_path cannot be empty".to_string(),
+        });
+    }
+    let output_path = PathBuf::from(raw_output);
+    let codec_str = opt_str(args, "codec")?.unwrap_or("h264").to_ascii_lowercase();
+    let quality_str = opt_str(args, "quality")?.unwrap_or("high").to_ascii_lowercase();
+    let use_in_out = opt_bool(args, "use_in_out")?.unwrap_or(false);
+
+    let codec = match codec_str.as_str() {
+        "h264" => ExportCodec::H264,
+        "hevc" => ExportCodec::Hevc,
+        "wav" => ExportCodec::Wav,
+        other => {
+            return Err(McpToolError::InvalidArg {
+                name: "codec",
+                message: format!("unsupported codec '{other}' (use h264, hevc, or wav)"),
+            });
+        }
+    };
+
+    let quality = match quality_str.as_str() {
+        "high" => ExportQuality::High,
+        "web" => ExportQuality::Web,
+        other => {
+            return Err(McpToolError::InvalidArg {
+                name: "quality",
+                message: format!("unsupported quality '{other}' (use high or web)"),
+            });
+        }
+    };
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let cfg = ProjectExportConfig {
+        output_path: output_path.clone(),
+        codec,
+        quality,
+        use_in_out,
+        backend: ctx.decode_backend,
+    };
+
+    host.set_export_status(ExportJobStatus {
+        state: "running".to_string(),
+        progress: 0.0,
+        output_path: Some(output_path.to_string_lossy().into_owned()),
+        error: None,
+        frames_written: 0,
+        output_bytes: 0,
+    });
+
+    let report = match export_project(&ctx.project, &cfg, |p| {
+        let mut guard = host.state();
+        guard.export_status.progress = p.clamp(0.0, 1.0);
+    }) {
+        Ok(report) => {
+            host.set_export_status(ExportJobStatus {
+                state: "done".to_string(),
+                progress: 1.0,
+                output_path: Some(output_path.to_string_lossy().into_owned()),
+                error: None,
+                frames_written: report.frames_written,
+                output_bytes: report.output_bytes,
+            });
+            report
+        }
+        Err(e) => {
+            host.set_export_status(ExportJobStatus {
+                state: "error".to_string(),
+                progress: 0.0,
+                output_path: Some(output_path.to_string_lossy().into_owned()),
+                error: Some(e.to_string()),
+                frames_written: 0,
+                output_bytes: 0,
+            });
+            return Err(McpToolError::OperationFailed(format!("export failed: {e}")));
+        }
+    };
+
+    Ok(ToolResult::json(&json!({
+        "output_path": output_path.to_string_lossy(),
+        "encoder_name": report.encoder_name,
+        "frames_written": report.frames_written,
+        "output_bytes": report.output_bytes,
+        "codec": codec_str,
+        "quality": quality_str,
+    })))
+}
+
+// =============================================================================
+// Phase 6 Parity Tools (48/48 Total — 100% Editroom Parity + CollieCut Extras)
+// =============================================================================
+
+pub(super) fn tool_export_status(host: &SharedProjectHost) -> Result<ToolResult, McpToolError> {
+    let status = host.export_status();
+    Ok(ToolResult::json(&json!({
+        "state": status.state,
+        "progress": status.progress,
+        "output_path": status.output_path,
+        "error": status.error,
+        "frames_written": status.frames_written,
+        "output_bytes": status.output_bytes,
+    })))
+}
+
+pub(super) fn tool_download_media(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    const MAX_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
+    let url = req_str(args, "url")?.trim();
+    if url.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "url",
+            message: "url cannot be empty".to_string(),
+        });
+    }
+    let folder_opt = opt_str(args, "folder")?.map(str::to_string);
+
+    let local_path: PathBuf = if let Some(file_path) = url.strip_prefix("file://") {
+        let decoded = file_path.replace("%20", " ");
+        let p = PathBuf::from(decoded);
+        if !p.exists() {
+            return Err(McpToolError::OperationFailed(format!(
+                "local file '{}' does not exist",
+                p.display()
+            )));
+        }
+        p
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        let base_dir = host
+            .state()
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_downloads"))
+            .join("downloads");
+        std::fs::create_dir_all(&base_dir).map_err(|e| {
+            McpToolError::OperationFailed(format!("failed to create download dir: {e}"))
+        })?;
+        let raw_name = opt_str(args, "filename")?
+            .map(str::to_string)
+            .or_else(|| {
+                url.split('?')
+                    .next()
+                    .and_then(|u| u.rsplit('/').next())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "downloaded_media.mp4".to_string());
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dest = base_dir.join(if safe_name.is_empty() {
+            "downloaded_media.mp4".to_string()
+        } else {
+            safe_name
+        });
+
+        let resp = ureq::get(url)
+            .call()
+            .map_err(|e| McpToolError::OperationFailed(format!("download failed: {e}")))?;
+        let mut reader = resp.into_reader().take(MAX_DOWNLOAD_BYTES + 1);
+        let mut bytes = Vec::new();
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|e| McpToolError::OperationFailed(format!("read download failed: {e}")))?;
+        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+            return Err(McpToolError::OperationFailed(
+                "downloaded file exceeds 250 MiB limit".to_string(),
+            ));
+        }
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| McpToolError::OperationFailed(format!("failed to save download: {e}")))?;
+        dest
+    } else {
+        return Err(McpToolError::InvalidArg {
+            name: "url",
+            message: "url must start with http://, https://, or file://".to_string(),
+        });
+    };
+
+    let mut import_args = json!({
+        "paths": [local_path.to_string_lossy()],
+    });
+    if let Some(folder) = folder_opt {
+        import_args["folder"] = json!(folder);
+    }
+    tool_import_media(host, draft_token, &import_args)
+}
+
+pub(super) fn tool_set_title_style(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let text = opt_str(args, "text")?.map(str::to_string);
+    let font_name = opt_str(args, "font_name")?.map(str::to_string);
+    let bold = opt_bool(args, "bold")?;
+    let size = opt_f64(args, "size")?.map(|v| v as f32);
+    let color = match opt_str(args, "color")? {
+        Some(hex) => Some(parse_hex_rgba(hex).ok_or_else(|| McpToolError::InvalidArg {
+            name: "color",
+            message: format!("invalid hex color '{hex}'"),
+        })?),
+        None => None,
+    };
+    let x = opt_f64(args, "x")?.map(|v| v as f32);
+    let y = opt_f64(args, "y")?.map(|v| v as f32);
+    let animation = match opt_str(args, "animation")? {
+        Some(raw) => Some(
+            project_model::TextAnimation::from_slug(raw).ok_or_else(|| {
+                McpToolError::InvalidArg {
+                    name: "animation",
+                    message: format!(
+                        "invalid text animation '{raw}' (use none, fade_up, pop_bounce, slide_left, blur_reveal, or zoom_in)"
+                    ),
+                }
+            })?,
+        ),
+        None => None,
+    };
+
+    let updated = mutate_active(host, draft_token, "Style title", |project, _| {
+        let ok = project.set_title_style(
+            &clip_id,
+            text.clone(),
+            font_name.clone(),
+            bold,
+            size,
+            color,
+            x,
+            y,
+        );
+        if !ok {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        }
+        if let Some(anim) = animation
+            && let Some(c) = project.clip_mut(&clip_id)
+        {
+            c.text.animation = anim;
+        }
+        Ok((true, ok))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "updated": updated,
+    })))
+}
+
+pub(super) fn tool_duplicate_clip(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let mut ids = HashSet::new();
+    if let Some(single) = opt_str(args, "clip_id")? {
+        ids.insert(ClipId::from_string(single));
+    }
+    if let Some(arr) = args.get("clip_ids").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                ids.insert(ClipId::from_string(s));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err(McpToolError::MissingArg("clip_id"));
+    }
+
+    let created = mutate_active(host, draft_token, "Duplicate clip", |project, _| {
+        let linked = project.linked_clip_ids(&ids);
+        let new_ids = project.duplicate_clips(&linked);
+        if new_ids.is_empty() {
+            return Err(McpToolError::OperationFailed(
+                "no unlocked matching clips to duplicate".to_string(),
+            ));
+        }
+        Ok((true, new_ids))
+    })?;
+
+    let id_strings: Vec<&str> = created.iter().map(ClipId::as_str).collect();
+    Ok(ToolResult::json(&json!({
+        "created_clip_ids": id_strings,
+        "count": id_strings.len(),
+    })))
+}
+
+pub(super) fn tool_set_track(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let hidden = opt_bool(args, "hidden")?;
+    let muted = opt_bool(args, "muted")?;
+    let solo = opt_bool(args, "solo")?;
+    let locked = opt_bool(args, "locked")?;
+    let gain_db = opt_f64(args, "gain_db")?.map(|v| v as f32);
+
+    let raw_id = opt_str(args, "track_id")?;
+    let raw_label = opt_str(args, "track")?;
+    if raw_id.is_none() && raw_label.is_none() {
+        return Err(McpToolError::MissingArg("track_id"));
+    }
+
+    let resolved_id = mutate_active(host, draft_token, "Configure track", |project, _| {
+        let tid = if let Some(id_str) = raw_id {
+            let candidate = TrackId::from_string(id_str);
+            if project.track(&candidate).is_some() {
+                candidate
+            } else {
+                resolve_track_label_id(project, id_str)?
+            }
+        } else {
+            resolve_track_label_id(project, raw_label.unwrap_or_default())?
+        };
+        if !project.set_track_flags(&tid, hidden, muted, solo, locked, gain_db) {
+            return Err(McpToolError::OperationFailed(format!(
+                "track '{}' not found",
+                tid.as_str()
+            )));
+        }
+        Ok((true, tid))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "track_id": resolved_id.as_str(),
+        "updated": true,
+    })))
+}
+
+pub(super) fn resolve_track_label_id(project: &Project, label: &str) -> Result<TrackId, McpToolError> {
+    let trimmed = label.trim().to_ascii_uppercase();
+    if let Some(rest) = trimmed.strip_prefix('V')
+        && let Ok(n) = rest.parse::<usize>()
+        && n >= 1
+        && n <= project.video_tracks.len()
+    {
+        return Ok(project.video_tracks[n - 1].id.clone());
+    }
+    if let Some(rest) = trimmed.strip_prefix('A')
+        && let Ok(n) = rest.parse::<usize>()
+        && n >= 1
+        && n <= project.audio_tracks.len()
+    {
+        return Ok(project.audio_tracks[n - 1].id.clone());
+    }
+    Err(McpToolError::InvalidArg {
+        name: "track",
+        message: format!("unknown track '{label}' (expected V1..Vn, A1..An, or track UUID)"),
+    })
+}
+
+pub(super) fn tool_set_solid_color(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let hex = req_str(args, "color")?;
+    let color = parse_hex_rgba(hex).ok_or_else(|| McpToolError::InvalidArg {
+        name: "color",
+        message: format!("invalid hex color '{hex}' (use #RRGGBB or #RRGGBBAA)"),
+    })?;
+
+    mutate_active(host, draft_token, "Set solid color", |project, _| {
+        if !project.set_solid_color(&clip_id, color) {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        }
+        Ok((true, ()))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "color": hex,
+    })))
+}
+
+pub(super) fn tool_playback(host: &SharedProjectHost, args: &Value) -> Result<ToolResult, McpToolError> {
+    let action = req_str(args, "action")?.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "play" => {
+            host.push_playback_command(PlaybackCommand::Play);
+            Ok(ToolResult::json(&json!({
+                "action": "play",
+                "playhead_s": us_to_secs(host.playhead_us()),
+            })))
+        }
+        "pause" => {
+            host.push_playback_command(PlaybackCommand::Pause);
+            Ok(ToolResult::json(&json!({
+                "action": "pause",
+                "playhead_s": us_to_secs(host.playhead_us()),
+            })))
+        }
+        "seek" => {
+            let secs = opt_f64(args, "time")?
+                .ok_or(McpToolError::MissingArg("time"))?
+                .max(0.0);
+            let t_us = secs_to_us("time", secs)?;
+            host.push_playback_command(PlaybackCommand::Seek(t_us));
+            Ok(ToolResult::json(&json!({
+                "action": "seek",
+                "playhead_s": us_to_secs(t_us),
+            })))
+        }
+        other => Err(McpToolError::InvalidArg {
+            name: "action",
+            message: format!("unsupported playback action '{other}' (use play, pause, or seek)"),
+        }),
+    }
+}
+
+pub(super) fn tool_save_project(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let ctx = snapshot_active(host, draft_token)?;
+    let target_path = match opt_str(args, "path")? {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+        _ => host.project_path().ok_or_else(|| {
+            McpToolError::OperationFailed(
+                "no active project path; pass 'path' argument to save_project".to_string(),
+            )
+        })?,
+    };
+    save_project_file(&ctx.project, &target_path)
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to save project: {e}")))?;
+    if draft_token.is_none() {
+        host.set_project_path(Some(target_path.clone()));
+    }
+    Ok(ToolResult::json(&json!({
+        "saved": true,
+        "path": target_path.to_string_lossy(),
+    })))
+}
+
+pub(super) fn tool_delete_markers(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let delete_all = opt_bool(args, "all")?.unwrap_or(false);
+    let mut id_set = HashSet::new();
+    if let Some(arr) = args.get("marker_ids").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                id_set.insert(MarkerId::from_string(s));
+            }
+        }
+    }
+    let start_opt = opt_f64(args, "start_s")?;
+    let end_opt = opt_f64(args, "end_s")?;
+    let range_us = match (start_opt, end_opt) {
+        (Some(s), Some(e)) => Some((secs_to_us("start_s", s)?, secs_to_us("end_s", e)?)),
+        (Some(s), None) => Some((secs_to_us("start_s", s)?, Micros::MAX / 4)),
+        (None, Some(e)) => Some((0, secs_to_us("end_s", e)?)),
+        (None, None) => None,
+    };
+
+    if !delete_all && id_set.is_empty() && range_us.is_none() {
+        return Err(McpToolError::InvalidArg {
+            name: "marker_ids",
+            message: "specify marker_ids, start_s/end_s range, or all=true".to_string(),
+        });
+    }
+
+    let removed = mutate_active(host, draft_token, "Delete markers", |project, _| {
+        let count = if delete_all {
+            project.delete_markers(None, None)
+        } else {
+            let ids_arg = (!id_set.is_empty()).then_some(&id_set);
+            project.delete_markers(ids_arg, range_us)
+        };
+        Ok((count > 0, count))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "deleted_count": removed,
+    })))
+}
+
+pub(super) fn parse_hex_rgba(raw: &str) -> Option<Rgba> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some(Rgba::new(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            1.0,
+        ))
+    } else if hex.len() == 8 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+        Some(Rgba::new(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(a) / 255.0,
+        ))
+    } else {
+        None
+    }
+}
+
+// =============================================================================
+// Phase 7 Pro NLE Tools (Keyframes, WGSL Effects, Log/.cube LUT, FCPXML/EDL, Proxy)
+// =============================================================================
+
+pub(super) fn tool_set_keyframes(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let clear = opt_bool(args, "clear")?.unwrap_or(false);
+    let channel_opt = match opt_str(args, "channel")? {
+        Some(ch) => Some(match ch.trim().to_ascii_lowercase().as_str() {
+            "scale" => KeyframeChannel::Scale,
+            "x" => KeyframeChannel::X,
+            "y" => KeyframeChannel::Y,
+            "rotation" | "rotation_deg" => KeyframeChannel::RotationDeg,
+            "opacity" => KeyframeChannel::Opacity,
+            "volume" | "volume_db" => KeyframeChannel::VolumeDb,
+            other => {
+                return Err(McpToolError::InvalidArg {
+                    name: "channel",
+                    message: format!("unknown keyframe channel '{other}'"),
+                });
+            }
+        }),
+        None => None,
+    };
+
+    let mut parsed_points: Vec<(Micros, f32, EasingKind)> = Vec::new();
+    if let Some(arr) = args.get("points").and_then(Value::as_array) {
+        for item in arr {
+            let t_s = item
+                .get("time_s")
+                .and_then(Value::as_f64)
+                .ok_or(McpToolError::MissingArg("points[].time_s"))?;
+            let val = item
+                .get("value")
+                .and_then(Value::as_f64)
+                .ok_or(McpToolError::MissingArg("points[].value"))? as f32;
+            let easing = match item
+                .get("easing")
+                .and_then(Value::as_str)
+                .unwrap_or("ease_in_out")
+            {
+                "linear" => EasingKind::Linear,
+                "hold" => EasingKind::Hold,
+                "ease_in" => EasingKind::EaseIn,
+                "ease_out" => EasingKind::EaseOut,
+                _ => EasingKind::EaseInOut,
+            };
+            parsed_points.push((secs_to_us("time_s", t_s)?, val, easing));
+        }
+    }
+
+    let count = mutate_active(host, draft_token, "Set keyframes", |project, _| {
+        let Some(clip) = project.clip_mut(&clip_id) else {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        };
+        if clear {
+            if let Some(ch) = channel_opt {
+                if let Some(kf) = clip.keyframes.as_mut() {
+                    kf.track_mut(ch).points.clear();
+                    if kf.is_empty() {
+                        clip.keyframes = None;
+                    }
+                }
+            } else {
+                clip.keyframes = None;
+            }
+            return Ok((true, 0usize));
+        }
+        let ch = channel_opt.ok_or(McpToolError::MissingArg("channel"))?;
+        let kf = clip.keyframes.get_or_insert_with(ClipKeyframes::default);
+        let track = kf.track_mut(ch);
+        for &(t_us, val, easing) in &parsed_points {
+            track.set_point(t_us, val, easing);
+        }
+        Ok((true, track.points.len()))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "point_count": count,
+    })))
+}
+
+pub(super) fn tool_set_effects(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let clear = opt_bool(args, "clear")?.unwrap_or(false);
+    let rotation_deg = opt_f64(args, "rotation_deg")?.map(|v| v as f32);
+    let vignette = opt_f64(args, "vignette")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let film_grain = opt_f64(args, "film_grain")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let bloom = opt_f64(args, "bloom")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let chromatic_aberration =
+        opt_f64(args, "chromatic_aberration")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let glitch = opt_f64(args, "glitch")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let light_leak = opt_f64(args, "light_leak")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let camera_shake = opt_f64(args, "camera_shake")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let vhs = opt_f64(args, "vhs")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let blur_radius = opt_f64(args, "blur_radius")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let corner_radius = opt_f64(args, "corner_radius")?.map(|v| (v as f32).clamp(0.0, 0.5));
+    let chroma_enabled = opt_bool(args, "chroma_key_enabled")?;
+    let chroma_color = match opt_str(args, "chroma_key_color")? {
+        Some(hex) => Some(parse_hex_rgba(hex).ok_or_else(|| McpToolError::InvalidArg {
+            name: "chroma_key_color",
+            message: format!("invalid hex color '{hex}'"),
+        })?),
+        None => None,
+    };
+    let chroma_tol = opt_f64(args, "chroma_key_tolerance")?.map(|v| (v as f32).clamp(0.02, 0.8));
+    let chroma_soft = opt_f64(args, "chroma_key_softness")?.map(|v| (v as f32).clamp(0.01, 0.4));
+
+    // Support multi-region `delogos: [{ x, y, w, h, feather?, mode? }, ...]` (up to 4 simultaneous
+    // GPU watermark removal boxes per clip).
+    let delogos_list: Option<Vec<DelogoRegion>> = match args.get("delogos") {
+        Some(Value::Array(arr)) => {
+            let mut regions = Vec::with_capacity(arr.len().min(4));
+            for item in arr.iter().take(4) {
+                let Some(obj) = item.as_object() else {
+                    return Err(McpToolError::InvalidArg {
+                        name: "delogos",
+                        message: "each element of 'delogos' must be an object".to_string(),
+                    });
+                };
+                let mut reg = DelogoRegion::default();
+                if let Some(v) = obj.get("x").and_then(Value::as_f64) {
+                    reg.x = (v as f32).clamp(0.0, 0.995);
+                }
+                if let Some(v) = obj.get("y").and_then(Value::as_f64) {
+                    reg.y = (v as f32).clamp(0.0, 0.995);
+                }
+                if let Some(v) = obj.get("w").and_then(Value::as_f64) {
+                    reg.w = (v as f32).clamp(0.004, 1.0);
+                }
+                if let Some(v) = obj.get("h").and_then(Value::as_f64) {
+                    reg.h = (v as f32).clamp(0.004, 1.0);
+                }
+                if let Some(v) = obj.get("feather").and_then(Value::as_f64) {
+                    reg.feather = (v as f32).clamp(0.001, 0.08);
+                }
+                if let Some(m) = obj.get("mode").and_then(Value::as_str) {
+                    reg.mode = DelogoMode::from_name(m);
+                }
+                regions.push(reg);
+            }
+            Some(regions)
+        }
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(McpToolError::InvalidArg {
+                name: "delogos",
+                message: "'delogos' must be an array of delogo region objects".to_string(),
+            });
+        }
+    };
+
+    // Support both nested `delogo: { enabled, x, y, w, h, feather, mode }` and flat `delogo_*` args.
+    let delogo_obj = args.get("delogo").and_then(Value::as_object);
+    let delogo_enabled = delogo_obj
+        .and_then(|o| o.get("enabled").and_then(Value::as_bool))
+        .or(opt_bool(args, "delogo_enabled")?);
+    let delogo_x = delogo_obj
+        .and_then(|o| o.get("x").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_x")?)
+        .map(|v| (v as f32).clamp(0.0, 0.995));
+    let delogo_y = delogo_obj
+        .and_then(|o| o.get("y").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_y")?)
+        .map(|v| (v as f32).clamp(0.0, 0.995));
+    let delogo_w = delogo_obj
+        .and_then(|o| o.get("w").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_w")?)
+        .map(|v| (v as f32).clamp(0.004, 1.0));
+    let delogo_h = delogo_obj
+        .and_then(|o| o.get("h").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_h")?)
+        .map(|v| (v as f32).clamp(0.004, 1.0));
+    let delogo_feather = delogo_obj
+        .and_then(|o| o.get("feather").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_feather")?)
+        .map(|v| (v as f32).clamp(0.001, 0.08));
+    let delogo_mode = delogo_obj
+        .and_then(|o| o.get("mode").and_then(Value::as_str))
+        .or(opt_str(args, "delogo_mode")?)
+        .map(DelogoMode::from_name);
+    let has_delogo_geom = delogo_x.is_some()
+        || delogo_y.is_some()
+        || delogo_w.is_some()
+        || delogo_h.is_some()
+        || delogo_feather.is_some()
+        || delogo_mode.is_some();
+
+    let delogo_count = mutate_active(host, draft_token, "Set GPU effects", |project, _| {
+        let Some(clip) = project.clip_mut(&clip_id) else {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        };
+        if clear {
+            clip.effects = None;
+            return Ok((true, 0usize));
+        }
+        let fx = clip.effects.get_or_insert_with(ClipEffects::default);
+        if let Some(v) = rotation_deg {
+            fx.rotation_deg = v;
+        }
+        if let Some(v) = vignette {
+            fx.vignette = v;
+        }
+        if let Some(v) = film_grain {
+            fx.film_grain = v;
+        }
+        if let Some(v) = bloom {
+            fx.bloom = v;
+        }
+        if let Some(v) = chromatic_aberration {
+            fx.chromatic_aberration = v;
+        }
+        if let Some(v) = glitch {
+            fx.glitch = v;
+        }
+        if let Some(v) = light_leak {
+            fx.light_leak = v;
+        }
+        if let Some(v) = camera_shake {
+            fx.camera_shake = v;
+        }
+        if let Some(v) = vhs {
+            fx.vhs = v;
+        }
+        if let Some(v) = blur_radius {
+            fx.blur_radius = v;
+        }
+        if let Some(v) = corner_radius {
+            fx.corner_radius = v;
+        }
+        if let Some(v) = chroma_enabled {
+            fx.chroma_key_enabled = v;
+        }
+        if let Some(c) = chroma_color {
+            fx.chroma_key_color = c;
+        }
+        if let Some(v) = chroma_tol {
+            fx.chroma_key_tolerance = v;
+        }
+        if let Some(v) = chroma_soft {
+            fx.chroma_key_softness = v;
+        }
+        if let Some(ref regions) = delogos_list {
+            fx.set_delogos(regions);
+        } else if delogo_enabled == Some(false) {
+            fx.set_delogos(&[]);
+        } else if delogo_enabled == Some(true) || has_delogo_geom {
+            let region = fx.delogo.get_or_insert_with(DelogoRegion::default);
+            if let Some(v) = delogo_x {
+                region.x = v;
+            }
+            if let Some(v) = delogo_y {
+                region.y = v;
+            }
+            if let Some(v) = delogo_w {
+                region.w = v;
+            }
+            if let Some(v) = delogo_h {
+                region.h = v;
+            }
+            if let Some(v) = delogo_feather {
+                region.feather = v;
+            }
+            if let Some(m) = delogo_mode {
+                region.mode = m;
+            }
+        }
+        let count = fx.all_delogos().len();
+        if fx.is_identity() {
+            clip.effects = None;
+        }
+        Ok((true, count))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "updated": true,
+        "delogo_count": delogo_count,
+    })))
+}
+
+pub(super) fn tool_set_lut(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
+    let clear = opt_bool(args, "clear")?.unwrap_or(false);
+    let log_profile = opt_str(args, "log_profile")?.map(LogProfile::from_name);
+    let custom_lut_path = opt_str(args, "custom_lut_path")?.map(|s| s.trim().to_string());
+    let lut_intensity = opt_f64(args, "lut_intensity")?.map(|v| (v as f32).clamp(0.0, 1.0));
+
+    if let Some(ref p) = custom_lut_path
+        && !p.is_empty()
+    {
+        gpu_compositor::load_cube_lut_file(Path::new(p)).map_err(|e| {
+            McpToolError::InvalidArg {
+                name: "custom_lut_path",
+                message: e,
+            }
+        })?;
+    }
+
+    mutate_active(host, draft_token, "Set LUT / Log profile", |project, _| {
+        let Some(clip) = project.clip_mut(&clip_id) else {
+            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+        };
+        if clear {
+            clip.color_pipeline = None;
+            return Ok((true, ()));
+        }
+        let cp = clip.color_pipeline.get_or_insert_with(ColorPipeline::default);
+        if let Some(lp) = log_profile {
+            cp.log_profile = lp;
+        }
+        if let Some(ref p) = custom_lut_path {
+            cp.custom_lut_path = (!p.is_empty()).then(|| p.clone());
+        }
+        if let Some(intensity) = lut_intensity {
+            cp.lut_intensity = intensity;
+        }
+        if cp.is_identity() {
+            clip.color_pipeline = None;
+        }
+        Ok((true, ()))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "clip_id": clip_id.as_str(),
+        "updated": true,
+    })))
+}
+
+pub(super) fn tool_export_interchange(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let fmt = req_str(args, "format")?.trim().to_ascii_lowercase();
+    let out_raw = req_str(args, "output_path")?.trim();
+    if out_raw.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "output_path",
+            message: "output_path cannot be empty".to_string(),
+        });
+    }
+    let ctx = snapshot_active(host, draft_token)?;
+    let content = match fmt.as_str() {
+        "fcpxml" => export_fcpxml(&ctx.project),
+        "edl" => export_edl(&ctx.project),
+        other => {
+            return Err(McpToolError::InvalidArg {
+                name: "format",
+                message: format!("unsupported interchange format '{other}' (use fcpxml or edl)"),
+            });
+        }
+    };
+    let out_path = PathBuf::from(out_raw);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&out_path, content.as_bytes())
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to write {fmt}: {e}")))?;
+
+    Ok(ToolResult::json(&json!({
+        "format": fmt,
+        "output_path": out_path.to_string_lossy(),
+        "bytes": content.len(),
+    })))
+}
+
+pub(super) fn tool_generate_proxies(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let ctx = snapshot_active(host, draft_token)?;
+    let filter_ids: Option<HashSet<String>> = args
+        .get("asset_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        });
+
+    let proxy_dir = host.state().cache_dir.as_ref().map(|d| d.join("proxies"));
+    let mut generated = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+
+    for asset in &ctx.project.assets {
+        if asset.kind != MediaKind::Video {
+            continue;
+        }
+        if let Some(ref set) = filter_ids
+            && !set.contains(asset.id.as_str())
+        {
+            continue;
+        }
+        if !needs_proxy(asset.width, asset.height) {
+            skipped.push(json!({
+                "asset_id": asset.id.as_str(),
+                "reason": "already <= 720p",
+            }));
+            continue;
+        }
+        match generate_720p_proxy(Path::new(&asset.path), proxy_dir.as_deref()) {
+            Ok(proxy_path) => generated.push(json!({
+                "asset_id": asset.id.as_str(),
+                "proxy_path": proxy_path.to_string_lossy(),
+            })),
+            Err(e) => errors.push(json!({
+                "asset_id": asset.id.as_str(),
+                "error": e.to_string(),
+            })),
+        }
+    }
+
+    Ok(ToolResult::json(&json!({
+        "generated": generated,
+        "skipped": skipped,
+        "errors": errors,
+    })))
+}
+
+// =============================================================================
+// Phase 8 AI-Native Platform Tools (Visual Critique, Auto-Reframe, Multi-Agent Studio)
+// =============================================================================
+
+pub(super) fn parse_aspect_arg(raw: &str) -> Result<AspectPreset, McpToolError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "9:16" | "vertical" | "portrait" => Ok(AspectPreset::Vertical9x16),
+        "16:9" | "widescreen" | "landscape" | "horizontal" => Ok(AspectPreset::Widescreen16x9),
+        "1:1" | "square" => Ok(AspectPreset::Square1x1),
+        "4:5" => Ok(AspectPreset::Portrait4x5),
+        other => Err(McpToolError::InvalidArg {
+            name: "aspect",
+            message: format!("unsupported aspect '{other}' (use 9:16, 16:9, 1:1, or 4:5)"),
+        }),
+    }
+}
+
+pub(super) fn tool_visual_critique(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let auto_fix = opt_bool(args, "auto_fix")?.unwrap_or(false);
+    let samples = args
+        .get("samples")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(6)
+        .clamp(1, 16);
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let mut pcm_map: HashMap<AssetId, Arc<Vec<f32>>> = HashMap::new();
+    for ac in ctx.project.audible_audio_clips() {
+        if pcm_map.contains_key(&ac.asset_id) {
+            continue;
+        }
+        if let Some(asset) = ctx.project.asset(&ac.asset_id)
+            && let Ok(pcm) = decode_audio_48k_stereo(Path::new(&asset.path))
+        {
+            pcm_map.insert(ac.asset_id.clone(), Arc::new(pcm));
+        }
+    }
+    let pcm_opt = (!pcm_map.is_empty()).then_some(&pcm_map);
+    let before = audit_project_visual_and_audio(&ctx.project, pcm_opt, ctx.decode_backend, samples)
+        .map_err(|e| McpToolError::OperationFailed(format!("visual critique failed: {e}")))?;
+
+    if !auto_fix || before.issues.is_empty() {
+        return Ok(ToolResult::json(&json!({
+            "score": before.score,
+            "sampled_frames": before.sampled_frames,
+            "integrated_lufs": before.integrated_lufs,
+            "issues": before.issues,
+            "summary": before.summary,
+            "auto_fixed": false,
+        })));
+    }
+
+    let repairs = mutate_active(host, draft_token, "Visual self-critique repair", |project, _| {
+        let actions = apply_self_critique_fixes(project, &before, pcm_opt);
+        Ok((!actions.is_empty(), actions))
+    })?;
+
+    let after_ctx = snapshot_active(host, draft_token)?;
+    let after =
+        audit_project_visual_and_audio(&after_ctx.project, pcm_opt, after_ctx.decode_backend, samples)
+            .unwrap_or_else(|_| before.clone());
+
+    Ok(ToolResult::json(&json!({
+        "score_before": before.score,
+        "score_after": after.score,
+        "repairs": repairs,
+        "issues_remaining": after.issues,
+        "summary": after.summary,
+        "auto_fixed": !repairs.is_empty(),
+    })))
+}
+
+pub(super) fn tool_auto_reframe(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let aspect = parse_aspect_arg(req_str(args, "aspect")?)?;
+    let track_subject = opt_bool(args, "track_subject")?.unwrap_or(true);
+    let backend = host.state().decode_backend;
+
+    let report = mutate_active(host, draft_token, "Smart Auto-Reframe", |project, _| {
+        let rep = auto_reframe_project(project, aspect, track_subject, backend);
+        Ok((true, rep))
+    })?;
+
+    Ok(ToolResult::json(&json!({
+        "target_width": report.target_width,
+        "target_height": report.target_height,
+        "reframed_clip_count": report.reframed_clips.len(),
+        "total_keyframes_created": report.total_keyframes_created,
+        "titles_adjusted": report.titles_adjusted,
+        "captions_adjusted": report.captions_adjusted,
+    })))
+}
+
+pub(super) fn tool_multi_agent_studio(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let brief = opt_str(args, "brief")?.unwrap_or("").to_string();
+    let target_aspect = opt_str(args, "aspect")?.map(parse_aspect_arg).transpose()?;
+    let auto_fix = opt_bool(args, "auto_fix")?.unwrap_or(true);
+    let ctx = snapshot_active(host, draft_token)?;
+    let presence_host = draft_token.is_none().then_some(host);
+
+    // Run outside the host mutex so each specialist emits live AgentPresence cursors without deadlock.
+    let mut working = (*ctx.project).clone();
+    let report = crate::studio::run_multi_agent_studio(
+        &mut working,
+        &brief,
+        target_aspect,
+        auto_fix,
+        ctx.decode_backend,
+        presence_host,
+    );
+
+    if report.changed {
+        mutate_active(host, draft_token, "Multi-Agent Studio", |project, _| {
+            *project = working.clone();
+            Ok((true, ()))
+        })?;
+    }
+
+    Ok(ToolResult::json(&json!({
+        "changed": report.changed,
+        "critique_before": report.critique_before,
+        "critique_after": report.critique_after,
+        "steps": report.steps,
+        "summary_en": report.summary_en,
+        "summary_zh": report.summary_zh,
+    })))
+}
+
+// =============================================================================
+// Explicit Draft Session Tools
+// =============================================================================
+
+pub(super) fn tool_begin_draft(host: &SharedProjectHost, args: &Value) -> Result<ToolResult, McpToolError> {
+    let token_opt = opt_str(args, "token")?.map(str::to_string);
+    let mut guard = host.state();
+    let live = Arc::clone(guard.history.current());
+    let base_rev = guard.history.current_revision();
+    let token = guard.drafts.begin_draft(token_opt, &live, base_rev);
+
+    Ok(ToolResult::json(&json!({
+        "draft_token": token,
+        "base_revision": base_rev,
+    })))
+}
+
+pub(super) fn tool_commit_draft(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let token = opt_str(args, "token")?
+        .or(draft_token)
+        .ok_or(McpToolError::MissingArg("token"))?
+        .to_string();
+    let label = opt_str(args, "label")?.unwrap_or("MCP draft").to_string();
+
+    let mut guard = host.state();
+    let HostState {
+        history, drafts, ..
+    } = &mut *guard;
+    let changed = drafts.commit_draft(&token, history, &label)?;
+    let rev = history.current_revision();
+
+    Ok(ToolResult::json(&json!({
+        "draft_token": token,
+        "committed": true,
+        "changed": changed,
+        "revision": rev,
+    })))
+}
+
+pub(super) fn tool_discard_draft(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let token = opt_str(args, "token")?
+        .or(draft_token)
+        .ok_or(McpToolError::MissingArg("token"))?
+        .to_string();
+    let discarded = host.discard_draft(&token);
+
+    Ok(ToolResult::json(&json!({
+        "draft_token": token,
+        "discarded": discarded,
+    })))
+}
+
+pub(super) fn tool_generate_tts(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let text = req_str(args, "text")?.trim().to_string();
+    if text.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "text",
+            message: "voiceover text cannot be empty".to_string(),
+        });
+    }
+    let voice = opt_str(args, "voice")?.unwrap_or("auto").trim().to_string();
+    let speed = opt_f64(args, "speed")?.unwrap_or(1.0).clamp(0.5, 2.0) as f32;
+    let provider_str = opt_str(args, "provider")?
+        .unwrap_or("local_system")
+        .trim()
+        .to_ascii_lowercase();
+    let provider = match provider_str.as_str() {
+        "local" | "local_system" | "system" => TtsProvider::LocalSystem,
+        "edge" | "edge_neural" | "edge_tts" => TtsProvider::EdgeNeural,
+        "aliyun" | "aliyun_dashscope" | "dashscope" | "cosyvoice" => TtsProvider::AliyunDashScope,
+        "local_neural" | "kokoro" | "sherpa" | "piper" => TtsProvider::LocalNeural,
+        "openai_compat" | "openai" | "cloud" => TtsProvider::OpenAiCompat,
+        "custom" | "custom_plugin" | "plugin" => TtsProvider::CustomPlugin,
+        other => {
+            return Err(McpToolError::InvalidArg {
+                name: "provider",
+                message: format!(
+                    "unsupported provider '{other}' (use 'edge_neural', 'aliyun_dashscope', 'local_neural', 'openai_compat', 'local_system', or 'custom_plugin')"
+                ),
+            });
+        }
+    };
+    let plugin_id = opt_str(args, "plugin_id")?.map(str::to_string);
+    let instruct = opt_str(args, "instruct")?.map(str::to_string);
+    let reference_audio = opt_str(args, "reference_audio")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let start_override_us = match opt_f64(args, "start")? {
+        Some(s) => Some(non_neg_secs_to_us("start", s)?),
+        None => None,
+    };
+    let track_spec = opt_str(args, "track")?.map(str::to_string);
+    let enable_captions = opt_bool(args, "enable_captions")?.unwrap_or(true);
+    let duck_bgm = opt_bool(args, "duck_bgm")?.unwrap_or(true);
+    let cloud_base_url = opt_str(args, "base_url")?.map(str::to_string);
+    let cloud_api_key = opt_str(args, "api_key")?.map(str::to_string);
+    let cloud_model = opt_str(args, "model")?.map(str::to_string);
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let output_path = match ctx.cache_dir.as_ref() {
+        Some(dir) => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            dir.join("tts").join(format!("tts_{ts}.wav"))
+        }
+        None => default_tts_output_path(&text),
+    };
+
+    let req = TtsRequest {
+        text,
+        provider,
+        voice,
+        speed,
+        output_path,
+        cloud_base_url,
+        cloud_api_key,
+        cloud_model,
+        plugin_id,
+        instruct,
+        reference_audio,
+    };
+    let tts_out =
+        synthesize_tts(&req).map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
+    let probed = probe_media(&tts_out.path)
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to probe TTS wav: {e}")))?;
+
+    let out = mutate_active(host, draft_token, "Generate TTS voiceover", |project, playhead_us| {
+        let start_us = start_override_us.unwrap_or(playhead_us.max(0));
+        let target_track = if let Some(ref spec) = track_spec {
+            resolve_track(project, spec, TrackKind::Audio, true)?
+        } else {
+            // Find an unlocked audio track with no overlap at [start_us, start_us + dur],
+            // or append a new audio track so we never overwrite existing dialogue/BGM.
+            let end_us = start_us.saturating_add(tts_out.duration_us.max(1));
+            let free = project
+                .audio_tracks
+                .iter()
+                .find(|t| {
+                    !t.locked
+                        && !project.clips.iter().any(|c| {
+                            c.track_id == t.id
+                                && c.start_us < end_us
+                                && c.end_us() > start_us
+                        })
+                })
+                .map(|t| t.id.clone());
+            match free {
+                Some(tid) => tid,
+                None => project.add_track(TrackKind::Audio),
+            }
+        };
+
+        let name = tts_out
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "voiceover.wav".to_string());
+        let asset = MediaAsset {
+            id: AssetId::new(),
+            path: tts_out.path.to_string_lossy().into_owned(),
+            relative_path: None,
+            name,
+            kind: probed.kind,
+            duration_us: tts_out.duration_us.max(probed.duration_us),
+            width: probed.width,
+            height: probed.height,
+            fps: probed.fps,
+            has_audio: true,
+        };
+        let asset_id = asset.id.clone();
+        project.assets.push(asset);
+        project.set_asset_transcript(asset_id.clone(), tts_out.transcript.clone());
+
+        let inserted = project.insert_asset_at(&asset_id, Some(&target_track), start_us);
+        let clip_id = inserted.first().cloned().ok_or_else(|| {
+            McpToolError::OperationFailed("failed to place generated TTS clip on timeline".into())
+        })?;
+
+        if enable_captions {
+            if project.captions.is_none() {
+                project.enable_captions(None);
+            }
+            if let Some(cap) = project.captions.as_mut() {
+                cap.style.y = if project.width < project.height {
+                    0.76
+                } else {
+                    0.84
+                };
+            }
+        }
+        let ducked = if duck_bgm {
+            apply_dialogue_ducking(project, -9.0)
+        } else {
+            0
+        };
+
+        Ok((
+            true,
+            json!({
+                "asset_id": asset_id.as_str(),
+                "clip_id": clip_id.as_str(),
+                "path": tts_out.path.to_string_lossy(),
+                "duration": us_to_secs(tts_out.duration_us),
+                "track": track_label(project, &target_track),
+                "start": us_to_secs(start_us),
+                "voice": tts_out.voice_used,
+                "word_count": tts_out.transcript.words.len(),
+                "captions_enabled": project.captions.is_some(),
+                "ducked_bgm_clips": ducked,
+            }),
+        ))
+    })?;
+
+    Ok(ToolResult::json(&out))
+}
+
+pub(super) fn tool_list_plugins(args: &Value) -> Result<ToolResult, McpToolError> {
+    let category = match opt_str(args, "category")? {
+        None => None,
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "tts" => Some(PluginCategory::Tts),
+            "delogo" | "watermark" => Some(PluginCategory::Delogo),
+            "media_search" | "media" | "stock" => Some(PluginCategory::MediaSearch),
+            "audio_separate" | "vocals" | "denoise" => Some(PluginCategory::AudioSeparate),
+            "motion_render" | "motion" | "remotion" => Some(PluginCategory::MotionRender),
+            other => {
+                return Err(McpToolError::InvalidArg {
+                    name: "category",
+                    message: format!("expected 'tts' or 'delogo', got '{other}'"),
+                });
+            }
+        },
+    };
+    let plugins = match category {
+        Some(cat) => plugins_by_category(cat),
+        None => all_plugins(),
+    };
+    let dir = default_plugins_dir();
+    Ok(ToolResult::json(&json!({
+        "plugins_dir": dir.to_string_lossy(),
+        "count": plugins.len(),
+        "plugins": plugins,
+    })))
+}
+
+pub(super) fn tool_apply_storyboard(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let (spec, base_dir): (StoryboardSpec, Option<PathBuf>) =
+        if let Some(path_str) = opt_str(args, "storyboard_path")? {
+            let p = PathBuf::from(path_str);
+            let raw = std::fs::read_to_string(&p).map_err(|e| {
+                McpToolError::OperationFailed(format!(
+                    "failed to read storyboard '{}': {e}",
+                    p.display()
+                ))
+            })?;
+            let parsed: StoryboardSpec = serde_json::from_str(&raw).map_err(|e| {
+                McpToolError::InvalidArg {
+                    name: "storyboard_path",
+                    message: format!("invalid storyboard JSON in '{}': {e}", p.display()),
+                }
+            })?;
+            let dir = p.parent().map(Path::to_path_buf);
+            (parsed, dir)
+        } else if let Some(obj) = args.get("storyboard").filter(|v| !v.is_null()) {
+            let parsed: StoryboardSpec = serde_json::from_value(obj.clone()).map_err(|e| {
+                McpToolError::InvalidArg {
+                    name: "storyboard",
+                    message: format!("invalid storyboard JSON: {e}"),
+                }
+            })?;
+            (parsed, None)
+        } else {
+            return Err(McpToolError::MissingArg("storyboard or storyboard_path"));
+        };
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let tts_cache_dir = ctx.cache_dir.map(|d| d.join("tts"));
+
+    let report = mutate_active(host, draft_token, "Apply storyboard", |project, _| {
+        let rep = compile_storyboard_into_project(
+            project,
+            &spec,
+            base_dir.as_deref(),
+            tts_cache_dir.as_deref(),
+        )
+        .map_err(McpToolError::OperationFailed)?;
+        Ok((true, rep))
+    })?;
+
+    let report_val = serde_json::to_value(&report)
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to serialize report: {e}")))?;
+    Ok(ToolResult::json(&report_val))
+}
+
+pub(super) fn tool_inspect_at(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let time_s = req_f64(args, "time_s")?;
+    let render_frame = opt_bool(args, "render_frame")?.unwrap_or(false);
+    let ctx = snapshot_active(host, draft_token)?;
+    let mut info = crate::surgical::inspect_project_at(&ctx.project, time_s);
+
+    if render_frame {
+        let time_us = (time_s.max(0.0) * (MICROS_PER_SEC as f64)).round() as Micros;
+        let out_w = ctx.project.width.clamp(160, 1280);
+        let out_h = ((u64::from(out_w) * u64::from(ctx.project.height.max(1)))
+            / u64::from(ctx.project.width.max(1)))
+        .clamp(90, 1280) as u32;
+        let mut pool = TimelineDecoderPool::new(DecodeBackend::Auto);
+        let mut compositor = GpuCompositor::new_headless()
+            .map_err(|e| McpToolError::OperationFailed(format!("GPU init failed: {e}")))?;
+        let resolved = pool
+            .resolve_frame_at(&ctx.project, time_us, out_w, out_h, true)
+            .map_err(|e| McpToolError::OperationFailed(format!("frame resolve failed: {e}")))?;
+        let rgba = render_resolved_offscreen_rgba(&mut compositor, out_w, out_h, &resolved)
+            .map_err(|e| McpToolError::OperationFailed(format!("GPU render failed: {e}")))?;
+        let mut rgb = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        let mut jpeg = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, FRAME_JPEG_QUALITY);
+        encoder
+            .encode(&rgb, out_w, out_h, ColorType::Rgb8.into())
+            .map_err(|e| McpToolError::OperationFailed(format!("JPEG encode failed: {e}")))?;
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("rendered_frame_width".into(), json!(out_w));
+            obj.insert("rendered_frame_height".into(), json!(out_h));
+        }
+        return Ok(ToolResult {
+            content: vec![
+                ToolContent::Text(serde_json::to_string_pretty(&info).unwrap_or_default()),
+                ToolContent::Image {
+                    mime_type: "image/jpeg".to_string(),
+                    base64: crate::encode_base64(&jpeg),
+                },
+            ],
+            is_error: false,
+        });
+    }
+
+    Ok(ToolResult::json(&info))
+}
+
+pub(super) fn tool_patch_clip(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let patch: crate::surgical::ClipPatchSpec = serde_json::from_value(args.clone())
+        .map_err(|e| McpToolError::InvalidArg {
+            name: "patch_clip",
+            message: format!("invalid clip patch payload: {e}"),
+        })?;
+
+    let res = mutate_active(host, draft_token, "Patch clip", |project, _| {
+        let out = crate::surgical::apply_clip_patch(project, &patch)
+            .map_err(McpToolError::OperationFailed)?;
+        Ok((true, out))
+    })?;
+
+    // Seek any open live CollieCut GUI playhead straight to the modified timestamp.
+    if draft_token.is_none() {
+        host.push_playback_command(PlaybackCommand::Seek(res.seek_us));
+    }
+
+    let val = serde_json::to_value(&res)
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to serialize patch result: {e}")))?;
+    Ok(ToolResult::json(&val))
+}
+
+pub(super) fn tool_preview_range(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let start_s = req_f64(args, "start_s")?;
+    let end_s = req_f64(args, "end_s")?;
+    let output_path = PathBuf::from(req_str(args, "output_path")?);
+    let quality = match opt_str(args, "quality")?.unwrap_or("web") {
+        "high" => ExportQuality::High,
+        _ => ExportQuality::Web,
+    };
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let start_us = (start_s.max(0.0) * (MICROS_PER_SEC as f64)).round() as Micros;
+    let end_us = (end_s.max(0.0) * (MICROS_PER_SEC as f64)).round() as Micros;
+    let cfg = ProjectExportConfig {
+        output_path: output_path.clone(),
+        codec: ExportCodec::H264,
+        quality,
+        use_in_out: false,
+        backend: DecodeBackend::Auto,
+    };
+    let report = timeline_engine::export_project_range(&ctx.project, start_us, end_us, &cfg, |_| {})
+        .map_err(|e| McpToolError::OperationFailed(format!("preview_range export failed: {e}")))?;
+
+    Ok(ToolResult::json(&json!({
+        "output_path": output_path.to_string_lossy(),
+        "start_s": start_s,
+        "end_s": end_s,
+        "duration_s": (end_us.saturating_sub(start_us) as f64) / (MICROS_PER_SEC as f64),
+        "frames": report.frames_written,
+        "bytes": report.output_bytes,
+    })))
+}

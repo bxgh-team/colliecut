@@ -55,6 +55,12 @@ pub struct StoryboardSpec {
     /// Global 35mm film grain strength `[0.0..1.0]` applied to all shots unless overridden per shot.
     #[serde(default)]
     pub film_grain: Option<f32>,
+    /// Global dreamy highlight bloom `[0.0..1.0]` applied to all shots unless overridden per shot.
+    #[serde(default)]
+    pub bloom: Option<f32>,
+    /// Global warm analog lens light leak `[0.0..1.0]` applied to all shots unless overridden per shot.
+    #[serde(default)]
+    pub light_leak: Option<f32>,
     /// Global fade-in from black at timeline start (seconds).
     #[serde(default)]
     pub fade_in: Option<f64>,
@@ -315,6 +321,18 @@ pub struct StoryboardShot {
     #[serde(default)]
     pub film_grain: Option<f32>,
     #[serde(default)]
+    pub bloom: Option<f32>,
+    #[serde(default)]
+    pub chromatic_aberration: Option<f32>,
+    #[serde(default)]
+    pub glitch: Option<f32>,
+    #[serde(default)]
+    pub light_leak: Option<f32>,
+    #[serde(default)]
+    pub camera_shake: Option<f32>,
+    #[serde(default)]
+    pub vhs: Option<f32>,
+    #[serde(default)]
     pub corner_radius: Option<f32>,
     #[serde(default)]
     pub blur_radius: Option<f32>,
@@ -463,6 +481,8 @@ pub struct StoryboardTitle {
     pub bold: Option<bool>,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub animation: Option<String>,
 }
 
 /// Independent timed subtitle/lyric track loaded from `.srt` or `.lrc`.
@@ -479,6 +499,8 @@ pub struct StoryboardSubtitles {
     pub color: Option<String>,
     #[serde(default)]
     pub bold: Option<bool>,
+    #[serde(default)]
+    pub animation: Option<String>,
     #[serde(default = "default_sub_fade")]
     pub fade_in: f64,
     #[serde(default = "default_sub_fade")]
@@ -513,6 +535,8 @@ pub struct StoryboardTitleCard {
     pub color: Option<String>,
     #[serde(default)]
     pub subtitle_color: Option<String>,
+    #[serde(default)]
+    pub animation: Option<String>,
     #[serde(default = "default_title_card_fade")]
     pub fade_in: f64,
     #[serde(default = "default_title_card_fade")]
@@ -1534,6 +1558,24 @@ pub fn compile_storyboard_into_project(
                 if let Some(v) = shot.film_grain.or(spec.film_grain) {
                     fx.film_grain = v.clamp(0.0, 1.0);
                 }
+                if let Some(v) = shot.bloom.or(spec.bloom) {
+                    fx.bloom = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = shot.chromatic_aberration {
+                    fx.chromatic_aberration = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = shot.glitch {
+                    fx.glitch = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = shot.light_leak.or(spec.light_leak) {
+                    fx.light_leak = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = shot.camera_shake {
+                    fx.camera_shake = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = shot.vhs {
+                    fx.vhs = v.clamp(0.0, 1.0);
+                }
                 if let Some(v) = shot.corner_radius {
                     fx.corner_radius = v.clamp(0.0, 0.5);
                 }
@@ -1673,6 +1715,11 @@ pub fn compile_storyboard_into_project(
                     && let Some(rgba) = parse_hex_color(hex)
                 {
                     tc.text.color = rgba;
+                }
+                if let Some(ref anim_raw) = title.animation
+                    && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
+                {
+                    tc.text.animation = anim;
                 }
                 tc.fade_in_us = 200_000.min(beat_dur_us / 4);
                 tc.fade_out_us = 200_000.min(beat_dur_us / 4);
@@ -1899,6 +1946,11 @@ pub fn compile_storyboard_into_project(
                     tc.text.y = sub_y;
                     tc.text.bold = sub_bold;
                     tc.text.color = sub_color;
+                    if let Some(ref anim_raw) = sub_cfg.animation
+                        && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
+                    {
+                        tc.text.animation = anim;
+                    }
                     tc.fade_in_us = sub_fade_in.min(dur_us / 3);
                     tc.fade_out_us = sub_fade_out.min(dur_us / 3);
                     tc.clamp_fades();
@@ -1950,6 +2002,11 @@ pub fn compile_storyboard_into_project(
                 tc.text.y = cy;
                 tc.text.bold = card.bold.unwrap_or(false);
                 tc.text.color = main_color;
+                if let Some(ref anim_raw) = card.animation
+                    && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
+                {
+                    tc.text.animation = anim;
+                }
                 tc.fade_in_us = fi;
                 tc.fade_out_us = fo;
                 tc.clamp_fades();
@@ -2259,6 +2316,8 @@ mod tests {
             saturation: Some(1.1),
             vignette: None,
             film_grain: None,
+            bloom: None,
+            light_leak: None,
             fade_in: None,
             fade_out: None,
             letterbox: None,
@@ -2304,6 +2363,7 @@ mod tests {
                         y: Some(0.2),
                         bold: Some(true),
                         color: Some("#FFFFFF".to_string()),
+                        animation: Some("fade_up".to_string()),
                     }),
                     overlays: vec![],
                     sfx: None,
@@ -2323,6 +2383,12 @@ mod tests {
                         saturation: None,
                         vignette: Some(0.15),
                         film_grain: None,
+                        bloom: Some(0.4),
+                        chromatic_aberration: None,
+                        glitch: None,
+                        light_leak: None,
+                        camera_shake: None,
+                        vhs: None,
                         corner_radius: None,
                         blur_radius: None,
                         fit_mode: None,
@@ -2370,6 +2436,12 @@ mod tests {
                         saturation: None,
                         vignette: None,
                         film_grain: None,
+                        bloom: None,
+                        chromatic_aberration: None,
+                        glitch: None,
+                        light_leak: None,
+                        camera_shake: None,
+                        vhs: None,
                         corner_radius: None,
                         blur_radius: None,
                         fit_mode: None,

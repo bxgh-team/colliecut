@@ -52,6 +52,19 @@ pub enum EffectsFilterTab {
     TextAnim,
 }
 
+/// Reusable visual/style attributes captured on Copy (`Cmd+C`) for one-click Paste Attributes (`Cmd+Shift+V`).
+#[derive(Debug, Clone)]
+pub struct CopiedStyleAttributes {
+    pub grade: Option<project_model::ColorGrade>,
+    pub effects: Option<project_model::ClipEffects>,
+    pub color_pipeline: Option<project_model::ColorPipeline>,
+    pub transform: Option<project_model::ClipTransform>,
+    pub transition_in: Option<project_model::Transition>,
+    pub fade_in_us: Micros,
+    pub fade_out_us: Micros,
+    pub text_style: Option<project_model::TextStyle>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
     Auto,
@@ -265,6 +278,10 @@ pub struct EditorState {
     pub subtitle_editing_clip: Option<ClipId>,
     pub subtitle_editing_buf: String,
     pub group_speed_factor: f32,
+
+    // Timeline clipboard (Cmd+C / Cmd+V / Paste Attributes)
+    pub clipboard_clips: Vec<project_model::Clip>,
+    pub clipboard_attrs: Option<CopiedStyleAttributes>,
 }
 
 impl Default for EditorState {
@@ -382,6 +399,8 @@ impl EditorState {
             subtitle_editing_clip: None,
             subtitle_editing_buf: String::new(),
             group_speed_factor: 1.5,
+            clipboard_clips: Vec::new(),
+            clipboard_attrs: None,
         }
     }
 
@@ -1647,6 +1666,199 @@ impl EditorState {
         dupes
     }
 
+    /// Selects every clip on unlocked tracks (`Cmd+A`) and opens the Inspector for batch operations.
+    pub fn select_all_clips(&mut self) -> usize {
+        let ids: HashSet<ClipId> = self
+            .active_project()
+            .clips
+            .iter()
+            .filter(|c| !self.active_project().is_track_locked(&c.track_id))
+            .map(|c| c.id.clone())
+            .collect();
+        let count = ids.len();
+        self.selected_clips = ids;
+        if count > 0 {
+            self.show_inspector = true;
+        }
+        count
+    }
+
+    /// Selects every clip on unlocked tracks from the current playhead forward (`A` shortcut).
+    pub fn select_clips_from_playhead_forward(&mut self) -> usize {
+        let ph = self.playhead_us;
+        let ids: HashSet<ClipId> = self
+            .active_project()
+            .clips
+            .iter()
+            .filter(|c| !self.active_project().is_track_locked(&c.track_id) && c.end_us() > ph)
+            .map(|c| c.id.clone())
+            .collect();
+        let count = ids.len();
+        self.selected_clips = ids;
+        if count > 0 {
+            self.show_inspector = true;
+        }
+        count
+    }
+
+    /// Copies the currently selected clips (normalized to their group's earliest start) AND captures
+    /// the primary clip's visual/FX/text style attributes for Paste Attributes (`Cmd+Shift+V`).
+    pub fn copy_selected_clips(&mut self) -> usize {
+        if self.selected_clips.is_empty() {
+            return 0;
+        }
+        let project = self.active_project();
+        let expanded = project.linked_clip_ids(&self.selected_clips);
+        let mut clips: Vec<project_model::Clip> = project
+            .clips
+            .iter()
+            .filter(|c| expanded.contains(&c.id))
+            .cloned()
+            .collect();
+        if clips.is_empty() {
+            return 0;
+        }
+        clips.sort_by_key(|c| c.start_us);
+        let origin = clips.iter().map(|c| c.start_us).min().unwrap_or(0);
+        if let Some(src) = clips
+            .iter()
+            .find(|c| c.kind != project_model::ClipKind::Audio)
+            .or_else(|| clips.first())
+        {
+            self.clipboard_attrs = Some(CopiedStyleAttributes {
+                grade: src.grade.clone(),
+                effects: src.effects,
+                color_pipeline: src.color_pipeline.clone(),
+                transform: src.transform,
+                transition_in: src.transition_in,
+                fade_in_us: src.fade_in_us,
+                fade_out_us: src.fade_out_us,
+                text_style: (src.kind == project_model::ClipKind::Text).then(|| src.text.clone()),
+            });
+        }
+        for c in &mut clips {
+            c.start_us = c.start_us.saturating_sub(origin);
+        }
+        let count = clips.len();
+        self.clipboard_clips = clips;
+        self.status_message = Some(match self.lang {
+            Lang::ZhCn => format!("已复制 {count} 个片段及属性"),
+            Lang::En => format!("Copied {count} clip(s) & attributes"),
+        });
+        count
+    }
+
+    /// Pastes clipboard clips at the current playhead with fresh IDs and preserved V+A links.
+    pub fn paste_clipboard_at_playhead(&mut self) -> Vec<ClipId> {
+        if self.clipboard_clips.is_empty() {
+            return Vec::new();
+        }
+        let base_start = self.playhead_us.max(0);
+        let template_clips = self.clipboard_clips.clone();
+        let created = self.commit_project_edit("Paste Clips", |p| {
+            let mut link_map: HashMap<project_model::LinkId, project_model::LinkId> =
+                HashMap::new();
+            let mut new_ids = Vec::with_capacity(template_clips.len());
+            let mut new_set = HashSet::with_capacity(template_clips.len());
+            for mut clip in template_clips {
+                let track_ok = p.track(&clip.track_id).is_some_and(|t| !t.locked);
+                if !track_ok {
+                    let want_kind = if clip.kind == project_model::ClipKind::Audio {
+                        TrackKind::Audio
+                    } else {
+                        TrackKind::Video
+                    };
+                    let Some(fallback) = p
+                        .tracks(want_kind)
+                        .into_iter()
+                        .find(|t| !t.locked)
+                        .map(|t| t.id.clone())
+                    else {
+                        continue;
+                    };
+                    clip.track_id = fallback;
+                }
+                clip.id = ClipId::new();
+                clip.start_us = p.snap_frame_us(base_start.saturating_add(clip.start_us));
+                if let Some(old_link) = clip.link_id.as_ref() {
+                    let new_link = link_map.entry(old_link.clone()).or_default().clone();
+                    clip.link_id = Some(new_link);
+                }
+                new_ids.push(clip.id.clone());
+                new_set.insert(clip.id.clone());
+                p.clips.push(clip);
+            }
+            p.resolve_overlaps(&new_set);
+            new_ids
+        });
+        if !created.is_empty() {
+            self.selected_clips = created.iter().cloned().collect();
+            self.show_inspector = true;
+            self.status_message = Some(match self.lang {
+                Lang::ZhCn => format!("已在播放头粘贴 {} 个片段", created.len()),
+                Lang::En => format!("Pasted {} clip(s) at playhead", created.len()),
+            });
+        }
+        created
+    }
+
+    /// Applies previously copied visual/FX/color/text style attributes onto all currently selected clips.
+    pub fn paste_attributes_to_selected(&mut self) -> usize {
+        let Some(attrs) = self.clipboard_attrs.clone() else {
+            return 0;
+        };
+        if self.selected_clips.is_empty() {
+            return 0;
+        }
+        let ids = self.selected_clips.clone();
+        let count = self.commit_project_edit("Paste Attributes", |p| {
+            let unlocked = p.unlocked_clip_ids(&ids);
+            let mut n = 0usize;
+            for cid in unlocked {
+                if let Some(c) = p.clip_mut(&cid) {
+                    if matches!(
+                        c.kind,
+                        project_model::ClipKind::Video
+                            | project_model::ClipKind::Image
+                            | project_model::ClipKind::Solid
+                    ) {
+                        c.grade = attrs.grade.clone();
+                        c.effects = attrs.effects;
+                        c.color_pipeline = attrs.color_pipeline.clone();
+                        c.transform = attrs.transform;
+                        c.transition_in = attrs.transition_in;
+                        c.fade_in_us = attrs.fade_in_us;
+                        c.fade_out_us = attrs.fade_out_us;
+                        c.clamp_fades();
+                        n += 1;
+                    } else if c.kind == project_model::ClipKind::Text
+                        && let Some(ref ts) = attrs.text_style
+                    {
+                        c.text.font_name = ts.font_name.clone();
+                        c.text.bold = ts.bold;
+                        c.text.size = ts.size;
+                        c.text.color = ts.color;
+                        c.text.x = ts.x;
+                        c.text.y = ts.y;
+                        c.text.animation = ts.animation;
+                        c.fade_in_us = attrs.fade_in_us;
+                        c.fade_out_us = attrs.fade_out_us;
+                        c.clamp_fades();
+                        n += 1;
+                    }
+                }
+            }
+            n
+        });
+        if count > 0 {
+            self.status_message = Some(match self.lang {
+                Lang::ZhCn => format!("已将特效/样式属性粘贴到 {count} 个片段"),
+                Lang::En => format!("Pasted attributes to {count} clip(s)"),
+            });
+        }
+        count
+    }
+
     pub fn set_in_point(&mut self) {
         let t = self.playhead_us.max(0);
         self.commit_edit("Set In Point", |p| {
@@ -2384,5 +2596,46 @@ mod tests {
         assert_eq!(state.subtitle_clips_sorted().len(), 1);
         assert!(state.undo());
         assert_eq!(state.subtitle_clips_sorted().len(), 2);
+    }
+
+    #[test]
+    fn clipboard_copy_paste_attributes_and_segment_selection_work_atomically() {
+        let mut state = EditorState::new();
+        state.playhead_us = 0;
+        let s1 = state.add_solid_at_playhead().expect("solid 1");
+        state.playhead_us = 4_000_000;
+        let s2 = state.add_solid_at_playhead().expect("solid 2");
+
+        let s1_c = s1.clone();
+        state.commit_edit("Style s1", |p| {
+            let mut fx = project_model::ClipEffects::default();
+            fx.bloom = 0.6;
+            fx.light_leak = 0.4;
+            p.clip_mut(&s1_c).unwrap().effects = Some(fx);
+        });
+
+        state.select_clip(&s1, false, false);
+        assert_eq!(state.copy_selected_clips(), 1);
+        state.select_clip(&s2, false, false);
+        assert_eq!(state.paste_attributes_to_selected(), 1);
+        let s2_fx = state.active_project().clip(&s2).unwrap().effects.unwrap();
+        assert!((s2_fx.bloom - 0.6).abs() < 1e-4);
+        assert!((s2_fx.light_leak - 0.4).abs() < 1e-4);
+
+        state.playhead_us = 10_000_000;
+        let pasted = state.paste_clipboard_at_playhead();
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(
+            state.active_project().clip(&pasted[0]).unwrap().start_us,
+            10_000_000
+        );
+
+        state.playhead_us = 3_500_000;
+        assert_eq!(state.select_clips_from_playhead_forward(), 2);
+        assert!(!state.selected_clips.contains(&s1));
+        assert!(state.selected_clips.contains(&s2));
+        assert!(state.selected_clips.contains(&pasted[0]));
+
+        assert_eq!(state.select_all_clips(), 3);
     }
 }

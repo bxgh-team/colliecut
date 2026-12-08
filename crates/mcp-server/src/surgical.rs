@@ -254,6 +254,20 @@ pub struct ClipPatchSpec {
     #[serde(default)]
     pub film_grain: Option<f32>,
     #[serde(default)]
+    pub bloom: Option<f32>,
+    #[serde(default)]
+    pub chromatic_aberration: Option<f32>,
+    #[serde(default)]
+    pub glitch: Option<f32>,
+    #[serde(default)]
+    pub light_leak: Option<f32>,
+    #[serde(default)]
+    pub camera_shake: Option<f32>,
+    #[serde(default)]
+    pub vhs: Option<f32>,
+    #[serde(default)]
+    pub text_animation: Option<String>,
+    #[serde(default)]
     pub rotation_deg: Option<f32>,
     #[serde(default)]
     pub source_start_s: Option<f64>,
@@ -461,6 +475,12 @@ pub fn apply_clip_patch(project: &mut Project, patch: &ClipPatchSpec) -> Result<
             || patch.corner_radius.is_some()
             || patch.vignette.is_some()
             || patch.film_grain.is_some()
+            || patch.bloom.is_some()
+            || patch.chromatic_aberration.is_some()
+            || patch.glitch.is_some()
+            || patch.light_leak.is_some()
+            || patch.camera_shake.is_some()
+            || patch.vhs.is_some()
             || patch.rotation_deg.is_some()
             || patch.delogos.is_some()
         {
@@ -490,6 +510,30 @@ pub fn apply_clip_patch(project: &mut Project, patch: &ClipPatchSpec) -> Result<
                 fx.film_grain = fg.clamp(0.0, 1.0);
                 updated.push("film_grain".to_string());
             }
+            if let Some(v) = patch.bloom {
+                fx.bloom = v.clamp(0.0, 1.0);
+                updated.push("bloom".to_string());
+            }
+            if let Some(v) = patch.chromatic_aberration {
+                fx.chromatic_aberration = v.clamp(0.0, 1.0);
+                updated.push("chromatic_aberration".to_string());
+            }
+            if let Some(v) = patch.glitch {
+                fx.glitch = v.clamp(0.0, 1.0);
+                updated.push("glitch".to_string());
+            }
+            if let Some(v) = patch.light_leak {
+                fx.light_leak = v.clamp(0.0, 1.0);
+                updated.push("light_leak".to_string());
+            }
+            if let Some(v) = patch.camera_shake {
+                fx.camera_shake = v.clamp(0.0, 1.0);
+                updated.push("camera_shake".to_string());
+            }
+            if let Some(v) = patch.vhs {
+                fx.vhs = v.clamp(0.0, 1.0);
+                updated.push("vhs".to_string());
+            }
             if let Some(rot) = patch.rotation_deg {
                 fx.rotation_deg = rot.clamp(-360.0, 360.0);
                 updated.push("rotation_deg".to_string());
@@ -511,6 +555,16 @@ pub fn apply_clip_patch(project: &mut Project, patch: &ClipPatchSpec) -> Result<
                 updated.push("delogos".to_string());
             }
             clip.effects = if fx.is_identity() { None } else { Some(fx) };
+        }
+
+        if let Some(ref anim_raw) = patch.text_animation {
+            let parsed = project_model::TextAnimation::from_slug(anim_raw).ok_or_else(|| {
+                format!(
+                    "unknown text_animation '{anim_raw}' (use none, fade_up, pop_bounce, slide_left, blur_reveal, or zoom_in)"
+                )
+            })?;
+            clip.text.animation = parsed;
+            updated.push("text_animation".to_string());
         }
 
         if let Some(op) = patch.opacity {

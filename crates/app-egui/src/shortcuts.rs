@@ -57,6 +57,11 @@ pub enum ShortcutEvent {
     DeleteSelected { ripple: bool },
     Undo,
     Redo,
+    SelectAll,
+    SelectForwardFromPlayhead,
+    CopySelected,
+    PasteAtPlayhead,
+    PasteAttributes,
     DuplicateSelected,
     ZoomIn,
     ZoomOut,
@@ -113,6 +118,10 @@ pub fn resolve_shortcut_key(
             Key::Z if modifiers.shift => Some(ShortcutEvent::Redo),
             Key::Z => Some(ShortcutEvent::Undo),
             Key::Y if !modifiers.shift => Some(ShortcutEvent::Redo),
+            Key::A if !modifiers.shift => Some(ShortcutEvent::SelectAll),
+            Key::C if !modifiers.shift => Some(ShortcutEvent::CopySelected),
+            Key::V if modifiers.shift => Some(ShortcutEvent::PasteAttributes),
+            Key::V => Some(ShortcutEvent::PasteAtPlayhead),
             Key::D if !modifiers.shift => Some(ShortcutEvent::DuplicateSelected),
             Key::I if !modifiers.shift => Some(ShortcutEvent::ImportMedia),
             Key::N if !modifiers.shift => Some(ShortcutEvent::NewProject),
@@ -168,6 +177,7 @@ pub fn resolve_shortcut_key(
             Key::L => Some(ShortcutEvent::ShuttleForward),
             Key::F1 => Some(ShortcutEvent::ToggleHelpModal),
             Key::V => Some(ShortcutEvent::SetToolSelect),
+            Key::A => Some(ShortcutEvent::SelectForwardFromPlayhead),
             Key::B => Some(ShortcutEvent::SetToolBlade),
             Key::N => Some(ShortcutEvent::ToggleSnap),
             Key::S => Some(ShortcutEvent::SplitAtPlayhead),
@@ -235,6 +245,21 @@ pub fn apply_shortcut(
         }
         ShortcutEvent::Undo => actions.undo = true,
         ShortcutEvent::Redo => actions.redo = true,
+        ShortcutEvent::SelectAll => {
+            state.select_all_clips();
+        }
+        ShortcutEvent::SelectForwardFromPlayhead => {
+            state.select_clips_from_playhead_forward();
+        }
+        ShortcutEvent::CopySelected => {
+            state.copy_selected_clips();
+        }
+        ShortcutEvent::PasteAtPlayhead => {
+            state.paste_clipboard_at_playhead();
+        }
+        ShortcutEvent::PasteAttributes => {
+            state.paste_attributes_to_selected();
+        }
         ShortcutEvent::DuplicateSelected => {
             state.duplicate_selected();
         }

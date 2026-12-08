@@ -369,6 +369,18 @@ impl TextAnimation {
             Self::ZoomIn => "zoom_in",
         }
     }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "" => Some(Self::None),
+            "fade_up" | "fadeup" => Some(Self::FadeUp),
+            "pop_bounce" | "pop" | "bounce" => Some(Self::PopBounce),
+            "slide_left" | "slide" => Some(Self::SlideLeft),
+            "blur_reveal" | "blur" => Some(Self::BlurReveal),
+            "zoom_in" | "zoom" => Some(Self::ZoomIn),
+            _ => None,
+        }
+    }
 }
 
 /// Typography and normalized screen placement for text title clips.
@@ -846,6 +858,12 @@ impl ClipEffects {
             && self.film_grain <= 1e-4
             && self.corner_radius <= 1e-4
             && self.blur_radius <= 1e-4
+            && self.bloom <= 1e-4
+            && self.chromatic_aberration <= 1e-4
+            && self.glitch <= 1e-4
+            && self.light_leak <= 1e-4
+            && self.camera_shake <= 1e-4
+            && self.vhs <= 1e-4
             && self.fit_mode == FitMode::Fit
             && !self.chroma_key_enabled
             && self.delogo.is_none()

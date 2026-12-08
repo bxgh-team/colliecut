@@ -91,6 +91,13 @@ pub enum ActiveTimelineDrag {
         origin_pointer_x: f32,
         origin_end_us: Micros,
     },
+    /// Rectangular box selection dragged across empty timeline space.
+    Marquee {
+        origin: egui::Pos2,
+        current: egui::Pos2,
+        additive: bool,
+        baseline_selection: HashSet<ClipId>,
+    },
 }
 
 /// Transient UI interaction and bounded LRU GPU filmstrip/still texture cache for the timeline panel.
@@ -2276,98 +2283,240 @@ fn render_and_interact_lanes(
             let press_pos = ui
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| lanes_resp.interact_pointer_pos());
-            if let Some(pos) = press_pos
-                && let Some((cid, crect, tid)) = hit_test_clip(&visible_clips, pos)
-                && !project_snapshot.is_track_locked(&tid)
-                && let Some(anchor) = project_snapshot.clip(&cid)
-            {
-                match classify_clip_hit_zone(crect, pos.x) {
-                    ClipHitZone::HeadTrim => {
-                        if !state.selected_clips.contains(&cid) {
-                            state.select_clip(&cid, false, !alt);
-                        }
-                        let linked_partner = (!alt)
-                            .then(|| {
-                                find_matching_linked_partner(
-                                    &project_snapshot,
-                                    anchor,
-                                    true,
-                                )
-                            })
-                            .flatten();
-                        interaction.active_drag = Some(ActiveTimelineDrag::TrimHead {
-                            clip_id: cid,
-                            linked_partner,
-                            origin_pointer_x: pos.x,
-                            origin_start_us: anchor.start_us,
-                        });
-                        state.begin_drag_edit_for(TIMELINE_DRAG_OWNER);
-                    }
-                    ClipHitZone::TailTrim => {
-                        if !state.selected_clips.contains(&cid) {
-                            state.select_clip(&cid, false, !alt);
-                        }
-                        let linked_partner = (!alt)
-                            .then(|| {
-                                find_matching_linked_partner(
-                                    &project_snapshot,
-                                    anchor,
-                                    false,
-                                )
-                            })
-                            .flatten();
-                        interaction.active_drag = Some(ActiveTimelineDrag::TrimTail {
-                            clip_id: cid,
-                            linked_partner,
-                            origin_pointer_x: pos.x,
-                            origin_end_us: anchor.end_us(),
-                        });
-                        state.begin_drag_edit_for(TIMELINE_DRAG_OWNER);
-                    }
-                    ClipHitZone::Body => {
-                        if !state.selected_clips.contains(&cid) {
-                            state.select_clip(&cid, shift, !alt);
-                        }
-                        let mut drag_set = state.selected_clips.clone();
-                        drag_set.insert(cid.clone());
-                        if !alt {
-                            drag_set = project_snapshot.linked_clip_ids(&drag_set);
-                        }
-                        let movable = project_snapshot.unlocked_clip_ids(&drag_set);
-                        if !movable.is_empty()
-                            && let Some(anchor_meta) = track_meta_by_id.get(&anchor.track_id)
-                        {
-                            let mut track_offsets = HashMap::with_capacity(movable.len());
-                            for mid in &movable {
-                                if let Some(mc) = project_snapshot.clip(mid)
-                                    && let Some(mmeta) = track_meta_by_id.get(&mc.track_id)
-                                {
-                                    track_offsets.insert(
-                                        mid.clone(),
-                                        (mmeta.track.kind, mmeta.track_index),
-                                    );
-                                }
+            if let Some(pos) = press_pos {
+                if let Some((cid, crect, tid)) = hit_test_clip(&visible_clips, pos)
+                    && !project_snapshot.is_track_locked(&tid)
+                    && let Some(anchor) = project_snapshot.clip(&cid)
+                {
+                    match classify_clip_hit_zone(crect, pos.x) {
+                        ClipHitZone::HeadTrim => {
+                            if !state.selected_clips.contains(&cid) {
+                                state.select_clip(&cid, false, !alt);
                             }
-                            interaction.active_drag = Some(ActiveTimelineDrag::Move {
-                                anchor_clip: cid,
-                                clip_ids: movable,
+                            let linked_partner = (!alt)
+                                .then(|| {
+                                    find_matching_linked_partner(
+                                        &project_snapshot,
+                                        anchor,
+                                        true,
+                                    )
+                                })
+                                .flatten();
+                            interaction.active_drag = Some(ActiveTimelineDrag::TrimHead {
+                                clip_id: cid,
+                                linked_partner,
                                 origin_pointer_x: pos.x,
                                 origin_start_us: anchor.start_us,
-                                origin_duration_us: anchor.duration_us,
-                                anchor_kind: anchor_meta.track.kind,
-                                anchor_track_index: anchor_meta.track_index,
-                                track_offsets,
                             });
                             state.begin_drag_edit_for(TIMELINE_DRAG_OWNER);
                         }
+                        ClipHitZone::TailTrim => {
+                            if !state.selected_clips.contains(&cid) {
+                                state.select_clip(&cid, false, !alt);
+                            }
+                            let linked_partner = (!alt)
+                                .then(|| {
+                                    find_matching_linked_partner(
+                                        &project_snapshot,
+                                        anchor,
+                                        false,
+                                    )
+                                })
+                                .flatten();
+                            interaction.active_drag = Some(ActiveTimelineDrag::TrimTail {
+                                clip_id: cid,
+                                linked_partner,
+                                origin_pointer_x: pos.x,
+                                origin_end_us: anchor.end_us(),
+                            });
+                            state.begin_drag_edit_for(TIMELINE_DRAG_OWNER);
+                        }
+                        ClipHitZone::Body => {
+                            if !state.selected_clips.contains(&cid) {
+                                state.select_clip(&cid, shift, !alt);
+                            }
+                            let mut drag_set = state.selected_clips.clone();
+                            drag_set.insert(cid.clone());
+                            if !alt {
+                                drag_set = project_snapshot.linked_clip_ids(&drag_set);
+                            }
+                            let movable = project_snapshot.unlocked_clip_ids(&drag_set);
+                            if !movable.is_empty()
+                                && let Some(anchor_meta) = track_meta_by_id.get(&anchor.track_id)
+                            {
+                                let mut track_offsets = HashMap::with_capacity(movable.len());
+                                for mid in &movable {
+                                    if let Some(mc) = project_snapshot.clip(mid)
+                                        && let Some(mmeta) = track_meta_by_id.get(&mc.track_id)
+                                    {
+                                        track_offsets.insert(
+                                            mid.clone(),
+                                            (mmeta.track.kind, mmeta.track_index),
+                                        );
+                                    }
+                                }
+                                interaction.active_drag = Some(ActiveTimelineDrag::Move {
+                                    anchor_clip: cid,
+                                    clip_ids: movable,
+                                    origin_pointer_x: pos.x,
+                                    origin_start_us: anchor.start_us,
+                                    origin_duration_us: anchor.duration_us,
+                                    anchor_kind: anchor_meta.track.kind,
+                                    anchor_track_index: anchor_meta.track_index,
+                                    track_offsets,
+                                });
+                                state.begin_drag_edit_for(TIMELINE_DRAG_OWNER);
+                            }
+                        }
                     }
+                } else {
+                    // Drag started on empty timeline space -> rectangular Marquee Box Selection!
+                    let baseline = if shift {
+                        state.selected_clips.clone()
+                    } else {
+                        HashSet::new()
+                    };
+                    interaction.active_drag = Some(ActiveTimelineDrag::Marquee {
+                        origin: pos,
+                        current: pos,
+                        additive: shift,
+                        baseline_selection: baseline,
+                    });
                 }
             }
         }
     }
 
+    // Right-click Context Menu on timeline clips / empty lane space
+    if lanes_resp.secondary_clicked()
+        && let Some(pos) = lanes_resp.interact_pointer_pos()
+        && let Some((cid, _, _)) = hit_test_clip(&visible_clips, pos)
+        && !state.selected_clips.contains(&cid)
+    {
+        state.select_clip(&cid, false, true);
+    }
+    lanes_resp.context_menu(|ui| {
+        let zh = state.lang == Lang::ZhCn;
+        let has_sel = !state.selected_clips.is_empty();
+        let has_clip = !state.clipboard_clips.is_empty();
+        let has_attrs = state.clipboard_attrs.is_some();
+
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(if zh { "在播放头分割 (S)" } else { "Split at Playhead (S)" }),
+            )
+            .clicked()
+        {
+            state.split_at_playhead();
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(if zh { "复制片段与属性 (⌘C)" } else { "Copy Clips & FX (⌘C)" }),
+            )
+            .clicked()
+        {
+            state.copy_selected_clips();
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_clip,
+                egui::Button::new(if zh { "粘贴到播放头 (⌘V)" } else { "Paste at Playhead (⌘V)" }),
+            )
+            .clicked()
+        {
+            state.paste_clipboard_at_playhead();
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel && has_attrs,
+                egui::Button::new(if zh {
+                    "粘贴特效与调色属性 (⇧⌘V)"
+                } else {
+                    "Paste FX & Grade Attributes (⇧⌘V)"
+                }),
+            )
+            .clicked()
+        {
+            state.paste_attributes_to_selected();
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(if zh { "原地复制 (⌘D)" } else { "Duplicate (⌘D)" }),
+            )
+            .clicked()
+        {
+            state.duplicate_selected();
+            ui.close_menu();
+        }
+
+        ui.separator();
+        if ui
+            .button(if zh {
+                "选择播放头之后全部片段 (A)"
+            } else {
+                "Select Forward from Playhead (A)"
+            })
+            .clicked()
+        {
+            state.select_clips_from_playhead_forward();
+            ui.close_menu();
+        }
+        if ui
+            .button(if zh { "全选全部片段 (⌘A)" } else { "Select All Clips (⌘A)" })
+            .clicked()
+        {
+            state.select_all_clips();
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(if zh { "重置速度为 1.0x" } else { "Reset Speed to 1.0x" }),
+            )
+            .clicked()
+        {
+            let ids = state.selected_clips.clone();
+            state.commit_edit("Reset Speed 1.0x", |p| {
+                p.set_clips_speed(&ids, 1.0);
+            });
+            ui.close_menu();
+        }
+
+        ui.separator();
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(if zh { "删除 (⌫)" } else { "Delete (⌫)" }),
+            )
+            .clicked()
+        {
+            state.delete_selected(false);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(if zh { "波纹删除 (⇧⌫)" } else { "Ripple Delete (⇧⌫)" }),
+            )
+            .clicked()
+        {
+            state.delete_selected(true);
+            ui.close_menu();
+        }
+    });
+
     // Guard against stale active_drag if an external action (Undo/Redo/Shortcut) cancelled drag ownership
-    if interaction.active_drag.is_some() && state.drag_owner() != Some(TIMELINE_DRAG_OWNER) {
+    if interaction.active_drag.is_some()
+        && !matches!(interaction.active_drag, Some(ActiveTimelineDrag::Marquee { .. }))
+        && state.drag_owner() != Some(TIMELINE_DRAG_OWNER)
+    {
         interaction.active_drag = None;
         interaction.active_snap_guide_us = None;
     }
@@ -2554,18 +2703,63 @@ fn render_and_interact_lanes(
                     });
                     interaction.active_snap_guide_us = snap_guide;
                 }
+                ActiveTimelineDrag::Marquee {
+                    origin,
+                    additive: _,
+                    ref baseline_selection,
+                    ..
+                } => {
+                    let marquee_rect = Rect::from_two_pos(origin, pointer);
+                    let mut next_sel = baseline_selection.clone();
+                    for (cid, crect, tid) in &visible_clips {
+                        if !project_snapshot.is_track_locked(tid)
+                            && crect.intersects(marquee_rect)
+                        {
+                            next_sel.insert(cid.clone());
+                        }
+                    }
+                    let marquee_alt = ui.input(|i| i.modifiers.alt);
+                    if !marquee_alt && !next_sel.is_empty() {
+                        next_sel = project_snapshot.linked_clip_ids(&next_sel);
+                    }
+                    state.selected_clips = next_sel;
+                    if !state.selected_clips.is_empty() {
+                        state.show_inspector = true;
+                    }
+                    // Paint crisp translucent selection marquee overlay
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        marquee_rect,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(88, 140, 255, 42),
+                    );
+                    painter.rect_stroke(
+                        marquee_rect,
+                        CornerRadius::same(2),
+                        Stroke::new(1.5, theme::ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    if let Some(ActiveTimelineDrag::Marquee { current, .. }) =
+                        interaction.active_drag.as_mut()
+                    {
+                        *current = pointer;
+                    }
+                }
             }
         }
 
         if stopped_primary || !primary_down {
-            let label = match interaction.active_drag.take() {
-                Some(ActiveTimelineDrag::Move { .. }) => "Move Clip",
-                Some(ActiveTimelineDrag::TrimHead { .. })
-                | Some(ActiveTimelineDrag::TrimTail { .. }) => "Trim Clip",
-                None => "Edit Clip",
-            };
+            let finished = interaction.active_drag.take();
             interaction.active_snap_guide_us = None;
-            state.finish_drag_edit_for(TIMELINE_DRAG_OWNER, label);
+            if !matches!(finished, Some(ActiveTimelineDrag::Marquee { .. })) {
+                let label = match finished {
+                    Some(ActiveTimelineDrag::Move { .. }) => "Move Clip",
+                    Some(ActiveTimelineDrag::TrimHead { .. })
+                    | Some(ActiveTimelineDrag::TrimTail { .. }) => "Trim Clip",
+                    _ => "Edit Clip",
+                };
+                state.finish_drag_edit_for(TIMELINE_DRAG_OWNER, label);
+            }
         }
     }
 }
