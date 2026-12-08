@@ -2,6 +2,17 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.6.1] - 2026-12-08
+
+### Added
+- **Image Clip Speed Scaling (`project-model`, `app-egui`)**:
+  - Still image clips now support `0.25x–4.0x` speed scaling in `set_clips_speed` and the right Inspector (`0.5x / 1x / 1.5x / 2x / 4x` quick chips + slider), proportionally scaling timeline duration and rippling following clips cleanly without drift.
+- **Multi-Clip Segment Group Speed (`project-model`, `app-egui`)**:
+  - Selecting 2 or more clips now keeps the right Inspector open with a dedicated **Segment Group Speed** panel (`0.5x / 0.75x / 1.25x / 1.5x / 2x / 3x / 4x`, custom factor slider, and 1.0x reset).
+  - `Project::scale_clips_group_speed` scales Video, Audio, Image, Solid, and Text clips proportionally along with their relative offsets from the selection origin, preserving internal sync and rippling downstream clips in one atomic Undo step.
+
+---
+
 ## [0.6.0] - 2026-12-07
 
 ### Added
