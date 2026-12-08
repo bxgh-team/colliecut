@@ -23,6 +23,7 @@ use project_model::{AssetId, time::Micros};
 pub struct UiActions {
     pub new_project: bool,
     pub open_project_dialog: bool,
+    pub open_recent_project: Option<PathBuf>,
     pub save_project: bool,
     pub save_project_as: bool,
     pub undo: bool,

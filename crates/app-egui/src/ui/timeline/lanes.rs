@@ -335,15 +335,36 @@ pub(super) fn render_and_interact_lanes(
                 }
             }
             EditTool::Select => {
-                if let (Some(pos), Some((_, crect, tid))) = (hover_pos, hovered_clip.as_ref())
+                if let (Some(pos), Some((cid, crect, tid))) = (hover_pos, hovered_clip.as_ref())
                     && !project_snapshot.is_track_locked(tid)
                 {
-                    match classify_clip_hit_zone(*crect, pos.x) {
-                        ClipHitZone::HeadTrim | ClipHitZone::TailTrim => {
-                            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-                        }
-                        ClipHitZone::Body => {
-                            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                    let over_kf = project_snapshot
+                        .clip(cid)
+                        .and_then(|c| hit_test_keyframe_diamond(c, *crect, pos, zoom))
+                        .is_some();
+                    let over_tr = project_snapshot
+                        .clip(cid)
+                        .and_then(|c| c.transition_in.map(|tr| (c, tr)))
+                        .is_some_and(|(c, tr)| {
+                            if tr.duration_us <= 0 {
+                                return false;
+                            }
+                            let tr_w = ((tr.duration_us.min(c.duration_us) as f64
+                                / MICROS_PER_SEC as f64)
+                                * zoom as f64) as f32;
+                            let handle_x = (crect.min.x + tr_w).min(crect.max.x);
+                            tr_w >= 8.0 && (pos.x - handle_x).abs() <= 6.0
+                        });
+                    if over_kf || over_tr {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    } else {
+                        match classify_clip_hit_zone(*crect, pos.x) {
+                            ClipHitZone::HeadTrim | ClipHitZone::TailTrim => {
+                                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                            }
+                            ClipHitZone::Body => {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                            }
                         }
                     }
                 }
@@ -381,6 +402,18 @@ pub(super) fn render_and_interact_lanes(
                     && !project_snapshot.is_track_locked(&tid)
                     && let Some(anchor) = project_snapshot.clip(&cid)
                 {
+                    // Check bottom-edge gold keyframe diamond hit-test first so diamonds near clip edges stay grabbable
+                    if let Some(kf_us) = hit_test_keyframe_diamond(anchor, crect, pos, zoom) {
+                        if !state.selected_clips.contains(&cid) {
+                            state.select_clip(&cid, false, !alt);
+                        }
+                        interaction.active_drag = Some(ActiveTimelineDrag::MoveKeyframe {
+                            clip_id: cid,
+                            origin_kf_us: kf_us,
+                            origin_pointer_x: pos.x,
+                        });
+                        state.begin_drag_edit_for(TIMELINE_DRAG_OWNER);
+                    } else {
                     // Check draggable right-edge handle of incoming transition before head/body hit-test
                     let hit_transition_handle = anchor.transition_in.and_then(|tr_in| {
                         if tr_in.duration_us <= 0 {
@@ -483,6 +516,7 @@ pub(super) fn render_and_interact_lanes(
                                 state.begin_drag_edit_for(TIMELINE_DRAG_OWNER);
                             }
                         }
+                    }
                     }
                     }
                 } else {
@@ -601,6 +635,97 @@ pub(super) fn render_and_interact_lanes(
             let ids = state.selected_clips.clone();
             state.commit_edit("Reset Speed 1.0x", |p| {
                 p.set_clips_speed(&ids, 1.0);
+            });
+            ui.close_menu();
+        }
+
+        let playhead_us = state.playhead_us;
+        let can_add_kf = has_sel
+            && state.selected_clips.iter().any(|cid| {
+                state.active_project().clip(cid).is_some_and(|c| {
+                    !state.active_project().is_track_locked(&c.track_id)
+                        && playhead_us >= c.start_us
+                        && playhead_us <= c.end_us()
+                })
+            });
+        let has_any_kf = has_sel
+            && state.selected_clips.iter().any(|cid| {
+                state.active_project().clip(cid).is_some_and(|c| {
+                    !state.active_project().is_track_locked(&c.track_id)
+                        && c.keyframes.as_ref().is_some_and(|k| !k.is_empty())
+                })
+            });
+        if ui
+            .add_enabled(
+                can_add_kf,
+                egui::Button::new(if zh {
+                    "◆ 在播放头打关键帧"
+                } else {
+                    "◆ Add Keyframe at Playhead"
+                }),
+            )
+            .clicked()
+        {
+            let ids = state.selected_clips.clone();
+            let easing = state.keyframe_easing;
+            state.commit_edit("Add Keyframe at Playhead", |p| {
+                for cid in &ids {
+                    let Some(c_ro) = p.clip(cid).cloned() else {
+                        continue;
+                    };
+                    if p.is_track_locked(&c_ro.track_id)
+                        || playhead_us < c_ro.start_us
+                        || playhead_us > c_ro.end_us()
+                    {
+                        continue;
+                    }
+                    let local_us = (playhead_us - c_ro.start_us).clamp(0, c_ro.duration_us);
+                    let is_audio = p
+                        .tracks(TrackKind::Audio)
+                        .iter()
+                        .any(|t| t.id == c_ro.track_id);
+                    if let Some(c) = p.clip_mut(cid) {
+                        let tf = c.transform.unwrap_or_default();
+                        let base_rot = c.effects.map(|e| e.rotation_deg).unwrap_or(0.0);
+                        let base_gain = c.gain_db;
+                        let kf = c.keyframes.get_or_insert_with(Default::default);
+                        if is_audio {
+                            let vol = kf.volume_db.evaluate(local_us).unwrap_or(base_gain);
+                            kf.volume_db.set_point(local_us, vol, easing);
+                        } else {
+                            let sc = kf.scale.evaluate(local_us).unwrap_or(tf.scale);
+                            let px = kf.x.evaluate(local_us).unwrap_or(tf.x);
+                            let py = kf.y.evaluate(local_us).unwrap_or(tf.y);
+                            let rot = kf.rotation_deg.evaluate(local_us).unwrap_or(base_rot);
+                            let op = kf.opacity.evaluate(local_us).unwrap_or(1.0);
+                            kf.scale.set_point(local_us, sc, easing);
+                            kf.x.set_point(local_us, px, easing);
+                            kf.y.set_point(local_us, py, easing);
+                            kf.rotation_deg.set_point(local_us, rot, easing);
+                            kf.opacity.set_point(local_us, op, easing);
+                        }
+                    }
+                }
+            });
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_any_kf,
+                egui::Button::new(if zh { "清除关键帧" } else { "Clear Keyframes" }),
+            )
+            .clicked()
+        {
+            let ids = state.selected_clips.clone();
+            state.commit_edit("Clear Keyframes", |p| {
+                for cid in &ids {
+                    let locked = p
+                        .clip(cid)
+                        .is_some_and(|c| p.is_track_locked(&c.track_id));
+                    if !locked && let Some(c) = p.clip_mut(cid) {
+                        c.keyframes = None;
+                    }
+                }
             });
             ui.close_menu();
         }
@@ -881,6 +1006,74 @@ pub(super) fn render_and_interact_lanes(
                         }
                     });
                 }
+                ActiveTimelineDrag::MoveKeyframe {
+                    ref clip_id,
+                    origin_kf_us,
+                    origin_pointer_x,
+                } => {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    let dx = pointer.x - origin_pointer_x;
+                    let delta_sec = (dx as f64) / (zoom.max(1.0) as f64);
+                    let delta_us = (delta_sec * (MICROS_PER_SEC as f64)).round() as Micros;
+                    let cid_k = clip_id.clone();
+                    let snap_enabled = state.snap_enabled;
+                    let playhead_us = state.playhead_us;
+                    let mut snapped_target_us: Option<(Micros, Micros)> = None;
+                    let mut snap_guide: Option<Micros> = None;
+                    state.update_drag_edit_from_baseline_for(TIMELINE_DRAG_OWNER, |p| {
+                        let Some(c_start) = p.clip(&cid_k).map(|c| c.start_us) else {
+                            return;
+                        };
+                        let Some(c_dur) = p.clip(&cid_k).map(|c| c.duration_us) else {
+                            return;
+                        };
+                        let raw_local = origin_kf_us.saturating_add(delta_us).clamp(0, c_dur);
+                        let mut target_local = p.snap_frame_us(raw_local).clamp(0, c_dur);
+                        if snap_enabled {
+                            let ph_local = playhead_us - c_start;
+                            if ph_local >= 0 && ph_local <= c_dur {
+                                let raw_x = us_to_x(c_start + raw_local, lane_left_x, scroll_x, zoom);
+                                let ph_x = us_to_x(playhead_us, lane_left_x, scroll_x, zoom);
+                                if (raw_x - ph_x).abs() <= SNAP_THRESHOLD_PX {
+                                    target_local = ph_local;
+                                    snap_guide = Some(playhead_us);
+                                }
+                            }
+                        }
+                        if let Some(c) = p.clip_mut(&cid_k)
+                            && let Some(ref mut kf) = c.keyframes
+                        {
+                            kf.move_timestamp(origin_kf_us, target_local, c_dur);
+                            snapped_target_us = Some((c_start + target_local, target_local));
+                        }
+                    });
+                    interaction.active_snap_guide_us = snap_guide;
+                    if let Some((abs_us, local_us)) = snapped_target_us {
+                        let bx = us_to_x(abs_us, lane_left_x, scroll_x, zoom);
+                        let badge_text = format!("◆ {:.2}s", local_us as f64 / MICROS_PER_SEC as f64);
+                        let badge_pos = pos2(bx, (pointer.y - 18.0).max(lanes_rect.min.y + 10.0));
+                        let painter = ui.painter();
+                        let pill = Rect::from_center_size(badge_pos, vec2(54.0, 16.0));
+                        painter.rect_filled(
+                            pill,
+                            CornerRadius::same(4),
+                            Color32::from_rgba_unmultiplied(18, 18, 22, 235),
+                        );
+                        painter.rect_stroke(
+                            pill,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, Color32::from_rgb(0xFB, 0xBF, 0x24)),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            badge_pos,
+                            Align2::CENTER_CENTER,
+                            badge_text,
+                            FontId::monospace(9.5),
+                            Color32::from_rgb(0xFB, 0xBF, 0x24),
+                        );
+                    }
+                }
             }
         }
 
@@ -893,6 +1086,7 @@ pub(super) fn render_and_interact_lanes(
                     Some(ActiveTimelineDrag::TrimHead { .. })
                     | Some(ActiveTimelineDrag::TrimTail { .. }) => "Trim Clip",
                     Some(ActiveTimelineDrag::ResizeTransition { .. }) => "Resize Transition",
+                    Some(ActiveTimelineDrag::MoveKeyframe { .. }) => "Move Keyframe",
                     _ => "Edit Clip",
                 };
                 state.finish_drag_edit_for(TIMELINE_DRAG_OWNER, label);
@@ -967,6 +1161,29 @@ pub(super) fn clamp_tail_trim_for_pair(
         .saturating_sub(current_end)
         .clamp(lo, hi.max(lo));
     current_end.saturating_add(delta)
+}
+
+pub(super) fn hit_test_keyframe_diamond(
+    clip: &Clip,
+    crect: Rect,
+    pos: Pos2,
+    zoom: f32,
+) -> Option<Micros> {
+    let kf = clip.keyframes.as_ref()?;
+    if crect.width() <= 12.0 || pos.y < crect.max.y - 14.0 || pos.y > crect.max.y + 2.0 {
+        return None;
+    }
+    let mut best: Option<(Micros, f32)> = None;
+    for t_local in kf.unique_timestamps() {
+        let kx = crect.min.x
+            + ((t_local.clamp(0, clip.duration_us) as f64 / MICROS_PER_SEC as f64) * zoom as f64)
+                as f32;
+        let dist = (pos.x - kx).abs();
+        if dist <= 7.0 && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((t_local, dist));
+        }
+    }
+    best.map(|(t, _)| t)
 }
 
 pub(super) fn hit_test_clip(

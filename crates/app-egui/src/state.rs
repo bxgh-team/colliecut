@@ -282,6 +282,9 @@ pub struct EditorState {
     // Timeline clipboard (Cmd+C / Cmd+V / Paste Attributes)
     pub clipboard_clips: Vec<project_model::Clip>,
     pub clipboard_attrs: Option<CopiedStyleAttributes>,
+
+    // Persisted MRU list of recently opened or saved projects (`.ccut.json` / `storyboard.json`)
+    pub recent_projects: Vec<PathBuf>,
 }
 
 impl Default for EditorState {
@@ -401,14 +404,101 @@ impl EditorState {
             group_speed_factor: 1.5,
             clipboard_clips: Vec::new(),
             clipboard_attrs: None,
+            recent_projects: Vec::new(),
         }
     }
 
-    /// Loads persisted Magic AI & MCP settings from the user config directory.
+    pub const MAX_RECENT_PROJECTS: usize = 10;
+
+    /// Returns the OS-appropriate persisted path for CollieCut's recent projects list.
+    pub fn default_recent_projects_path() -> PathBuf {
+        magic_agent::default_config_path().with_file_name("recent_projects.json")
+    }
+
+    /// Reads, deduplicates, and caps a recent-projects JSON array from `path`.
+    pub fn load_recent_projects_from(path: &Path) -> Vec<PathBuf> {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = Vec::new();
+        for s in entries {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pb = PathBuf::from(trimmed);
+            if !out.contains(&pb) {
+                out.push(pb);
+                if out.len() >= Self::MAX_RECENT_PROJECTS {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Atomically persists `paths` as a JSON array to `store_path`.
+    pub fn save_recent_projects_to(store_path: &Path, paths: &[PathBuf]) -> std::io::Result<()> {
+        if let Some(parent) = store_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let strings: Vec<String> = paths
+            .iter()
+            .take(Self::MAX_RECENT_PROJECTS)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let json = serde_json::to_string_pretty(&strings).unwrap_or_else(|_| "[]".to_string());
+        let tmp = store_path.with_extension("json.tmp");
+        std::fs::write(&tmp, format!("{json}\n"))?;
+        std::fs::rename(&tmp, store_path)
+    }
+
+    /// Moves `path` to the front of `self.recent_projects` (deduplicated, capped at 10)
+    /// and optionally persists to `store_path`.
+    pub fn record_recent_project_to(&mut self, path: &Path, store_path: Option<&Path>) {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent_projects.retain(|p| p != &canonical && p != path);
+        self.recent_projects.insert(0, canonical);
+        self.recent_projects.truncate(Self::MAX_RECENT_PROJECTS);
+        if let Some(sp) = store_path {
+            let _ = Self::save_recent_projects_to(sp, &self.recent_projects);
+        }
+    }
+
+    /// Records `path` in MRU recent projects and persists to the default OS store (skipped under unit tests).
+    pub fn record_recent_project(&mut self, path: &Path) {
+        #[cfg(not(test))]
+        {
+            let store = Self::default_recent_projects_path();
+            self.record_recent_project_to(path, Some(&store));
+        }
+        #[cfg(test)]
+        {
+            self.record_recent_project_to(path, None);
+        }
+    }
+
+    /// Clears the recent projects list and persists the empty list to disk.
+    pub fn clear_recent_projects(&mut self) {
+        self.recent_projects.clear();
+        #[cfg(not(test))]
+        {
+            let store = Self::default_recent_projects_path();
+            let _ = Self::save_recent_projects_to(&store, &self.recent_projects);
+        }
+    }
+
+    /// Loads persisted Magic AI, MCP, and Recent Projects settings from the user config directory.
     pub fn load_persisted_config(&mut self) {
         let cfg = magic_agent::load_config(None);
         self.magic_config = cfg.clone();
         self.settings_draft = cfg;
+        let mut recent = Self::load_recent_projects_from(&Self::default_recent_projects_path());
+        recent.retain(|p| p.is_file());
+        self.recent_projects = recent;
     }
 
     /// Opens the Settings modal populated with the current persisted `magic_config`.
@@ -834,6 +924,7 @@ impl EditorState {
         self.refresh_asset_notes_from_default();
         self.project_revision_synced = u64::MAX;
         self.bump_live_revision();
+        self.record_recent_project(path);
 
         self.status_message = Some(if !loaded.missing_assets.is_empty() {
             format!(
@@ -885,6 +976,7 @@ impl EditorState {
         self.refresh_asset_notes_from_default();
         self.project_revision_synced = u64::MAX;
         self.bump_live_revision();
+        self.record_recent_project(path);
         self.status_message = Some(tr(self.lang, TextKey::StatusProjectOpened).to_string());
         Ok(())
     }
@@ -921,6 +1013,7 @@ impl EditorState {
         project_model::save_project(self.history.current(), path)?;
         self.history.mark_saved();
         self.project_path = Some(path.to_path_buf());
+        self.record_recent_project(path);
         self.status_message = Some(tr(self.lang, TextKey::StatusProjectSaved).to_string());
         Ok(())
     }
@@ -2637,5 +2730,45 @@ mod tests {
         assert!(state.selected_clips.contains(&pasted[0]));
 
         assert_eq!(state.select_all_clips(), 3);
+    }
+
+    #[test]
+    fn recent_projects_mru_dedup_cap_and_roundtrip_persistence() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "colliecut_recent_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store_path = tmp_dir.join("recent_projects.json");
+
+        let mut state = EditorState::new();
+        for i in 0..12 {
+            let p = tmp_dir.join(format!("proj_{i:02}.ccut.json"));
+            std::fs::write(&p, "{}").unwrap();
+            state.record_recent_project_to(&p, Some(&store_path));
+        }
+
+        assert_eq!(state.recent_projects.len(), EditorState::MAX_RECENT_PROJECTS);
+        assert!(state.recent_projects[0].ends_with("proj_11.ccut.json"));
+        assert!(state.recent_projects[9].ends_with("proj_02.ccut.json"));
+
+        // Re-recording an existing entry promotes it to index 0 without creating duplicates
+        let promoted = tmp_dir.join("proj_05.ccut.json");
+        state.record_recent_project_to(&promoted, Some(&store_path));
+        assert_eq!(state.recent_projects.len(), EditorState::MAX_RECENT_PROJECTS);
+        assert!(state.recent_projects[0].ends_with("proj_05.ccut.json"));
+        let count_05 = state
+            .recent_projects
+            .iter()
+            .filter(|p| p.ends_with("proj_05.ccut.json"))
+            .count();
+        assert_eq!(count_05, 1);
+
+        // Reloading from disk matches exact persisted MRU list
+        let reloaded = EditorState::load_recent_projects_from(&store_path);
+        assert_eq!(reloaded, state.recent_projects);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

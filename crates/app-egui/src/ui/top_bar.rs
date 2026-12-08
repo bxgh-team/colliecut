@@ -68,6 +68,82 @@ pub fn show(
         if subtle_button(ui, tr(lang, TextKey::OpenProject)).clicked() {
             actions.open_project_dialog = true;
         }
+        let zh = lang == Lang::ZhCn;
+        let recent_label = if zh { "最近 ▾" } else { "Recent ▾" };
+        ui.menu_button(
+            RichText::new(recent_label)
+                .size(11.5)
+                .color(theme::TEXT_PRIMARY),
+            |ui| {
+                ui.set_min_width(220.0);
+                if state.recent_projects.is_empty() {
+                    ui.label(
+                        RichText::new(if zh {
+                            "暂无最近打开的工程"
+                        } else {
+                            "No recent projects"
+                        })
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    let recents = state.recent_projects.clone();
+                    for path in recents {
+                        let exists = path.is_file();
+                        let file_name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project.ccut.json");
+                        let display = file_name
+                            .strip_suffix(".ccut.json")
+                            .unwrap_or(file_name);
+                        let parent_hint = path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        let label = if parent_hint.is_empty() {
+                            display.to_string()
+                        } else {
+                            format!("{display}  ({parent_hint})")
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(11.5)
+                                .color(if exists {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::TEXT_MUTED
+                                }),
+                        );
+                        if ui
+                            .add_enabled(exists, btn)
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            actions.open_recent_project = Some(path);
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button(
+                            RichText::new(if zh {
+                                "清除最近记录"
+                            } else {
+                                "Clear Recent Projects"
+                            })
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                        )
+                        .clicked()
+                    {
+                        state.clear_recent_projects();
+                        ui.close_menu();
+                    }
+                }
+            },
+        );
         if subtle_button(ui, tr(lang, TextKey::SaveProject)).clicked() {
             actions.save_project = true;
         }

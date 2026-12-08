@@ -168,6 +168,30 @@ impl KeyframeTrack {
         self.points.len() != before
     }
 
+    /// Moves the closest keyframe within `tolerance_us` of `from_us` to `to_us`, keeping points sorted.
+    pub fn move_point_near(
+        &mut self,
+        from_us: Micros,
+        to_us: Micros,
+        tolerance_us: Micros,
+    ) -> bool {
+        let tol = tolerance_us.max(0);
+        let target = clamp_time(to_us);
+        let best_idx = self
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| (k.time_us - from_us).abs() <= tol)
+            .min_by_key(|(_, k)| (k.time_us - from_us).abs())
+            .map(|(i, _)| i);
+        let Some(idx) = best_idx else {
+            return false;
+        };
+        self.points[idx].time_us = target;
+        self.points.sort_by_key(|k| k.time_us);
+        true
+    }
+
     /// Evaluates the interpolated scalar value at clip-local `time_us`, or `None` if empty.
     pub fn evaluate(&self, time_us: Micros) -> Option<f32> {
         let first = self.points.first()?;
@@ -261,6 +285,52 @@ impl ClipKeyframes {
             && self.volume_db.is_empty()
     }
 
+    /// Returns sorted, deduplicated (within 15ms) clip-local keyframe timestamps across all channels.
+    pub fn unique_timestamps(&self) -> Vec<Micros> {
+        let mut raw: Vec<Micros> = Vec::new();
+        for track in [
+            &self.scale,
+            &self.x,
+            &self.y,
+            &self.rotation_deg,
+            &self.opacity,
+            &self.volume_db,
+        ] {
+            for pt in &track.points {
+                raw.push(pt.time_us);
+            }
+        }
+        raw.sort_unstable();
+        const MERGE_TOL_US: Micros = 15_000;
+        let mut out: Vec<Micros> = Vec::with_capacity(raw.len());
+        for t in raw {
+            if out.last().is_none_or(|&prev| (t - prev).abs() > MERGE_TOL_US) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// Moves all keyframe points within ±15ms of `from_us` across all channels to `to_us.clamp(0, max_us)`.
+    pub fn move_timestamp(&mut self, from_us: Micros, to_us: Micros, max_us: Micros) -> bool {
+        const TOL_US: Micros = 15_000;
+        let clamped = to_us.clamp(0, max_us.max(0));
+        let mut moved = false;
+        for track in [
+            &mut self.scale,
+            &mut self.x,
+            &mut self.y,
+            &mut self.rotation_deg,
+            &mut self.opacity,
+            &mut self.volume_db,
+        ] {
+            if track.move_point_near(from_us, clamped, TOL_US) {
+                moved = true;
+            }
+        }
+        moved
+    }
+
     pub fn track(&self, channel: KeyframeChannel) -> &KeyframeTrack {
         match channel {
             KeyframeChannel::Scale => &self.scale,
@@ -308,5 +378,41 @@ impl ClipKeyframes {
                 volume_db: vr,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_timestamps_sorts_and_deduplicates_within_tolerance() {
+        let mut kf = ClipKeyframes::default();
+        kf.scale.set_point(2_000_000, 1.2, EasingKind::EaseInOut);
+        kf.opacity.set_point(2_005_000, 0.5, EasingKind::Linear); // within 15ms of 2.0s
+        kf.x.set_point(0, -10.0, EasingKind::Linear);
+        kf.volume_db.set_point(1_000_000, -3.0, EasingKind::Linear);
+
+        assert_eq!(kf.unique_timestamps(), vec![0, 1_000_000, 2_000_000]);
+    }
+
+    #[test]
+    fn move_timestamp_retimes_all_channels_and_clamps() {
+        let mut kf = ClipKeyframes::default();
+        kf.scale.set_point(0, 1.0, EasingKind::Linear);
+        kf.scale.set_point(1_000_000, 1.5, EasingKind::EaseInOut);
+        kf.opacity.set_point(1_004_000, 0.8, EasingKind::Linear);
+        kf.scale.set_point(3_000_000, 1.0, EasingKind::Linear);
+
+        assert!(kf.move_timestamp(1_000_000, 2_250_000, 3_000_000));
+        assert_eq!(kf.scale.points[1].time_us, 2_250_000);
+        assert_eq!(kf.opacity.points[0].time_us, 2_250_000);
+
+        // Moving past clip duration clamps cleanly to max_us
+        assert!(kf.move_timestamp(2_250_000, 9_999_999, 3_000_000));
+        assert_eq!(kf.opacity.points[0].time_us, 3_000_000);
+
+        // Moving nonexistent timestamp returns false
+        assert!(!kf.move_timestamp(500_000, 750_000, 3_000_000));
     }
 }

@@ -105,6 +105,12 @@ pub enum ActiveTimelineDrag {
         origin_pointer_x: f32,
         origin_dur_us: Micros,
     },
+    /// Dragging a gold keyframe diamond horizontally along a clip to retime all channels at that timestamp.
+    MoveKeyframe {
+        clip_id: ClipId,
+        origin_kf_us: Micros,
+        origin_pointer_x: f32,
+    },
 }
 
 /// Transient UI interaction and bounded LRU GPU filmstrip/still texture cache for the timeline panel.

@@ -1494,6 +1494,7 @@ impl CollieCutApp {
                 || actions.add_text_at_playhead
                 || actions.add_solid_at_playhead
                 || actions.append_asset.is_some()
+                || actions.open_recent_project.is_some()
                 || !actions.import_paths.is_empty();
             if state_mutated || conflicting_action {
                 self.cancel_magic_show();
@@ -1518,6 +1519,13 @@ impl CollieCutApp {
             } else {
                 self.execute_new_project();
             }
+        }
+
+        if let Some(recent_path) = actions.open_recent_project.clone() {
+            if self.state.is_dragging_edit() {
+                self.state.finish_drag_edit("Edit");
+            }
+            self.open_project_in_gui(&recent_path);
         }
 
         if actions.open_project_dialog && self.pending_dialog.is_none() {

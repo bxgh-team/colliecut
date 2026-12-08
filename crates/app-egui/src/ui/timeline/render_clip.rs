@@ -343,33 +343,32 @@ pub(super) fn paint_clip(
         }
     }
 
-    // 3b. Golden keyframe diamonds along bottom edge for animated clips
+    // 3b. Golden keyframe span rail & interactive diamonds along bottom edge for animated clips
     if let Some(ref kf) = clip.keyframes
         && clip_rect.width() > 12.0
     {
-        let mut kf_times: Vec<Micros> = Vec::new();
-        for pts in [
-            &kf.scale.points,
-            &kf.x.points,
-            &kf.y.points,
-            &kf.rotation_deg.points,
-            &kf.opacity.points,
-            &kf.volume_db.points,
-        ] {
-            for pt in pts {
-                if !kf_times.contains(&pt.time_us) {
-                    kf_times.push(pt.time_us);
-                }
-            }
-        }
+        let kf_times = kf.unique_timestamps();
         let kf_color = Color32::from_rgb(0xFB, 0xBF, 0x24);
         let kf_y = clip_rect.max.y - 6.0;
+        if kf_times.len() >= 2 {
+            let x_first = clip_rect.min.x
+                + ((kf_times[0].clamp(0, clip.duration_us) as f64 / MICROS_PER_SEC as f64)
+                    * zoom as f64) as f32;
+            let x_last = clip_rect.min.x
+                + ((*kf_times.last().unwrap_or(&0).clamp(&0, &clip.duration_us) as f64
+                    / MICROS_PER_SEC as f64)
+                    * zoom as f64) as f32;
+            clip_painter.line_segment(
+                [pos2(x_first, kf_y), pos2(x_last, kf_y)],
+                Stroke::new(1.25, Color32::from_rgba_unmultiplied(0xFB, 0xBF, 0x24, 125)),
+            );
+        }
         for t_local in kf_times {
             let x = clip_rect.min.x
                 + ((t_local.clamp(0, clip.duration_us) as f64 / MICROS_PER_SEC as f64) * zoom as f64)
                     as f32;
-            if x >= clip_vis.min.x - 4.0 && x <= clip_vis.max.x + 4.0 {
-                let r = 3.2_f32;
+            if x >= clip_vis.min.x - 5.0 && x <= clip_vis.max.x + 5.0 {
+                let r = 3.8_f32;
                 clip_painter.add(Shape::convex_polygon(
                     vec![
                         pos2(x, kf_y - r),
@@ -378,7 +377,7 @@ pub(super) fn paint_clip(
                         pos2(x - r, kf_y),
                     ],
                     kf_color,
-                    Stroke::new(0.8, theme::BG_APP),
+                    Stroke::new(1.0, theme::BG_APP),
                 ));
             }
         }

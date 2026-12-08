@@ -503,7 +503,7 @@ pub fn show(
         }
 
         if show_hero {
-            paint_empty_canvas_hero(ui, fitted, lang, actions);
+            paint_empty_canvas_hero(ui, fitted, lang, &state.recent_projects, actions);
         } else if is_empty && !state.magic_show_active {
             ui.painter().text(
                 fitted.center(),
@@ -938,13 +938,26 @@ fn paint_empty_canvas_hero(
     ui: &mut egui::Ui,
     canvas_rect: Rect,
     lang: Lang,
+    recent_projects: &[std::path::PathBuf],
     actions: &mut UiActions,
 ) {
+    let existing_recent: Vec<&std::path::PathBuf> = recent_projects
+        .iter()
+        .filter(|p| p.is_file())
+        .take(4)
+        .collect();
+    let show_recent_strip = !existing_recent.is_empty() && canvas_rect.height() >= 250.0;
+    let strip_reserve = if show_recent_strip { 46.0 } else { 0.0 };
+
     let max_w = (canvas_rect.width() - 24.0).max(80.0);
-    let max_h = (canvas_rect.height() - 24.0).max(80.0);
+    let max_h = (canvas_rect.height() - 24.0 - strip_reserve).max(80.0);
     let box_w = (canvas_rect.width() * 0.62).clamp(220.0, 520.0).min(max_w);
-    let box_h = (canvas_rect.height() * 0.60).clamp(140.0, 260.0).min(max_h);
-    let drop_rect = Rect::from_center_size(canvas_rect.center(), vec2(box_w, box_h));
+    let box_h = (canvas_rect.height() * 0.56).clamp(130.0, 240.0).min(max_h);
+    let drop_center = pos2(
+        canvas_rect.center().x,
+        canvas_rect.center().y - strip_reserve * 0.45,
+    );
+    let drop_rect = Rect::from_center_size(drop_center, vec2(box_w, box_h));
 
     let resp = ui.interact(
         drop_rect,
@@ -1006,6 +1019,51 @@ fn paint_empty_canvas_hero(
     );
     let sub_pos = pos2(center.x - sub_galley.size().x * 0.5, title_y + 16.0);
     painter.galley(sub_pos, sub_galley, theme::TEXT_MUTED);
+
+    // Quick-open recent projects strip below the drop well
+    if show_recent_strip {
+        let strip_rect = Rect::from_min_max(
+            pos2(canvas_rect.min.x + 12.0, drop_rect.max.y + 10.0),
+            pos2(canvas_rect.max.x - 12.0, canvas_rect.max.y - 6.0),
+        );
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip_rect), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let zh = lang == Lang::ZhCn;
+                    ui.label(
+                        RichText::new(if zh { "最近工程:" } else { "Recent:" })
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    for path in existing_recent {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project");
+                        let short = name.strip_suffix(".ccut.json").unwrap_or(name);
+                        let resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(short)
+                                        .size(10.5)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                                ))
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_text(path.display().to_string());
+                        if resp.clicked() {
+                            actions.open_recent_project = Some(path.clone());
+                        }
+                    }
+                });
+            });
+        });
+    }
 }
 
 fn paint_filmstrip_import_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
