@@ -217,7 +217,7 @@ Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
 $d.Title = 'Import Media'
 $d.Multiselect = $true
-$d.Filter = 'Media Files|*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg;*.png;*.jpg;*.jpeg|All Files|*.*'
+$d.Filter = 'Media Files|*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg;*.png;*.jpg;*.jpeg;*.svg;*.svgz|All Files|*.*'
 if ($d.ShowDialog() -eq 'OK') { $d.FileNames -join "`n" }
 "#,
         );

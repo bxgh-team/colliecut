@@ -2209,7 +2209,7 @@ fn is_media_extension(path: &Path) -> bool {
     const MEDIA_EXTS: &[&str] = &[
         "mp4", "mov", "mkv", "webm", "m4v", "avi", "ts", "mts", "m2ts", "flv", "wmv",
         "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aiff", "aif",
-        "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff",
+        "png", "jpg", "jpeg", "svg", "svgz", "webp", "bmp", "gif", "tif", "tiff",
     ];
     path.extension()
         .and_then(|e| e.to_str())

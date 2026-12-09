@@ -326,10 +326,14 @@
     },
     "overlay": {
       "type": "object",
-      "description": "Visual overlay (PNG badge, PiP video, or Remotion/HTML motion graphic) placed on V2/V3.",
-      "required": ["path"],
+      "description": "Visual overlay (PNG/SVG badge, inline cross-platform SVG frame/seal, PiP video, or Remotion/HTML motion graphic) placed on V2/V3. Provide either 'path' or inline 'svg'.",
+      "anyOf": [
+        { "required": ["path"] },
+        { "required": ["svg"] }
+      ],
       "properties": {
-        "path": { "type": "string" },
+        "path": { "type": "string", "description": "Path to PNG/JPG/SVG/MP4/MOV overlay file." },
+        "svg": { "type": "string", "description": "Inline cross-platform SVG XML rendered natively by CollieCut's built-in Rust SVG engine (resvg + cross-platform CJK fonts)." },
         "source_start": { "type": "number", "minimum": 0.0, "default": 0.0 },
         "start_offset": { "type": "number", "minimum": 0.0, "default": 0.0 },
         "duration": { "type": "number", "minimum": 0.1 },
@@ -364,9 +368,14 @@
     },
     "shot": {
       "type": "object",
-      "required": ["path"],
+      "description": "Visual shot placed on V1. Provide either 'path' (video/PNG/JPG/SVG) or inline 'svg'.",
+      "anyOf": [
+        { "required": ["path"] },
+        { "required": ["svg"] }
+      ],
       "properties": {
         "path": { "type": "string" },
+        "svg": { "type": "string", "description": "Inline cross-platform SVG XML rendered natively by CollieCut's built-in Rust SVG engine (ideal for title cards, chapter cards, and endcards)." },
         "source_start": { "type": "number", "minimum": 0.0, "default": 0.0 },
         "source_end": {
           "type": "number",

@@ -2,6 +2,20 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.6.3] - 2026-12-09
+
+### Added
+- **Built-In Pure-Rust Cross-Platform SVG Engine (`media-engine`, `mcp-server`, `app-egui`)**:
+  - Integrated pure-Rust `resvg 0.51` + `usvg` + `fontdb` + `tiny-skia` (Apache-2.0/MIT, zero external runtime dependencies across macOS, Windows, and Linux).
+  - Native `.svg` / `.svgz` asset support throughout the entire CollieCut pipeline: Media Bin import, Windows/macOS/Linux drag-and-drop & file pickers, real-time GPU preview compositing, MP4/MOV export, cover generation, and media analysis — with straight-alpha unpremultiplication so translucent strokes, glows, and shadows composite cleanly without dark halos.
+  - **Cross-Platform CJK Font Alias Resolver**: Automatically maps single-platform CJK font names (`Songti SC` / `STSongti-SC-Bold` / `PingFang SC` / `Kaiti SC` ↔ `Source Han` / `Noto CJK` / `Microsoft YaHei` / `SimSun` / `KaiTi`) and loads optional custom fonts from `CollieCut/fonts`.
+  - **Inline `svg` Support in `storyboard.json` & Schema**: Both `shots` and `overlays` now accept either `path` or inline `"svg": "<svg ...>...</svg>"` XML (content-hashed into `.svg` assets automatically), removing any need for OS-specific Swift/Python/Playwright overlay scripts.
+  - **`colliecut render-svg` Subcommand**: Added `colliecut render-svg <input.svg|-> [--out out.png] [--width W] [--height H]` returning structured JSON for instant cross-platform SVG-to-PNG preview and QC.
+- **Updated Bundled AI Skills (`skills/colliecut-video-editor`)**:
+  - Documented native `.svg` / inline `svg` / `colliecut render-svg` / `colliecut audit` and explicitly prohibited OS-bound `.swift` / `osascript` / Python drawing scripts for overlays and title cards.
+
+---
+
 ## [0.6.2] - 2026-12-08
 
 ### Architecture & Refactoring

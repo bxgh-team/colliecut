@@ -227,6 +227,20 @@ enum CliCommand {
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
     },
+    /// Rasterize a cross-platform SVG file (or `-` for stdin) to a crisp transparent PNG using CollieCut's built-in Rust SVG engine.
+    RenderSvg {
+        /// Input `.svg`/`.svgz` file path, or `-` to read SVG XML from stdin.
+        input: PathBuf,
+        /// Output `.png` path (defaults to `<input>.png`, or `render.png` for stdin).
+        #[arg(short, long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Optional target output width in pixels (preserves aspect ratio if `--height` is omitted).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Optional target output height in pixels (preserves aspect ratio if `--width` is omitted).
+        #[arg(long)]
+        height: Option<u32>,
+    },
     /// Print structured JSON diagnostics (GPU, ASR, plugins, skills).
     Doctor,
 }
@@ -2837,6 +2851,54 @@ fn main() -> ExitCode {
                     }
                     Err(err) => {
                         eprintln!("CollieCut audit error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            CliCommand::RenderSvg {
+                input,
+                out,
+                width,
+                height,
+            } => {
+                let is_stdin = input.as_os_str() == "-";
+                let out_path = out.unwrap_or_else(|| {
+                    if is_stdin {
+                        PathBuf::from("render.png")
+                    } else {
+                        input.with_extension("png")
+                    }
+                });
+                let result = if is_stdin {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                        .map_err(|e| format!("failed to read SVG from stdin: {e}"))
+                        .and_then(|_| {
+                            media_engine::render_svg_to_png(&buf, &out_path, width, height)
+                                .map_err(|e| e.to_string())
+                        })
+                } else {
+                    media_engine::render_svg_file_to_png(&input, &out_path, width, height)
+                        .map_err(|e| e.to_string())
+                };
+                match result {
+                    Ok((w, h)) => {
+                        let report = serde_json::json!({
+                            "ok": true,
+                            "input": input.to_string_lossy(),
+                            "out": out_path.to_string_lossy(),
+                            "width": w,
+                            "height": h,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("CollieCut render-svg error: {err}");
                         return ExitCode::FAILURE;
                     }
                 }

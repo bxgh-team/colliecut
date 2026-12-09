@@ -9,5 +9,6 @@ audio-engine = { path = "../audio-engine" }
 ffmpeg-next.workspace = true
 image.workspace = true
 project-model = { path = "../project-model" }
+resvg.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

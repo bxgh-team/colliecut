@@ -68,7 +68,7 @@ Instead of issuing 40+ error-prone imperative timeline tool calls, author a sing
 - **Content-Addressed TTS Cache (`v0.4.0`)** — `--build` automatically caches synthesized voiceover WAV + transcript JSON by 128-bit FNV-1a hash (`tts_cache_hits` / `tts_cache_misses`), so tweaking one beat never re-synthesizes unchanged lines.
 - **`delogos: [...]`** — erase up to **4 simultaneous watermarks/logos per shot** in one WGSL GPU pass (e.g. top-left AI tag + top-right platform watermark).
 - **`source_end`** — hard source-out boundary guard on any shot; prevents clips from accidentally spilling past the intended scene window (auto-adjusts speed & logs a compile warning).
-- **`overlays: [...]`** — declarative `V2`/`V3` PNG badges, PiP videos, or Chroma-Key (`#00B140`) motion graphics on any beat.
+- **`overlays: [...]` & Native Cross-Platform SVG (`v0.6.3`)** — declarative `V2`/`V3` PNG/SVG badges, transparent cinema frames, stamps/seals, PiP videos, or Chroma-Key (`#00B140`) graphics on any beat. Both `shots` and `overlays` accept `.svg`/`.svgz` files OR inline `"svg": "<svg ...>...</svg>"` XML rendered natively by CollieCut's built-in pure-Rust `resvg` engine with automatic cross-platform CJK font fallback (`Songti SC` / `PingFang SC` / `Kaiti SC` ↔ `Source Han` / `Noto CJK` / `Microsoft YaHei` / `SimSun`). Use `colliecut render-svg card.svg --out preview.png` to visually inspect any SVG card. **NEVER write macOS-only `.swift`/`osascript` or OS-dependent Python Pillow/Playwright scripts to draw graphic overlays or title cards** — always use CollieCut's built-in SVG engine so every workflow works identically on macOS, Windows, and Linux.
 - **`sfx`** — beat-level or shot-level sound effects on `A4`/`A5+` (external file `path` OR built-in pure-Rust 48kHz stereo presets: `"whoosh"`, `"riser"`, `"pop"`, `"chime"`).
 - **`captions.preset`** — 4 studio caption presets: `"cinema_minimal"` (sleek A24/Keynote tracking + shadow), `"viral_pop"` (bold Shorts karaoke + `1.12x` word pop), `"clean_box"` (frosted rounded lower-third pill), `"editorial_gold"` (warm ivory + burnished gold ribbon). Master export bus automatically applies a `-1.5 dBFS` 4× oversampled True-Peak Limiter.
 
@@ -166,9 +166,9 @@ Instead of issuing 40+ error-prone imperative timeline tool calls, author a sing
 Before claiming completion:
 
 1. Check the JSON report from `--build --critique-fix` (or call `visual_critique`) — ensure `critique_score >= 95` with zero gaps or clipping.
-2. Extract an audit contact sheet from the rendered `.mp4`:
+2. Run one-stop QC audit on the rendered `.mp4` (metadata + audio RMS/peak dBFS + contact sheet):
    ```bash
-   colliecut --contact-sheet output.mp4 --count 6 --out /tmp/final_audit.jpg
+   colliecut audit output.mp4 --count 9 --out /tmp/final_audit.jpg
    ```
    Inspect `/tmp/final_audit.jpg` (or call `get_frame` at every act boundary & Delogo shot) and verify:
    - Watermarks are genuinely erased (no ghost edges or shifted boxes).

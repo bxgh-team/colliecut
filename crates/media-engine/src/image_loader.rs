@@ -13,15 +13,23 @@ pub struct RgbaFrame {
     pub rgba: Arc<Vec<u8>>,
 }
 
-/// Returns `true` when `path` has a supported still image extension (`.png`, `.jpg`, `.jpeg`).
+/// Returns `true` when `path` has a supported still image extension (`.png`, `.jpg`, `.jpeg`, `.svg`, `.svgz`).
 pub fn is_image_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "svg" | "svgz"
+            )
+        })
 }
 
 /// Fast image header probe returning `(width, height)` without decoding full pixel buffers.
 pub(crate) fn probe_image_dimensions(path: &Path) -> Result<(u32, u32), MediaError> {
+    if crate::svg_loader::is_svg_extension(path) {
+        return crate::svg_loader::probe_svg_dimensions(path);
+    }
     let reader = ImageReader::open(path)?
         .with_guessed_format()
         .map_err(MediaError::Io)?;
@@ -40,8 +48,11 @@ pub(crate) fn probe_image_dimensions(path: &Path) -> Result<(u32, u32), MediaErr
     Ok((width, height))
 }
 
-/// Decodes a PNG or JPEG image at `path` into tightly-packed sRGB RGBA8 pixels.
+/// Decodes a PNG, JPEG, or vector SVG/SVGZ image at `path` into tightly-packed straight sRGB RGBA8 pixels.
 pub fn load_image_rgba(path: &Path) -> Result<RgbaFrame, MediaError> {
+    if crate::svg_loader::is_svg_extension(path) {
+        return crate::svg_loader::load_svg_rgba(path, None, None);
+    }
     let reader = ImageReader::open(path)?
         .with_guessed_format()
         .map_err(MediaError::Io)?;

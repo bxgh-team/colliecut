@@ -286,7 +286,12 @@ fn default_tail_breath() -> f64 {
 /// Visual shot placed on `V1` inside a beat.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoryboardShot {
+    #[serde(default)]
     pub path: String,
+    /// Optional inline cross-platform SVG XML rendered natively by CollieCut's built-in Rust SVG engine.
+    /// When set, `path` may be omitted (ideal for title cards, frames, seals, and vector graphics).
+    #[serde(default)]
+    pub svg: Option<String>,
     #[serde(default)]
     pub source_start: f64,
     /// Optional hard source-out boundary in seconds. When the compiled shot duration exceeds
@@ -367,10 +372,15 @@ pub struct StoryboardChromaKey {
     pub softness: Option<f32>,
 }
 
-/// Visual overlay (PNG badge, PiP video, or Remotion/HTML graphic) placed on `V2`/`V3`.
+/// Visual overlay (PNG/SVG badge, inline cross-platform SVG frame, PiP video, or Remotion/HTML graphic) placed on `V2`/`V3`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoryboardOverlay {
+    #[serde(default)]
     pub path: String,
+    /// Optional inline cross-platform SVG XML rendered natively by CollieCut's built-in Rust SVG engine.
+    /// When set, `path` may be omitted (ideal for transparent frames, seals, badges, and title overlays).
+    #[serde(default)]
+    pub svg: Option<String>,
     #[serde(default)]
     pub source_start: f64,
     /// Offset from the parent beat start in seconds (default `0.0`).
@@ -926,6 +936,34 @@ fn parse_subtitle_file(path: &Path, total_duration_us: Micros) -> Result<Vec<Tim
 }
 
 /// Generates a cached transparent RGBA PNG with cinema letterbox bars (`"2.35:1"` or `"1.85:1"`).
+fn materialize_inline_svg(
+    svg: &str,
+    cache_dir: &Path,
+    prefix: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = svg.trim();
+    if trimmed.is_empty() {
+        return Err("inline svg content must not be empty".to_string());
+    }
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("failed to create SVG cache dir '{}': {e}", cache_dir.display()))?;
+    // Deterministic 64-bit FNV-1a hash so identical inline SVGs share one cached `.svg` asset.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in trimmed.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let out_path = cache_dir.join(format!("colliecut_{prefix}_{hash:016x}.svg"));
+    if !out_path.is_file() {
+        std::fs::write(&out_path, trimmed.as_bytes())
+            .map_err(|e| format!("failed to write inline SVG '{}': {e}", out_path.display()))?;
+    }
+    // Fail fast on malformed SVG XML before importing into the timeline.
+    media_engine::probe_svg_dimensions(&out_path)
+        .map_err(|e| format!("invalid inline SVG ({prefix}): {e}"))?;
+    Ok(out_path)
+}
+
 fn generate_letterbox_png(
     width: u32,
     height: u32,
@@ -1460,7 +1498,17 @@ pub fn compile_storyboard_into_project(
                     .round()
                     .max(100_000.0) as Micros
             };
-            let media_path = resolve_media_path(&shot.path, base_dir);
+            let media_path = if let Some(ref inline_svg) = shot.svg {
+                materialize_inline_svg(inline_svg, &sfx_cache_dir, "shot")?
+            } else if !shot.path.trim().is_empty() {
+                resolve_media_path(&shot.path, base_dir)
+            } else {
+                return Err(format!(
+                    "beat #{} shot #{} must specify either 'path' or 'svg'",
+                    idx + 1,
+                    s_idx + 1
+                ));
+            };
             let asset_id = ensure_imported_asset(project, &media_path, &mut asset_cache)?;
             let inserted = project.insert_asset_at(&asset_id, Some(&v1_id), shot_cursor_us);
             let Some(cid): Option<ClipId> = inserted.first().cloned() else {
@@ -1727,9 +1775,19 @@ pub fn compile_storyboard_into_project(
             title_count += 1;
         }
 
-        // 3b. Optional visual overlays (PiP, PNG badges, Remotion graphics, chroma-key) on V2/V3
+        // 3b. Optional visual overlays (PiP, PNG/SVG badges, inline SVG frames, Remotion graphics, chroma-key) on V2/V3
         for (o_idx, ov) in beat.overlays.iter().enumerate() {
-            let ov_path = resolve_media_path(&ov.path, base_dir);
+            let ov_path = if let Some(ref inline_svg) = ov.svg {
+                materialize_inline_svg(inline_svg, &sfx_cache_dir, "overlay")?
+            } else if !ov.path.trim().is_empty() {
+                resolve_media_path(&ov.path, base_dir)
+            } else {
+                return Err(format!(
+                    "beat #{} overlay #{} must specify either 'path' or 'svg'",
+                    idx + 1,
+                    o_idx + 1
+                ));
+            };
             let ov_asset_id = ensure_imported_asset(project, &ov_path, &mut asset_cache)?;
             let start_off_us = secs_to_us(ov.start_offset.max(0.0)).min(beat_dur_us.saturating_sub(50_000));
             let ov_start_us = beat_start_us.saturating_add(start_off_us);
@@ -2369,6 +2427,7 @@ mod tests {
                     sfx: None,
                     shots: vec![StoryboardShot {
                         path: "frame.png".to_string(),
+                        svg: None,
                         source_start: 0.0,
                         source_end: None,
                         fraction: None,
@@ -2422,6 +2481,7 @@ mod tests {
                     sfx: None,
                     shots: vec![StoryboardShot {
                         path: "frame.png".to_string(),
+                        svg: None,
                         source_start: 0.0,
                         source_end: None,
                         fraction: None,
@@ -2591,6 +2651,46 @@ mod tests {
             .filter(|c| sfx_track_ids.contains(&c.track_id))
             .collect();
         assert_eq!(sfx_clips.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_compiles_inline_svg_shots_and_overlays_natively() {
+        let dir = std::env::temp_dir().join(format!("colliecut_sb_svg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "SVG Graphic Card Demo",
+            "aspect": "9:16",
+            "fps": 30,
+            "beats": [
+                {
+                    "duration": 3.0,
+                    "shots": [
+                        {
+                            "svg": "<svg xmlns='http://www.w3.org/2000/svg' width='1080' height='1920' viewBox='0 0 1080 1920'><rect width='1080' height='1920' fill='#141418'/></svg>"
+                        }
+                    ],
+                    "overlays": [
+                        {
+                            "svg": "<svg xmlns='http://www.w3.org/2000/svg' width='1080' height='1920' viewBox='0 0 1080 1920'><rect x='0' y='0' width='1080' height='656' fill='#FAF6EE'/><text x='540' y='420' text-anchor='middle' font-family='Songti SC' font-size='84' fill='#3D3024'>生日快乐</text></svg>"
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut proj = Project::default();
+        let report =
+            compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir)).unwrap();
+        assert_eq!(report.shot_count, 1);
+        assert_eq!(report.overlay_count, 1);
+        assert_eq!(proj.assets.len(), 2);
+        assert!(proj.assets.iter().all(|a| a.path.ends_with(".svg")));
+        assert!(proj.assets.iter().all(|a| a.width == 1080 && a.height == 1920));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
