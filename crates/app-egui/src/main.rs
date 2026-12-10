@@ -1129,6 +1129,12 @@ impl CollieCutApp {
                         .ok()
                         .and_then(|m| m.modified().ok());
                 }
+                let ext = codec_extension(self.state.export_codec);
+                let stem = file_dialog::sanitize_filename_stem(&self.state.active_project().name);
+                let dir = file_dialog::default_export_dir(
+                    self.state.project_path.as_deref().or(Some(path)),
+                );
+                self.state.export_path = dir.join(format!("{stem}.{ext}"));
             }
             Err(err) => {
                 self.state.status_message = Some(format!(
@@ -1261,12 +1267,23 @@ impl CollieCutApp {
             return;
         }
         let raw_path = self.state.export_path.to_string_lossy();
-        let mut out_path = file_dialog::parse_user_path(&raw_path);
-        if out_path.as_os_str().is_empty() {
-            out_path = PathBuf::from(format!(
-                "export.{}",
-                codec_extension(self.state.export_codec)
+        let parsed = file_dialog::parse_user_path(&raw_path);
+        let ext = codec_extension(self.state.export_codec);
+        let out_path = file_dialog::resolve_export_output_path(
+            &parsed,
+            self.state.project_path.as_deref(),
+            &project.name,
+            ext,
+        );
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            self.state.export_state = ExportUiState::Failed(format!(
+                "Cannot create export folder '{}': {err}",
+                parent.display()
             ));
+            return;
         }
         self.state.export_path = out_path.clone();
         let config = ProjectExportConfig {
@@ -1761,12 +1778,17 @@ impl CollieCutApp {
             {
                 self.state.export_state = ExportUiState::Idle;
             }
-            if self.state.export_path.as_os_str() == "export.mp4" {
-                let name = self.state.active_project().name.trim();
-                if !name.is_empty() {
-                    let ext = codec_extension(self.state.export_codec);
-                    self.state.export_path = PathBuf::from(format!("{name}.{ext}"));
-                }
+            let ext = codec_extension(self.state.export_codec);
+            let is_default_name = self
+                .state
+                .export_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("export.mp4"));
+            if self.state.export_path.is_relative() || is_default_name {
+                let stem = file_dialog::sanitize_filename_stem(&self.state.active_project().name);
+                let dir = file_dialog::default_export_dir(self.state.project_path.as_deref());
+                self.state.export_path = dir.join(format!("{stem}.{ext}"));
             }
             self.state.export_modal_open = true;
         }
@@ -1781,8 +1803,21 @@ impl CollieCutApp {
                 .unwrap_or("export")
                 .to_string();
             let ext = codec_extension(self.state.export_codec).to_string();
+            let initial_dir = self
+                .state
+                .export_path
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| {
+                    file_dialog::default_export_dir(self.state.project_path.as_deref())
+                });
             self.pending_dialog = PendingFileDialog::spawn(move || {
-                PendingDialogResult::BrowseExport(file_dialog::pick_export_path(&stem, &ext))
+                PendingDialogResult::BrowseExport(file_dialog::pick_export_path_in(
+                    &stem,
+                    &ext,
+                    Some(&initial_dir),
+                ))
             });
         }
 

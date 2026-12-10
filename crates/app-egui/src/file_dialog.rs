@@ -268,8 +268,8 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileNames -join "`n" }
 
 /// Resolves the best starting directory for the Open Project dialog:
 /// 1. Parent directory of the currently open project (if any and existing),
-/// 2. `~/Movies/CollieCut` (CollieCut's standard project workspace, if existing),
-/// 3. `~/Movies` (if existing).
+/// 2. `~/Movies/CollieCut` (macOS) / `%USERPROFILE%\Videos\CollieCut` (Windows) / `~/Videos/CollieCut` (Linux),
+/// 3. `~/Movies` / `~/Videos` (if existing).
 pub fn default_projects_dir(current_project_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(parent) = current_project_path.and_then(Path::parent)
         && parent.is_dir()
@@ -277,16 +277,87 @@ pub fn default_projects_dir(current_project_path: Option<&Path>) -> Option<PathB
         return Some(parent.to_path_buf());
     }
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        let colliecut_dir = PathBuf::from(&home).join("Movies").join("CollieCut");
+        #[cfg(target_os = "macos")]
+        let video_root = PathBuf::from(&home).join("Movies");
+        #[cfg(not(target_os = "macos"))]
+        let video_root = {
+            let v = PathBuf::from(&home).join("Videos");
+            if v.is_dir() {
+                v
+            } else {
+                PathBuf::from(&home).join("Movies")
+            }
+        };
+        let colliecut_dir = video_root.join("CollieCut");
         if colliecut_dir.is_dir() {
             return Some(colliecut_dir);
         }
-        let movies_dir = PathBuf::from(&home).join("Movies");
-        if movies_dir.is_dir() {
-            return Some(movies_dir);
+        if video_root.is_dir() {
+            return Some(video_root);
         }
     }
     None
+}
+
+/// Resolves a guaranteed-writable absolute directory for default video/FCPXML/EDL exports.
+/// Prevents macOS `.app` bundles (whose Finder `cwd` is read-only `/`) and Windows `Program Files`
+/// launches from ever attempting to write relative export paths into read-only directories.
+pub fn default_export_dir(current_project_path: Option<&Path>) -> PathBuf {
+    if let Some(dir) = default_projects_dir(current_project_path)
+        && std::fs::metadata(&dir).is_ok_and(|m| !m.permissions().readonly())
+    {
+        return dir;
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let home_pb = PathBuf::from(&home);
+        let desktop = home_pb.join("Desktop");
+        if desktop.is_dir() {
+            return desktop;
+        }
+        if home_pb.is_dir() {
+            return home_pb;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Sanitizes a project title for safe use as a cross-platform filename stem.
+pub fn sanitize_filename_stem(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "export".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolves `raw_path` into an absolute export file path with the expected extension.
+/// Relative or empty paths are anchored inside [`default_export_dir`] rather than `cwd` (`/` on macOS `.app`).
+pub fn resolve_export_output_path(
+    raw_path: &Path,
+    current_project_path: Option<&Path>,
+    project_name: &str,
+    ext: &str,
+) -> PathBuf {
+    let clean_ext = ext.trim_start_matches('.');
+    let mut path = raw_path.to_path_buf();
+    if path.as_os_str().is_empty() {
+        let stem = sanitize_filename_stem(project_name);
+        path = PathBuf::from(default_file_name_with_ext(&stem, clean_ext));
+    }
+    if path.is_relative() {
+        path = default_export_dir(current_project_path).join(path);
+    }
+    ensure_extension(path, clean_ext)
 }
 
 /// Opens a native file picker to open an existing `.ccut.json` project or `storyboard.json`.
@@ -630,29 +701,60 @@ pub fn open_folder_in_os(dir: &Path) {
 
 /// Opens a native save-file dialog for choosing an export destination with extension `ext`.
 pub fn pick_export_path(default_name: &str, ext: &str) -> Option<PathBuf> {
+    pick_export_path_in(default_name, ext, None)
+}
+
+/// Opens a native save-file dialog starting in `initial_dir` (when provided and existing).
+pub fn pick_export_path_in(
+    default_name: &str,
+    ext: &str,
+    initial_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let clean_ext = ext.trim_start_matches('.');
     let suggested = default_file_name_with_ext(default_name, clean_ext);
 
     #[cfg(target_os = "macos")]
     {
-        let script = r#"
+        if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+            let dir_str = dir.to_string_lossy().into_owned();
+            let script = r#"
+on run argv
+    set defLoc to POSIX file (system attribute "COLLIECUT_DEFAULT_DIR")
+    set p to choose file name with prompt "Export" default name (item 1 of argv) default location defLoc
+    return POSIX path of p
+end run
+"#;
+            run_dialog_command_with_env(
+                "osascript",
+                &["-e", script, "--", &suggested],
+                &[("COLLIECUT_DEFAULT_DIR", dir_str.as_str())],
+            )
+            .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
+        } else {
+            let script = r#"
 on run argv
     set p to choose file name with prompt "Export" default name (item 1 of argv)
     return POSIX path of p
 end run
 "#;
-        run_dialog_command("osascript", &["-e", script, "--", &suggested])
-            .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
+            run_dialog_command("osascript", &["-e", script, "--", &suggested])
+                .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
+        }
     }
 
     #[cfg(target_os = "windows")]
     {
         let safe_ext = sanitize_ascii_alnum_ext(clean_ext, "mp4");
+        let init_dir = initial_dir
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let ps = wrap_windows_ps_utf8(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.SaveFileDialog
 $d.Title = 'Export'
+if ($env:COLLIECUT_DEFAULT_DIR) { $d.InitialDirectory = $env:COLLIECUT_DEFAULT_DIR }
 $d.FileName = $env:COLLIECUT_DIALOG_NAME
 $ext = $env:COLLIECUT_DIALOG_EXT
 $d.Filter = "Output (*.$ext)|*.$ext|All Files|*.*"
@@ -663,6 +765,7 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
             "powershell",
             &["-NoProfile", "-STA", "-Command", &ps],
             &[
+                ("COLLIECUT_DEFAULT_DIR", &init_dir),
                 ("COLLIECUT_DIALOG_NAME", &suggested),
                 ("COLLIECUT_DIALOG_EXT", &safe_ext),
             ],
@@ -673,6 +776,10 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let filter = format!("*.{clean_ext}");
+        let start_arg = initial_dir
+            .filter(|p| p.is_dir())
+            .map(|d| d.join(&suggested).to_string_lossy().into_owned())
+            .unwrap_or_else(|| suggested.clone());
         if let Some(stdout) = run_dialog_command(
             "zenity",
             &[
@@ -680,12 +787,12 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
                 "--save",
                 "--title=Export",
                 "--filename",
-                &suggested,
+                &start_arg,
             ],
         ) {
             return Some(ensure_extension(PathBuf::from(stdout), clean_ext));
         }
-        run_dialog_command("kdialog", &["--getsavefilename", &suggested, &filter])
+        run_dialog_command("kdialog", &["--getsavefilename", &start_arg, &filter])
             .map(|p| ensure_extension(PathBuf::from(p), clean_ext))
     }
 }
@@ -780,5 +887,41 @@ mod tests {
         assert_eq!(sanitize_ascii_alnum_ext("m4a'; rm", "mp4"), "m4arm");
         assert_eq!(sanitize_ascii_alnum_ext("’'..", "colliecut"), "colliecut");
         assert_eq!(sanitize_ascii_alnum_ext("", "mp4"), "mp4");
+    }
+
+    #[test]
+    fn resolve_export_output_path_anchors_relative_and_empty_paths_to_writable_abs_dir() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "colliecut_export_path_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let proj_file = tmp_dir.join("demo.ccut.json");
+
+        // Relative filename anchors into the project's parent directory (never read-only `/`).
+        let rel = resolve_export_output_path(
+            Path::new("export.mp4"),
+            Some(&proj_file),
+            "My/Video:Cut",
+            "mp4",
+        );
+        assert!(rel.is_absolute(), "expected absolute path, got {rel:?}");
+        assert_eq!(rel, tmp_dir.join("export.mp4"));
+
+        // Empty path uses sanitized project name + extension inside the project dir.
+        let empty = resolve_export_output_path(
+            Path::new(""),
+            Some(&proj_file),
+            "My/Video:Cut",
+            "mp4",
+        );
+        assert_eq!(empty, tmp_dir.join("My_Video_Cut.mp4"));
+
+        // Explicit absolute path is preserved untouched (only adding extension if missing).
+        let explicit = tmp_dir.join("custom_out");
+        let abs = resolve_export_output_path(&explicit, Some(&proj_file), "Ignored", "wav");
+        assert_eq!(abs, tmp_dir.join("custom_out.wav"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

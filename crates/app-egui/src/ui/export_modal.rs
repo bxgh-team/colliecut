@@ -265,11 +265,23 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     )
                     .clicked()
                 {
-                    let xml_path = state.export_path.with_extension("fcpxml");
+                    let base = crate::file_dialog::resolve_export_output_path(
+                        &state.export_path,
+                        state.project_path.as_deref(),
+                        &state.active_project().name,
+                        "fcpxml",
+                    );
+                    let xml_path = base.with_extension("fcpxml");
                     let xml = project_model::export_fcpxml(state.active_project());
-                    if std::fs::write(&xml_path, xml.as_bytes()).is_ok() {
-                        state.status_message =
-                            Some(format!("FCPXML -> {}", xml_path.display()));
+                    match std::fs::write(&xml_path, xml.as_bytes()) {
+                        Ok(()) => {
+                            state.status_message =
+                                Some(format!("FCPXML -> {}", xml_path.display()));
+                        }
+                        Err(err) => {
+                            state.status_message =
+                                Some(format!("FCPXML failed ({}): {err}", xml_path.display()));
+                        }
                     }
                 }
                 if ui
@@ -282,11 +294,23 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     )
                     .clicked()
                 {
-                    let edl_path = state.export_path.with_extension("edl");
+                    let base = crate::file_dialog::resolve_export_output_path(
+                        &state.export_path,
+                        state.project_path.as_deref(),
+                        &state.active_project().name,
+                        "edl",
+                    );
+                    let edl_path = base.with_extension("edl");
                     let edl = project_model::export_edl(state.active_project());
-                    if std::fs::write(&edl_path, edl.as_bytes()).is_ok() {
-                        state.status_message =
-                            Some(format!("EDL -> {}", edl_path.display()));
+                    match std::fs::write(&edl_path, edl.as_bytes()) {
+                        Ok(()) => {
+                            state.status_message =
+                                Some(format!("EDL -> {}", edl_path.display()));
+                        }
+                        Err(err) => {
+                            state.status_message =
+                                Some(format!("EDL failed ({}): {err}", edl_path.display()));
+                        }
                     }
                 }
             });

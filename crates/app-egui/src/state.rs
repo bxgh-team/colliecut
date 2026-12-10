@@ -326,7 +326,7 @@ impl EditorState {
             drag_preview: None,
             drag_owner: None,
             export_modal_open: false,
-            export_path: PathBuf::from("export.mp4"),
+            export_path: crate::file_dialog::default_export_dir(None).join("export.mp4"),
             export_codec: ExportCodec::H264,
             export_quality: ExportQuality::High,
             export_use_in_out: false,
