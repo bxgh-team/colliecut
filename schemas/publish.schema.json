@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/bxgh-team/colliecut/main/schemas/publish.schema.json",
+  "title": "CollieCut Publish Manifest 1.0",
+  "description": "Canonical multi-platform publish manifest shared between CollieCut Core and Publish plugins (spec §5.2).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "title",
+    "project_dir",
+    "video",
+    "covers",
+    "compliance",
+    "platforms"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "Publish manifest schema version."
+    },
+    "title": {
+      "type": "string",
+      "description": "Work/project display title."
+    },
+    "project_dir": {
+      "type": "string",
+      "description": "Absolute path to the source CollieCut project directory."
+    },
+    "video": {
+      "type": "object",
+      "required": ["path", "width", "height", "duration_sec", "size_bytes"],
+      "properties": {
+        "path": { "type": "string" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "duration_sec": { "type": "number", "minimum": 0 },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "covers": {
+      "type": "object",
+      "description": "Map from aspect ratio key (e.g. '9:16', '3:4', '16:9') to absolute image file path.",
+      "properties": {
+        "9:16": { "type": "string" },
+        "3:4": { "type": "string" },
+        "16:9": { "type": "string" }
+      },
+      "additionalProperties": { "type": "string" }
+    },
+    "compliance": {
+      "type": "object",
+      "required": ["passed", "errors", "warnings"],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "errors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "platforms": {
+      "type": "object",
+      "properties": {
+        "douyin": {
+          "allOf": [{ "$ref": "#/$defs/platformPublishSpec" }],
+          "properties": {
+            "title": { "type": "string", "maxLength": 30 },
+            "description": { "type": "string", "maxLength": 1000 }
+          }
+        },
+        "xiaohongshu": {
+          "allOf": [{ "$ref": "#/$defs/platformPublishSpec" }],
+          "properties": {
+            "title": { "type": "string", "maxLength": 20 },
+            "description": { "type": "string", "maxLength": 1000 }
+          }
+        },
+        "weixin_channels": {
+          "allOf": [{ "$ref": "#/$defs/platformPublishSpec" }],
+          "properties": {
+            "title": { "type": "string", "maxLength": 16 },
+            "description": { "type": "string", "maxLength": 1000 }
+          }
+        },
+        "bilibili": {
+          "allOf": [{ "$ref": "#/$defs/platformPublishSpec" }],
+          "properties": {
+            "title": { "type": "string", "maxLength": 80 },
+            "tags": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "type": "string", "maxLength": 20 }
+            }
+          }
+        }
+      },
+      "additionalProperties": { "$ref": "#/$defs/platformPublishSpec" }
+    }
+  },
+  "$defs": {
+    "platformPublishSpec": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "title",
+        "description",
+        "tags",
+        "cover_ratio",
+        "declared_ai",
+        "original",
+        "checklist"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "cover_ratio": { "type": "string" },
+        "secondary_cover_ratio": { "type": ["string", "null"] },
+        "category": { "type": ["string", "null"] },
+        "declared_ai": { "type": "boolean" },
+        "original": { "type": "boolean" },
+        "checklist": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

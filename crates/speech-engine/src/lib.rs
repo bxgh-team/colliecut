@@ -5,6 +5,7 @@ pub mod cache;
 pub mod cutter;
 pub mod lyrics;
 pub mod plugins;
+pub mod publish;
 pub mod tts;
 pub mod vad;
 pub mod whisper;
@@ -23,6 +24,11 @@ pub use plugins::{
     all_plugins, builtin_plugin_catalog, default_plugins_dir, detect_local_neural_binary,
     discover_user_plugins, find_user_plugin, install_plugin_manifest, is_edge_neural_available,
     plugins_by_category, resolve_tool_binary, run_audio_separate_plugin, run_motion_render_plugin,
+};
+pub use publish::{
+    PUBLISH_SCHEMA_VERSION, PlatformPublishSpec, PublishCompliance, PublishManifest,
+    PublishPlatform, PublishVideoInfo, default_platform_spec, lint_publish_manifest,
+    load_custom_blocklist, merge_publish_manifest, render_publish_summary_md,
 };
 use thiserror::Error;
 pub use tts::{
