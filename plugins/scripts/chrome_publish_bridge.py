@@ -41,6 +41,8 @@ from typing import Any
 
 CHUNK_SIZE = 65536
 MAX_JSON_BODY_BYTES = 1024 * 1024
+DAEMON_READY_TIMEOUT_SEC = 5.0
+MACOS_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 SAFE_RATIO_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
 
 PLATFORM_LABELS_ZH: dict[str, str] = {
@@ -162,29 +164,53 @@ def build_browser_launch_cmd(
 
 def open_in_chrome(url: str, chrome_profile: str | None = None) -> bool:
     """Launch Google Chrome pointing to `url`, falling back to default browser on failure."""
-    cmd = build_browser_launch_cmd(url, sys.platform, chrome_profile)
+    profile = (chrome_profile or "").strip()
+    stdio_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
     try:
-        kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "close_fds": True,
-        }
         if sys.platform == "darwin":
-            result = subprocess.run(cmd, timeout=10.0, check=False, **kwargs)
+            if profile and os.path.isfile(MACOS_CHROME_BIN):
+                try:
+                    subprocess.Popen(
+                        [MACOS_CHROME_BIN, f"--profile-directory={profile}", url],
+                        start_new_session=True,
+                        **stdio_kwargs,
+                    )
+                    return True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            fallback_mac_cmd = ["open", "-a", "Google Chrome", url]
+            result = subprocess.run(
+                fallback_mac_cmd, timeout=10.0, check=False, **stdio_kwargs
+            )
             if result.returncode == 0:
                 return True
-        else:
-            if os.name == "posix":
-                kwargs["start_new_session"] = True
-            elif os.name == "nt":
-                kwargs["creationflags"] = (
+        elif sys.platform.startswith("win"):
+            cmd = build_browser_launch_cmd(url, sys.platform, profile)
+            if cmd and cmd[0].lower() in ("cmd", "cmd.exe"):
+                result = subprocess.run(cmd, timeout=10.0, check=False, **stdio_kwargs)
+                if result.returncode == 0:
+                    return True
+            else:
+                win_kwargs = dict(stdio_kwargs)
+                win_kwargs["creationflags"] = (
                     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                     | getattr(subprocess, "DETACHED_PROCESS", 0)
                 )
-            subprocess.Popen(cmd, **kwargs)
+                subprocess.Popen(cmd, **win_kwargs)
+                return True
+        else:
+            cmd = build_browser_launch_cmd(url, sys.platform, profile)
+            posix_kwargs = dict(stdio_kwargs)
+            if os.name == "posix":
+                posix_kwargs["start_new_session"] = True
+            subprocess.Popen(cmd, **posix_kwargs)
             return True
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     try:
         return bool(webbrowser.open(url))
@@ -1070,11 +1096,37 @@ def create_bridge_server(
     return server, state
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    tmp_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp_path, path)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(str(tmp_path), flags, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False))
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _terminate_process(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    except OSError:
+        pass
 
 
 def run_serve_mode(args: argparse.Namespace) -> int:
@@ -1082,7 +1134,7 @@ def run_serve_mode(args: argparse.Namespace) -> int:
     server, state = create_bridge_server(
         manifest_path=Path(args.manifest),
         platforms=args.platforms,
-        token=args.token,
+        token=None,
         port=args.port,
         idle_timeout=args.idle_timeout,
         extension_dir=ext_dir,
@@ -1166,14 +1218,13 @@ def run_launcher_mode(args: argparse.Namespace) -> int:
         )
         return 1
 
-    token = secrets.token_urlsafe(32)
-    fd, ready_path_str = tempfile.mkstemp(prefix="colliecut_bridge_", suffix=".ready.json")
-    os.close(fd)
-    ready_file = Path(ready_path_str)
-    try:
-        ready_file.unlink(missing_ok=True)
-    except OSError:
-        pass
+    ready_dir = Path(tempfile.mkdtemp(prefix="colliecut_bridge_"))
+    if os.name == "posix":
+        try:
+            os.chmod(ready_dir, 0o700)
+        except OSError:
+            pass
+    ready_file = ready_dir / "ready.json"
 
     serve_cmd = [
         sys.executable,
@@ -1183,8 +1234,6 @@ def run_launcher_mode(args: argparse.Namespace) -> int:
         str(manifest_path),
         "--platforms",
         ",".join(platforms_queued),
-        "--token",
-        token,
         "--idle-timeout",
         str(args.idle_timeout),
         "--ready-file",
@@ -1207,11 +1256,11 @@ def run_launcher_mode(args: argparse.Namespace) -> int:
             | getattr(subprocess, "DETACHED_PROCESS", 0)
         )
 
-    proc = subprocess.Popen(serve_cmd, **popen_kwargs)
-
+    proc: subprocess.Popen[Any] | None = None
     ready_info: dict[str, Any] | None = None
     try:
-        ready_deadline = time.monotonic() + 5.0
+        proc = subprocess.Popen(serve_cmd, **popen_kwargs)
+        ready_deadline = time.monotonic() + DAEMON_READY_TIMEOUT_SEC
         while time.monotonic() < ready_deadline:
             if ready_file.is_file():
                 try:
@@ -1222,18 +1271,32 @@ def run_launcher_mode(args: argparse.Namespace) -> int:
             if proc.poll() is not None:
                 break
             time.sleep(0.05)
-    finally:
-        try:
-            ready_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    if not ready_info or "port" not in ready_info:
+    except Exception as exc:
+        if proc is not None:
+            _terminate_process(proc)
         _emit_report(
             {
                 "status": "failed",
                 "launch_url": None,
-                "bridge_pid": proc.pid,
+                "bridge_pid": proc.pid if proc is not None else None,
+                "port": None,
+                "platforms_queued": platforms_queued,
+                "message": f"failed to start detached bridge daemon: {exc}",
+            }
+        )
+        return 1
+    finally:
+        shutil.rmtree(ready_dir, ignore_errors=True)
+
+    token = str(ready_info.get("token") or "").strip() if isinstance(ready_info, dict) else ""
+    if not isinstance(ready_info, dict) or "port" not in ready_info or not token:
+        if proc is not None:
+            _terminate_process(proc)
+        _emit_report(
+            {
+                "status": "failed",
+                "launch_url": None,
+                "bridge_pid": proc.pid if proc is not None else None,
                 "port": None,
                 "platforms_queued": platforms_queued,
                 "message": "detached bridge daemon failed to start",
@@ -1241,20 +1304,34 @@ def run_launcher_mode(args: argparse.Namespace) -> int:
         )
         return 1
 
-    port = int(ready_info["port"])
-    bridge_pid = int(ready_info.get("pid", proc.pid))
-    launch_url = f"http://127.0.0.1:{port}/launch?token={token}"
+    try:
+        port = int(ready_info["port"])
+        bridge_pid = int(ready_info.get("pid", proc.pid))
+        launch_url = f"http://127.0.0.1:{port}/launch?token={token}"
 
-    if args.launch_info_file:
-        _atomic_write_json(
-            Path(args.launch_info_file),
+        if args.launch_info_file:
+            _atomic_write_json(
+                Path(args.launch_info_file),
+                {
+                    "launch_url": launch_url,
+                    "bridge_pid": bridge_pid,
+                    "port": port,
+                    "platforms_queued": platforms_queued,
+                },
+            )
+    except Exception as exc:
+        _terminate_process(proc)
+        _emit_report(
             {
-                "launch_url": launch_url,
-                "bridge_pid": bridge_pid,
-                "port": port,
+                "status": "failed",
+                "launch_url": None,
+                "bridge_pid": proc.pid,
+                "port": None,
                 "platforms_queued": platforms_queued,
-            },
+                "message": f"launcher initialization failed: {exc}",
+            }
         )
+        return 1
 
     chrome_profile = (args.chrome_profile or "").strip() or os.environ.get(
         "COLLIECUT_CHROME_PROFILE", ""
@@ -1263,27 +1340,41 @@ def run_launcher_mode(args: argparse.Namespace) -> int:
         open_in_chrome(launch_url, chrome_profile or None)
 
     final_status = "launched_waiting_extension"
+    failure_message: str | None = None
     handshake_timeout = max(0.0, float(args.handshake_timeout))
     deadline = time.monotonic() + handshake_timeout
     while True:
+        if proc.poll() is not None:
+            final_status = "failed"
+            failure_message = "detached bridge daemon exited before handshake"
+            break
         status_doc = _poll_loopback_status(port, token, timeout=1.0)
         if status_doc is not None and status_doc.get("handshake_received"):
             final_status = "session_accepted"
+            break
+        if status_doc is not None and status_doc.get("shutdown_requested"):
+            final_status = "failed"
+            failure_message = "detached bridge daemon shut down before handshake"
+            break
+        if proc.poll() is not None:
+            final_status = "failed"
+            failure_message = "detached bridge daemon exited before handshake"
             break
         if time.monotonic() >= deadline:
             break
         time.sleep(0.08)
 
-    _emit_report(
-        {
-            "status": final_status,
-            "launch_url": launch_url,
-            "bridge_pid": bridge_pid,
-            "port": port,
-            "platforms_queued": platforms_queued,
-        }
-    )
-    return 0
+    report: dict[str, Any] = {
+        "status": final_status,
+        "launch_url": launch_url if final_status != "failed" else None,
+        "bridge_pid": bridge_pid,
+        "port": port if final_status != "failed" else None,
+        "platforms_queued": platforms_queued,
+    }
+    if failure_message:
+        report["message"] = failure_message
+    _emit_report(report)
+    return 1 if final_status == "failed" else 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1323,7 +1414,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Internal daemon mode: run the loopback HTTP bridge server",
     )
-    parser.add_argument("--token", default="", help="Internal daemon mode: pre-generated session token")
     parser.add_argument("--port", type=int, default=0, help="Internal daemon mode: loopback port (0=ephemeral)")
     parser.add_argument("--ready-file", default="", help="Internal daemon mode: path to write ready JSON")
     parser.add_argument(

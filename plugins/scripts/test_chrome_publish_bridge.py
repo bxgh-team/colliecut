@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,7 +17,9 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 PLUGINS_DIR = SCRIPTS_DIR.parent
@@ -541,6 +545,199 @@ class TestLauncherAndLifecycle(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertIn("message", report)
 
+    def test_private_ready_dir_token_handoff_no_cli_token_and_cleanup(self) -> None:
+        captured_cmd: list[str] = []
+        observed_ready_dir: list[Path] = []
+        observed_ready_file_mode: list[int] = []
+        observed_ready_dir_mode: list[int] = []
+
+        class _FakeProc:
+            pid = 42424
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        def _fake_popen(cmd: list[str], **_kwargs: object) -> _FakeProc:
+            captured_cmd.extend(cmd)
+            ready_idx = cmd.index("--ready-file") + 1
+            ready_path = Path(cmd[ready_idx])
+            ready_dir = ready_path.parent
+            observed_ready_dir.append(ready_dir)
+            if os.name == "posix":
+                observed_ready_dir_mode.append(stat.S_IMODE(ready_dir.stat().st_mode))
+            bridge._atomic_write_json(
+                ready_path,
+                {
+                    "port": 45678,
+                    "token": "daemon-generated-secret-token",
+                    "pid": 42424,
+                    "platforms_queued": ["douyin"],
+                },
+            )
+            if os.name == "posix":
+                observed_ready_file_mode.append(stat.S_IMODE(ready_path.stat().st_mode))
+            return _FakeProc()
+
+        args = bridge.build_arg_parser().parse_args(
+            [
+                "--manifest",
+                str(self.manifest_path),
+                "--platforms",
+                "douyin",
+                "--no-browser",
+                "--handshake-timeout",
+                "0.2",
+            ]
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(bridge.subprocess, "Popen", side_effect=_fake_popen),
+            mock.patch.object(
+                bridge,
+                "_poll_loopback_status",
+                return_value={"handshake_received": True, "shutdown_requested": False},
+            ),
+            redirect_stdout(buf),
+        ):
+            rc = bridge.run_launcher_mode(args)
+
+        self.assertEqual(rc, 0)
+        self.assertNotIn("--token", captured_cmd)
+        self.assertFalse(
+            any("daemon-generated-secret-token" in part for part in captured_cmd),
+            f"token must not appear in daemon argv: {captured_cmd}",
+        )
+        self.assertEqual(len(observed_ready_dir), 1)
+        if os.name == "posix":
+            self.assertEqual(observed_ready_dir_mode, [0o700])
+            self.assertEqual(observed_ready_file_mode, [0o600])
+        self.assertFalse(
+            observed_ready_dir[0].exists(),
+            f"private ready dir was not cleaned up: {observed_ready_dir[0]}",
+        )
+        report = json.loads(buf.getvalue().strip())
+        self.assertEqual(report["status"], "session_accepted")
+        self.assertIn("token=daemon-generated-secret-token", report["launch_url"])
+
+    def test_launcher_terminates_daemon_on_ready_timeout(self) -> None:
+        terminated = []
+
+        class _HangingProc:
+            pid = 51515
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                terminated.append("terminate")
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        args = bridge.build_arg_parser().parse_args(
+            [
+                "--manifest",
+                str(self.manifest_path),
+                "--platforms",
+                "douyin",
+                "--no-browser",
+            ]
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(bridge, "DAEMON_READY_TIMEOUT_SEC", 0.15),
+            mock.patch.object(bridge.subprocess, "Popen", return_value=_HangingProc()),
+            redirect_stdout(buf),
+        ):
+            rc = bridge.run_launcher_mode(args)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(terminated, ["terminate"])
+        report = json.loads(buf.getvalue().strip())
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("failed to start", report["message"])
+
+    def test_launcher_reports_failed_when_daemon_shuts_down_before_handshake(self) -> None:
+        script = SCRIPTS_DIR / "chrome_publish_bridge.py"
+        ready_hint_file = self.root / "shutdown_before_hs.json"
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(script),
+                "--manifest",
+                str(self.manifest_path),
+                "--platforms",
+                "douyin",
+                "--no-browser",
+                "--handshake-timeout",
+                "5",
+                "--idle-timeout",
+                "60",
+                "--launch-info-file",
+                str(ready_hint_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 2.5
+            launch_info = None
+            while time.monotonic() < deadline:
+                if ready_hint_file.is_file():
+                    try:
+                        launch_info = json.loads(ready_hint_file.read_text(encoding="utf-8"))
+                        break
+                    except json.JSONDecodeError:
+                        pass
+                time.sleep(0.05)
+
+            self.assertIsNotNone(launch_info, "launcher did not start bridge in time")
+            assert launch_info is not None
+            self.spawned_pids.append(int(launch_info["bridge_pid"]))
+
+            parsed = urllib.parse.urlparse(launch_info["launch_url"])
+            token = urllib.parse.parse_qs(parsed.query)["token"][0]
+            port = parsed.port
+
+            t0 = time.monotonic()
+            shut_status, _, _ = _http_request(
+                f"http://127.0.0.1:{port}/shutdown?token={token}",
+                method="POST",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(shut_status, 200)
+
+            stdout, stderr = proc.communicate(timeout=3.0)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.5, f"launcher waited too long after daemon shutdown: {elapsed:.2f}s")
+            self.assertEqual(proc.returncode, 1, f"expected rc=1 on premature shutdown, stderr={stderr}")
+            lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            report = json.loads(lines[0])
+            self.assertEqual(report["status"], "failed")
+            self.assertIn("message", report)
+            self.assertTrue(_wait_pid_exit(int(launch_info["bridge_pid"]), timeout=4.0))
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
 
 class TestChromeCommandBuilderAndManifest(unittest.TestCase):
     def test_chrome_command_builder_prefers_chrome_and_profile(self) -> None:
@@ -575,6 +772,86 @@ class TestChromeCommandBuilderAndManifest(unittest.TestCase):
 
         linux_no_profile = bridge.build_browser_launch_cmd(url, "linux", "")
         self.assertEqual(linux_no_profile, ["google-chrome", url])
+
+    def test_open_in_chrome_macos_profile_prefers_direct_binary_and_falls_back(self) -> None:
+        url = "http://127.0.0.1:43210/launch?token=abc"
+
+        # Case 1: macOS with profile & Chrome binary present -> direct Chrome binary Popen
+        with (
+            mock.patch.object(bridge.sys, "platform", "darwin"),
+            mock.patch.object(bridge.os.path, "isfile", return_value=True),
+            mock.patch.object(bridge.subprocess, "Popen") as mock_popen,
+            mock.patch.object(bridge.subprocess, "run") as mock_run,
+            mock.patch.object(bridge.webbrowser, "open") as mock_web,
+        ):
+            ok = bridge.open_in_chrome(url, "Profile 2")
+            self.assertTrue(ok)
+            mock_popen.assert_called_once()
+            self.assertEqual(
+                mock_popen.call_args[0][0],
+                [bridge.MACOS_CHROME_BIN, "--profile-directory=Profile 2", url],
+            )
+            mock_run.assert_not_called()
+            mock_web.assert_not_called()
+
+        # Case 2: macOS with profile & binary absent, `open` times out -> falls back to webbrowser
+        with (
+            mock.patch.object(bridge.sys, "platform", "darwin"),
+            mock.patch.object(bridge.os.path, "isfile", return_value=False),
+            mock.patch.object(
+                bridge.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd="open", timeout=10.0),
+            ) as mock_run,
+            mock.patch.object(bridge.webbrowser, "open", return_value=True) as mock_web,
+        ):
+            ok = bridge.open_in_chrome(url, "Profile 2")
+            self.assertTrue(ok)
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args[0][0], ["open", "-a", "Google Chrome", url])
+            mock_web.assert_called_once_with(url)
+
+    def test_open_in_chrome_windows_cmd_failure_and_timeout_fall_back_to_webbrowser(self) -> None:
+        url = "http://127.0.0.1:43210/launch?token=abc"
+
+        # Non-zero exit from `cmd /c start "" chrome ...` triggers webbrowser.open fallback
+        with (
+            mock.patch.object(bridge.sys, "platform", "win32"),
+            mock.patch.object(
+                bridge,
+                "build_browser_launch_cmd",
+                return_value=["cmd", "/c", "start", "", "chrome", url],
+            ),
+            mock.patch.object(
+                bridge.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(args=["cmd"], returncode=1),
+            ) as mock_run,
+            mock.patch.object(bridge.webbrowser, "open", return_value=True) as mock_web,
+        ):
+            ok = bridge.open_in_chrome(url, "")
+            self.assertTrue(ok)
+            mock_run.assert_called_once()
+            mock_web.assert_called_once_with(url)
+
+        # TimeoutExpired from `cmd /c start` also triggers webbrowser.open fallback
+        with (
+            mock.patch.object(bridge.sys, "platform", "win32"),
+            mock.patch.object(
+                bridge,
+                "build_browser_launch_cmd",
+                return_value=["cmd", "/c", "start", "", "chrome", url],
+            ),
+            mock.patch.object(
+                bridge.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd="cmd", timeout=10.0),
+            ),
+            mock.patch.object(bridge.webbrowser, "open", return_value=True) as mock_web,
+        ):
+            ok = bridge.open_in_chrome(url, "")
+            self.assertTrue(ok)
+            mock_web.assert_called_once_with(url)
 
     def test_plugin_manifest_json_matches_colliecut_contract(self) -> None:
         manifest_path = PLUGINS_DIR / "chrome_draft_publisher.json"
