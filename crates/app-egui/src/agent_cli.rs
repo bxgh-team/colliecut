@@ -6,9 +6,15 @@
 //! - `--install-skills [--skills-dir DIR]` — installs bundled CollieCut agent skills into `~/.agents/skills/` (and `~/.claude/skills/`).
 //! - `--install-mcp <claude|cursor|codex|antigravity|all>` — registers CollieCut's `--mcp` stdio server non-destructively.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use clap::{Parser, Subcommand};
 use gpu_compositor::GpuCompositor;
+use mcp_server::publish_kit::{
+    CoverCropAnchor, ExecutePublishOptions, PreparePublishKitOptions, execute_publish,
+    prepare_publish_kit,
+};
 use mcp_server::{StoryboardSpec, compile_storyboard_into_project};
 use media_analyzer::{auto_reframe_project, make_contact_sheet_with_grid};
 use media_engine::{DecodeBackend, ExportCodec, ExportQuality, probe_media};
@@ -18,13 +24,363 @@ use project_model::{
 };
 use serde_json::{Value, json};
 use speech_engine::{
-    AsrBackendKind, all_plugins, default_plugins_dir, detect_asr_backend, models_dir,
+    AsrBackendKind, PublishPlatform, all_plugins, default_plugins_dir, detect_asr_backend,
+    models_dir, sync_publish_plugin_bundle,
 };
 use timeline_engine::{
     ProjectExportConfig, SmartExportReport, apply_self_critique_fixes,
     audit_project_visual_and_audio, export_project, export_project_range,
     render_resolved_offscreen_rgba, smart_export_project,
 };
+
+pub const DEFAULT_PUBLISH_PLUGIN_ID: &str = "chrome_draft_publisher";
+
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// Compile a declarative `storyboard.json` into a timeline, project, and/or rendered MP4.
+    Build {
+        storyboard: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        render: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        save_out: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        cover: Option<PathBuf>,
+        #[arg(long)]
+        critique_fix: bool,
+        #[arg(long)]
+        smart_render: bool,
+        #[arg(long, value_name = "MODE", default_value = "headless")]
+        gui_mode: String,
+    },
+    /// Surgically patch a clip in a `.ccut.json` project and optionally notify a `--watch` GUI.
+    Patch {
+        project: PathBuf,
+        patch: String,
+        #[arg(long, value_name = "MODE", default_value = "headless")]
+        gui_mode: String,
+    },
+    /// Inspect active clips/captions/markers at a timestamp (and optionally render a GPU frame).
+    Inspect {
+        project: PathBuf,
+        time_s: f64,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Force-align plain-text lyrics to audio/song using local ASR and optional vocal isolation.
+    AlignLyrics {
+        audio: PathBuf,
+        #[arg(long, value_name = "LYRICS_TXT")]
+        lyrics: PathBuf,
+        #[arg(long, value_name = "LANG")]
+        lang: Option<String>,
+        #[arg(long, default_value_t = false)]
+        isolate_vocals: bool,
+        #[arg(long, value_name = "PLUGIN_ID")]
+        separator: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        offset_ms: i64,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Render a programmatic motion-graphic clip via an installed `motion_render` plugin (e.g. Remotion).
+    Motion {
+        composition: String,
+        #[arg(long, value_name = "PROPS_JSON")]
+        props: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        #[arg(long, value_name = "PLUGIN_ID")]
+        plugin: Option<String>,
+    },
+    /// Search and download stock or external video footage with contact sheet preview.
+    SearchMedia {
+        query: String,
+        #[arg(long, default_value = "mixkit")]
+        provider: String,
+        #[arg(long, default_value = "landscape")]
+        orientation: String,
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+        #[arg(long, value_name = "DIR")]
+        download_dir: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// One-stop AI QC audit: probes metadata, measures audio RMS/peak dBFS, and generates a visual contact sheet.
+    Audit {
+        media: PathBuf,
+        #[arg(long, default_value_t = 9)]
+        count: usize,
+        #[arg(long)]
+        grid: bool,
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Rasterize a cross-platform SVG file (or `-` for stdin) to a crisp transparent PNG using CollieCut's built-in Rust SVG engine.
+    RenderSvg {
+        /// Input `.svg`/`.svgz` file path, or `-` to read SVG XML from stdin.
+        input: PathBuf,
+        /// Output `.png` path (defaults to `<input>.png`, or `render.png` for stdin).
+        #[arg(short, long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Optional target output width in pixels (preserves aspect ratio if `--height` is omitted).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Optional target output height in pixels (preserves aspect ratio if `--width` is omitted).
+        #[arg(long)]
+        height: Option<u32>,
+    },
+    /// Prepare a multi-platform publish kit (`publish.json`, `publish_summary.md`, and 9:16/3:4/16:9 covers).
+    PublishKit {
+        /// Project directory, `.ccut.json`, `storyboard.json`, or rendered `.mp4`.
+        input: PathBuf,
+        /// Optional explicit path to the rendered `.mp4` video.
+        #[arg(long, value_name = "MP4")]
+        video: Option<PathBuf>,
+        /// Optional output directory (defaults to `<project_dir>/publish`).
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<PathBuf>,
+        /// Optional comma-separated target platforms (`douyin,xiaohongshu,weixin_channels,bilibili`).
+        #[arg(long, value_name = "CSV")]
+        platforms: Option<String>,
+        /// Overwrite existing copy in `publish.json` instead of preserving user-edited fields.
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+        /// Optional hero frame timestamp in seconds when extracting fallback cover from the video.
+        #[arg(long, value_name = "SEC")]
+        cover_at: Option<f64>,
+        /// Vertical crop anchor for 3:4 cover derivation (`smart`, `top`, `center`).
+        #[arg(long, value_name = "ANCHOR", default_value = "smart")]
+        cover_anchor: String,
+    },
+    /// Lint `publish.json` and dispatch to a publish plugin (e.g., Chrome Draft Publisher).
+    Publish {
+        /// Path to `publish.json`.
+        publish_json: PathBuf,
+        /// Optional publish plugin ID (e.g. `chrome_draft_publisher`).
+        #[arg(long, value_name = "ID")]
+        plugin: Option<String>,
+        /// Optional comma-separated subset of platforms to publish.
+        #[arg(long, value_name = "CSV")]
+        platforms: Option<String>,
+        /// Optional Chrome profile directory name (e.g. `"Default"` or `"Profile 1"`).
+        #[arg(long, value_name = "PROFILE")]
+        chrome_profile: Option<String>,
+        /// Bypass compliance blocking on errors (not recommended).
+        #[arg(long, default_value_t = false)]
+        skip_check: bool,
+    },
+    /// Print structured JSON diagnostics (GPU, ASR, plugins, skills).
+    Doctor,
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "colliecut", about = "CollieCut Minimalist Video Editor")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
+    /// Optional path to a `.ccut.json` project file to open on startup.
+    #[arg(long, value_name = "PATH")]
+    pub project: Option<PathBuf>,
+
+    /// Watch the open `.ccut.json` file on disk and hot-reload the live 60fps Companion Review GUI whenever an AI agent or `--build` updates it.
+    #[arg(long)]
+    pub watch: bool,
+
+    /// Configurable GUI handoff mode for `--build` / `--patch`: `headless` (no window), `review` (compile/patch and pop open the live `--watch` review GUI without waiting for full export), or `live` (same with auto-seek).
+    #[arg(long, value_name = "MODE", default_value = "headless")]
+    pub gui_mode: String,
+
+    /// Optional initial playhead seek position in seconds when opening the GUI window.
+    #[arg(long, value_name = "SEC")]
+    pub seek: Option<f64>,
+
+    /// Inspect all active clips, captions, and markers at timestamp SEC in `--project` (combine with `--out <IMG>` to also render the exact GPU frame).
+    #[arg(long, value_name = "SEC")]
+    pub inspect_at: Option<f64>,
+
+    /// Surgically patch a single clip in `--project` using an inline JSON string or path to a JSON file, save, and signal any `--watch` GUI window to seek straight to the edited second.
+    #[arg(long, value_name = "JSON_OR_FILE")]
+    pub patch: Option<String>,
+
+    /// Fast localized preview export of a `[START:END]` second range (e.g. `135:145`) from `--project` to `--render` or `--out`.
+    #[arg(long, value_name = "START:END")]
+    pub preview_range: Option<String>,
+
+    /// Enable GOP/Beat-aligned Smart Segment Render caching for `--render` (unmodified segments reuse cached MP4s in 0ms; modified segments re-render and concat losslessly).
+    #[arg(long)]
+    pub smart_render: bool,
+
+    /// Optional custom directory for Smart Segment Render cache (`--smart-render`).
+    #[arg(long, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Run CollieCut as a stdio MCP server (bridges to running app or opens `--project` standalone).
+    #[arg(long)]
+    pub mcp: bool,
+
+    /// Optional Streamable HTTP MCP endpoint URL override for `--mcp` bridge mode.
+    #[arg(long, value_name = "URL")]
+    pub mcp_endpoint: Option<String>,
+
+    /// Headless batch render output file (`.mp4` / `.wav`) without opening any GUI window.
+    #[arg(long, value_name = "FILE")]
+    pub render: Option<PathBuf>,
+
+    /// Headless auto-cut directory: import all media in DIR and auto-assemble before rendering.
+    #[arg(long, value_name = "DIR")]
+    pub auto_cut: Option<PathBuf>,
+
+    /// Creative prompt / brief for headless `--auto-cut` or `--studio`.
+    #[arg(long, default_value = "")]
+    pub prompt: String,
+
+    /// Run 5-specialist Multi-Agent Studio pipeline in headless mode.
+    #[arg(long)]
+    pub studio: bool,
+
+    /// Apply Smart Subject-Tracking Auto-Reframe in headless mode (`9:16`, `16:9`, `1:1`, `4:5`).
+    #[arg(long, value_name = "ASPECT")]
+    pub reframe: Option<String>,
+
+    /// Run Visual & Audio Self-Critique Loop and auto-repair before rendering.
+    #[arg(long)]
+    pub critique_fix: bool,
+
+    /// Headless render codec (`h264`, `hevc`, `wav`).
+    #[arg(long, default_value = "h264")]
+    pub codec: String,
+
+    /// Headless render quality (`high`, `web`).
+    #[arg(long, default_value = "high")]
+    pub quality: String,
+
+    /// Optional headless FCPXML v1.10 export output path.
+    #[arg(long, value_name = "FILE")]
+    pub fcpxml: Option<PathBuf>,
+
+    /// Optional headless CMX 3600 EDL export output path.
+    #[arg(long, value_name = "FILE")]
+    pub edl: Option<PathBuf>,
+
+    /// Optional output path to save the modified `.ccut.json` project in headless mode.
+    #[arg(long, value_name = "FILE")]
+    pub save_out: Option<PathBuf>,
+
+    /// Print structured JSON diagnostics (GPU, ASR, MLX runtime, TTS/Delogo plugins, skills) and exit.
+    #[arg(long)]
+    pub doctor: bool,
+
+    /// Compile a declarative `storyboard.json` into a multi-track timeline (optionally combine with `--render`, `--save-out`, `--srt`, `--ass`, `--fcpxml`, `--edl`, `--critique-fix`).
+    #[arg(long, value_name = "STORYBOARD_JSON")]
+    pub build: Option<PathBuf>,
+
+    /// Extract a timestamped JPEG contact sheet from a video or image (combine with `--count`, `--grid`, `--out`).
+    #[arg(long, value_name = "MEDIA")]
+    pub contact_sheet: Option<PathBuf>,
+
+    /// Number of sampled frames for `--contact-sheet` (1..12, default 6).
+    #[arg(long, default_value_t = 6)]
+    pub count: usize,
+
+    /// Overlay a `0.1`-step normalized UV coordinate grid on `--contact-sheet` for exact Delogo/title placement.
+    #[arg(long)]
+    pub grid: bool,
+
+    /// Output file path for `--contact-sheet` (defaults to `<media>.sheet.jpg`).
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+
+    /// Optional `.srt` subtitle export path for `--build`.
+    #[arg(long, value_name = "FILE")]
+    pub srt: Option<PathBuf>,
+
+    /// Optional video cover / homepage thumbnail output path (`.jpg` or `.png`) for `--build` (also auto-generated alongside `--render` as `<output>.cover.jpg` unless `cover.enabled` is `false`).
+    #[arg(long, value_name = "FILE")]
+    pub cover: Option<PathBuf>,
+
+    /// Optional `.ass` styled subtitle export path for `--build`.
+    #[arg(long, value_name = "FILE")]
+    pub ass: Option<PathBuf>,
+
+    /// Install bundled CollieCut agent skills into `~/.agents/skills/` (and `~/.claude/skills/` if present).
+    #[arg(long)]
+    pub install_skills: bool,
+
+    /// Optional custom target directory for `--install-skills`.
+    #[arg(long, value_name = "DIR")]
+    pub skills_dir: Option<PathBuf>,
+
+    /// Register CollieCut's MCP server into coding agent config (`claude`, `cursor`, `codex`, `antigravity`, or `all`).
+    #[arg(long, value_name = "CLIENT")]
+    pub install_mcp: Option<String>,
+
+    /// One-click setup for local SOTA open-source TTS runtimes & plugin manifests (`qwen3`, `kokoro`, `chatterbox`, `edge`, or `all`).
+    #[arg(long, value_name = "ENGINE")]
+    pub setup_tts: Option<String>,
+
+    /// Sync bundled `chrome_draft_publisher` plugin & Chrome extension into CollieCut's plugins directory.
+    #[arg(long)]
+    pub setup_publish: bool,
+
+    /// Force-align a plain-text lyrics file to a song/audio file using local ASR (WhisperKit / whisper.cpp) and write `.srt` or `.lrc` (combine with `--lyrics`, `--lang`, `--out`).
+    #[arg(long, value_name = "AUDIO")]
+    pub align_lyrics: Option<PathBuf>,
+
+    /// Plain-text lyrics file path for `--align-lyrics`.
+    #[arg(long, value_name = "LYRICS_TXT")]
+    pub lyrics: Option<PathBuf>,
+
+    /// Optional language code for `--align-lyrics` (e.g. `zh`, `en`).
+    #[arg(long, value_name = "LANG")]
+    pub lang: Option<String>,
+
+    /// Isolate vocals/speech via an installed `audio_separate` plugin before `--align-lyrics` (greatly improves timing on songs or noisy BGM videos).
+    #[arg(long, default_value_t = false)]
+    pub isolate_vocals: bool,
+
+    /// Optional explicit `audio_separate` plugin ID for `--isolate-vocals` (e.g. `demucs_vocals`).
+    #[arg(long, value_name = "PLUGIN_ID")]
+    pub separator: Option<String>,
+
+    /// Global timing offset in milliseconds for `--align-lyrics` (e.g. `-80` for crisp reading lead-in).
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true, value_name = "MS")]
+    pub offset_ms: i64,
+
+    /// Render a programmatic motion-graphic clip via an installed `motion_render` plugin (e.g. `remotion_motion`). Combine with `--props` and `--out`.
+    #[arg(long, value_name = "COMPOSITION")]
+    pub render_motion: Option<String>,
+
+    /// JSON props file path for `--render-motion`.
+    #[arg(long, value_name = "PROPS_JSON")]
+    pub props: Option<PathBuf>,
+
+    /// Optional explicit `motion_render` plugin ID for `--render-motion` (e.g. `remotion_motion`).
+    #[arg(long, value_name = "PLUGIN_ID")]
+    pub motion_plugin: Option<String>,
+
+    /// Search and download free stock video footage matching a query (combine with `--provider`, `--orientation`, `--limit`, `--download-dir`, `--out` for candidate contact sheet).
+    #[arg(long, value_name = "QUERY")]
+    pub search_media: Option<String>,
+
+    /// Stock media provider for `--search-media`: built-in `mixkit` (default) / `pexels`, or any installed `media_search` plugin ID (e.g. `ytdlp_youtube`, `ytdlp_bilibili`).
+    #[arg(long, default_value = "mixkit")]
+    pub provider: String,
+
+    /// Orientation filter for `--search-media`: `landscape`, `portrait`, or `any`.
+    #[arg(long, default_value = "landscape")]
+    pub orientation: String,
+
+    /// Maximum number of clips to download for `--search-media` (1..24, default 6).
+    #[arg(long, default_value_t = 6)]
+    pub limit: usize,
+
+    /// Target directory for clips downloaded by `--search-media`.
+    #[arg(long, value_name = "DIR")]
+    pub download_dir: Option<PathBuf>,
+}
 
 /// Options for [`run_build_storyboard`].
 #[derive(Debug, Clone)]
@@ -1014,26 +1370,44 @@ pub fn run_install_mcp(client: &str) -> Result<Value, String> {
     }))
 }
 
-fn discover_bundled_plugins_dir() -> Option<PathBuf> {
+fn bundled_plugins_dir_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
+        // macOS .app/Contents/MacOS/colliecut -> ../Resources/plugins
         candidates.push(exe_dir.join("../Resources/plugins"));
+        // Linux tarball bin/colliecut -> ../plugins
+        candidates.push(exe_dir.join("../plugins"));
+        // Windows portable / flat dist -> ./plugins
         candidates.push(exe_dir.join("plugins"));
+        // Cargo target/release or target/debug -> ../../plugins
         candidates.push(exe_dir.join("../../plugins"));
     }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("plugins"));
     }
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins"));
+    candidates
+}
 
-    for c in candidates {
+fn discover_bundled_plugins_dir() -> Option<PathBuf> {
+    for c in bundled_plugins_dir_candidates() {
         if c.is_dir() && c.join("qwen3_tts_mlx.json").is_file() {
             return Some(std::fs::canonicalize(&c).unwrap_or(c));
         }
     }
     None
+}
+
+fn discover_bundled_publish_plugins_dir() -> Option<PathBuf> {
+    let manifest_name = format!("{DEFAULT_PUBLISH_PLUGIN_ID}.json");
+    for c in bundled_plugins_dir_candidates() {
+        if c.is_dir() && c.join(&manifest_name).is_file() {
+            return Some(std::fs::canonicalize(&c).unwrap_or(c));
+        }
+    }
+    discover_bundled_plugins_dir()
 }
 
 fn find_uv_binary() -> Option<PathBuf> {
@@ -1236,6 +1610,196 @@ pub fn run_setup_tts(engine: &str, custom_plugins_dir: Option<&Path>) -> Result<
         "notes": notes,
         "next_step": "Run `colliecut --doctor` to confirm plugin status.",
     }))
+}
+
+/// Syncs a bundled publish plugin (`chrome_draft_publisher`) from `source_plugins_dir`
+/// into `custom_target_dir` (or [`default_plugins_dir`]).
+pub fn run_setup_publish_from(
+    source_plugins_dir: &Path,
+    custom_target_dir: Option<&Path>,
+) -> Result<Value, String> {
+    let target_dir = custom_target_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_plugins_dir);
+    let synced = sync_publish_plugin_bundle(
+        source_plugins_dir,
+        &target_dir,
+        DEFAULT_PUBLISH_PLUGIN_ID,
+    )
+    .map_err(|e| format!("failed to sync publish plugin bundle: {e}"))?;
+
+    Ok(json!({
+        "plugin_id": synced.plugin_id,
+        "source_dir": source_plugins_dir.to_string_lossy(),
+        "target_dir": synced.target_dir.to_string_lossy(),
+        "manifest_path": synced.manifest_path.to_string_lossy(),
+        "extension_dir": synced.extension_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "files_copied": synced.files_copied,
+        "next_step": "Open chrome://extensions, enable Developer Mode, and Load Unpacked from extension_dir.",
+    }))
+}
+
+/// Runs `colliecut --setup-publish`: syncs the bundled `chrome_draft_publisher` plugin
+/// and Chrome unpacked extension into `custom_target_dir` (or [`default_plugins_dir`]).
+pub fn run_setup_publish(custom_target_dir: Option<&Path>) -> Result<Value, String> {
+    let source_dir = discover_bundled_publish_plugins_dir().ok_or_else(|| {
+        "could not locate bundled plugins/ directory next to CollieCut binary or working directory"
+            .to_string()
+    })?;
+    run_setup_publish_from(&source_dir, custom_target_dir)
+}
+
+fn parse_publish_platforms_csv(raw: Option<&str>) -> Result<Vec<PublishPlatform>, String> {
+    let Some(csv) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for token in csv.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let platform = PublishPlatform::parse_key(trimmed).ok_or_else(|| {
+            format!(
+                "unknown platform '{trimmed}' (expected one of: douyin, xiaohongshu, weixin_channels, bilibili)"
+            )
+        })?;
+        if seen.insert(platform) {
+            out.push(platform);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_publish_platform_names_csv(raw: Option<&str>) -> Vec<String> {
+    let Some(csv) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for token in csv.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = PublishPlatform::parse_key(trimmed)
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| trimmed.to_string());
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// Runs `colliecut publish-kit <INPUT> ...`: derives multi-aspect covers, generates/merges
+/// `publish.json` + `publish_summary.md`, and runs compliance linting.
+pub fn run_publish_kit(
+    input: &Path,
+    video: Option<&Path>,
+    out_dir: Option<&Path>,
+    platforms_csv: Option<&str>,
+    overwrite: bool,
+    cover_at: Option<f64>,
+    cover_anchor: &str,
+) -> Result<Value, String> {
+    if let Some(sec) = cover_at
+        && sec < 0.0
+    {
+        return Err("--cover-at must be non-negative".to_string());
+    }
+    let anchor = CoverCropAnchor::parse_key(cover_anchor).ok_or_else(|| {
+        format!("invalid --cover-anchor '{cover_anchor}' (expected smart, top, or center)")
+    })?;
+    let platforms = parse_publish_platforms_csv(platforms_csv)?;
+    let report = prepare_publish_kit(&PreparePublishKitOptions {
+        input_path: input.to_path_buf(),
+        video_path: video.map(Path::to_path_buf),
+        out_dir: out_dir.map(Path::to_path_buf),
+        platforms,
+        overwrite,
+        cover_at_sec: cover_at,
+        cover_crop_anchor: anchor,
+    })?;
+
+    Ok(json!({
+        "manifest_path": report.manifest_path.to_string_lossy(),
+        "summary_path": report.summary_path.to_string_lossy(),
+        "title": report.manifest.title,
+        "video": report.manifest.video,
+        "covers": report.manifest.covers,
+        "compliance": report.manifest.compliance,
+        "lyrics_excerpt": report.lyrics_excerpt,
+        "platforms": report.manifest.platforms,
+        "reused_existing_copy": report.reused_existing_copy,
+    }))
+}
+
+/// Runs `colliecut publish <PUBLISH_JSON> ...`: lints compliance and invokes the publish plugin.
+pub fn run_publish(
+    publish_json: &Path,
+    plugin: Option<&str>,
+    platforms_csv: Option<&str>,
+    chrome_profile: Option<&str>,
+    skip_check: bool,
+) -> Result<Value, String> {
+    let platforms = parse_publish_platform_names_csv(platforms_csv);
+    execute_publish(&ExecutePublishOptions {
+        manifest_path: publish_json.to_path_buf(),
+        plugin_id: plugin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        platforms,
+        platform_overrides: None,
+        chrome_profile: chrome_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        skip_check,
+    })
+}
+
+/// GUI export hook helper: if `<export_dir>/publish/publish.json` exists, invokes
+/// `execute_publish` directly; otherwise runs `prepare_publish_kit` with default copy first
+/// and then calls `execute_publish`.
+pub fn publish_exported_video(
+    video_path: &Path,
+    project_path: Option<&Path>,
+) -> Result<Value, String> {
+    let export_dir = video_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let publish_dir = export_dir.join("publish");
+    let existing_manifest = publish_dir.join("publish.json");
+
+    let manifest_path = if existing_manifest.is_file() {
+        existing_manifest
+    } else {
+        let input_path = project_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| video_path.to_path_buf());
+        let kit = prepare_publish_kit(&PreparePublishKitOptions {
+            input_path,
+            video_path: Some(video_path.to_path_buf()),
+            out_dir: Some(publish_dir),
+            platforms: Vec::new(),
+            overwrite: false,
+            cover_at_sec: None,
+            cover_crop_anchor: CoverCropAnchor::Smart,
+        })?;
+        kit.manifest_path
+    };
+
+    execute_publish(&ExecutePublishOptions {
+        manifest_path,
+        plugin_id: None,
+        platforms: Vec::new(),
+        platform_overrides: None,
+        chrome_profile: None,
+        skip_check: false,
+    })
 }
 
 /// Runs `colliecut --align-lyrics <AUDIO> --lyrics <LYRICS.TXT> --out <OUT.SRT|LRC>`.
@@ -1931,5 +2495,158 @@ mod tests {
         assert_eq!(toml_txt.matches("[mcp_servers.colliecut]").count(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn setup_publish_syncs_bundled_plugin_into_target_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "colliecut_setup_publish_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let fixture_src = base.join("bundled_plugins");
+        let tmp_target = base.join("target_plugins");
+        std::fs::create_dir_all(fixture_src.join("scripts")).unwrap();
+        std::fs::create_dir_all(fixture_src.join("chrome_draft_publisher_ext")).unwrap();
+
+        std::fs::write(
+            fixture_src.join("chrome_draft_publisher.json"),
+            r#"{"id":"chrome_draft_publisher","name":"Chrome Draft Publisher","category":"publish"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fixture_src.join("scripts").join("chrome_publish_bridge.py"),
+            "print('bridge')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fixture_src
+                .join("chrome_draft_publisher_ext")
+                .join("manifest.json"),
+            r#"{"manifest_version":3,"name":"CollieCut Draft Publisher","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let report = run_setup_publish_from(&fixture_src, Some(&tmp_target))
+            .expect("setup publish should sync fixture bundle");
+
+        assert!(tmp_target.join("chrome_draft_publisher.json").is_file());
+        assert!(
+            tmp_target
+                .join("scripts")
+                .join("chrome_publish_bridge.py")
+                .is_file()
+        );
+        assert!(
+            tmp_target
+                .join("chrome_draft_publisher_ext")
+                .join("manifest.json")
+                .is_file()
+        );
+        assert_eq!(report["plugin_id"], "chrome_draft_publisher");
+        assert_eq!(
+            report["extension_dir"].as_str(),
+            Some(
+                tmp_target
+                    .join("chrome_draft_publisher_ext")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(report["files_copied"], 3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_parses_publish_kit_publish_and_setup_publish() {
+        let parsed_kit = Cli::try_parse_from([
+            "colliecut",
+            "publish-kit",
+            "./proj",
+            "--video",
+            "out.mp4",
+            "--overwrite",
+            "--cover-at",
+            "2.5",
+            "--cover-anchor",
+            "top",
+            "--platforms",
+            "douyin,bilibili",
+            "--out-dir",
+            "./custom_publish",
+        ])
+        .expect("parse publish-kit");
+        match parsed_kit.command {
+            Some(CliCommand::PublishKit {
+                input,
+                video,
+                out_dir,
+                platforms,
+                overwrite,
+                cover_at,
+                cover_anchor,
+            }) => {
+                assert_eq!(input, PathBuf::from("./proj"));
+                assert_eq!(video, Some(PathBuf::from("out.mp4")));
+                assert_eq!(out_dir, Some(PathBuf::from("./custom_publish")));
+                assert_eq!(platforms.as_deref(), Some("douyin,bilibili"));
+                assert!(overwrite);
+                assert_eq!(cover_at, Some(2.5));
+                assert_eq!(cover_anchor, "top");
+            }
+            other => panic!("expected PublishKit, got {other:?}"),
+        }
+
+        let parsed_pub = Cli::try_parse_from([
+            "colliecut",
+            "publish",
+            "./publish/publish.json",
+            "--plugin",
+            "chrome_draft_publisher",
+            "--platforms",
+            "douyin,xiaohongshu",
+            "--chrome-profile",
+            "Profile 1",
+            "--skip-check",
+        ])
+        .expect("parse publish");
+        match parsed_pub.command {
+            Some(CliCommand::Publish {
+                publish_json,
+                plugin,
+                platforms,
+                chrome_profile,
+                skip_check,
+            }) => {
+                assert_eq!(publish_json, PathBuf::from("./publish/publish.json"));
+                assert_eq!(plugin.as_deref(), Some("chrome_draft_publisher"));
+                assert_eq!(platforms.as_deref(), Some("douyin,xiaohongshu"));
+                assert_eq!(chrome_profile.as_deref(), Some("Profile 1"));
+                assert!(skip_check);
+            }
+            other => panic!("expected Publish, got {other:?}"),
+        }
+
+        let parsed_setup =
+            Cli::try_parse_from(["colliecut", "--setup-publish"]).expect("parse --setup-publish");
+        assert!(parsed_setup.setup_publish);
+        assert!(parsed_setup.command.is_none());
+    }
+
+    #[test]
+    fn publish_kit_cli_validates_platforms_cover_at_and_anchor() {
+        let dummy = Path::new("/tmp/nonexistent_colliecut_proj");
+        let err_anchor = run_publish_kit(dummy, None, None, None, false, None, "diagonal")
+            .expect_err("invalid anchor should fail");
+        assert!(err_anchor.contains("invalid --cover-anchor"));
+
+        let err_neg = run_publish_kit(dummy, None, None, None, false, Some(-1.0), "smart")
+            .expect_err("negative cover_at should fail");
+        assert!(err_neg.contains("--cover-at"));
+
+        let err_plat = run_publish_kit(dummy, None, None, Some("douyin,tiktok"), false, None, "smart")
+            .expect_err("unknown platform should fail");
+        assert!(err_plat.contains("unknown platform 'tiktok'"));
     }
 }

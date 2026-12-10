@@ -162,7 +162,10 @@ impl AssetRuntimeCache {
 pub enum ExportUiState {
     Idle,
     Running { started: Instant, progress: f32 },
-    Done(ExportReport),
+    Done {
+        report: ExportReport,
+        last_export_path: Option<PathBuf>,
+    },
     HevcUnavailable(String),
     Failed(String),
 }
@@ -203,6 +206,7 @@ pub struct EditorState {
     pub export_quality: ExportQuality,
     pub export_use_in_out: bool,
     pub export_state: ExportUiState,
+    pub export_publish_status: Option<Result<String, String>>,
     pub status_message: Option<String>,
 
     // Phase 2: Magic AI, Settings & MCP
@@ -331,6 +335,7 @@ impl EditorState {
             export_quality: ExportQuality::High,
             export_use_in_out: false,
             export_state: ExportUiState::Idle,
+            export_publish_status: None,
             status_message: None,
             magic_config: MagicConfig::default(),
             magic_panel_open: false,

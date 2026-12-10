@@ -11,9 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use app_egui::agent_cli::{
-    BuildStoryboardOptions, run_align_lyrics, run_audit_media, run_build_storyboard,
-    run_contact_sheet, run_doctor, run_inspect_at, run_install_mcp, run_install_skills,
-    run_patch_clip, run_preview_range, run_render_motion, run_search_media, run_setup_tts,
+    BuildStoryboardOptions, Cli, CliCommand, DEFAULT_PUBLISH_PLUGIN_ID, publish_exported_video,
+    run_align_lyrics, run_audit_media, run_build_storyboard, run_contact_sheet, run_doctor,
+    run_inspect_at, run_install_mcp, run_install_skills, run_patch_clip, run_preview_range,
+    run_publish, run_publish_kit, run_render_motion, run_search_media, run_setup_publish,
+    run_setup_tts,
 };
 use app_egui::file_dialog;
 use app_egui::headless::{
@@ -40,13 +42,14 @@ use app_egui::ui::settings_modal::{ProbeJob, validate_magic_config};
 use app_egui::ui::timeline::TimelineInteraction;
 use app_egui::ui::tts_modal::TtsJob;
 use app_egui::ui::{self, UiActions};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use magic_agent::{MagicMode, MagicOutcome, MagicProgressEvent};
 use mcp_server::{McpHttpServer, MediaNotesStore, PlaybackCommand, SharedProjectHost};
 use media_engine::{ExportCodec, ExportError, generate_720p_proxy, needs_proxy};
 use project_model::time::Micros;
 use project_model::{AssetId, Transcript, parse_srt};
+use speech_engine::plugins::plugin_search_dirs;
 use speech_engine::{
     PluginCategory, TranscriptCache, TtsProvider, TtsRequest, WhisperModelSpec,
     default_plugins_dir, default_tts_output_path, download_ggml_model, install_plugin_manifest,
@@ -82,6 +85,7 @@ enum BgUtilityOutcome {
         errors: Vec<String>,
     },
     MediaDownloaded(Result<PathBuf, String>),
+    Published(Result<String, String>),
 }
 
 struct BgUtilityJob {
@@ -143,309 +147,6 @@ impl PendingFileDialog {
             }
         }
     }
-}
-
-#[derive(Debug, Subcommand)]
-enum CliCommand {
-    /// Compile a declarative `storyboard.json` into a timeline, project, and/or rendered MP4.
-    Build {
-        storyboard: PathBuf,
-        #[arg(long, value_name = "FILE")]
-        render: Option<PathBuf>,
-        #[arg(long, value_name = "FILE")]
-        save_out: Option<PathBuf>,
-        #[arg(long, value_name = "FILE")]
-        cover: Option<PathBuf>,
-        #[arg(long)]
-        critique_fix: bool,
-        #[arg(long)]
-        smart_render: bool,
-        #[arg(long, value_name = "MODE", default_value = "headless")]
-        gui_mode: String,
-    },
-    /// Surgically patch a clip in a `.ccut.json` project and optionally notify a `--watch` GUI.
-    Patch {
-        project: PathBuf,
-        patch: String,
-        #[arg(long, value_name = "MODE", default_value = "headless")]
-        gui_mode: String,
-    },
-    /// Inspect active clips/captions/markers at a timestamp (and optionally render a GPU frame).
-    Inspect {
-        project: PathBuf,
-        time_s: f64,
-        #[arg(long, value_name = "FILE")]
-        out: Option<PathBuf>,
-    },
-    /// Force-align plain-text lyrics to audio/song using local ASR and optional vocal isolation.
-    AlignLyrics {
-        audio: PathBuf,
-        #[arg(long, value_name = "LYRICS_TXT")]
-        lyrics: PathBuf,
-        #[arg(long, value_name = "LANG")]
-        lang: Option<String>,
-        #[arg(long, default_value_t = false)]
-        isolate_vocals: bool,
-        #[arg(long, value_name = "PLUGIN_ID")]
-        separator: Option<String>,
-        #[arg(long, default_value_t = 0)]
-        offset_ms: i64,
-        #[arg(long, value_name = "FILE")]
-        out: Option<PathBuf>,
-    },
-    /// Render a programmatic motion-graphic clip via an installed `motion_render` plugin (e.g. Remotion).
-    Motion {
-        composition: String,
-        #[arg(long, value_name = "PROPS_JSON")]
-        props: PathBuf,
-        #[arg(long, value_name = "FILE")]
-        out: PathBuf,
-        #[arg(long, value_name = "PLUGIN_ID")]
-        plugin: Option<String>,
-    },
-    /// Search and download stock or external video footage with contact sheet preview.
-    SearchMedia {
-        query: String,
-        #[arg(long, default_value = "mixkit")]
-        provider: String,
-        #[arg(long, default_value = "landscape")]
-        orientation: String,
-        #[arg(long, default_value_t = 6)]
-        limit: usize,
-        #[arg(long, value_name = "DIR")]
-        download_dir: Option<PathBuf>,
-        #[arg(long, value_name = "FILE")]
-        out: Option<PathBuf>,
-    },
-    /// One-stop AI QC audit: probes metadata, measures audio RMS/peak dBFS, and generates a visual contact sheet.
-    Audit {
-        media: PathBuf,
-        #[arg(long, default_value_t = 9)]
-        count: usize,
-        #[arg(long)]
-        grid: bool,
-        #[arg(long, value_name = "FILE")]
-        out: Option<PathBuf>,
-    },
-    /// Rasterize a cross-platform SVG file (or `-` for stdin) to a crisp transparent PNG using CollieCut's built-in Rust SVG engine.
-    RenderSvg {
-        /// Input `.svg`/`.svgz` file path, or `-` to read SVG XML from stdin.
-        input: PathBuf,
-        /// Output `.png` path (defaults to `<input>.png`, or `render.png` for stdin).
-        #[arg(short, long, value_name = "FILE")]
-        out: Option<PathBuf>,
-        /// Optional target output width in pixels (preserves aspect ratio if `--height` is omitted).
-        #[arg(long)]
-        width: Option<u32>,
-        /// Optional target output height in pixels (preserves aspect ratio if `--width` is omitted).
-        #[arg(long)]
-        height: Option<u32>,
-    },
-    /// Print structured JSON diagnostics (GPU, ASR, plugins, skills).
-    Doctor,
-}
-
-#[derive(Debug, Parser)]
-#[command(name = "colliecut", about = "CollieCut Minimalist Video Editor")]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<CliCommand>,
-
-    /// Optional path to a `.ccut.json` project file to open on startup.
-    #[arg(long, value_name = "PATH")]
-    project: Option<PathBuf>,
-
-    /// Watch the open `.ccut.json` file on disk and hot-reload the live 60fps Companion Review GUI whenever an AI agent or `--build` updates it.
-    #[arg(long)]
-    watch: bool,
-
-    /// Configurable GUI handoff mode for `--build` / `--patch`: `headless` (no window), `review` (compile/patch and pop open the live `--watch` review GUI without waiting for full export), or `live` (same with auto-seek).
-    #[arg(long, value_name = "MODE", default_value = "headless")]
-    gui_mode: String,
-
-    /// Optional initial playhead seek position in seconds when opening the GUI window.
-    #[arg(long, value_name = "SEC")]
-    seek: Option<f64>,
-
-    /// Inspect all active clips, captions, and markers at timestamp SEC in `--project` (combine with `--out <IMG>` to also render the exact GPU frame).
-    #[arg(long, value_name = "SEC")]
-    inspect_at: Option<f64>,
-
-    /// Surgically patch a single clip in `--project` using an inline JSON string or path to a JSON file, save, and signal any `--watch` GUI window to seek straight to the edited second.
-    #[arg(long, value_name = "JSON_OR_FILE")]
-    patch: Option<String>,
-
-    /// Fast localized preview export of a `[START:END]` second range (e.g. `135:145`) from `--project` to `--render` or `--out`.
-    #[arg(long, value_name = "START:END")]
-    preview_range: Option<String>,
-
-    /// Enable GOP/Beat-aligned Smart Segment Render caching for `--render` (unmodified segments reuse cached MP4s in 0ms; modified segments re-render and concat losslessly).
-    #[arg(long)]
-    smart_render: bool,
-
-    /// Optional custom directory for Smart Segment Render cache (`--smart-render`).
-    #[arg(long, value_name = "DIR")]
-    cache_dir: Option<PathBuf>,
-
-    /// Run CollieCut as a stdio MCP server (bridges to running app or opens `--project` standalone).
-    #[arg(long)]
-    mcp: bool,
-
-    /// Optional Streamable HTTP MCP endpoint URL override for `--mcp` bridge mode.
-    #[arg(long, value_name = "URL")]
-    mcp_endpoint: Option<String>,
-
-    /// Headless batch render output file (`.mp4` / `.wav`) without opening any GUI window.
-    #[arg(long, value_name = "FILE")]
-    render: Option<PathBuf>,
-
-    /// Headless auto-cut directory: import all media in DIR and auto-assemble before rendering.
-    #[arg(long, value_name = "DIR")]
-    auto_cut: Option<PathBuf>,
-
-    /// Creative prompt / brief for headless `--auto-cut` or `--studio`.
-    #[arg(long, default_value = "")]
-    prompt: String,
-
-    /// Run 5-specialist Multi-Agent Studio pipeline in headless mode.
-    #[arg(long)]
-    studio: bool,
-
-    /// Apply Smart Subject-Tracking Auto-Reframe in headless mode (`9:16`, `16:9`, `1:1`, `4:5`).
-    #[arg(long, value_name = "ASPECT")]
-    reframe: Option<String>,
-
-    /// Run Visual & Audio Self-Critique Loop and auto-repair before rendering.
-    #[arg(long)]
-    critique_fix: bool,
-
-    /// Headless render codec (`h264`, `hevc`, `wav`).
-    #[arg(long, default_value = "h264")]
-    codec: String,
-
-    /// Headless render quality (`high`, `web`).
-    #[arg(long, default_value = "high")]
-    quality: String,
-
-    /// Optional headless FCPXML v1.10 export output path.
-    #[arg(long, value_name = "FILE")]
-    fcpxml: Option<PathBuf>,
-
-    /// Optional headless CMX 3600 EDL export output path.
-    #[arg(long, value_name = "FILE")]
-    edl: Option<PathBuf>,
-
-    /// Optional output path to save the modified `.ccut.json` project in headless mode.
-    #[arg(long, value_name = "FILE")]
-    save_out: Option<PathBuf>,
-
-    /// Print structured JSON diagnostics (GPU, ASR, MLX runtime, TTS/Delogo plugins, skills) and exit.
-    #[arg(long)]
-    doctor: bool,
-
-    /// Compile a declarative `storyboard.json` into a multi-track timeline (optionally combine with `--render`, `--save-out`, `--srt`, `--ass`, `--fcpxml`, `--edl`, `--critique-fix`).
-    #[arg(long, value_name = "STORYBOARD_JSON")]
-    build: Option<PathBuf>,
-
-    /// Extract a timestamped JPEG contact sheet from a video or image (combine with `--count`, `--grid`, `--out`).
-    #[arg(long, value_name = "MEDIA")]
-    contact_sheet: Option<PathBuf>,
-
-    /// Number of sampled frames for `--contact-sheet` (1..12, default 6).
-    #[arg(long, default_value_t = 6)]
-    count: usize,
-
-    /// Overlay a `0.1`-step normalized UV coordinate grid on `--contact-sheet` for exact Delogo/title placement.
-    #[arg(long)]
-    grid: bool,
-
-    /// Output file path for `--contact-sheet` (defaults to `<media>.sheet.jpg`).
-    #[arg(long, value_name = "FILE")]
-    out: Option<PathBuf>,
-
-    /// Optional `.srt` subtitle export path for `--build`.
-    #[arg(long, value_name = "FILE")]
-    srt: Option<PathBuf>,
-
-    /// Optional video cover / homepage thumbnail output path (`.jpg` or `.png`) for `--build` (also auto-generated alongside `--render` as `<output>.cover.jpg` unless `cover.enabled` is `false`).
-    #[arg(long, value_name = "FILE")]
-    cover: Option<PathBuf>,
-
-    /// Optional `.ass` styled subtitle export path for `--build`.
-    #[arg(long, value_name = "FILE")]
-    ass: Option<PathBuf>,
-
-    /// Install bundled CollieCut agent skills into `~/.agents/skills/` (and `~/.claude/skills/` if present).
-    #[arg(long)]
-    install_skills: bool,
-
-    /// Optional custom target directory for `--install-skills`.
-    #[arg(long, value_name = "DIR")]
-    skills_dir: Option<PathBuf>,
-
-    /// Register CollieCut's MCP server into coding agent config (`claude`, `cursor`, `codex`, `antigravity`, or `all`).
-    #[arg(long, value_name = "CLIENT")]
-    install_mcp: Option<String>,
-
-    /// One-click setup for local SOTA open-source TTS runtimes & plugin manifests (`qwen3`, `kokoro`, `chatterbox`, `edge`, or `all`).
-    #[arg(long, value_name = "ENGINE")]
-    setup_tts: Option<String>,
-
-    /// Force-align a plain-text lyrics file to a song/audio file using local ASR (WhisperKit / whisper.cpp) and write `.srt` or `.lrc` (combine with `--lyrics`, `--lang`, `--out`).
-    #[arg(long, value_name = "AUDIO")]
-    align_lyrics: Option<PathBuf>,
-
-    /// Plain-text lyrics file path for `--align-lyrics`.
-    #[arg(long, value_name = "LYRICS_TXT")]
-    lyrics: Option<PathBuf>,
-
-    /// Optional language code for `--align-lyrics` (e.g. `zh`, `en`).
-    #[arg(long, value_name = "LANG")]
-    lang: Option<String>,
-
-    /// Isolate vocals/speech via an installed `audio_separate` plugin before `--align-lyrics` (greatly improves timing on songs or noisy BGM videos).
-    #[arg(long, default_value_t = false)]
-    isolate_vocals: bool,
-
-    /// Optional explicit `audio_separate` plugin ID for `--isolate-vocals` (e.g. `demucs_vocals`).
-    #[arg(long, value_name = "PLUGIN_ID")]
-    separator: Option<String>,
-
-    /// Global timing offset in milliseconds for `--align-lyrics` (e.g. `-80` for crisp reading lead-in).
-    #[arg(long, default_value_t = 0, allow_hyphen_values = true, value_name = "MS")]
-    offset_ms: i64,
-
-    /// Render a programmatic motion-graphic clip via an installed `motion_render` plugin (e.g. `remotion_motion`). Combine with `--props` and `--out`.
-    #[arg(long, value_name = "COMPOSITION")]
-    render_motion: Option<String>,
-
-    /// JSON props file path for `--render-motion`.
-    #[arg(long, value_name = "PROPS_JSON")]
-    props: Option<PathBuf>,
-
-    /// Optional explicit `motion_render` plugin ID for `--render-motion` (e.g. `remotion_motion`).
-    #[arg(long, value_name = "PLUGIN_ID")]
-    motion_plugin: Option<String>,
-
-    /// Search and download free stock video footage matching a query (combine with `--provider`, `--orientation`, `--limit`, `--download-dir`, `--out` for candidate contact sheet).
-    #[arg(long, value_name = "QUERY")]
-    search_media: Option<String>,
-
-    /// Stock media provider for `--search-media`: built-in `mixkit` (default) / `pexels`, or any installed `media_search` plugin ID (e.g. `ytdlp_youtube`, `ytdlp_bilibili`).
-    #[arg(long, default_value = "mixkit")]
-    provider: String,
-
-    /// Orientation filter for `--search-media`: `landscape`, `portrait`, or `any`.
-    #[arg(long, default_value = "landscape")]
-    orientation: String,
-
-    /// Maximum number of clips to download for `--search-media` (1..24, default 6).
-    #[arg(long, default_value_t = 6)]
-    limit: usize,
-
-    /// Target directory for clips downloaded by `--search-media`.
-    #[arg(long, value_name = "DIR")]
-    download_dir: Option<PathBuf>,
 }
 
 struct CollieCutApp {
@@ -1201,11 +902,15 @@ impl CollieCutApp {
         {
             *ui_prog = progress;
         }
+        let finished_path = job.output_path().to_path_buf();
         if let Some(result) = job.try_finish() {
             self.export_job = None;
             match result {
                 Ok(report) => {
-                    self.state.export_state = ExportUiState::Done(report);
+                    self.state.export_state = ExportUiState::Done {
+                        report,
+                        last_export_path: Some(finished_path),
+                    };
                 }
                 Err(ExportError::HevcHardwareUnavailable(detail)) => {
                     self.state.export_state = ExportUiState::HevcUnavailable(detail);
@@ -1286,6 +991,7 @@ impl CollieCutApp {
             return;
         }
         self.state.export_path = out_path.clone();
+        self.state.export_publish_status = None;
         let config = ProjectExportConfig {
             output_path: out_path,
             codec: self.state.export_codec,
@@ -1672,6 +1378,62 @@ impl CollieCutApp {
         if actions.open_plugins_folder {
             file_dialog::open_folder_in_os(&default_plugins_dir());
         }
+        if actions.sync_publish_plugin {
+            match run_setup_publish(None) {
+                Ok(report) => {
+                    self.state.refresh_plugins();
+                    let ext_dir = report["extension_dir"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    self.state.status_message = Some(match self.state.lang {
+                        Lang::ZhCn => {
+                            if ext_dir.is_empty() {
+                                "已同步发布插件，请刷新查看。".to_string()
+                            } else {
+                                format!("已同步发布插件，Chrome 扩展目录：{ext_dir}")
+                            }
+                        }
+                        Lang::En => {
+                            if ext_dir.is_empty() {
+                                "Publish plugin synced.".to_string()
+                            } else {
+                                format!("Publish plugin synced. Extension folder: {ext_dir}")
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    self.state.status_message = Some(format!("Setup publish failed: {err}"));
+                }
+            }
+        }
+        if actions.open_publish_extension_folder {
+            let ext_name = format!("{DEFAULT_PUBLISH_PLUGIN_ID}_ext");
+            let found = plugin_search_dirs()
+                .into_iter()
+                .map(|d| d.join(&ext_name))
+                .find(|p| p.is_dir());
+            if let Some(ext_dir) = found {
+                file_dialog::open_folder_in_os(&ext_dir);
+                self.state.status_message = Some(match self.state.lang {
+                    Lang::ZhCn => format!("已打开 Chrome 扩展目录：{}", ext_dir.display()),
+                    Lang::En => format!("Opened Chrome extension folder: {}", ext_dir.display()),
+                });
+            } else {
+                let plugins_dir = default_plugins_dir();
+                file_dialog::open_folder_in_os(&plugins_dir);
+                self.state.status_message = Some(match self.state.lang {
+                    Lang::ZhCn => {
+                        "尚未同步 Chrome 发布扩展目录，请先点击「安装/同步发布插件」".to_string()
+                    }
+                    Lang::En => {
+                        "Chrome publish extension folder not found yet — click 'Install/Sync Publish Plugin' first"
+                            .to_string()
+                    }
+                });
+            }
+        }
         if actions.quick_delogo {
             if !ui::plugins_modal::enable_delogo_on_best_visual_clip(
                 &mut self.state,
@@ -1778,6 +1540,7 @@ impl CollieCutApp {
             {
                 self.state.export_state = ExportUiState::Idle;
             }
+            self.state.export_publish_status = None;
             let ext = codec_extension(self.state.export_codec);
             let is_default_name = self
                 .state
@@ -1827,6 +1590,16 @@ impl CollieCutApp {
             self.start_export();
         } else if actions.start_export {
             self.start_export();
+        }
+        if let Some(ref export_path) = actions.open_export_folder {
+            let folder = export_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(export_path.as_path());
+            file_dialog::open_folder_in_os(folder);
+        }
+        if let Some(video_path) = actions.publish_export_video {
+            self.start_publish_export_video(video_path);
         }
 
         if actions.start_magic {
@@ -2239,6 +2012,50 @@ impl CollieCutApp {
         }));
     }
 
+    fn start_publish_export_video(&mut self, video_path: PathBuf) {
+        if self.bg_util_job.is_some() {
+            return;
+        }
+        let is_zh = self.state.lang == Lang::ZhCn;
+        let project_path = self.state.project_path.clone();
+        self.state.export_publish_status = None;
+        self.state.bg_task_running = Some(if is_zh {
+            "正在准备发布包并启动浏览器草稿发布...".to_string()
+        } else {
+            "Preparing publish kit & launching browser draft publisher...".to_string()
+        });
+        self.bg_util_job = Some(BgUtilityJob::spawn(move || {
+            let res = publish_exported_video(&video_path, project_path.as_deref()).map(|report| {
+                let launch_url = report["plugin_report"]["launch_url"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let plugin_msg = report["plugin_report"]["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (launch_url, plugin_msg) {
+                    (Some(url), _) => {
+                        if is_zh {
+                            format!("已启动浏览器发布工作流：{url}")
+                        } else {
+                            format!("Browser publish workflow launched: {url}")
+                        }
+                    }
+                    (None, Some(msg)) => msg.to_string(),
+                    (None, None) => {
+                        if is_zh {
+                            "已启动浏览器草稿发布插件".to_string()
+                        } else {
+                            "Browser draft publish plugin launched".to_string()
+                        }
+                    }
+                }
+            });
+            BgUtilityOutcome::Published(res)
+        }));
+    }
+
     fn poll_bg_util_job(&mut self) {
         let Some(job) = self.bg_util_job.as_ref() else {
             return;
@@ -2305,6 +2122,20 @@ impl CollieCutApp {
                 }
                 Err(err) => {
                     self.state.status_message = Some(err);
+                }
+            },
+            BgUtilityOutcome::Published(res) => match res {
+                Ok(msg) => {
+                    self.state.export_publish_status = Some(Ok(msg.clone()));
+                    self.state.status_message = Some(msg);
+                }
+                Err(err) => {
+                    let formatted = match self.state.lang {
+                        Lang::ZhCn => format!("浏览器发布失败：{err}"),
+                        Lang::En => format!("Publish failed: {err}"),
+                    };
+                    self.state.export_publish_status = Some(Err(formatted.clone()));
+                    self.state.status_message = Some(formatted);
                 }
             },
         }
@@ -2938,6 +2769,66 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            CliCommand::PublishKit {
+                input,
+                video,
+                out_dir,
+                platforms,
+                overwrite,
+                cover_at,
+                cover_anchor,
+            } => {
+                match run_publish_kit(
+                    &input,
+                    video.as_deref(),
+                    out_dir.as_deref(),
+                    platforms.as_deref(),
+                    overwrite,
+                    cover_at,
+                    &cover_anchor,
+                ) {
+                    Ok(report) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("CollieCut publish-kit error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            CliCommand::Publish {
+                publish_json,
+                plugin,
+                platforms,
+                chrome_profile,
+                skip_check,
+            } => {
+                match run_publish(
+                    &publish_json,
+                    plugin.as_deref(),
+                    platforms.as_deref(),
+                    chrome_profile.as_deref(),
+                    skip_check,
+                ) {
+                    Ok(report) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("CollieCut publish error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             CliCommand::Doctor => {
                 cli.doctor = true;
             }
@@ -3006,6 +2897,22 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("CollieCut --setup-tts error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if cli.setup_publish {
+        match run_setup_publish(None) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("CollieCut --setup-publish error: {err}");
                 return ExitCode::FAILURE;
             }
         }

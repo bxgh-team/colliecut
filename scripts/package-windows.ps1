@@ -89,6 +89,12 @@ Copy-Item -Path (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $StageDi
 Copy-Item -Path (Join-Path $RepoRoot "THIRD_PARTY_LICENSES.md") -Destination (Join-Path $StageDir "THIRD_PARTY_LICENSES.md") -Force
 Copy-Item -Path (Join-Path $RepoRoot "README.md") -Destination (Join-Path $StageDir "README.md") -Force
 
+$PluginsSrc = Join-Path $RepoRoot "plugins"
+if (Test-Path $PluginsSrc) {
+    Copy-Item -Path $PluginsSrc -Destination (Join-Path $StageDir "plugins") -Recurse -Force
+    Write-Host "==> Copied bundled plugins/ directory."
+}
+
 $Dlls = Get-ChildItem -Path $FfmpegBinDir -Filter "*.dll" -File
 if ($Dlls.Count -eq 0) {
     throw "No FFmpeg runtime DLLs found in $FfmpegBinDir"

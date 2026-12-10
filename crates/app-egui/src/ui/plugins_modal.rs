@@ -16,6 +16,7 @@ pub enum PluginFilterTab {
     All,
     Tts,
     Delogo,
+    Publish,
 }
 
 const BADGE_READY_BG: Color32 = Color32::from_rgb(20, 56, 38);
@@ -115,6 +116,10 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
         .iter()
         .filter(|p| p.category == PluginCategory::Delogo)
         .count();
+    let publish_count = plugins
+        .iter()
+        .filter(|p| p.category == PluginCategory::Publish)
+        .count();
 
     let mut activate_tts: Option<ColliePluginManifest> = None;
     let mut activate_delogo: Option<ColliePluginManifest> = None;
@@ -146,6 +151,11 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     &mut state.plugins_filter_tab,
                     PluginFilterTab::Delogo,
                     format!("{} ({delogo_count})", tr(lang, TextKey::PluginsTabDelogo)),
+                );
+                ui.selectable_value(
+                    &mut state.plugins_filter_tab,
+                    PluginFilterTab::Publish,
+                    format!("{} ({publish_count})", tr(lang, TextKey::PluginsTabPublish)),
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -187,13 +197,15 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     PluginFilterTab::All => true,
                     PluginFilterTab::Tts => p.category == PluginCategory::Tts,
                     PluginFilterTab::Delogo => p.category == PluginCategory::Delogo,
+                    PluginFilterTab::Publish => p.category == PluginCategory::Publish,
                 })
                 .collect();
             filtered.sort_by_key(|p| {
-                let cat_rank = if p.category == PluginCategory::Tts {
-                    0u8
-                } else {
-                    1u8
+                let cat_rank = match p.category {
+                    PluginCategory::Tts => 0u8,
+                    PluginCategory::Delogo => 1u8,
+                    PluginCategory::Publish => 2u8,
+                    _ => 3u8,
                 };
                 let priority = match p.id.as_str() {
                     "qwen3_tts_mlx" => 0,
@@ -209,6 +221,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     "gpu_mosaic" => 2,
                     "local_ai_lama" => 3,
                     "aliyun_viapi" => 4,
+                    "chrome_draft_publisher" => 0,
                     _ => 9,
                 };
                 (cat_rank, priority, p.id.clone())
@@ -216,8 +229,20 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .max_height(415.0)
+                .max_height(385.0)
                 .show(ui, |ui| {
+                    if filtered.is_empty() && state.plugins_filter_tab == PluginFilterTab::Publish {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new(if lang == Lang::ZhCn {
+                                "尚未安装分发发布插件。点击下方「安装/同步发布插件」，然后在 Chrome 的 chrome://extensions 页面加载扩展目录。"
+                            } else {
+                                "No publish plugin installed yet. Click 'Install/Sync Publish Plugin' below, then Load Unpacked in chrome://extensions."
+                            })
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    }
                     for p in filtered {
                         let ready = is_plugin_ready(p);
                         let title = if lang == Lang::ZhCn {
@@ -282,6 +307,9 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                             PluginCategory::MediaSearch => "CLI",
                                             PluginCategory::AudioSeparate => "CLI",
                                             PluginCategory::MotionRender => "CLI",
+                                            PluginCategory::Publish => {
+                                                tr(lang, TextKey::PluginOpenExtensionDirBtn)
+                                            }
                                         };
                                         let btn = egui::Button::new(
                                             RichText::new(btn_label)
@@ -305,6 +333,9 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                                 PluginCategory::MediaSearch
                                                 | PluginCategory::AudioSeparate
                                                 | PluginCategory::MotionRender => {}
+                                                PluginCategory::Publish => {
+                                                    actions.open_publish_extension_folder = true;
+                                                }
                                             }
                                         }
                                     });
@@ -319,6 +350,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                         PluginCategory::MediaSearch => "Media",
                                         PluginCategory::AudioSeparate => "Audio",
                                         PluginCategory::MotionRender => "Motion",
+                                        PluginCategory::Publish => "Publish",
                                     };
                                     paint_pill(ui, cat_txt, TAG_BG, theme::TEXT_MUTED);
                                     paint_pill(
@@ -370,6 +402,36 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 });
 
             ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::PluginsSyncPublishBtn))
+                                .size(11.0)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                    )
+                    .clicked()
+                {
+                    actions.sync_publish_plugin = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(lang, TextKey::PluginsOpenPublishExtBtn))
+                                .size(11.0)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                    )
+                    .clicked()
+                {
+                    actions.open_publish_extension_folder = true;
+                }
+            });
             let dir_str = default_plugins_dir().display().to_string();
             ui.horizontal(|ui| {
                 ui.label(
@@ -545,6 +607,45 @@ mod tests {
                 show(ctx, &mut state, &mut actions);
             });
             assert!(state.plugins_modal_open);
+        }
+    }
+
+    #[test]
+    fn publish_tab_renders_publish_plugin_cleanly_in_both_languages() {
+        let ctx = egui::Context::default();
+        for lang in [Lang::ZhCn, Lang::En] {
+            let mut state = EditorState::new();
+            state.lang = lang;
+            state.plugins_modal_open = true;
+            state.plugins_filter_tab = PluginFilterTab::Publish;
+            state.installed_plugins.push(ColliePluginManifest {
+                id: "chrome_draft_publisher".to_string(),
+                name: "Chrome Draft Publisher".to_string(),
+                name_zh: Some("Chrome 草稿箱发布助手".to_string()),
+                category: PluginCategory::Publish,
+                version: "1.0.0".to_string(),
+                runtime: PluginRuntime::LocalCli,
+                description: "Opens creator studios and pre-fills drafts.".to_string(),
+                description_zh: Some("打开创作者后台并自动预填草稿。".to_string()),
+                requires_api_key: false,
+                api_key_env: None,
+                default_model: None,
+                default_base_url: None,
+                supports_instruct: false,
+                default_instruct: None,
+                supports_voice_clone: false,
+                voices: Vec::new(),
+                transport: None,
+                available: true,
+                source_path: None,
+            });
+
+            let mut actions = UiActions::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                show(ctx, &mut state, &mut actions);
+            });
+            assert!(state.plugins_modal_open);
+            assert_eq!(state.plugins_filter_tab, PluginFilterTab::Publish);
         }
     }
 }

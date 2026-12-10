@@ -454,6 +454,12 @@ pub enum TextKey {
     ReviewPinCopyBtn,
     ReviewPinExportJsonBtn,
     ReviewPinEmptyHint,
+    PluginsTabPublish,
+    PluginsSyncPublishBtn,
+    PluginsOpenPublishExtBtn,
+    PluginOpenExtensionDirBtn,
+    ExportOpenFolderBtn,
+    ExportPublishBrowserBtn,
 }
 
 impl TextKey {
@@ -821,6 +827,12 @@ impl TextKey {
         TextKey::ReviewPinCopyBtn,
         TextKey::ReviewPinExportJsonBtn,
         TextKey::ReviewPinEmptyHint,
+        TextKey::PluginsTabPublish,
+        TextKey::PluginsSyncPublishBtn,
+        TextKey::PluginsOpenPublishExtBtn,
+        TextKey::PluginOpenExtensionDirBtn,
+        TextKey::ExportOpenFolderBtn,
+        TextKey::ExportPublishBrowserBtn,
     ];
 }
 
@@ -1604,6 +1616,18 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::ReviewPinExportJsonBtn) => "Export JSON",
         (Lang::ZhCn, TextKey::ReviewPinEmptyHint) => "在时间线按 M 或在此添加审片批注，可一键导出给 AI Agent 精准返工。",
         (Lang::En, TextKey::ReviewPinEmptyHint) => "Press M or add pins here, then copy/export structured notes for your AI Agent.",
+        (Lang::ZhCn, TextKey::PluginsTabPublish) => "分发发布 (Publish)",
+        (Lang::En, TextKey::PluginsTabPublish) => "Publish",
+        (Lang::ZhCn, TextKey::PluginsSyncPublishBtn) => "安装/同步发布插件",
+        (Lang::En, TextKey::PluginsSyncPublishBtn) => "Install/Sync Publish Plugin",
+        (Lang::ZhCn, TextKey::PluginsOpenPublishExtBtn) => "打开 Chrome 扩展目录",
+        (Lang::En, TextKey::PluginsOpenPublishExtBtn) => "Open Chrome Extension Folder",
+        (Lang::ZhCn, TextKey::PluginOpenExtensionDirBtn) => "扩展目录",
+        (Lang::En, TextKey::PluginOpenExtensionDirBtn) => "Extension Dir",
+        (Lang::ZhCn, TextKey::ExportOpenFolderBtn) => "打开目录",
+        (Lang::En, TextKey::ExportOpenFolderBtn) => "Open Folder",
+        (Lang::ZhCn, TextKey::ExportPublishBrowserBtn) => "浏览器发布草稿",
+        (Lang::En, TextKey::ExportPublishBrowserBtn) => "Publish to Browser",
     }
 }
 

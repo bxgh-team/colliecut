@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -17,6 +17,7 @@ use crate::ui::UiActions;
 /// Background export worker handle communicating progress via atomic `f32` bits and completion
 /// via a bounded channel.
 pub struct ExportJob {
+    output_path: PathBuf,
     progress_bits: Arc<AtomicU32>,
     rx: mpsc::Receiver<Result<ExportReport, ExportError>>,
     handle: Option<JoinHandle<()>>,
@@ -24,6 +25,7 @@ pub struct ExportJob {
 
 impl ExportJob {
     pub fn spawn(project: Project, config: ProjectExportConfig) -> Result<Self, String> {
+        let output_path = config.output_path.clone();
         let progress_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let progress_bg = Arc::clone(&progress_bits);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -37,10 +39,15 @@ impl ExportJob {
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            output_path,
             progress_bits,
             rx,
             handle: Some(handle),
         })
+    }
+
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
     }
 
     pub fn progress(&self) -> f32 {
@@ -347,7 +354,10 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                             .fill(theme::ACCENT),
                     );
                 }
-                ExportUiState::Done(report) => {
+                ExportUiState::Done {
+                    report,
+                    last_export_path,
+                } => {
                     egui::Frame::new()
                         .fill(theme::BG_PANEL)
                         .stroke(Stroke::new(1.0, Color32::from_rgb(0x6C, 0xC0, 0x8B)))
@@ -365,6 +375,77 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                     .size(11.5)
                                     .color(theme::TEXT_PRIMARY),
                             );
+                            if let Some(mp4_path) = last_export_path.as_ref().filter(|p| {
+                                p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                            }) {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(tr(
+                                                    lang,
+                                                    TextKey::ExportOpenFolderBtn,
+                                                ))
+                                                .size(11.0),
+                                            )
+                                            .fill(theme::BG_ELEVATED)
+                                            .stroke(Stroke::new(1.0, theme::BORDER)),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.open_export_folder = Some(mp4_path.clone());
+                                    }
+                                    let publish_busy = state.bg_task_running.is_some();
+                                    if ui
+                                        .add_enabled(
+                                            !publish_busy,
+                                            egui::Button::new(
+                                                RichText::new(tr(
+                                                    lang,
+                                                    TextKey::ExportPublishBrowserBtn,
+                                                ))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                            )
+                                            .fill(theme::ACCENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.publish_export_video = Some(mp4_path.clone());
+                                    }
+                                });
+                            }
+                            if let Some(ref task_msg) = state.bg_task_running {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(task_msg)
+                                        .size(10.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            } else if let Some(ref pub_status) = state.export_publish_status {
+                                ui.add_space(2.0);
+                                match pub_status {
+                                    Ok(msg) => {
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(0x6C, 0xC0, 0x8B)),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(10.5)
+                                                .color(theme::ACCENT),
+                                        );
+                                    }
+                                }
+                            }
                         });
                 }
                 ExportUiState::HevcUnavailable(detail) => {
@@ -464,5 +545,41 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
 
     if !is_running {
         state.export_modal_open = open && !close_clicked;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn done_state_mp4_and_wav_render_cleanly_in_both_languages() {
+        let ctx = egui::Context::default();
+        for lang in [Lang::ZhCn, Lang::En] {
+            for ext_path in [
+                Some(PathBuf::from("/tmp/demo/final.mp4")),
+                Some(PathBuf::from("/tmp/demo/audio.wav")),
+                None,
+            ] {
+                let mut state = EditorState::new();
+                state.lang = lang;
+                state.export_modal_open = true;
+                state.export_state = ExportUiState::Done {
+                    report: ExportReport {
+                        encoder_name: "h264_videotoolbox".to_string(),
+                        frames_written: 120,
+                        output_bytes: 2 * 1024 * 1024,
+                    },
+                    last_export_path: ext_path,
+                };
+                state.export_publish_status =
+                    Some(Ok("Launch URL: http://127.0.0.1:43123".to_string()));
+                let mut actions = UiActions::default();
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    show(ctx, &mut state, &mut actions);
+                });
+                assert!(state.export_modal_open);
+            }
+        }
     }
 }

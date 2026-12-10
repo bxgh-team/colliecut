@@ -111,6 +111,9 @@ cp "${REPO_ROOT}/packaging/linux/colliecut.desktop" "${STAGE_DIR}/share/applicat
 cp "${REPO_ROOT}/LICENSE" "${STAGE_DIR}/LICENSE"
 cp "${REPO_ROOT}/THIRD_PARTY_LICENSES.md" "${STAGE_DIR}/THIRD_PARTY_LICENSES.md"
 cp "${REPO_ROOT}/README.md" "${STAGE_DIR}/README.md"
+if [[ -d "${REPO_ROOT}/plugins" ]]; then
+    cp -R "${REPO_ROOT}/plugins" "${STAGE_DIR}/plugins"
+fi
 
 # Bundle FFmpeg shared libraries (and libopenh264 if linked)
 copy_so_with_soname() {
