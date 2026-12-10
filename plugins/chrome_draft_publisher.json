@@ -1,0 +1,21 @@
+{
+  "id": "chrome_draft_publisher",
+  "name": "Chrome Multi-Platform Draft Publisher",
+  "name_zh": "Chrome 多平台草稿发布助手（抖音 / 小红书 / 视频号 / B 站）",
+  "category": "publish",
+  "version": "1.0.0",
+  "runtime": "local_cli",
+  "description": "Starts a token-protected local loopback bridge and launches Google Chrome with the CollieCut MV3 extension to upload video/covers and fill multi-platform creator drafts (Douyin, Xiaohongshu, Weixin Channels, Bilibili) for human review.",
+  "description_zh": "启动带一次性 Token 保护的本地回环桥接服务并拉起 Google Chrome 扩展，自动向抖音、小红书、微信视频号、B 站创作者后台上传成片与封面并填好草稿（绝不自动点击最终发布）。",
+  "requires_api_key": false,
+  "transport": {
+    "kind": "cli",
+    "command": "python3",
+    "args": [
+      "{{plugin_dir}}/scripts/chrome_publish_bridge.py",
+      "--manifest", "{{publish_manifest}}",
+      "--platforms", "{{platforms}}",
+      "--chrome-profile", "{{chrome_profile}}"
+    ]
+  }
+}
