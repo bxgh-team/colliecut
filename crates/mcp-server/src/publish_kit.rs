@@ -201,14 +201,24 @@ pub fn prepare_publish_kit(opts: &PreparePublishKitOptions) -> Result<PublishKit
     let summary_path = out_dir.join("publish_summary.md");
     let covers_dir = out_dir.join("covers");
 
-    let existing_manifest: Option<PublishManifest> = if manifest_path.is_file() {
-        fs::read_to_string(&manifest_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PublishManifest>(&raw).ok())
+    let existing_manifest: Option<PublishManifest> = if manifest_path.is_file() && !opts.overwrite {
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            format!(
+                "failed to read existing publish manifest '{}': {e} (fix the file or re-run with overwrite=true)",
+                manifest_path.display()
+            )
+        })?;
+        let parsed = serde_json::from_str::<PublishManifest>(&raw).map_err(|e| {
+            format!(
+                "failed to parse existing publish manifest '{}': {e} (fix the JSON syntax or re-run with overwrite=true to regenerate)",
+                manifest_path.display()
+            )
+        })?;
+        Some(parsed)
     } else {
         None
     };
-    let reused_existing_copy = existing_manifest.is_some() && !opts.overwrite;
+    let reused_existing_copy = existing_manifest.is_some();
 
     let default_hero_sec = (duration_sec * 0.2).min(6.0);
     let hero_sec = opts
@@ -418,10 +428,13 @@ fn apply_platform_overrides(
     overrides: &BTreeMap<String, Value>,
 ) -> Result<(), String> {
     for (raw_key, patch) in overrides {
-        let key = raw_key.trim();
-        if key.is_empty() {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
             continue;
         }
+        let key = PublishPlatform::parse_key(trimmed)
+            .map(|p| p.as_str())
+            .unwrap_or(trimmed);
         let mut base_value = if let Some(existing) = manifest.platforms.get(key) {
             serde_json::to_value(existing).map_err(|e| {
                 format!("failed to serialize existing platform spec '{key}': {e}")
@@ -781,6 +794,65 @@ fn load_rgba_image(path: &Path) -> Result<RgbaImage, String> {
     Ok(img.to_rgba8())
 }
 
+fn resolve_asset_file_path(
+    asset: &project_model::MediaAsset,
+    project_dir: &Path,
+) -> Option<PathBuf> {
+    let p = PathBuf::from(&asset.path);
+    if p.is_absolute() {
+        if p.is_file() {
+            return Some(p);
+        }
+    } else {
+        let from_project = project_dir.join(&p);
+        if from_project.is_file() {
+            return Some(from_project);
+        }
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(ref rel) = asset.relative_path {
+        let joined = project_dir.join(rel);
+        if joined.is_file() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+fn sample_clip_landscape_frame(
+    clip: &project_model::Clip,
+    project: &Project,
+    project_dir: &Path,
+    hero_us: i64,
+) -> Option<RgbaImage> {
+    let asset = clip.asset_id.as_ref().and_then(|aid| project.asset(aid))?;
+    if asset.width <= asset.height {
+        return None;
+    }
+    let asset_path = resolve_asset_file_path(asset, project_dir)?;
+
+    let sampled = if clip.kind == ClipKind::Image || asset.kind == MediaKind::Image {
+        load_rgba_image(&asset_path).ok()
+    } else {
+        let offset_us = hero_us.saturating_sub(clip.start_us).max(0);
+        let speed = if clip.speed.is_finite() && clip.speed > 0.0 {
+            clip.speed
+        } else {
+            1.0
+        };
+        let src_us = clip.freeze_frame_us.unwrap_or_else(|| {
+            clip.source_start_us
+                .saturating_add(((offset_us as f64) * speed).round() as i64)
+        });
+        let src_sec = (src_us.max(0) as f64) / 1_000_000.0;
+        decode_video_frame_rgba(&asset_path, src_sec).ok()
+    };
+
+    sampled.filter(|img| img.width() >= img.height())
+}
+
 fn sample_v1_landscape_hero(
     project: &Project,
     project_dir: &Path,
@@ -788,92 +860,43 @@ fn sample_v1_landscape_hero(
 ) -> Option<RgbaImage> {
     let hero_us = (hero_sec.max(0.0) * 1_000_000.0).round() as i64;
 
-    // Prefer V1 first; if V1 is a portrait matte background (e.g., Disu Huaxing with 16:9 video on V2),
-    // scan subsequent video tracks for a landscape media asset covering hero_us.
-    for track in &project.video_tracks {
-        if track.hidden {
-            continue;
-        }
-        let mut track_clips: Vec<_> = project
-            .clips
-            .iter()
-            .filter(|c| {
-                c.track_id == track.id
-                    && matches!(c.kind, ClipKind::Video | ClipKind::Image)
-                    && c.asset_id.is_some()
-            })
-            .collect();
-        track_clips.sort_by_key(|c| c.start_us);
-
-        let candidate = track_clips
-            .iter()
-            .copied()
-            .find(|c| {
-                c.start_us <= hero_us
-                    && hero_us < c.start_us.saturating_add(c.duration_us)
-                    && c.asset_id
-                        .as_ref()
-                        .and_then(|aid| project.asset(aid))
-                        .is_some_and(|a| a.width > a.height)
-            })
-            .or_else(|| {
-                track_clips.into_iter().find(|c| {
-                    c.asset_id
-                        .as_ref()
-                        .and_then(|aid| project.asset(aid))
-                        .is_some_and(|a| a.width > a.height)
+    let visible_track_clips: Vec<Vec<&project_model::Clip>> = project
+        .video_tracks
+        .iter()
+        .filter(|t| !t.hidden)
+        .map(|track| {
+            let mut clips: Vec<_> = project
+                .clips
+                .iter()
+                .filter(|c| {
+                    c.track_id == track.id
+                        && matches!(c.kind, ClipKind::Video | ClipKind::Image)
+                        && c.asset_id.is_some()
                 })
-            });
+                .collect();
+            clips.sort_by_key(|c| c.start_us);
+            clips
+        })
+        .collect();
 
-        let Some(chosen_clip) = candidate else {
-            continue;
-        };
-        let Some(asset) = chosen_clip
-            .asset_id
-            .as_ref()
-            .and_then(|aid| project.asset(aid))
-        else {
-            continue;
-        };
-
-        let asset_path = {
-            let p = PathBuf::from(&asset.path);
-            if p.is_file() {
-                p
-            } else if let Some(ref rel) = asset.relative_path {
-                let joined = project_dir.join(rel);
-                if joined.is_file() {
-                    joined
-                } else {
-                    continue;
-                }
-            } else {
-                continue;
+    // Pass 1: check all visible tracks (V1 first, then V2+) for a landscape clip covering hero_us.
+    for clips in &visible_track_clips {
+        for &clip in clips {
+            if clip.start_us <= hero_us
+                && hero_us < clip.start_us.saturating_add(clip.duration_us)
+                && let Some(img) = sample_clip_landscape_frame(clip, project, project_dir, hero_us)
+            {
+                return Some(img);
             }
-        };
+        }
+    }
 
-        let sampled = if chosen_clip.kind == ClipKind::Image || asset.kind == MediaKind::Image {
-            load_rgba_image(&asset_path).ok()
-        } else {
-            let offset_us = hero_us.saturating_sub(chosen_clip.start_us).max(0);
-            let speed = if chosen_clip.speed.is_finite() && chosen_clip.speed > 0.0 {
-                chosen_clip.speed
-            } else {
-                1.0
-            };
-            let src_us = chosen_clip.freeze_frame_us.unwrap_or_else(|| {
-                chosen_clip
-                    .source_start_us
-                    .saturating_add(((offset_us as f64) * speed).round() as i64)
-            });
-            let src_sec = (src_us.max(0) as f64) / 1_000_000.0;
-            decode_video_frame_rgba(&asset_path, src_sec).ok()
-        };
-
-        if let Some(img) = sampled
-            && img.width() >= img.height()
-        {
-            return Some(img);
+    // Pass 2: fallback to the earliest decodable landscape clip across visible tracks.
+    for clips in &visible_track_clips {
+        for &clip in clips {
+            if let Some(img) = sample_clip_landscape_frame(clip, project, project_dir, hero_us) {
+                return Some(img);
+            }
         }
     }
 
@@ -1798,6 +1821,274 @@ mod tests {
         assert_eq!(img_9x16.dimensions(), (1080, 1920));
         assert_eq!(img_3x4.dimensions(), (1080, 1440));
         assert_eq!(img_16x9.dimensions(), (1920, 1080));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_publish_kit_errors_on_malformed_existing_manifest_unless_overwrite() {
+        let dir = unique_temp_dir("malformed_existing_manifest");
+        let video_path = dir.join("demo_MV.mp4");
+        generate_tiny_mp4(&video_path, 360, 640);
+
+        let cover_src = dir.join("demo_MV.cover.jpg");
+        let cover_img: RgbaImage =
+            ImageBuffer::from_fn(1080, 1920, |_x, _y| Rgba([180, 120, 90, 255]));
+        image::DynamicImage::ImageRgba8(cover_img)
+            .to_rgb8()
+            .save(&cover_src)
+            .unwrap();
+
+        let publish_dir = dir.join("publish");
+        fs::create_dir_all(&publish_dir).unwrap();
+        let manifest_path = publish_dir.join("publish.json");
+        let corrupt_json = r#"{ "title": "手工精修", }"#;
+        fs::write(&manifest_path, corrupt_json).unwrap();
+
+        // overwrite: false must fail with actionable error and NOT clobber the user's file
+        let err = prepare_publish_kit(&PreparePublishKitOptions {
+            input_path: dir.clone(),
+            video_path: None,
+            out_dir: None,
+            platforms: PublishPlatform::all().to_vec(),
+            overwrite: false,
+            cover_at_sec: None,
+            cover_crop_anchor: CoverCropAnchor::Smart,
+        })
+        .expect_err("expected error on malformed existing publish.json when overwrite=false");
+
+        assert!(
+            err.contains("parse") && err.contains("overwrite"),
+            "expected actionable parse/overwrite error, got: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            corrupt_json,
+            "malformed publish.json must remain untouched when overwrite=false"
+        );
+
+        // overwrite: true must succeed and regenerate valid publish.json
+        let report = prepare_publish_kit(&PreparePublishKitOptions {
+            input_path: dir.clone(),
+            video_path: None,
+            out_dir: None,
+            platforms: PublishPlatform::all().to_vec(),
+            overwrite: true,
+            cover_at_sec: None,
+            cover_crop_anchor: CoverCropAnchor::Smart,
+        })
+        .expect("overwrite=true should cleanly regenerate malformed publish.json");
+
+        assert!(!report.reused_existing_copy);
+        let parsed: PublishManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(parsed.title, "demo");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_publish_normalizes_case_insensitive_platform_overrides() {
+        let dir = unique_temp_dir("case_insensitive_override");
+        let video_path = dir.join("demo_MV.mp4");
+        fs::write(&video_path, b"dummy mp4").unwrap();
+
+        let covers_dir = dir.join("publish").join("covers");
+        fs::create_dir_all(&covers_dir).unwrap();
+        let c9 = covers_dir.join("cover_9x16.jpg");
+        let c3 = covers_dir.join("cover_3x4.jpg");
+        let c16 = covers_dir.join("cover_16x9.jpg");
+        fs::write(&c9, b"jpg").unwrap();
+        fs::write(&c3, b"jpg").unwrap();
+        fs::write(&c16, b"jpg").unwrap();
+
+        let mut covers = BTreeMap::new();
+        covers.insert("9:16".to_string(), c9.to_string_lossy().into_owned());
+        covers.insert("3:4".to_string(), c3.to_string_lossy().into_owned());
+        covers.insert("16:9".to_string(), c16.to_string_lossy().into_owned());
+
+        let mut platforms = BTreeMap::new();
+        for &p in PublishPlatform::all() {
+            let mut spec = default_platform_spec(p, "晚风里的歌", "正常简介", false);
+            if p == PublishPlatform::Douyin {
+                spec.description = "保留的抖音原简介".to_string();
+            }
+            platforms.insert(p.as_str().to_string(), spec);
+        }
+
+        let manifest = PublishManifest {
+            schema_version: PUBLISH_SCHEMA_VERSION.to_string(),
+            title: "晚风里的歌".to_string(),
+            project_dir: dir.to_string_lossy().into_owned(),
+            video: PublishVideoInfo {
+                path: video_path.to_string_lossy().into_owned(),
+                width: 1080,
+                height: 1920,
+                duration_sec: 120.0,
+                size_bytes: 9,
+            },
+            covers,
+            compliance: PublishCompliance {
+                passed: true,
+                errors: Vec::new(),
+                warnings: Vec::new(),
+            },
+            platforms,
+        };
+        let manifest_path = dir.join("publish").join("publish.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Pass mixed-case "Douyin" override; must merge into canonical "douyin" without duplicating
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "Douyin".to_string(),
+            serde_json::json!({
+                "title": "第一幕 混合大小写测试"
+            }),
+        );
+
+        let err = execute_publish(&ExecutePublishOptions {
+            manifest_path: manifest_path.clone(),
+            plugin_id: Some("must-never-run".to_string()),
+            platforms: vec!["douyin".to_string()],
+            platform_overrides: Some(overrides),
+            chrome_profile: None,
+            skip_check: false,
+        })
+        .expect_err("expected compliance rejection on forbidden token");
+        assert!(err.contains("第一幕"));
+
+        let updated: PublishManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            updated.platforms.len(),
+            4,
+            "must not create duplicate platform entry, got keys: {:?}",
+            updated.platforms.keys().collect::<Vec<_>>()
+        );
+        assert!(!updated.platforms.contains_key("Douyin"));
+        assert_eq!(updated.platforms["douyin"].title, "第一幕 混合大小写测试");
+        assert_eq!(
+            updated.platforms["douyin"].description, "保留的抖音原简介",
+            "existing non-overridden fields on 'douyin' must be preserved"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_v1_landscape_hero_prefers_v2_covering_hero_time_and_resolves_relative_path() {
+        let dir = unique_temp_dir("hero_track_precedence");
+
+        // V1 asset (red) placed later at t=30..35s
+        let v1_path = dir.join("v1_late.png");
+        let red: RgbaImage = ImageBuffer::from_fn(320, 180, |_x, _y| Rgba([220, 30, 30, 255]));
+        red.save(&v1_path).unwrap();
+
+        // V2 asset (green) covering t=0..5s, referenced via relative asset.path with relative_path=None
+        let v2_path = dir.join("v2_hero.png");
+        let green: RgbaImage = ImageBuffer::from_fn(320, 180, |_x, _y| Rgba([30, 210, 80, 255]));
+        green.save(&v2_path).unwrap();
+
+        let mut project = Project::new("track-precedence");
+        let v1_asset_id = AssetId::new();
+        let v2_asset_id = AssetId::new();
+        project.assets.push(MediaAsset {
+            id: v1_asset_id.clone(),
+            path: v1_path.to_string_lossy().into_owned(),
+            relative_path: None,
+            name: "v1_late.png".to_string(),
+            kind: MediaKind::Image,
+            duration_us: 5_000_000,
+            width: 320,
+            height: 180,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: false,
+        });
+        project.assets.push(MediaAsset {
+            id: v2_asset_id.clone(),
+            path: "v2_hero.png".to_string(),
+            relative_path: None,
+            name: "v2_hero.png".to_string(),
+            kind: MediaKind::Image,
+            duration_us: 5_000_000,
+            width: 320,
+            height: 180,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: false,
+        });
+
+        let v1_track_id = project.video_tracks[0].id.clone();
+        let v2_track_id = project.video_tracks[1].id.clone();
+        project.clips.push(Clip {
+            id: ClipId::new(),
+            track_id: v1_track_id,
+            kind: ClipKind::Image,
+            asset_id: Some(v1_asset_id),
+            start_us: 30_000_000,
+            duration_us: 5_000_000,
+            source_start_us: 0,
+            speed: 1.0,
+            fade_in_us: 0,
+            fade_out_us: 0,
+            fade_in_curve: Default::default(),
+            fade_out_curve: Default::default(),
+            gain_db: 0.0,
+            link_id: None,
+            color: Default::default(),
+            text: Default::default(),
+            grade: None,
+            transform: None,
+            transition_in: None,
+            captioned: false,
+            speed_ramp: None,
+            reversed: false,
+            freeze_frame_us: None,
+            keyframes: None,
+            effects: None,
+            color_pipeline: None,
+        });
+        project.clips.push(Clip {
+            id: ClipId::new(),
+            track_id: v2_track_id,
+            kind: ClipKind::Image,
+            asset_id: Some(v2_asset_id),
+            start_us: 0,
+            duration_us: 5_000_000,
+            source_start_us: 0,
+            speed: 1.0,
+            fade_in_us: 0,
+            fade_out_us: 0,
+            fade_in_curve: Default::default(),
+            fade_out_curve: Default::default(),
+            gain_db: 0.0,
+            link_id: None,
+            color: Default::default(),
+            text: Default::default(),
+            grade: None,
+            transform: None,
+            transition_in: None,
+            captioned: false,
+            speed_ramp: None,
+            reversed: false,
+            freeze_frame_us: None,
+            keyframes: None,
+            effects: None,
+            color_pipeline: None,
+        });
+
+        let sampled = sample_v1_landscape_hero(&project, &dir, 1.0)
+            .expect("expected V2 landscape clip covering t=1.0s to be sampled");
+        let px = sampled.get_pixel(160, 90);
+        assert!(
+            px[1] > 180 && px[0] < 80,
+            "expected green V2 frame covering t=1.0s, got {:?}",
+            px
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
