@@ -6,6 +6,7 @@ pub mod draft;
 pub mod http;
 pub mod notes;
 pub mod protocol;
+pub mod publish_kit;
 pub mod stdio;
 pub mod storyboard;
 pub mod studio;
@@ -19,6 +20,10 @@ pub use notes::{MediaNotesStore, NoteHit, NotesError, default_notes_db_path};
 pub use protocol::{
     DEFAULT_MCP_PORT, MCP_PROTOCOL_VERSION, handle_jsonrpc_message,
     handle_jsonrpc_message_with_agent, parse_draft_query,
+};
+pub use publish_kit::{
+    CoverCropAnchor, ExecutePublishOptions, PreparePublishKitOptions, PublishKitReport,
+    derive_publish_covers_from_images, execute_publish, prepare_publish_kit,
 };
 pub use stdio::{run_stdio_bridge_to_http, run_stdio_cli, run_stdio_with_host};
 pub use storyboard::{
