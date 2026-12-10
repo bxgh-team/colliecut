@@ -2,6 +2,15 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.6.4] - 2026-12-10
+
+### Fixed
+- **Export Output Path on macOS `.app` & Windows `Program Files` Launches (`app-egui`)**:
+  - Fixed `media encode failed: avio_open failed: Read-only file system` when launching `CollieCut.app` from Finder / `/Applications` (where `cwd` is read-only `/`) and clicking Export without manually browsing.
+  - All default, empty, and relative export paths (MP4/WAV/FCPXML/EDL) now resolve to a guaranteed-writable absolute directory (`<project_dir>` → `~/Movies/CollieCut` / `Videos\CollieCut` → `~/Desktop` → `$HOME` → temp dir), auto-creating parent folders and opening the native Browse dialog in that same directory.
+
+---
+
 ## [0.6.3] - 2026-12-09
 
 ### Added
