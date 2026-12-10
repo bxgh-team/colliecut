@@ -188,10 +188,37 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
+fn contains_token_boundary(text: &str, token_lower: &str) -> bool {
+    let lower = text.to_lowercase();
+    let mut start = 0;
+    while let Some(rel_idx) = lower[start..].find(token_lower) {
+        let idx = start + rel_idx;
+        let end = idx + token_lower.len();
+        let prev_ok = lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let next_ok = lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if prev_ok && next_ok {
+            return true;
+        }
+        if let Some(ch) = lower[idx..].chars().next() {
+            start = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 fn has_ai_checklist_item(checklist: &[String]) -> bool {
     checklist.iter().any(|item| {
-        let lower = item.to_ascii_lowercase();
-        lower.contains("ai") || item.contains("人工智能")
+        contains_token_boundary(item, "ai")
+            || contains_token_boundary(item, "aigc")
+            || item.contains("人工智能")
     })
 }
 
@@ -830,6 +857,45 @@ mod tests {
             })
             .collect();
         assert!(ai_items_second.iter().all(|&count| count == 1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lint_ai_checklist_checks_word_boundaries() {
+        let dir = unique_temp_dir("ai_boundaries");
+        let mut manifest = make_valid_manifest(&dir);
+
+        // "Verify original claim" contains "ai" inside "claim" — must NOT suppress AI injection
+        {
+            let douyin = manifest.platforms.get_mut("douyin").unwrap();
+            douyin.declared_ai = true;
+            douyin.checklist = vec!["Verify original claim".to_string()];
+        }
+        // "AI生成声明" and "AI 辅助" DO represent AI declaration — must NOT duplicate
+        {
+            let xhs = manifest.platforms.get_mut("xiaohongshu").unwrap();
+            xhs.declared_ai = true;
+            xhs.checklist = vec!["AI生成声明".to_string()];
+        }
+        {
+            let wx = manifest.platforms.get_mut("weixin_channels").unwrap();
+            wx.declared_ai = true;
+            wx.checklist = vec!["AI 辅助".to_string()];
+        }
+
+        let res = lint_publish_manifest(&mut manifest, None, &[]);
+        assert!(res.passed, "expected valid manifest: {:?}", res.errors);
+
+        let douyin_cl = &manifest.platforms["douyin"].checklist;
+        assert_eq!(douyin_cl.len(), 2, "expected AI item injected alongside 'Verify original claim': {douyin_cl:?}");
+        assert!(douyin_cl.iter().any(|c| c == AI_DECLARATION_CHECKLIST_ITEM));
+
+        let xhs_cl = &manifest.platforms["xiaohongshu"].checklist;
+        assert_eq!(xhs_cl, &vec!["AI生成声明".to_string()]);
+
+        let wx_cl = &manifest.platforms["weixin_channels"].checklist;
+        assert_eq!(wx_cl, &vec!["AI 辅助".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
     }
