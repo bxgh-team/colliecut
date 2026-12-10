@@ -20,6 +20,7 @@ pub enum PluginCategory {
     MediaSearch,
     AudioSeparate,
     MotionRender,
+    Publish,
 }
 
 /// Execution model of a plugin.
@@ -185,6 +186,11 @@ pub fn plugin_search_dirs() -> Vec<PathBuf> {
             let mac_res = contents_dir.join("Resources").join("plugins");
             if mac_res.is_dir() && !dirs.contains(&mac_res) {
                 dirs.push(mac_res);
+            }
+            // Linux tarball layout bin/colliecut -> ../plugins
+            let parent_plugins = contents_dir.join("plugins");
+            if parent_plugins.is_dir() && !dirs.contains(&parent_plugins) {
+                dirs.push(parent_plugins);
             }
         }
         // Windows / portable <exe_dir>/plugins
@@ -709,6 +715,17 @@ pub fn plugins_by_category(category: PluginCategory) -> Vec<ColliePluginManifest
         .collect()
 }
 
+/// Returns the base directory of a plugin manifest (the parent of `source_path` when
+/// discovered from disk, falling back to [`default_plugins_dir`]).
+pub fn plugin_base_dir(plugin: &ColliePluginManifest) -> PathBuf {
+    plugin
+        .source_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_plugins_dir)
+}
+
 /// Renders a template string replacing `{{key}}` placeholders from `vars`.
 pub fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> String {
     let mut out = template.to_string();
@@ -753,7 +770,7 @@ pub fn run_audio_separate_plugin(
         })?
     };
 
-    let Some(PluginTransport::Cli { command, args, env }) = plugin.transport else {
+    let Some(PluginTransport::Cli { command, args, env }) = &plugin.transport else {
         return Err(SpeechError::Audio(format!(
             "audio_separate plugin '{}' requires CLI transport",
             plugin.id
@@ -766,15 +783,15 @@ pub fn run_audio_separate_plugin(
     let mut vars = BTreeMap::new();
     vars.insert("input", input_audio.display().to_string());
     vars.insert("out", out_wav.display().to_string());
-    vars.insert("plugin_dir", default_plugins_dir().display().to_string());
+    vars.insert("plugin_dir", plugin_base_dir(&plugin).display().to_string());
 
     let resolved_cmd =
-        resolve_tool_binary(&[command.as_str()]).unwrap_or_else(|| PathBuf::from(&command));
+        resolve_tool_binary(&[command.as_str()]).unwrap_or_else(|| PathBuf::from(command));
     let mut cmd = Command::new(&resolved_cmd);
-    for arg in &args {
+    for arg in args {
         cmd.arg(render_template(arg, &vars));
     }
-    for (k, v) in &env {
+    for (k, v) in env {
         cmd.env(k, render_template(v, &vars));
     }
     let output = cmd.output().map_err(|e| {
@@ -841,7 +858,7 @@ pub fn run_motion_render_plugin(
         })?
     };
 
-    let Some(PluginTransport::Cli { command, args, env }) = plugin.transport else {
+    let Some(PluginTransport::Cli { command, args, env }) = &plugin.transport else {
         return Err(SpeechError::Audio(format!(
             "motion_render plugin '{}' requires CLI transport",
             plugin.id
@@ -855,15 +872,15 @@ pub fn run_motion_render_plugin(
     vars.insert("composition", composition.to_string());
     vars.insert("props", props_json.display().to_string());
     vars.insert("out", out_video.display().to_string());
-    vars.insert("plugin_dir", default_plugins_dir().display().to_string());
+    vars.insert("plugin_dir", plugin_base_dir(&plugin).display().to_string());
 
     let resolved_cmd =
-        resolve_tool_binary(&[command.as_str()]).unwrap_or_else(|| PathBuf::from(&command));
+        resolve_tool_binary(&[command.as_str()]).unwrap_or_else(|| PathBuf::from(command));
     let mut cmd = Command::new(&resolved_cmd);
-    for arg in &args {
+    for arg in args {
         cmd.arg(render_template(arg, &vars));
     }
-    for (k, v) in &env {
+    for (k, v) in env {
         cmd.env(k, render_template(v, &vars));
     }
     let output = cmd.output().map_err(|e| {
@@ -892,6 +909,300 @@ pub fn run_motion_render_plugin(
         )));
     }
     Ok((plugin.id, out_video.to_path_buf()))
+}
+
+/// Result of syncing a multi-file publish plugin bundle to a target plugins directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedPluginBundle {
+    pub plugin_id: String,
+    pub target_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub extension_dir: Option<PathBuf>,
+    pub files_copied: usize,
+}
+
+/// Structured launch report returned on the last stdout JSON line by a
+/// [`PluginCategory::Publish`] CLI plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishPluginReport {
+    pub plugin_id: String,
+    pub status: String,
+    pub launch_url: Option<String>,
+    pub bridge_pid: Option<u32>,
+    pub port: Option<u16>,
+    pub platforms_queued: Vec<String>,
+    pub message: Option<String>,
+    pub raw: serde_json::Value,
+}
+
+fn copy_bundle_dir_recursive(src: &Path, dst: &Path) -> Result<usize, SpeechError> {
+    fs::create_dir_all(dst)?;
+    let mut count = 0usize;
+    let mut entries: Vec<PathBuf> = fs::read_dir(src)?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+    for from in entries {
+        let Some(name) = from.file_name() else {
+            continue;
+        };
+        let name_str = name.to_string_lossy();
+        if name_str == "__pycache__" || name_str == ".DS_Store" {
+            continue;
+        }
+        let to = dst.join(name);
+        if from.is_dir() {
+            count += copy_bundle_dir_recursive(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Copies `<plugin_id>.json`, optional `scripts/`, and optional `<plugin_id>_ext/`
+/// from `source_plugins_dir` into `target_plugins_dir`, overwriting files in place so
+/// Chrome unpacked extension paths stay stable across upgrades.
+pub fn sync_publish_plugin_bundle(
+    source_plugins_dir: &Path,
+    target_plugins_dir: &Path,
+    plugin_id: &str,
+) -> Result<SyncedPluginBundle, SpeechError> {
+    let id = plugin_id.trim();
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err(SpeechError::Parse(format!(
+            "invalid publish plugin id: '{plugin_id}'"
+        )));
+    }
+    let manifest_filename = format!("{id}.json");
+    let manifest_src = source_plugins_dir.join(&manifest_filename);
+    if !manifest_src.is_file() {
+        return Err(SpeechError::MissingFile(manifest_src.display().to_string()));
+    }
+
+    let ext_dir_name = format!("{id}_ext");
+    let manifest_dst = target_plugins_dir.join(&manifest_filename);
+    let ext_dst = target_plugins_dir.join(&ext_dir_name);
+
+    if target_plugins_dir.exists()
+        && let (Ok(src_canon), Ok(dst_canon)) = (
+            fs::canonicalize(source_plugins_dir),
+            fs::canonicalize(target_plugins_dir),
+        )
+        && src_canon == dst_canon
+    {
+        return Ok(SyncedPluginBundle {
+            plugin_id: id.to_string(),
+            target_dir: target_plugins_dir.to_path_buf(),
+            manifest_path: manifest_dst,
+            extension_dir: ext_dst.is_dir().then_some(ext_dst),
+            files_copied: 0,
+        });
+    }
+
+    fs::create_dir_all(target_plugins_dir)?;
+    fs::copy(&manifest_src, &manifest_dst)?;
+    let mut files_copied = 1usize;
+
+    let scripts_src = source_plugins_dir.join("scripts");
+    if scripts_src.is_dir() {
+        files_copied +=
+            copy_bundle_dir_recursive(&scripts_src, &target_plugins_dir.join("scripts"))?;
+    }
+
+    let ext_src = source_plugins_dir.join(&ext_dir_name);
+    let extension_dir = if ext_src.is_dir() {
+        files_copied += copy_bundle_dir_recursive(&ext_src, &ext_dst)?;
+        Some(ext_dst)
+    } else {
+        None
+    };
+
+    Ok(SyncedPluginBundle {
+        plugin_id: id.to_string(),
+        target_dir: target_plugins_dir.to_path_buf(),
+        manifest_path: manifest_dst,
+        extension_dir,
+        files_copied,
+    })
+}
+
+/// Runs a registered [`PluginCategory::Publish`] CLI plugin against a `publish.json`
+/// manifest and returns the parsed JSON report from the last non-empty stdout line.
+///
+/// Template variables exposed to plugin args/env: `{{publish_manifest}}`, `{{platforms}}`,
+/// `{{chrome_profile}}`, `{{plugin_dir}}`. Sets `COLLIECUT_CHROME_PROFILE` when
+/// `chrome_profile` is non-empty.
+pub fn run_publish_plugin(
+    plugin_id: Option<&str>,
+    publish_json: &Path,
+    platforms: &[String],
+    chrome_profile: Option<&str>,
+) -> Result<PublishPluginReport, SpeechError> {
+    if !publish_json.is_file() {
+        return Err(SpeechError::MissingFile(publish_json.display().to_string()));
+    }
+    let candidates: Vec<ColliePluginManifest> = plugins_by_category(PluginCategory::Publish)
+        .into_iter()
+        .filter(|p| p.transport.is_some())
+        .collect();
+    let plugin = if let Some(req_id) = plugin_id.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates
+            .into_iter()
+            .find(|p| p.id.eq_ignore_ascii_case(req_id))
+            .ok_or_else(|| {
+                SpeechError::Audio(format!(
+                    "publish plugin '{req_id}' not found in {}",
+                    default_plugins_dir().display()
+                ))
+            })?
+    } else {
+        candidates.into_iter().next().ok_or_else(|| {
+            SpeechError::Audio(format!(
+                "no publish plugin installed in {}",
+                default_plugins_dir().display()
+            ))
+        })?
+    };
+
+    run_publish_plugin_with_manifest(&plugin, publish_json, platforms, chrome_profile)
+}
+
+fn run_publish_plugin_with_manifest(
+    plugin: &ColliePluginManifest,
+    publish_json: &Path,
+    platforms: &[String],
+    chrome_profile: Option<&str>,
+) -> Result<PublishPluginReport, SpeechError> {
+    if !publish_json.is_file() {
+        return Err(SpeechError::MissingFile(publish_json.display().to_string()));
+    }
+    let Some(PluginTransport::Cli { command, args, env }) = &plugin.transport else {
+        return Err(SpeechError::Audio(format!(
+            "publish plugin '{}' requires CLI transport",
+            plugin.id
+        )));
+    };
+
+    let joined_platforms: String = platforms
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    let clean_profile = chrome_profile.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut vars = BTreeMap::new();
+    vars.insert("publish_manifest", publish_json.display().to_string());
+    vars.insert("platforms", joined_platforms);
+    vars.insert("chrome_profile", clean_profile.unwrap_or("").to_string());
+    vars.insert("plugin_dir", plugin_base_dir(plugin).display().to_string());
+
+    let rendered_cmd = render_template(command, &vars);
+    let resolved_cmd = resolve_tool_binary(&[rendered_cmd.as_str()])
+        .unwrap_or_else(|| PathBuf::from(&rendered_cmd));
+    let mut cmd = Command::new(&resolved_cmd);
+    for arg in args {
+        cmd.arg(render_template(arg, &vars));
+    }
+    for (k, v) in env {
+        cmd.env(k, render_template(v, &vars));
+    }
+    if let Some(profile) = clean_profile {
+        cmd.env("COLLIECUT_CHROME_PROFILE", profile);
+    }
+
+    let output = cmd.output().map_err(|e| {
+        SpeechError::Audio(format!(
+            "failed to spawn publish plugin '{}' ({}): {e}",
+            plugin.id,
+            resolved_cmd.display()
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = match (stderr.trim(), stdout.trim()) {
+            ("", "") => "no output".to_string(),
+            (err, "") => err.to_string(),
+            ("", out) => out.to_string(),
+            (err, out) => format!("{err} ({out})"),
+        };
+        return Err(SpeechError::Audio(format!(
+            "publish plugin '{}' exited {}: {}",
+            plugin.id, output.status, detail
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let last_line = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| {
+            SpeechError::Parse(format!(
+                "publish plugin '{}' produced empty stdout (expected JSON report line)",
+                plugin.id
+            ))
+        })?;
+    let raw: serde_json::Value = serde_json::from_str(last_line).map_err(|e| {
+        SpeechError::Parse(format!(
+            "publish plugin '{}' returned malformed JSON on last stdout line: {e}",
+            plugin.id
+        ))
+    })?;
+    let obj = raw.as_object().ok_or_else(|| {
+        SpeechError::Parse(format!(
+            "publish plugin '{}' JSON output must be an object",
+            plugin.id
+        ))
+    })?;
+    let status = obj
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            SpeechError::Parse(format!(
+                "publish plugin '{}' JSON output missing string `status`",
+                plugin.id
+            ))
+        })?
+        .to_string();
+
+    Ok(PublishPluginReport {
+        plugin_id: plugin.id.clone(),
+        status,
+        launch_url: obj
+            .get("launch_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        bridge_pid: obj
+            .get("bridge_pid")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok()),
+        port: obj
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok()),
+        platforms_queued: obj
+            .get("platforms_queued")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        message: obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        raw,
+    })
 }
 
 #[cfg(test)]
@@ -971,5 +1282,222 @@ mod tests {
         vars.insert("voice", "zh-CN-YunjianNeural".to_string());
         let rendered = render_template("--voice {{voice}} --text {{text}}", &vars);
         assert_eq!(rendered, "--voice zh-CN-YunjianNeural --text Hello");
+    }
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn publish_category_deserializes_and_resolves_plugin_dir_from_manifest_parent() {
+        let dir = unique_test_dir("colliecut_publish_cat");
+        let manifest_path = dir.join("chrome_publish.json");
+        let raw = r#"{
+            "id": "chrome_publish",
+            "name": "Chrome Publish Bridge",
+            "category": "publish",
+            "runtime": "local_cli",
+            "transport": {
+                "kind": "cli",
+                "command": "python3",
+                "args": ["{{plugin_dir}}/scripts/chrome_publish_bridge.py"]
+            }
+        }"#;
+        let mut manifest: ColliePluginManifest = serde_json::from_str(raw).unwrap();
+        assert_eq!(manifest.category, PluginCategory::Publish);
+        assert_eq!(plugin_base_dir(&manifest), default_plugins_dir());
+
+        manifest.source_path = Some(manifest_path);
+        assert_eq!(plugin_base_dir(&manifest), dir);
+    }
+
+    #[test]
+    fn sync_publish_plugin_bundle_copies_manifest_scripts_and_extension_dir() {
+        let root = unique_test_dir("colliecut_sync_bundle");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::create_dir_all(src.join("chrome_publish_ext").join("platforms")).unwrap();
+
+        let manifest_body = r#"{"id":"chrome_publish","name":"Chrome Publish","category":"publish"}"#;
+        fs::write(src.join("chrome_publish.json"), manifest_body).unwrap();
+        fs::write(
+            src.join("scripts").join("chrome_publish_bridge.py"),
+            "print('bridge v1')",
+        )
+        .unwrap();
+        fs::write(
+            src.join("chrome_publish_ext").join("manifest.json"),
+            r#"{"manifest_version":3}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("chrome_publish_ext")
+                .join("platforms")
+                .join("douyin.js"),
+            "// douyin",
+        )
+        .unwrap();
+
+        let synced = sync_publish_plugin_bundle(&src, &dst, "chrome_publish").unwrap();
+        assert_eq!(synced.plugin_id, "chrome_publish");
+        assert_eq!(synced.target_dir, dst);
+        assert_eq!(synced.manifest_path, dst.join("chrome_publish.json"));
+        assert_eq!(
+            synced.extension_dir,
+            Some(dst.join("chrome_publish_ext"))
+        );
+        assert_eq!(synced.files_copied, 4);
+        assert_eq!(
+            fs::read_to_string(dst.join("scripts/chrome_publish_bridge.py")).unwrap(),
+            "print('bridge v1')"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("chrome_publish_ext/platforms/douyin.js")).unwrap(),
+            "// douyin"
+        );
+
+        // Same-directory sync must be a clean no-op without truncating files.
+        let noop = sync_publish_plugin_bundle(&dst, &dst, "chrome_publish").unwrap();
+        assert_eq!(noop.files_copied, 0);
+        assert_eq!(
+            fs::read_to_string(dst.join("chrome_publish.json")).unwrap(),
+            manifest_body
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_publish_plugin_parses_last_json_stdout_line() {
+        let root = unique_test_dir("colliecut_run_publish_ok");
+        fs::create_dir_all(&root).unwrap();
+        let publish_json = root.join("publish.json");
+        fs::write(&publish_json, r#"{"schema_version":1}"#).unwrap();
+
+        let script = r#"
+if [ "$COLLIECUT_CHROME_PROFILE" != "Profile 1" ]; then echo "unexpected env profile: $COLLIECUT_CHROME_PROFILE" >&2; exit 3; fi
+if [ "$4" != "Profile 1" ]; then echo "unexpected arg profile: $4" >&2; exit 4; fi
+if [ "$3" != "douyin,xiaohongshu" ]; then echo "unexpected platforms: $3" >&2; exit 5; fi
+if [ ! -f "$2" ]; then echo "missing manifest arg: $2" >&2; exit 6; fi
+printf 'starting bridge in %s...\n' "$1"
+printf '{"status":"session_accepted","launch_url":"http://127.0.0.1:9999/launch?token=x","bridge_pid":42,"port":9999,"platforms_queued":["douyin"],"message":"%s"}\n' "$1"
+"#;
+        let plugin = ColliePluginManifest {
+            id: "chrome_publish".into(),
+            name: "Chrome Publish".into(),
+            name_zh: None,
+            category: PluginCategory::Publish,
+            version: "1.0.0".into(),
+            runtime: PluginRuntime::LocalCli,
+            description: String::new(),
+            description_zh: None,
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
+            voices: vec![],
+            transport: Some(PluginTransport::Cli {
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    script.into(),
+                    "sh".into(),
+                    "{{plugin_dir}}".into(),
+                    "{{publish_manifest}}".into(),
+                    "{{platforms}}".into(),
+                    "{{chrome_profile}}".into(),
+                ],
+                env: BTreeMap::new(),
+            }),
+            available: true,
+            source_path: Some(root.join("chrome_publish.json")),
+        };
+
+        let report = run_publish_plugin_with_manifest(
+            &plugin,
+            &publish_json,
+            &["douyin".into(), "xiaohongshu".into()],
+            Some("Profile 1"),
+        )
+        .unwrap();
+
+        assert_eq!(report.plugin_id, "chrome_publish");
+        assert_eq!(report.status, "session_accepted");
+        assert_eq!(
+            report.launch_url.as_deref(),
+            Some("http://127.0.0.1:9999/launch?token=x")
+        );
+        assert_eq!(report.bridge_pid, Some(42));
+        assert_eq!(report.port, Some(9999));
+        assert_eq!(report.platforms_queued, vec!["douyin".to_string()]);
+        assert_eq!(
+            report.message.as_deref(),
+            Some(root.to_string_lossy().as_ref())
+        );
+        assert_eq!(report.raw["status"], "session_accepted");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_publish_plugin_surfaces_error_on_nonzero_exit_or_malformed_json() {
+        let root = unique_test_dir("colliecut_run_publish_err");
+        fs::create_dir_all(&root).unwrap();
+        let publish_json = root.join("publish.json");
+        fs::write(&publish_json, r#"{"schema_version":1}"#).unwrap();
+
+        let make_plugin = |script: &str| ColliePluginManifest {
+            id: "chrome_publish".into(),
+            name: "Chrome Publish".into(),
+            name_zh: None,
+            category: PluginCategory::Publish,
+            version: "1.0.0".into(),
+            runtime: PluginRuntime::LocalCli,
+            description: String::new(),
+            description_zh: None,
+            requires_api_key: false,
+            api_key_env: None,
+            default_model: None,
+            default_base_url: None,
+            supports_instruct: false,
+            default_instruct: None,
+            supports_voice_clone: false,
+            voices: vec![],
+            transport: Some(PluginTransport::Cli {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: BTreeMap::new(),
+            }),
+            available: true,
+            source_path: Some(root.join("chrome_publish.json")),
+        };
+
+        let nonzero = make_plugin("echo 'chrome binary missing' >&2; exit 2");
+        let err = run_publish_plugin_with_manifest(&nonzero, &publish_json, &[], None).unwrap_err();
+        match err {
+            SpeechError::Audio(msg) => assert!(msg.contains("chrome binary missing"), "got: {msg}"),
+            other => panic!("expected SpeechError::Audio, got {other:?}"),
+        }
+
+        let malformed = make_plugin("echo 'not valid json'");
+        let err =
+            run_publish_plugin_with_manifest(&malformed, &publish_json, &[], None).unwrap_err();
+        assert!(
+            matches!(err, SpeechError::Parse(_)),
+            "expected SpeechError::Parse, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
