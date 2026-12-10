@@ -162,6 +162,8 @@ pub fn execute_tool(
         "inspect_at" => tool_inspect_at(host, draft_token, args),
         "patch_clip" => tool_patch_clip(host, draft_token, args),
         "preview_range" => tool_preview_range(host, draft_token, args),
+        "prepare_publish_kit" => tool_prepare_publish_kit(host, args),
+        "publish_video" => tool_publish_video(args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),

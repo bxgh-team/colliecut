@@ -120,6 +120,26 @@ pub(super) fn req_string_array(args: &Value, name: &'static str) -> Result<Vec<S
         .get(name)
         .and_then(Value::as_array)
         .ok_or(McpToolError::MissingArg(name))?;
+    parse_string_array(arr, name)
+}
+
+pub(super) fn opt_string_array(
+    args: &Value,
+    name: &'static str,
+) -> Result<Option<Vec<String>>, McpToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| McpToolError::InvalidArg {
+                name,
+                message: "expected array of strings".to_string(),
+            })?;
+            parse_string_array(arr, name).map(Some)
+        }
+    }
+}
+
+fn parse_string_array(arr: &[Value], name: &'static str) -> Result<Vec<String>, McpToolError> {
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let s = item.as_str().ok_or_else(|| McpToolError::InvalidArg {

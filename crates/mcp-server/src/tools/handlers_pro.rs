@@ -1699,10 +1699,13 @@ pub(super) fn tool_list_plugins(args: &Value) -> Result<ToolResult, McpToolError
             "media_search" | "media" | "stock" => Some(PluginCategory::MediaSearch),
             "audio_separate" | "vocals" | "denoise" => Some(PluginCategory::AudioSeparate),
             "motion_render" | "motion" | "remotion" => Some(PluginCategory::MotionRender),
+            "publish" => Some(PluginCategory::Publish),
             other => {
                 return Err(McpToolError::InvalidArg {
                     name: "category",
-                    message: format!("expected 'tts' or 'delogo', got '{other}'"),
+                    message: format!(
+                        "expected 'tts', 'delogo', 'media_search', 'audio_separate', 'motion_render', or 'publish', got '{other}'"
+                    ),
                 });
             }
         },
@@ -1887,4 +1890,183 @@ pub(super) fn tool_preview_range(
         "frames": report.frames_written,
         "bytes": report.output_bytes,
     })))
+}
+
+pub(super) fn tool_prepare_publish_kit(
+    host: &SharedProjectHost,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    use std::collections::BTreeSet;
+
+    use crate::publish_kit::{CoverCropAnchor, PreparePublishKitOptions, prepare_publish_kit};
+    use speech_engine::PublishPlatform;
+
+    let video_path = opt_str(args, "video_path")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let input_path = match opt_str(args, "project_path")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => PathBuf::from(p),
+        None => {
+            if let Some(active_path) = host.project_path() {
+                active_path
+            } else if let Some(ref vid) = video_path {
+                vid.clone()
+            } else {
+                return Err(McpToolError::InvalidArg {
+                    name: "project_path",
+                    message: "no active project_path on host; pass 'project_path' (project directory, .ccut.json, storyboard.json, or rendered .mp4)".to_string(),
+                });
+            }
+        }
+    };
+
+    let out_dir = opt_str(args, "out_dir")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let platforms = match opt_string_array(args, "platforms")? {
+        None => Vec::new(),
+        Some(items) => {
+            let mut seen = BTreeSet::new();
+            let mut parsed = Vec::with_capacity(items.len());
+            for raw in items {
+                let platform =
+                    PublishPlatform::parse_key(&raw).ok_or_else(|| McpToolError::InvalidArg {
+                        name: "platforms",
+                        message: format!(
+                            "unknown platform '{raw}'; expected one of 'douyin', 'xiaohongshu', 'weixin_channels', 'bilibili'"
+                        ),
+                    })?;
+                if seen.insert(platform) {
+                    parsed.push(platform);
+                }
+            }
+            parsed
+        }
+    };
+
+    let overwrite = opt_bool(args, "overwrite")?.unwrap_or(false);
+    let cover_at_sec = opt_f64(args, "cover_at_sec")?;
+    if let Some(sec) = cover_at_sec
+        && sec < 0.0
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "cover_at_sec",
+            message: "must be non-negative".to_string(),
+        });
+    }
+
+    let cover_crop_anchor = match opt_str(args, "cover_crop_anchor")? {
+        None => CoverCropAnchor::Smart,
+        Some(raw) => {
+            CoverCropAnchor::parse_key(raw).ok_or_else(|| McpToolError::InvalidArg {
+                name: "cover_crop_anchor",
+                message: format!("expected 'smart', 'top', or 'center', got '{raw}'"),
+            })?
+        }
+    };
+
+    let report = prepare_publish_kit(&PreparePublishKitOptions {
+        input_path,
+        video_path,
+        out_dir,
+        platforms,
+        overwrite,
+        cover_at_sec,
+        cover_crop_anchor,
+    })
+    .map_err(McpToolError::OperationFailed)?;
+
+    Ok(ToolResult::json(&json!({
+        "manifest_path": report.manifest_path.to_string_lossy(),
+        "summary_path": report.summary_path.to_string_lossy(),
+        "title": report.manifest.title,
+        "video": report.manifest.video,
+        "covers": report.manifest.covers,
+        "compliance": report.manifest.compliance,
+        "lyrics_excerpt": report.lyrics_excerpt,
+        "platforms": report.manifest.platforms,
+        "reused_existing_copy": report.reused_existing_copy,
+    })))
+}
+
+pub(super) fn tool_publish_video(args: &Value) -> Result<ToolResult, McpToolError> {
+    use std::collections::BTreeMap;
+
+    use crate::publish_kit::{ExecutePublishOptions, execute_publish};
+    use speech_engine::PublishPlatform;
+
+    let manifest_raw = req_str(args, "manifest_path")?.trim();
+    if manifest_raw.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "manifest_path",
+            message: "must not be empty".to_string(),
+        });
+    }
+    let manifest_path = PathBuf::from(manifest_raw);
+
+    let platforms = match opt_string_array(args, "platforms")? {
+        None => Vec::new(),
+        Some(items) => {
+            let mut normalized = Vec::with_capacity(items.len());
+            for raw in items {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let key = PublishPlatform::parse_key(trimmed)
+                    .map(|p| p.as_str().to_string())
+                    .unwrap_or_else(|| trimmed.to_string());
+                if !normalized.contains(&key) {
+                    normalized.push(key);
+                }
+            }
+            normalized
+        }
+    };
+
+    let platform_overrides = match args.get("platform_overrides") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), v.clone());
+            }
+            Some(out)
+        }
+        Some(_) => {
+            return Err(McpToolError::InvalidArg {
+                name: "platform_overrides",
+                message: "expected JSON object keyed by platform name".to_string(),
+            });
+        }
+    };
+
+    let plugin_id = opt_str(args, "plugin_id")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let chrome_profile = opt_str(args, "chrome_profile")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let skip_check = opt_bool(args, "skip_check")?.unwrap_or(false);
+
+    let result = execute_publish(&ExecutePublishOptions {
+        manifest_path,
+        plugin_id,
+        platforms,
+        platform_overrides,
+        chrome_profile,
+        skip_check,
+    })
+    .map_err(McpToolError::OperationFailed)?;
+
+    Ok(ToolResult::json(&result))
 }

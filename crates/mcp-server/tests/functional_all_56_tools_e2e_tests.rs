@@ -1196,6 +1196,110 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
     assert!(prev_res["frames"].as_u64().unwrap_or(0) > 0);
     assert!(prev_path.is_file());
 
+    // 63. prepare_publish_kit — derive 9:16 / 3:4 / 16:9 covers + publish.json from rendered MP4
+    let publish_out_dir = qa_dir.path.join("publish");
+    let (prep_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "prepare_publish_kit",
+        json!({
+            "project_path": qa_dir.path.to_string_lossy(),
+            "video_path": out_mp4.to_string_lossy(),
+            "out_dir": publish_out_dir.to_string_lossy(),
+            "cover_crop_anchor": "smart"
+        }),
+    );
+    let manifest_path_str = prep_res["manifest_path"]
+        .as_str()
+        .expect("prepare_publish_kit manifest_path")
+        .to_string();
+    assert!(Path::new(&manifest_path_str).is_file());
+    assert!(Path::new(prep_res["summary_path"].as_str().unwrap()).is_file());
+    assert!(Path::new(prep_res["covers"]["9:16"].as_str().unwrap()).is_file());
+    assert!(Path::new(prep_res["covers"]["3:4"].as_str().unwrap()).is_file());
+    assert!(Path::new(prep_res["covers"]["16:9"].as_str().unwrap()).is_file());
+    assert_eq!(prep_res["compliance"]["passed"], true);
+
+    // 64. list_plugins(category="publish") + publish_video with mock publish plugin
+    struct PluginsDirGuard {
+        prev: Option<String>,
+    }
+    impl Drop for PluginsDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var("COLLIECUT_PLUGINS_DIR", v),
+                    None => std::env::remove_var("COLLIECUT_PLUGINS_DIR"),
+                }
+            }
+        }
+    }
+    let _plugins_guard = PluginsDirGuard {
+        prev: std::env::var("COLLIECUT_PLUGINS_DIR").ok(),
+    };
+    let mock_plugins_dir = qa_dir.path.join("mock_plugins");
+    fs::create_dir_all(&mock_plugins_dir).expect("create mock plugins dir");
+    let mock_plugin_json = json!({
+        "id": "mock_chrome_publish",
+        "name": "Mock Chrome Publish",
+        "category": "publish",
+        "version": "1.0.0",
+        "runtime": "local_cli",
+        "transport": {
+            "kind": "cli",
+            "command": "/bin/sh",
+            "args": [
+                "-c",
+                "printf '{\"status\":\"session_accepted\",\"platforms_queued\":[\"douyin\"]}\\n'"
+            ]
+        }
+    });
+    fs::write(
+        mock_plugins_dir.join("mock_chrome_publish.json"),
+        serde_json::to_string_pretty(&mock_plugin_json).unwrap(),
+    )
+    .expect("write mock publish plugin manifest");
+    unsafe {
+        std::env::set_var("COLLIECUT_PLUGINS_DIR", &mock_plugins_dir);
+    }
+
+    let (pub_plug_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "list_plugins",
+        json!({ "category": "publish" }),
+    );
+    assert!(
+        pub_plug_res["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "mock_chrome_publish"),
+        "list_plugins(category='publish') must list mock_chrome_publish"
+    );
+
+    let (pub_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "publish_video",
+        json!({
+            "manifest_path": manifest_path_str,
+            "plugin_id": "mock_chrome_publish",
+            "platforms": ["douyin"],
+            "platform_overrides": {
+                "douyin": {
+                    "title": "E2E 自动发布验证",
+                    "tags": ["测试"]
+                }
+            }
+        }),
+    );
+    assert_eq!(pub_res["compliance"]["passed"], true);
+    assert_eq!(pub_res["plugin_report"]["status"], "session_accepted");
+
     // Final check: every single tool in tools/list was exercised cleanly!
     let missing: Vec<String> = catalog_names.difference(&called_tools).cloned().collect();
     assert!(
@@ -1206,8 +1310,8 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         missing
     );
     assert!(
-        called_tools.len() >= 59,
-        "expected >= 59 covered tools, got {}",
+        called_tools.len() >= 64,
+        "expected >= 64 covered tools, got {}",
         called_tools.len()
     );
 
