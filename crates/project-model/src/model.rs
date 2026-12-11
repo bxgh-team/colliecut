@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -900,6 +900,20 @@ impl Default for Transition {
     }
 }
 
+/// Parameterized SVG template binding attached to an image overlay clip.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SvgTemplateBinding {
+    pub template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
 /// A single clip instance on a video or audio track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
@@ -957,6 +971,9 @@ pub struct Clip {
     /// Optional extended color pipeline (camera Log-to-Rec.709 + custom `.cube` 3D LUT).
     #[serde(default)]
     pub color_pipeline: Option<ColorPipeline>,
+    /// Optional parameterized SVG template binding for regenerating overlay graphics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_template: Option<SvgTemplateBinding>,
 }
 
 impl Clip {
@@ -998,6 +1015,7 @@ impl Clip {
             keyframes: None,
             effects: None,
             color_pipeline: None,
+            svg_template: None,
         }
     }
 
@@ -1316,4 +1334,48 @@ fn default_text_size() -> f32 {
 
 fn default_white() -> Rgba {
     Rgba::WHITE
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn clip_svg_template_roundtrips_and_legacy_json_deserializes_as_none() {
+        let mut params = BTreeMap::new();
+        params.insert("title".to_string(), serde_json::json!("生日快乐"));
+        params.insert("font_size".to_string(), serde_json::json!(42));
+
+        let mut clip = Clip::new(
+            TrackId::new(),
+            ClipKind::Image,
+            Some(AssetId::new()),
+            0,
+            5_000_000,
+        );
+        clip.svg_template = Some(SvgTemplateBinding {
+            template: "disu_seal".to_string(),
+            preset: Some("cream".to_string()),
+            width: 1080,
+            height: 1920,
+            params,
+        });
+
+        let json = serde_json::to_string(&clip).expect("serialize clip with svg_template");
+        let roundtrip: Clip =
+            serde_json::from_str(&json).expect("deserialize clip with svg_template");
+        assert_eq!(roundtrip.svg_template, clip.svg_template);
+
+        let mut value: serde_json::Value =
+            serde_json::from_str(&json).expect("parse clip json value");
+        value
+            .as_object_mut()
+            .expect("clip json should be object")
+            .remove("svg_template");
+        let legacy: Clip =
+            serde_json::from_value(value).expect("deserialize legacy clip without svg_template");
+        assert_eq!(legacy.svg_template, None);
+    }
 }

@@ -1702,6 +1702,7 @@ mod tests {
             keyframes: None,
             effects: None,
             color_pipeline: None,
+            svg_template: None,
         });
         let ccut_path = dir.join("song.ccut.json");
         save_project(&project, &ccut_path).unwrap();
@@ -2111,6 +2112,7 @@ mod tests {
             keyframes: None,
             effects: None,
             color_pipeline: None,
+            svg_template: None,
         });
         project.clips.push(Clip {
             id: ClipId::new(),
@@ -2139,6 +2141,7 @@ mod tests {
             keyframes: None,
             effects: None,
             color_pipeline: None,
+            svg_template: None,
         });
 
         let sampled = sample_v1_landscape_hero(&project, &dir, 1.0)

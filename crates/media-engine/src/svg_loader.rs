@@ -316,6 +316,109 @@ fn build_usvg_options(resources_dir: Option<&Path>) -> usvg::Options {
     }
 }
 
+fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_wide_glyph(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x1100..=0x11FF
+            | 0x2E80..=0x2FFF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3100..=0x312F
+            | 0x3130..=0x318F
+            | 0x3190..=0x31FF
+            | 0x3200..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn estimate_text_width_fallback(text: &str, font_size: f32, letter_spacing: f32) -> f32 {
+    let mut width = 0.0_f32;
+    let mut count = 0usize;
+    for ch in text.chars() {
+        count += 1;
+        width += if is_wide_glyph(ch) {
+            font_size
+        } else if ch.is_whitespace() {
+            font_size * 0.33
+        } else {
+            font_size * 0.56
+        };
+    }
+    if count > 1 && letter_spacing.is_finite() {
+        width += (count - 1) as f32 * letter_spacing;
+    }
+    width.max(0.0)
+}
+
+/// Measures the rendered pixel width of `text` using the shared SVG font resolver (`usvg`),
+/// falling back to a deterministic CJK/ASCII advance estimate if the bounding box is empty.
+pub fn measure_svg_text_width(
+    text: &str,
+    font_family: &str,
+    font_size: f32,
+    bold: bool,
+    letter_spacing: f32,
+) -> f32 {
+    if text.is_empty() || !font_size.is_finite() || font_size <= 0.0 {
+        return 0.0;
+    }
+
+    let spacing = if letter_spacing.is_finite() {
+        letter_spacing
+    } else {
+        0.0
+    };
+    let weight = if bold { "700" } else { "400" };
+    let family_attr = if font_family.trim().is_empty() {
+        String::new()
+    } else {
+        format!(r#" font-family="{}""#, escape_xml_text(font_family.trim()))
+    };
+    let escaped = escape_xml_text(text);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="512"><text x="0" y="256"{family_attr} font-size="{font_size}" font-weight="{weight}" letter-spacing="{spacing}">{escaped}</text></svg>"#
+    );
+
+    let opt = build_usvg_options(None);
+    let resolver = &*GLOBAL_FONT_RESOLVER;
+    let resolvers = usvg::Resolvers {
+        font: resolver,
+        ..usvg::Resolvers::default()
+    };
+
+    if let Ok(tree) = usvg::Tree::from_str(&svg, &opt, &resolvers)
+        && let Some(bbox) = tree.root().bounding_box()
+    {
+        let width = bbox.width();
+        if width.is_finite() && width > 0.0 {
+            return width;
+        }
+    }
+
+    estimate_text_width_fallback(text, font_size, spacing)
+}
+
 /// Parses an SVG file header and returns its natural `(width, height)` in pixels without rasterizing.
 pub fn probe_svg_dimensions(path: &Path) -> Result<(u32, u32), MediaError> {
     let bytes = std::fs::read(path)?;
@@ -546,6 +649,34 @@ mod tests {
         assert!(
             dark_glyph_pixels > 40,
             "expected visible CJK text pixels in SVG render, got {dark_glyph_pixels}"
+        );
+    }
+
+    #[test]
+    fn measure_svg_text_width_scales_with_cjk_length_and_letter_spacing() {
+        assert_eq!(
+            measure_svg_text_width("", "PingFang SC", 36.0, false, 0.0),
+            0.0
+        );
+
+        let w1 = measure_svg_text_width("我", "PingFang SC", 36.0, false, 0.0);
+        let w2 = measure_svg_text_width("生日快乐", "PingFang SC", 36.0, false, 0.0);
+        let w3 = measure_svg_text_width(
+            "我在朋友的梦里开车去他家",
+            "PingFang SC",
+            36.0,
+            false,
+            0.0,
+        );
+        assert!(w1 > 0.0, "single CJK char width should be > 0, got {w1}");
+        assert!(w1 < w2, "expected {w1} < {w2}");
+        assert!(w2 < w3, "expected {w2} < {w3}");
+
+        let w_tight = measure_svg_text_width("生日快乐", "PingFang SC", 36.0, true, 0.0);
+        let w_wide = measure_svg_text_width("生日快乐", "PingFang SC", 36.0, true, 10.0);
+        assert!(
+            w_wide > w_tight,
+            "expected letter_spacing=10.0 ({w_wide}) > letter_spacing=0.0 ({w_tight})"
         );
     }
 }

@@ -23,8 +23,9 @@ pub use proxy::{
 pub use scheduler::{FrameScheduler, PreviewScale, ScheduledTrack};
 pub use scrub_cache::{ScrubCache, ScrubThumb};
 pub use svg_loader::{
-    MAX_SVG_DIMENSION, is_svg_extension, load_svg_rgba, probe_svg_dimensions,
-    render_svg_bytes_rgba, render_svg_file_to_png, render_svg_str_rgba, render_svg_to_png,
+    MAX_SVG_DIMENSION, is_svg_extension, load_svg_rgba, measure_svg_text_width,
+    probe_svg_dimensions, render_svg_bytes_rgba, render_svg_file_to_png, render_svg_str_rgba,
+    render_svg_to_png,
 };
 pub use waveform::extract_waveform_peaks;
 
