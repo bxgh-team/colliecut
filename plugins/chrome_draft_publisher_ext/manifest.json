@@ -1,0 +1,75 @@
+{
+  "manifest_version": 3,
+  "name": "CollieCut Multi-Platform Draft Publisher",
+  "short_name": "CollieCut Publish",
+  "version": "1.0.0",
+  "description": "Prefills multi-platform video drafts (Douyin, Xiaohongshu, Weixin Channels, Bilibili) from local CollieCut publish kits for human review. Never auto-clicks Publish.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://creator.douyin.com/*",
+    "https://creator.xiaohongshu.com/*",
+    "https://channels.weixin.qq.com/*",
+    "https://member.bilibili.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "launch_bridge.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://creator.douyin.com/*"
+      ],
+      "css": [
+        "hud.css"
+      ],
+      "js": [
+        "hud.js",
+        "adapters/common.js",
+        "adapters/douyin.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://creator.xiaohongshu.com/*"
+      ],
+      "css": [
+        "hud.css"
+      ],
+      "js": [
+        "hud.js",
+        "adapters/common.js",
+        "adapters/xiaohongshu.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "hud.css"
+      ],
+      "matches": [
+        "https://creator.douyin.com/*",
+        "https://creator.xiaohongshu.com/*",
+        "https://channels.weixin.qq.com/*",
+        "https://member.bilibili.com/*"
+      ]
+    }
+  ]
+}
