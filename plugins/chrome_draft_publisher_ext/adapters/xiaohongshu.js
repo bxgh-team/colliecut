@@ -115,7 +115,10 @@
     const opts = options || {};
     if (!job || !job.platformSpec) return;
     const runKey = `${job.sessionId}:${window.location.href}`;
-    if (!opts.force && (isRunning || lastSessionRunKey === runKey)) {
+    if (isRunning) {
+      return;
+    }
+    if (!opts.force && lastSessionRunKey === runKey) {
       return;
     }
 

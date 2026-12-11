@@ -342,6 +342,59 @@ class ChromeExtensionIntegrityTests(unittest.TestCase):
             self.assertIn(state, douyin_src, f"douyin.js missing state {state}")
             self.assertIn(state, xhs_src, f"xiaohongshu.js missing state {state}")
 
+    def test_session_lifecycle_scoped_css_and_concurrency_guards(self) -> None:
+        bg_src = (EXT_DIR / "background.js").read_text(encoding="utf-8")
+        launch_src = (EXT_DIR / "launch_bridge.js").read_text(encoding="utf-8")
+        hud_css = (EXT_DIR / "hud.css").read_text(encoding="utf-8")
+        hud_src = (EXT_DIR / "hud.js").read_text(encoding="utf-8")
+        douyin_src = (EXT_DIR / "adapters" / "douyin.js").read_text(encoding="utf-8")
+        xhs_src = (EXT_DIR / "adapters" / "xiaohongshu.js").read_text(encoding="utf-8")
+
+        # 1. Session TTL expiry + END_SESSION cleanup + guarded tab adoption
+        self.assertIn("SESSION_TTL_MS", bg_src)
+        self.assertIn("isSessionExpired", bg_src)
+        self.assertIn("chrome.storage.session.remove", bg_src)
+        self.assertIn('"END_SESSION"', bg_src)
+        self.assertIn('"END_SESSION"', launch_src)
+        self.assertIn("shutdown-btn", launch_src)
+        self.assertIn("TERMINAL_PLATFORM_STATES", bg_src)
+        self.assertIn("chrome.tabs.get", bg_src)
+
+        # 2. hud.css must not leak unscoped global selectors into host light DOM
+        css_no_comments = re.sub(r"/\*.*?\*/", "", hud_css, flags=re.DOTALL)
+        for prelude in re.findall(r"([^{}]+)\{", css_no_comments):
+            for raw_selector in prelude.split(","):
+                sel = raw_selector.strip()
+                if not sel:
+                    continue
+                self.assertTrue(
+                    sel.startswith("#colliecut-publish-hud-host")
+                    or sel.startswith(":host")
+                    or sel.startswith(".cc-hud-"),
+                    f"hud.css leaks unscoped selector into host page light DOM: {sel!r}",
+                )
+
+        # 3. Retry (force: true) must never bypass isRunning concurrency guard
+        for name, src in (("douyin.js", douyin_src), ("xiaohongshu.js", xhs_src)):
+            self.assertRegex(
+                src,
+                r"if\s*\(\s*isRunning\s*\)\s*\{\s*return;\s*\}",
+                f"{name} must guard isRunning unconditionally before checking opts.force",
+            )
+            self.assertNotRegex(
+                src,
+                r"!\s*opts\.force\s*&&\s*\([^)]*isRunning",
+                f"{name} must not allow opts.force to bypass isRunning",
+            )
+
+        # 4. downloadCoverBtn must preserve/restore its original label on success too
+        self.assertIn('downloadCoverBtn.dataset.origLabel = "下载当前封面"', hud_src)
+        self.assertRegex(
+            hud_src,
+            r"await\s+opts\.onDownloadCover\(\);\s*downloadCoverBtn\.textContent\s*=\s*orig;\s*flashButton\(",
+            "hud.js must restore downloadCoverBtn.textContent before flashButton on success path",
+        )
+
     def test_setup_publish_end_to_end_syncs_extension_bundle(self) -> None:
         """Runs `colliecut --setup-publish` with COLLIECUT_PLUGINS_DIR pointed at a temp dir
         and verifies the real chrome_draft_publisher bundle + extension are synced cleanly.

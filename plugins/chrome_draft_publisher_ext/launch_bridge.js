@@ -89,6 +89,40 @@
     }
   }
 
+  let endSessionSent = false;
+  function notifyEndSession() {
+    if (endSessionSent) return;
+    endSessionSent = true;
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "END_SESSION",
+          port: Number(port),
+          token,
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
+    } catch (_err) {}
+  }
+
+  const shutdownBtn = document.getElementById("shutdown-btn");
+  if (shutdownBtn) {
+    shutdownBtn.addEventListener("click", notifyEndSession);
+  }
+
+  const bannerElForObserver = document.getElementById("banner");
+  if (bannerElForObserver && typeof MutationObserver !== "undefined") {
+    const observer = new MutationObserver(() => {
+      if (bannerElForObserver.classList.contains("closed")) {
+        notifyEndSession();
+        observer.disconnect();
+      }
+    });
+    observer.observe(bannerElForObserver, { attributes: true, attributeFilter: ["class"] });
+  }
+
   chrome.runtime.onMessage.addListener((message) => {
     if (!message || typeof message !== "object") return;
     if (message.type === "SESSION_STATUS_UPDATE") {

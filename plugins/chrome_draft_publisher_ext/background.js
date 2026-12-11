@@ -20,6 +20,7 @@
 
 const EXTENSION_VERSION = "1.0.0";
 const SESSION_STORAGE_KEY = "colliecut_active_publish_session";
+const SESSION_TTL_MS = 20 * 60 * 1000; // 20 minutes (aligned with bridge idle timeout)
 const FILE_STREAM_PORT_NAME = "colliecut-file-stream";
 const MAX_AUTO_INJECT_BYTES = 500 * 1024 * 1024; // 500 MiB
 const STREAM_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB raw (~2.67 MiB base64)
@@ -36,12 +37,18 @@ const PLATFORM_STUDIO_URLS = {
 
 const PHASE1_ADAPTER_PLATFORMS = new Set(["douyin", "xiaohongshu"]);
 
-const TERMINAL_OR_HANDOFF_STATES = new Set([
-  "login_required",
+const TERMINAL_PLATFORM_STATES = new Set([
   "ready_for_review",
   "partial_fallback",
   "failed",
 ]);
+
+const TERMINAL_OR_HANDOFF_STATES = new Set([
+  "login_required",
+  ...TERMINAL_PLATFORM_STATES,
+]);
+
+const ADOPTABLE_PENDING_STATES = new Set(["queued", "opening"]);
 
 let cachedSession = null;
 const videoAckWaiters = new Map(); // key: `${sessionId}:${platform}` -> { resolve, timer }
@@ -75,21 +82,51 @@ function isTrustedBridgeFileUrl(urlStr, session) {
   }
 }
 
-async function loadSession() {
-  if (cachedSession) return cachedSession;
-  try {
-    const stored = await chrome.storage.session.get(SESSION_STORAGE_KEY);
-    if (stored && stored[SESSION_STORAGE_KEY]) {
-      cachedSession = stored[SESSION_STORAGE_KEY];
-      return cachedSession;
-    }
-  } catch (_err) {
-    // Ignore storage read errors in restricted contexts
+function isSessionExpired(session) {
+  if (!session || typeof session !== "object") return true;
+  const refTime = Number(session.lastActivityAt || session.startedAt || 0);
+  if (!refTime || Number.isNaN(refTime)) return true;
+  return Date.now() - refTime > SESSION_TTL_MS;
+}
+
+async function clearSession() {
+  cachedSession = null;
+  for (const [key, waiter] of videoAckWaiters.entries()) {
+    clearTimeout(waiter.timer);
+    videoAckWaiters.delete(key);
+    waiter.resolve("session_cleared");
   }
-  return null;
+  try {
+    await chrome.storage.session.remove(SESSION_STORAGE_KEY);
+  } catch (_err) {
+    // Ignore storage removal errors
+  }
+}
+
+async function loadSession() {
+  let session = cachedSession;
+  if (!session) {
+    try {
+      const stored = await chrome.storage.session.get(SESSION_STORAGE_KEY);
+      if (stored && stored[SESSION_STORAGE_KEY]) {
+        session = stored[SESSION_STORAGE_KEY];
+        cachedSession = session;
+      }
+    } catch (_err) {
+      // Ignore storage read errors in restricted contexts
+    }
+  }
+  if (!session) return null;
+  if (isSessionExpired(session)) {
+    await clearSession();
+    return null;
+  }
+  return session;
 }
 
 async function saveSession(session) {
+  if (!session) return;
+  session.lastActivityAt = Date.now();
   cachedSession = session;
   try {
     await chrome.storage.session.set({ [SESSION_STORAGE_KEY]: session });
@@ -127,13 +164,17 @@ async function postBridgeStatus(session, platform, state, steps, detail) {
 
   try {
     const url = buildBridgeUrl(session.port, "/status", session.token);
-    await fetch(url, {
+    const resp = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (resp.status === 403 || resp.status === 404) {
+      await clearSession();
+    }
   } catch (_err) {
-    // Bridge may have been closed by user; keep extension resilient
+    // Local bridge shut down or became unreachable: clear stale session so future visits aren't hijacked
+    await clearSession();
   }
 }
 
@@ -318,11 +359,13 @@ async function handleStartSession(message, sender) {
     ? sessionDoc.platforms_queued
     : [];
 
+  const now = Date.now();
   const session = {
-    sessionId: `${port}-${Date.now()}`,
+    sessionId: `${port}-${now}`,
     port,
     token,
-    startedAt: Date.now(),
+    startedAt: now,
+    lastActivityAt: now,
     handshakeAccepted: true,
     launchTabId: sender && sender.tab ? sender.tab.id : null,
     manifest: sessionDoc.manifest || {},
@@ -772,6 +815,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
+      case "END_SESSION": {
+        const current = await loadSession();
+        if (current) {
+          const matchesPort = message.port == null || Number(message.port) === Number(current.port);
+          const matchesToken = !message.token || message.token === current.token;
+          if (matchesPort && matchesToken) {
+            await clearSession();
+          }
+        } else {
+          await clearSession();
+        }
+        sendResponse({ ok: true, cleared: true });
+        return;
+      }
+
       case "PLATFORM_JOB":
       case "REQUEST_PLATFORM_JOB": {
         const session = await loadSession();
@@ -790,16 +848,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           Array.isArray(session.platformsQueued) &&
           session.platformsQueued.includes(requestedPlatform)
         ) {
-          // Allow seamless recovery if user logged in via redirected tab
-          platform = requestedPlatform;
-          if (tabId !== null) {
-            session.tabMap = session.tabMap || {};
-            session.tabMap[String(tabId)] = {
-              platform,
-              videoAcked: false,
-              state: "prefilling",
-            };
-            await saveSession(session);
+          const platState = String(
+            (session.platformStates &&
+              session.platformStates[requestedPlatform] &&
+              session.platformStates[requestedPlatform].state) ||
+              "queued"
+          );
+          const existingTabId =
+            session.platformTabs && typeof session.platformTabs[requestedPlatform] === "number"
+              ? session.platformTabs[requestedPlatform]
+              : null;
+          let existingTabAlive = false;
+          if (existingTabId !== null) {
+            try {
+              const tabInfo = await chrome.tabs.get(existingTabId);
+              existingTabAlive = Boolean(tabInfo && tabInfo.id === existingTabId);
+            } catch (_err) {
+              existingTabAlive = false;
+            }
+          }
+
+          // Only adopt an unmapped tab when awaiting login recovery, or when the platform
+          // is still pending/opening and has no live mapped tab (never hijack after completion).
+          const canAdopt =
+            !TERMINAL_PLATFORM_STATES.has(platState) &&
+            (platState === "login_required" ||
+              (!existingTabAlive && ADOPTABLE_PENDING_STATES.has(platState)));
+
+          if (canAdopt) {
+            platform = requestedPlatform;
+            if (tabId !== null) {
+              session.tabMap = session.tabMap || {};
+              session.platformTabs = session.platformTabs || {};
+              session.tabMap[String(tabId)] = {
+                platform,
+                videoAcked: false,
+                state: "prefilling",
+              };
+              session.platformTabs[platform] = tabId;
+              await saveSession(session);
+            }
           }
         }
 

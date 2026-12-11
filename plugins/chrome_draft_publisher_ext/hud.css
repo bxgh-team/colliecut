@@ -18,9 +18,10 @@
   box-sizing: border-box;
 }
 
-*,
-*::before,
-*::after {
+.cc-hud-card,
+.cc-hud-card *,
+.cc-hud-card *::before,
+.cc-hud-card *::after {
   box-sizing: border-box;
 }
 
@@ -358,6 +359,6 @@
   letter-spacing: 0.01em;
 }
 
-.cc-hidden {
+.cc-hud-hidden {
   display: none !important;
 }

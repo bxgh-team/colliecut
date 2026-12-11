@@ -157,10 +157,10 @@
     body.className = "cc-hud-body";
 
     const warningBox = document.createElement("div");
-    warningBox.className = "cc-hud-warning cc-hidden";
+    warningBox.className = "cc-hud-warning cc-hud-hidden";
 
     const loginBox = document.createElement("div");
-    loginBox.className = "cc-hud-login-box cc-hidden";
+    loginBox.className = "cc-hud-login-box cc-hud-hidden";
 
     const loginText = document.createElement("div");
     loginText.className = "cc-hud-login-text";
@@ -176,7 +176,7 @@
 
     // Progress bar
     const progressWrap = document.createElement("div");
-    progressWrap.className = "cc-hud-progress-wrap cc-hidden";
+    progressWrap.className = "cc-hud-progress-wrap cc-hud-hidden";
 
     const progressLabelRow = document.createElement("div");
     progressLabelRow.className = "cc-hud-progress-label";
@@ -241,6 +241,7 @@
     downloadCoverBtn.type = "button";
     downloadCoverBtn.className = "cc-hud-btn";
     downloadCoverBtn.textContent = "下载当前封面";
+    downloadCoverBtn.dataset.origLabel = "下载当前封面";
 
     actionsGrid.appendChild(copyTitleBtn);
     actionsGrid.appendChild(copyDescTagsBtn);
@@ -253,7 +254,7 @@
 
     // Pre-publish checklist
     const checklistSection = document.createElement("div");
-    checklistSection.className = "cc-hidden";
+    checklistSection.className = "cc-hud-hidden";
     const checklistTitle = document.createElement("div");
     checklistTitle.className = "cc-hud-section-title";
     checklistTitle.textContent = "发布前人工检查清单";
@@ -304,14 +305,19 @@
 
     downloadCoverBtn.addEventListener("click", async () => {
       if (typeof opts.onDownloadCover === "function") {
-        const orig = downloadCoverBtn.textContent;
+        if (downloadCoverBtn.disabled) return;
+        const orig = downloadCoverBtn.dataset.origLabel || "下载当前封面";
+        downloadCoverBtn.disabled = true;
         downloadCoverBtn.textContent = "下载中…";
         try {
           const ok = await opts.onDownloadCover();
+          downloadCoverBtn.textContent = orig;
           flashButton(downloadCoverBtn, ok ? "已下载 ✓" : "无可用封面");
         } catch (_err) {
           downloadCoverBtn.textContent = orig;
           flashButton(downloadCoverBtn, "下载失败");
+        } finally {
+          downloadCoverBtn.disabled = false;
         }
       }
     });
@@ -402,11 +408,11 @@
 
       checklistBox.textContent = "";
       if (items.length === 0) {
-        checklistSection.classList.add("cc-hidden");
+        checklistSection.classList.add("cc-hud-hidden");
         return;
       }
 
-      checklistSection.classList.remove("cc-hidden");
+      checklistSection.classList.remove("cc-hud-hidden");
       items.forEach((text) => {
         const label = document.createElement("label");
         label.className = "cc-hud-check-item";
@@ -464,33 +470,33 @@
       setWarning(text) {
         const msg = String(text || "").trim();
         if (!msg) {
-          warningBox.classList.add("cc-hidden");
+          warningBox.classList.add("cc-hud-hidden");
           warningBox.textContent = "";
           return;
         }
         warningBox.textContent = msg;
-        warningBox.classList.remove("cc-hidden");
+        warningBox.classList.remove("cc-hud-hidden");
       },
 
       showLoginPrompt(visible, message) {
         if (visible) {
           if (message) loginText.textContent = String(message);
-          loginBox.classList.remove("cc-hidden");
+          loginBox.classList.remove("cc-hud-hidden");
         } else {
-          loginBox.classList.add("cc-hidden");
+          loginBox.classList.add("cc-hud-hidden");
         }
       },
 
       setProgress(label, percent) {
         if (!label) {
-          progressWrap.classList.add("cc-hidden");
+          progressWrap.classList.add("cc-hud-hidden");
           return;
         }
         const clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
         progressText.textContent = String(label);
         progressPct.textContent = `${clamped}%`;
         progressFill.style.width = `${clamped}%`;
-        progressWrap.classList.remove("cc-hidden");
+        progressWrap.classList.remove("cc-hud-hidden");
       },
 
       setStep(id, label, status, detail) {
