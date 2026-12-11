@@ -1408,7 +1408,7 @@ fn wrap_text_lines(
                 end += 1;
             }
 
-            let break_at = if end < chars.len()
+            let mut break_at = if end < chars.len()
                 && let Some(soft) = last_soft_break
                 && soft > start + (end - start) / 2
             {
@@ -1416,6 +1416,19 @@ fn wrap_text_lines(
             } else {
                 end
             };
+
+            // Avoid CJK widow/orphan lines (1-2 chars + punctuation) and never start a line
+            // with closing/trailing punctuation (避头点).
+            if break_at < chars.len() {
+                let remaining = chars.len() - break_at;
+                if remaining <= 3 && break_at - start >= 6 {
+                    let pull = (4 - remaining).min(break_at - start - 4);
+                    break_at -= pull;
+                }
+                while break_at > start + 2 && is_cjk_break_after(chars[break_at]) {
+                    break_at -= 1;
+                }
+            }
 
             let piece: String = chars[start..break_at].iter().collect();
             wrapped.push(piece.trim().to_string());
@@ -1687,6 +1700,11 @@ fn render_story_card_cinema_scrim(
 ) -> Result<RenderedTemplate, MediaError> {
     let theme = parse_theme("story_card", params, ThemeKind::Dark)?;
     let mut palette = ThemePalette::for_theme(theme);
+    if theme == ThemeKind::Dark {
+        // Warm champagne gold eyebrow & hairline read crisply over the translucent dark scrim.
+        palette.eyebrow = "#DFC89E".to_string();
+        palette.divider = "#B8A27A".to_string();
+    }
 
     if let Some(c) = validate_optional_color("story_card", params, "bg_color")? {
         palette.matte = c.clone();
@@ -1785,15 +1803,15 @@ fn render_story_card_cinema_scrim(
     );
 
     // Vertically centered eyebrow + wrapped multi-line body inside the cinema window
-    let pad_y = 44.0 * win_scale;
-    let max_text_w = (wf - 144.0 * sx).max(wf * 0.65);
+    let pad_y = 40.0 * win_scale;
+    let max_text_w = (wf - 120.0 * sx).max(wf * 0.72);
     let avail_h = (win_hf - 2.0 * pad_y).max(120.0 * win_scale);
 
     let has_eyebrow = !eyebrow.is_empty();
     let eyebrow_fs = 24.0 * win_scale;
     let eyebrow_ls = 5.0 * win_scale;
     let eyebrow_block_h = if has_eyebrow {
-        eyebrow_fs + 38.0 * win_scale
+        eyebrow_fs + 48.0 * win_scale
     } else {
         0.0
     };
@@ -1809,7 +1827,24 @@ fn render_story_card_cinema_scrim(
         26.0 * win_scale
     };
     let min_fs = 18.0 * win_scale;
+    let single_line_fit_floor = 27.0 * win_scale;
     let mut letter_spacing = 2.5 * win_scale;
+
+    // Preserve author-intended poetic line breaks when a mild font-size adjustment keeps
+    // every line within `max_text_w` (prevents ugly 1-2 char wraps on ~24-28 CJK char lines).
+    let max_raw_w = raw_lines
+        .iter()
+        .map(|l| measure_svg_text_width(l.trim(), font.trim(), font_size, false, letter_spacing))
+        .fold(0.0_f32, f32::max);
+    if max_raw_w > max_text_w {
+        let ratio = (max_text_w / max_raw_w).clamp(0.5, 0.99);
+        let candidate_fs = font_size * ratio * 0.985;
+        if candidate_fs >= single_line_fit_floor {
+            font_size = candidate_fs;
+            letter_spacing = (letter_spacing * ratio).max(1.2 * win_scale);
+        }
+    }
+
     let mut wrapped =
         wrap_text_lines(&raw_lines, font.trim(), font_size, letter_spacing, max_text_w);
 
@@ -1847,9 +1882,9 @@ fn render_story_card_cinema_scrim(
             palette.eyebrow,
             escape_xml(&eyebrow)
         );
-        let div_w = 72.0 * win_scale;
-        let div_y = eyebrow_y + 18.0 * win_scale;
-        let div_h = (1.2 * win_scale).max(1.0);
+        let div_w = 88.0 * win_scale;
+        let div_y = eyebrow_y + 20.0 * win_scale;
+        let div_h = (1.5 * win_scale).max(1.0);
         let _ = writeln!(
             svg,
             r#"  <rect id="divider" x="{:.2}" y="{div_y:.2}" width="{div_w:.2}" height="{div_h:.2}" fill="{}"/>"#,
@@ -2835,5 +2870,71 @@ mod tests {
         render_svg_str_rgba(&rendered.svg, None, None).expect("external preset rasterizes");
 
         let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
+    fn cinema_scrim_preserves_long_poetic_lines_and_champagne_eyebrow_without_widows() {
+        let mut params = BTreeMap::new();
+        params.insert("theme".to_string(), json!("dark"));
+        params.insert("eyebrow".to_string(), json!("序  ·  照亮破碎之心"));
+        params.insert(
+            "lines".to_string(),
+            json!([
+                "最近在看一本书《照亮破碎之心》，",
+                "是今年诺贝尔医学奖得主、光遗传学之父写的一本临床案例。",
+                "书中描写了作者真实诊疗的病例——",
+                "抑郁症、躁狂症、边缘型人格障碍、精神分裂症等，",
+                "从光遗传学的角度，分析这些病例诱发的脑神经机制。"
+            ]),
+        );
+
+        let rendered = render_template_svg(
+            "story_card",
+            Some("cinema_scrim"),
+            &params,
+            Some(1080),
+            Some(1920),
+            None,
+        )
+        .expect("cinema_scrim should render");
+
+        // Warm champagne gold eyebrow over translucent dark scrim
+        assert!(
+            rendered.svg.contains(r##"fill="#DFC89E""##),
+            "expected champagne gold eyebrow fill in dark cinema_scrim"
+        );
+        // All 5 author-intended lines stay on 5 clean single lines (no 2-char widow wrap)
+        let story_group = rendered
+            .svg
+            .split(r#"id="story-lines""#)
+            .nth(1)
+            .expect("story-lines group");
+        assert_eq!(
+            story_group.matches("<text ").count(),
+            5,
+            "expected 5 intact lines without widow wrap:\n{story_group}"
+        );
+
+        // Widow / 避头点 guard in wrap_text_lines when wrapping IS required
+        let wrapped = wrap_text_lines(
+            &["一二三四五六七八九十甲乙丙丁戊己庚辛壬。".to_string()],
+            DEFAULT_FONT,
+            36.0,
+            2.0,
+            680.0,
+        );
+        assert!(wrapped.len() >= 2, "expected forced wrap: {wrapped:?}");
+        for line in &wrapped {
+            assert!(
+                line.chars().count() >= 3,
+                "wrapped line should not be a 1-2 char widow: {wrapped:?}"
+            );
+            if let Some(first) = line.chars().next() {
+                assert!(
+                    !is_cjk_break_after(first),
+                    "wrapped line must not start with closing punctuation: {wrapped:?}"
+                );
+            }
+        }
     }
 }
