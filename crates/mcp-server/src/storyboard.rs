@@ -5,7 +5,7 @@
 //! and karaoke captions — in a single Git-versionable JSON document and compile it
 //! deterministically with guaranteed zero voiceover overlap.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,14 +13,15 @@ use audio_engine::{
     apply_dialogue_ducking, decode_audio_48k_stereo, normalize_project_loudness,
 };
 use media_engine::probe_media;
+use media_engine::svg_templates::materialize_template_svg;
 use project_model::keyframes::{ClipKeyframes, EasingKind};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, CaptionPreset, CaptionStyle, ClipEffects, ClipId, ClipKind,
+    AspectPreset, AssetId, CaptionPreset, CaptionStyle, Clip, ClipEffects, ClipId, ClipKind,
     ClipTransform, ColorGrade, DelogoMode, DelogoRegion, MarkerTint, MediaAsset, MediaKind,
-    Project, Rgba, TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove,
+    Project, Rgba, SvgTemplateBinding, TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use speech_engine::{TtsProvider, TtsRequest, synthesize_tts, write_canonical_wav_48k_stereo};
 
 /// Top-level declarative storyboard document compiled into a CollieCut [`Project`].
@@ -88,6 +89,9 @@ pub struct StoryboardSpec {
     /// Automatic video cover / thumbnail homepage configuration (auto-generated alongside `--render` unless `enabled: false`).
     #[serde(default)]
     pub cover: Option<StoryboardCover>,
+    /// Optional top-level persistent SVG brand frame (e.g. `cinema_frame`) spanning across beats on `V2` by default.
+    #[serde(default)]
+    pub brand_frame: Option<StoryboardBrandFrame>,
     /// Target integrated loudness in LUFS (e.g. `-14.0`). Set to `null` to skip loudness pass.
     #[serde(default = "default_lufs")]
     pub normalize_lufs: Option<f64>,
@@ -292,6 +296,16 @@ pub struct StoryboardShot {
     /// When set, `path` may be omitted (ideal for title cards, frames, seals, and vector graphics).
     #[serde(default)]
     pub svg: Option<String>,
+    /// Optional parametric SVG template ID (e.g. `"story_card"`, `"cinema_frame"`, or external template ID).
+    /// When set, `path` and `svg` may be omitted.
+    #[serde(default)]
+    pub template: Option<String>,
+    /// Optional template preset name (e.g. `"paper_prologue"`, `"cinema_scrim"`, `"cream"`, `"dark"`).
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Key-value parameters passed to the parametric SVG template.
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub source_start: f64,
     /// Optional hard source-out boundary in seconds. When the compiled shot duration exceeds
@@ -381,6 +395,16 @@ pub struct StoryboardOverlay {
     /// When set, `path` may be omitted (ideal for transparent frames, seals, badges, and title overlays).
     #[serde(default)]
     pub svg: Option<String>,
+    /// Optional parametric SVG template ID (e.g. `"story_card"`, `"cinema_frame"`, or external template ID).
+    /// When set, `path` and `svg` may be omitted.
+    #[serde(default)]
+    pub template: Option<String>,
+    /// Optional template preset name (e.g. `"paper_prologue"`, `"cinema_scrim"`, `"cream"`, `"dark"`).
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Key-value parameters passed to the parametric SVG template.
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub source_start: f64,
     /// Offset from the parent beat start in seconds (default `0.0`).
@@ -594,6 +618,105 @@ fn default_cover_darken() -> f32 {
     0.28
 }
 
+/// Duration mode for a top-level [`StoryboardBrandFrame`]: either `"auto"` (extend to timeline end)
+/// or an explicit positive duration in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BrandFrameDuration {
+    #[default]
+    Auto,
+    Seconds(f64),
+}
+
+impl Serialize for BrandFrameDuration {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Seconds(s) => serializer.serialize_f64(*s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BrandFrameDuration {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BrandFrameDurationVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BrandFrameDurationVisitor {
+            type Value = BrandFrameDuration;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"auto\", null, or a positive duration in seconds")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BrandFrameDuration::Auto)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BrandFrameDuration::Auto)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.trim().eq_ignore_ascii_case("auto") {
+                    Ok(BrandFrameDuration::Auto)
+                } else {
+                    Err(E::custom(format!(
+                        "invalid brand_frame.duration '{v}'; expected \"auto\" or positive seconds"
+                    )))
+                }
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() && v > 0.0 {
+                    Ok(BrandFrameDuration::Seconds(v))
+                } else {
+                    Err(E::custom(format!(
+                        "brand_frame.duration must be > 0 seconds, got {v}"
+                    )))
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                self.visit_f64(v as f64)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                self.visit_f64(v as f64)
+            }
+        }
+
+        deserializer.deserialize_any(BrandFrameDurationVisitor)
+    }
+}
+
+/// Top-level persistent SVG brand frame (e.g. `cinema_frame`) placed on `V2` by default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardBrandFrame {
+    pub template: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+    /// Explicit timeline start in seconds (takes precedence over `start_after_beat`).
+    #[serde(default)]
+    pub start: Option<f64>,
+    /// 1-based beat index after which the brand frame starts (`1` starts right after beat #1 ends).
+    #[serde(default)]
+    pub start_after_beat: Option<usize>,
+    /// Optional explicit timeline end in seconds.
+    #[serde(default)]
+    pub end: Option<f64>,
+    /// `"auto"` (default / `null` / omitted) extends to timeline end; or explicit positive seconds.
+    #[serde(default)]
+    pub duration: Option<BrandFrameDuration>,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    /// Target video track name (default `"V2"`).
+    #[serde(default)]
+    pub track: Option<String>,
+}
+
 /// Timing summary for one compiled beat.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledBeatSummary {
@@ -696,6 +819,22 @@ fn parse_aspect_preset(raw: &str) -> Option<AspectPreset> {
         "4:5" => Some(AspectPreset::Portrait4x5),
         _ => None,
     }
+}
+
+fn parse_brand_frame_track_index(raw: Option<&str>) -> Result<usize, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(1); // Default V2
+    };
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(num_str) = upper.strip_prefix('V')
+        && let Ok(num) = num_str.parse::<usize>()
+        && num >= 2
+    {
+        return Ok(num - 1);
+    }
+    Err(format!(
+        "unsupported brand_frame.track '{trimmed}' (expected 'V2', 'V3', ...)"
+    ))
 }
 
 fn parse_hex_color(hex: &str) -> Option<Rgba> {
@@ -1238,6 +1377,45 @@ pub fn compile_storyboard_into_project(
         }
     }
 
+    let brand_frame_track_idx: Option<usize> = if let Some(ref bf) = spec.brand_frame {
+        if bf.template.trim().is_empty() {
+            return Err("brand_frame.template must not be empty".to_string());
+        }
+        if let Some(start_s) = bf.start
+            && (!start_s.is_finite() || start_s < 0.0)
+        {
+            return Err(format!(
+                "brand_frame.start must be a finite non-negative number, got {start_s}"
+            ));
+        }
+        if let Some(after_beat) = bf.start_after_beat
+            && (after_beat == 0 || after_beat > spec.beats.len())
+        {
+            return Err(format!(
+                "brand_frame.start_after_beat ({after_beat}) is out of range for storyboard with {} beat(s) (expected 1..={})",
+                spec.beats.len(),
+                spec.beats.len()
+            ));
+        }
+        if let Some(BrandFrameDuration::Seconds(d)) = bf.duration
+            && (!d.is_finite() || d <= 0.0)
+        {
+            return Err(format!(
+                "brand_frame.duration must be > 0 seconds, got {d}"
+            ));
+        }
+        if let Some(end_s) = bf.end
+            && (!end_s.is_finite() || end_s <= 0.0)
+        {
+            return Err(format!(
+                "brand_frame.end must be a finite positive number, got {end_s}"
+            ));
+        }
+        Some(parse_brand_frame_track_index(bf.track.as_deref())?)
+    } else {
+        None
+    };
+
     if spec.clear_existing {
         project.clips.clear();
         project.markers.clear();
@@ -1284,6 +1462,9 @@ pub fn compile_storyboard_into_project(
         .unwrap_or_else(|| std::env::temp_dir().join("colliecut_tts_cache"));
     let _ = std::fs::create_dir_all(&effective_tts_cache_dir);
     let sfx_cache_dir = effective_tts_cache_dir.clone();
+    let cards_dir = base_dir
+        .map(|d| d.join("cards"))
+        .unwrap_or_else(|| sfx_cache_dir.clone());
 
     let any_vo = spec
         .beats
@@ -1330,6 +1511,30 @@ pub fn compile_storyboard_into_project(
     if let Some(ref global_look) = spec.look {
         validate_look_name(global_look, "storyboard.look", &mut warnings);
     }
+
+    let mut bf_known_start_us: Option<Micros> = spec.brand_frame.as_ref().and_then(|bf| {
+        if let Some(start_s) = bf.start {
+            Some(secs_to_us(start_s))
+        } else if bf.start_after_beat.is_none() {
+            Some(0)
+        } else {
+            None
+        }
+    });
+    let bf_reserved_span_overlaps =
+        |bf_start_opt: Option<Micros>, clip_start_us: Micros, clip_end_us: Micros| -> bool {
+            let (Some(bf), Some(bf_start_us)) = (spec.brand_frame.as_ref(), bf_start_opt) else {
+                return false;
+            };
+            let bf_known_end_us = match bf.duration {
+                Some(BrandFrameDuration::Seconds(d)) => {
+                    Some(bf_start_us.saturating_add(secs_to_us(d)))
+                }
+                _ => bf.end.map(secs_to_us),
+            };
+            clip_end_us > bf_start_us
+                && bf_known_end_us.is_none_or(|bf_end_us| clip_start_us < bf_end_us)
+        };
 
     for (idx, beat) in spec.beats.iter().enumerate() {
         let beat_start_us = cursor_us;
@@ -1488,6 +1693,12 @@ pub fn compile_storyboard_into_project(
 
         let mut shot_cursor_us = beat_start_us;
         let beat_end_us = beat_start_us.saturating_add(beat_dur_us);
+        if let Some(ref bf) = spec.brand_frame
+            && bf.start.is_none()
+            && bf.start_after_beat == Some(idx + 1)
+        {
+            bf_known_start_us = Some(beat_end_us);
+        }
         let mut shot_clip_ids = Vec::with_capacity(beat.shots.len());
 
         for (s_idx, shot) in beat.shots.iter().enumerate() {
@@ -1498,13 +1709,43 @@ pub fn compile_storyboard_into_project(
                     .round()
                     .max(100_000.0) as Micros
             };
-            let media_path = if let Some(ref inline_svg) = shot.svg {
+            let mut shot_template_binding: Option<SvgTemplateBinding> = None;
+            let media_path = if let Some(ref tpl_id) = shot.template
+                && !tpl_id.trim().is_empty()
+            {
+                let binding = SvgTemplateBinding {
+                    template: tpl_id.trim().to_string(),
+                    preset: shot
+                        .preset
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    width: project.width,
+                    height: project.height,
+                    params: shot.params.clone(),
+                };
+                let (svg_path, tpl_warnings) =
+                    materialize_template_svg(&binding, &cards_dir, base_dir).map_err(|e| {
+                        format!(
+                            "beat #{} shot #{} template '{}' failed: {e}",
+                            idx + 1,
+                            s_idx + 1,
+                            binding.template
+                        )
+                    })?;
+                for w in tpl_warnings {
+                    warnings.push(format!("beat #{} shot #{}: {w}", idx + 1, s_idx + 1));
+                }
+                shot_template_binding = Some(binding);
+                svg_path
+            } else if let Some(ref inline_svg) = shot.svg {
                 materialize_inline_svg(inline_svg, &sfx_cache_dir, "shot")?
             } else if !shot.path.trim().is_empty() {
                 resolve_media_path(&shot.path, base_dir)
             } else {
                 return Err(format!(
-                    "beat #{} shot #{} must specify either 'path' or 'svg'",
+                    "beat #{} shot #{} must specify 'path', 'svg', or 'template'",
                     idx + 1,
                     s_idx + 1
                 ));
@@ -1561,6 +1802,9 @@ pub fn compile_storyboard_into_project(
                 c.source_start_us = src_start_us;
                 c.duration_us = s_dur_us;
                 c.speed = speed;
+                if let Some(binding) = shot_template_binding {
+                    c.svg_template = Some(binding);
+                }
 
                 // Transform + optional ZoomMove
                 let scale = shot.scale.unwrap_or(1.0).clamp(0.1, 8.0);
@@ -1727,63 +1971,122 @@ pub fn compile_storyboard_into_project(
             shot_cursor_us = shot_cursor_us.saturating_add(s_dur_us);
         }
 
-        // 3. Optional beat title overlay on V2
+        // 3. Optional beat title overlay on V2 (auto-spills to V3+ if V2 is reserved by brand_frame)
         let has_beat_title = beat
             .title
             .as_ref()
             .is_some_and(|t| !t.text.trim().is_empty());
         if let Some(ref title) = beat.title
             && !title.text.trim().is_empty()
-            && let Some(tid) = project.insert_text_clip(
+        {
+            let title_v2_reserved = brand_frame_track_idx == Some(1)
+                && bf_reserved_span_overlaps(bf_known_start_us, beat_start_us, beat_end_us);
+            let title_track_id = if title_v2_reserved {
+                let mut chosen = None;
+                for (t_idx, track) in project.video_tracks.iter().enumerate().skip(2) {
+                    let reserved_here = brand_frame_track_idx == Some(t_idx)
+                        && bf_reserved_span_overlaps(
+                            bf_known_start_us,
+                            beat_start_us,
+                            beat_end_us,
+                        );
+                    if reserved_here {
+                        continue;
+                    }
+                    let overlaps = project.clips.iter().any(|c| {
+                        c.track_id == track.id
+                            && c.start_us < beat_end_us
+                            && c.end_us() > beat_start_us
+                    });
+                    if !overlaps {
+                        chosen = Some(track.id.clone());
+                        break;
+                    }
+                }
+                chosen.unwrap_or_else(|| project.add_track(TrackKind::Video))
+            } else {
+                v2_id.clone()
+            };
+            if let Some(tid) = project.insert_text_clip(
                 title.text.trim().to_string(),
-                Some(&v2_id),
+                Some(&title_track_id),
                 beat_start_us,
                 beat_dur_us,
-            )
-        {
-            if let Some(tc) = project.clip_mut(&tid) {
-                if let Some(ref font) = title.font
-                    && !font.trim().is_empty()
-                {
-                    tc.text.font_name = font.trim().to_string();
+            ) {
+                if let Some(tc) = project.clip_mut(&tid) {
+                    if let Some(ref font) = title.font
+                        && !font.trim().is_empty()
+                    {
+                        tc.text.font_name = font.trim().to_string();
+                    }
+                    if let Some(sz) = title.size {
+                        tc.text.size = sz.clamp(12.0, 240.0);
+                    }
+                    if let Some(x) = title.x {
+                        tc.text.x = x.clamp(0.05, 0.95);
+                    }
+                    if let Some(y) = title.y {
+                        tc.text.y = y.clamp(0.05, 0.95);
+                    }
+                    if let Some(bold) = title.bold {
+                        tc.text.bold = bold;
+                    }
+                    if let Some(ref hex) = title.color
+                        && let Some(rgba) = parse_hex_color(hex)
+                    {
+                        tc.text.color = rgba;
+                    }
+                    if let Some(ref anim_raw) = title.animation
+                        && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
+                    {
+                        tc.text.animation = anim;
+                    }
+                    tc.fade_in_us = 200_000.min(beat_dur_us / 4);
+                    tc.fade_out_us = 200_000.min(beat_dur_us / 4);
                 }
-                if let Some(sz) = title.size {
-                    tc.text.size = sz.clamp(12.0, 240.0);
-                }
-                if let Some(x) = title.x {
-                    tc.text.x = x.clamp(0.05, 0.95);
-                }
-                if let Some(y) = title.y {
-                    tc.text.y = y.clamp(0.05, 0.95);
-                }
-                if let Some(bold) = title.bold {
-                    tc.text.bold = bold;
-                }
-                if let Some(ref hex) = title.color
-                    && let Some(rgba) = parse_hex_color(hex)
-                {
-                    tc.text.color = rgba;
-                }
-                if let Some(ref anim_raw) = title.animation
-                    && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
-                {
-                    tc.text.animation = anim;
-                }
-                tc.fade_in_us = 200_000.min(beat_dur_us / 4);
-                tc.fade_out_us = 200_000.min(beat_dur_us / 4);
+                title_count += 1;
             }
-            title_count += 1;
         }
 
-        // 3b. Optional visual overlays (PiP, PNG/SVG badges, inline SVG frames, Remotion graphics, chroma-key) on V2/V3
+        // 3b. Optional visual overlays (PiP, PNG/SVG badges, inline SVG frames, SVG templates, Remotion graphics, chroma-key) on V2/V3+
         for (o_idx, ov) in beat.overlays.iter().enumerate() {
-            let ov_path = if let Some(ref inline_svg) = ov.svg {
+            let mut ov_template_binding: Option<SvgTemplateBinding> = None;
+            let ov_path = if let Some(ref tpl_id) = ov.template
+                && !tpl_id.trim().is_empty()
+            {
+                let binding = SvgTemplateBinding {
+                    template: tpl_id.trim().to_string(),
+                    preset: ov
+                        .preset
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    width: project.width,
+                    height: project.height,
+                    params: ov.params.clone(),
+                };
+                let (svg_path, tpl_warnings) =
+                    materialize_template_svg(&binding, &cards_dir, base_dir).map_err(|e| {
+                        format!(
+                            "beat #{} overlay #{} template '{}' failed: {e}",
+                            idx + 1,
+                            o_idx + 1,
+                            binding.template
+                        )
+                    })?;
+                for w in tpl_warnings {
+                    warnings.push(format!("beat #{} overlay #{}: {w}", idx + 1, o_idx + 1));
+                }
+                ov_template_binding = Some(binding);
+                svg_path
+            } else if let Some(ref inline_svg) = ov.svg {
                 materialize_inline_svg(inline_svg, &sfx_cache_dir, "overlay")?
             } else if !ov.path.trim().is_empty() {
                 resolve_media_path(&ov.path, base_dir)
             } else {
                 return Err(format!(
-                    "beat #{} overlay #{} must specify either 'path' or 'svg'",
+                    "beat #{} overlay #{} must specify 'path', 'svg', or 'template'",
                     idx + 1,
                     o_idx + 1
                 ));
@@ -1798,13 +2101,29 @@ pub fn compile_storyboard_into_project(
                 .unwrap_or(remaining_us);
 
             let ov_end_us = ov_start_us.saturating_add(ov_dur_us);
+            let ov_overlaps_bf = bf_reserved_span_overlaps(bf_known_start_us, ov_start_us, ov_end_us);
+            let ov_v2_reserved = brand_frame_track_idx == Some(1) && ov_overlaps_bf;
+            let ov_v3_reserved = brand_frame_track_idx == Some(2) && ov_overlaps_bf;
+            let v3_occupied = project.clips.iter().any(|c| {
+                c.track_id == v3_id && c.start_us < ov_end_us && c.end_us() > ov_start_us
+            });
             let target_track_id = match ov.track.as_deref().map(str::trim) {
-                Some(t) if t.eq_ignore_ascii_case("v3") => v3_id.clone(),
-                Some(t) if t.eq_ignore_ascii_case("v2") && !has_beat_title => v2_id.clone(),
+                Some(t) if t.eq_ignore_ascii_case("v3") && !ov_v3_reserved && !v3_occupied => {
+                    v3_id.clone()
+                }
+                Some(t)
+                    if t.eq_ignore_ascii_case("v2") && !has_beat_title && !ov_v2_reserved =>
+                {
+                    v2_id.clone()
+                }
                 _ => {
-                    let min_idx = if has_beat_title { 2 } else { 1 };
+                    let min_idx = if has_beat_title || ov_v2_reserved { 2 } else { 1 };
                     let mut chosen = None;
-                    for track in project.video_tracks.iter().skip(min_idx) {
+                    for (t_idx, track) in project.video_tracks.iter().enumerate().skip(min_idx) {
+                        let reserved_here = brand_frame_track_idx == Some(t_idx) && ov_overlaps_bf;
+                        if reserved_here {
+                            continue;
+                        }
                         let overlaps = project.clips.iter().any(|c| {
                             c.track_id == track.id && c.start_us < ov_end_us && c.end_us() > ov_start_us
                         });
@@ -1839,6 +2158,9 @@ pub fn compile_storyboard_into_project(
                 oc.fade_in_us = secs_to_us(ov.fade_in.max(0.0));
                 oc.fade_out_us = secs_to_us(ov.fade_out.max(0.0));
                 oc.clamp_fades();
+                if let Some(binding) = ov_template_binding {
+                    oc.svg_template = Some(binding);
+                }
 
                 let scale = ov.scale.unwrap_or(1.0).clamp(0.05, 8.0);
                 let x = ov.x.unwrap_or(0.0).clamp(-2.0, 2.0);
@@ -2110,6 +2432,7 @@ pub fn compile_storyboard_into_project(
     }
 
     // 5. Optional BGM bed on A3
+    let mut bgm_end_us: Micros = 0;
     if let Some(ref bgm) = spec.bgm {
         let bgm_path = resolve_media_path(&bgm.path, base_dir);
         let bgm_asset_id = ensure_imported_asset(project, &bgm_path, &mut asset_cache)?;
@@ -2124,7 +2447,79 @@ pub fn compile_storyboard_into_project(
             bc.fade_in_us = secs_to_us(bgm.fade_in);
             bc.fade_out_us = secs_to_us(bgm.fade_out);
             bc.clamp_fades();
+            bgm_end_us = bc.end_us();
         }
+    }
+
+    // 5b. Optional top-level persistent brand_frame (placed on V2 by default after total timeline end is known)
+    if let Some(ref bf) = spec.brand_frame
+        && let Some(target_idx) = brand_frame_track_idx
+    {
+        let total_timeline_us = cursor_us.max(bgm_end_us);
+        let bf_start_us = bf_known_start_us.unwrap_or(0);
+        let bf_end_us = match bf.duration {
+            Some(BrandFrameDuration::Seconds(d)) => bf_start_us.saturating_add(secs_to_us(d)),
+            _ => match bf.end {
+                Some(end_s) => {
+                    let end_us = secs_to_us(end_s);
+                    if end_us <= bf_start_us {
+                        return Err(format!(
+                            "brand_frame.end ({end_s}s) must be greater than brand_frame start ({:.2}s)",
+                            us_to_secs(bf_start_us)
+                        ));
+                    }
+                    end_us
+                }
+                None => total_timeline_us,
+            },
+        };
+        if bf_end_us <= bf_start_us {
+            return Err(format!(
+                "brand_frame start ({:.2}s) is at or past timeline end ({:.2}s); specify an explicit duration or earlier start",
+                us_to_secs(bf_start_us),
+                us_to_secs(total_timeline_us)
+            ));
+        }
+        let bf_dur_us = bf_end_us.saturating_sub(bf_start_us).max(100_000);
+
+        let binding = SvgTemplateBinding {
+            template: bf.template.trim().to_string(),
+            preset: bf
+                .preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            width: project.width,
+            height: project.height,
+            params: bf.params.clone(),
+        };
+        let (bf_svg_path, tpl_warnings) =
+            materialize_template_svg(&binding, &cards_dir, base_dir)
+                .map_err(|e| format!("brand_frame template '{}' failed: {e}", binding.template))?;
+        for w in tpl_warnings {
+            warnings.push(format!("brand_frame: {w}"));
+        }
+
+        let bf_asset_id = ensure_imported_asset(project, &bf_svg_path, &mut asset_cache)?;
+        while project.video_tracks.len() <= target_idx {
+            project.add_track(TrackKind::Video);
+        }
+        let target_track_id = project.video_tracks[target_idx].id.clone();
+
+        let mut bf_clip = Clip::new(
+            target_track_id,
+            ClipKind::Image,
+            Some(bf_asset_id),
+            bf_start_us,
+            bf_dur_us,
+        );
+        bf_clip.fade_in_us = secs_to_us(bf.fade_in.max(0.0));
+        bf_clip.fade_out_us = secs_to_us(bf.fade_out.max(0.0));
+        bf_clip.clamp_fades();
+        bf_clip.svg_template = Some(binding);
+        project.clips.push(bf_clip);
+        overlay_count += 1;
     }
 
     // 6. Karaoke captions configuration
@@ -2401,6 +2796,7 @@ mod tests {
             subtitles: None,
             title_cards: vec![],
             cover: None,
+            brand_frame: None,
             normalize_lufs: Some(-14.0),
             duck_bgm_db: -10.0,
             beats: vec![
@@ -2428,6 +2824,9 @@ mod tests {
                     shots: vec![StoryboardShot {
                         path: "frame.png".to_string(),
                         svg: None,
+                        template: None,
+                        preset: None,
+                        params: BTreeMap::new(),
                         source_start: 0.0,
                         source_end: None,
                         fraction: None,
@@ -2482,6 +2881,9 @@ mod tests {
                     shots: vec![StoryboardShot {
                         path: "frame.png".to_string(),
                         svg: None,
+                        template: None,
+                        preset: None,
+                        params: BTreeMap::new(),
                         source_start: 0.0,
                         source_end: None,
                         fraction: None,
@@ -2693,5 +3095,517 @@ mod tests {
         assert!(proj.assets.iter().all(|a| a.width == 1080 && a.height == 1920));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_brand_frame_auto_duration_and_start_after_beat_reserves_v2_and_spills_mid_overlay_to_v3() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_sb_brand_frame_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shot_path = dir.join("shot.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([28, 64, 96, 255]))
+            .save(&shot_path)
+            .unwrap();
+
+        let bgm_path = dir.join("bgm.wav");
+        let pcm = vec![0.02_f32; 48_000 * 2 * 14]; // 14s stereo 48kHz
+        write_canonical_wav_48k_stereo(&bgm_path, &pcm).unwrap();
+
+        let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "Brand Frame Storyboard",
+            "aspect": "9:16",
+            "fps": 30,
+            "normalize_lufs": null,
+            "bgm": {
+                "path": "bgm.wav",
+                "tail_pad": 1.5
+            },
+            "brand_frame": {
+                "template": "cinema_frame",
+                "preset": "cream",
+                "start_after_beat": 1,
+                "duration": "auto",
+                "fade_in": 0.45,
+                "fade_out": 1.5,
+                "params": {
+                    "eyebrow": "低速滑行 · 夏日摇滚",
+                    "title": "我在朋友的梦里开车去他家",
+                    "subtitle": "一脚油门，一起浪到天涯",
+                    "motto": "夏风吹过篱笆，笑声挂满枝桠",
+                    "seal_text": "低速滑行超长印章"
+                }
+            },
+            "beats": [
+                {
+                    "marker": "Prologue",
+                    "duration": 4.0,
+                    "shots": [{ "path": "shot.png" }],
+                    "overlays": [
+                        {
+                            "template": "story_card",
+                            "preset": "paper_prologue",
+                            "fade_in": 0.5,
+                            "fade_out": 0.4,
+                            "params": {
+                                "eyebrow": "序",
+                                "lines": ["一天早上，", "朋友说梦到了我们去他家玩。"],
+                                "seal_text": "低速滑行"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "marker": "MidCard",
+                    "duration": 3.0,
+                    "title": { "text": "第二幕" },
+                    "shots": [{ "path": "shot.png" }],
+                    "overlays": [
+                        {
+                            "template": "story_card",
+                            "preset": "cinema_scrim",
+                            "params": {
+                                "eyebrow": "中场",
+                                "lines": ["公路向前延伸"]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "marker": "Ending",
+                    "duration": 3.0,
+                    "shots": [
+                        {
+                            "template": "story_card",
+                            "preset": "paper_prologue",
+                            "params": {
+                                "lines": ["未完待续"]
+                            }
+                        }
+                    ]
+                }
+            ]
+        }))
+        .expect("deserialize brand_frame storyboard");
+
+        let mut proj = Project::default();
+        let report =
+            compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir)).unwrap();
+
+        let v1_id = proj.video_tracks[0].id.clone();
+        let v2_id = proj.video_tracks[1].id.clone();
+        let v3_id = proj.video_tracks[2].id.clone();
+
+        // 1. Beat 1 story_card sits on V2 with duration == beat 1 (4.0s) and svg_template set.
+        let prologue_clip = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.track_id == v2_id
+                    && c.start_us == 0
+                    && c.svg_template
+                        .as_ref()
+                        .is_some_and(|t| t.template == "story_card")
+            })
+            .expect("beat 1 story_card on V2");
+        assert_eq!(prologue_clip.duration_us, 4_000_000);
+        assert_eq!(
+            prologue_clip
+                .svg_template
+                .as_ref()
+                .and_then(|t| t.preset.as_deref()),
+            Some("paper_prologue")
+        );
+
+        // 2. brand_frame sits on V2 starting at beat 1 end (4.0s) and spanning to timeline end
+        // max(beats_end=10.0s, bgm_end=11.5s) = 11.5s -> duration 7.5s, NOT truncated by beat 2!
+        let bf_clip = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.track_id == v2_id
+                    && c.svg_template
+                        .as_ref()
+                        .is_some_and(|t| t.template == "cinema_frame")
+            })
+            .expect("brand_frame on V2");
+        assert_eq!(bf_clip.start_us, 4_000_000);
+        assert_eq!(bf_clip.end_us(), 11_500_000);
+        assert_eq!(bf_clip.duration_us, 7_500_000);
+        assert_eq!(bf_clip.fade_in_us, 450_000);
+        assert_eq!(bf_clip.fade_out_us, 1_500_000);
+
+        // 3. Beat 2 title & mid-video story_card spilled cleanly above V2 (V3 / V4), never on V2.
+        let beat2_title = proj
+            .clips
+            .iter()
+            .find(|c| c.kind == ClipKind::Text && c.text.text == "第二幕")
+            .expect("beat 2 title");
+        assert_eq!(beat2_title.track_id, v3_id);
+
+        let mid_card = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.start_us == 4_000_000
+                    && c.svg_template
+                        .as_ref()
+                        .is_some_and(|t| t.template == "story_card")
+            })
+            .expect("beat 2 mid-video story_card");
+        assert_ne!(mid_card.track_id, v2_id);
+        assert_eq!(mid_card.duration_us, 3_000_000);
+
+        // 4. Beat 3 template shot sits on V1 with svg_template set.
+        let beat3_shot = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.track_id == v1_id
+                    && c.start_us == 7_000_000
+                    && c.svg_template
+                        .as_ref()
+                        .is_some_and(|t| t.template == "story_card")
+            })
+            .expect("beat 3 template shot on V1");
+        assert_eq!(beat3_shot.duration_us, 3_000_000);
+
+        // 5. Generated template SVGs are saved under <base_dir>/cards/ and warnings propagated.
+        let cards_dir = dir.join("cards");
+        assert!(cards_dir.is_dir(), "expected cards dir at {}", cards_dir.display());
+        let svg_files: Vec<_> = std::fs::read_dir(&cards_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("svg"))
+            .collect();
+        assert!(svg_files.len() >= 3, "expected >=3 generated template SVGs in cards/");
+        assert!(
+            !report.warnings.is_empty(),
+            "expected template seal_text truncation warning to propagate to compile report"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_brand_frame_spills_mid_overlay_directly_to_v3_when_no_title() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_sb_bf_v3_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot_path = dir.join("shot.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 30, 40, 255]))
+            .save(&shot_path)
+            .unwrap();
+
+        let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "Brand Frame V3 Spill",
+            "aspect": "9:16",
+            "fps": 30,
+            "normalize_lufs": null,
+            "brand_frame": {
+                "template": "cinema_frame",
+                "preset": "dark",
+                "start_after_beat": 1,
+                "duration": "auto",
+                "params": { "title": "夜航" }
+            },
+            "beats": [
+                {
+                    "duration": 3.0,
+                    "shots": [{ "path": "shot.png" }],
+                    "overlays": [{ "template": "story_card", "preset": "paper_prologue", "params": { "lines": ["序幕"] } }]
+                },
+                {
+                    "duration": 3.0,
+                    "shots": [{ "path": "shot.png" }],
+                    "overlays": [{ "template": "story_card", "preset": "cinema_scrim", "params": { "lines": ["中场卡"] } }]
+                },
+                {
+                    "duration": 2.0,
+                    "shots": [{ "path": "shot.png" }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut proj = Project::default();
+        compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir)).unwrap();
+        let v2_id = proj.video_tracks[1].id.clone();
+        let v3_id = proj.video_tracks[2].id.clone();
+
+        let mid_card = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.start_us == 3_000_000
+                    && c.svg_template
+                        .as_ref()
+                        .is_some_and(|t| t.template == "story_card")
+            })
+            .expect("mid-video story_card");
+        assert_eq!(mid_card.track_id, v3_id, "mid-video overlay must spill onto V3");
+
+        let bf_clip = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.track_id == v2_id
+                    && c.svg_template
+                        .as_ref()
+                        .is_some_and(|t| t.template == "cinema_frame")
+            })
+            .expect("brand_frame on V2");
+        assert_eq!(bf_clip.start_us, 3_000_000);
+        assert_eq!(bf_clip.end_us(), 8_000_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_brand_frame_errors_on_out_of_range_start_after_beat() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_sb_bf_oob_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot_path = dir.join("shot.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 30, 40, 255]))
+            .save(&shot_path)
+            .unwrap();
+
+        for bad_after in [0usize, 5usize] {
+            let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+                "name": "OOB Test",
+                "aspect": "9:16",
+                "fps": 30,
+                "normalize_lufs": null,
+                "brand_frame": {
+                    "template": "cinema_frame",
+                    "preset": "cream",
+                    "start_after_beat": bad_after,
+                    "params": { "title": "测试" }
+                },
+                "beats": [
+                    { "duration": 2.0, "shots": [{ "path": "shot.png" }] },
+                    { "duration": 2.0, "shots": [{ "path": "shot.png" }] }
+                ]
+            }))
+            .unwrap();
+
+            let mut proj = Project::default();
+            let err = compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir))
+                .expect_err("out-of-range start_after_beat must error");
+            assert!(
+                err.contains("start_after_beat"),
+                "expected clear start_after_beat error, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_schema_includes_brand_frame_and_overlay_template_fields() {
+        let schema_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("storyboard.schema.json");
+        let raw = std::fs::read_to_string(&schema_path).expect("read storyboard.schema.json");
+        let schema: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse storyboard.schema.json");
+
+        assert!(
+            schema["properties"]["brand_frame"].is_object(),
+            "top-level properties.brand_frame missing"
+        );
+        let bf_props = schema["definitions"]["brandFrame"]["properties"]
+            .as_object()
+            .expect("definitions.brandFrame.properties");
+        for key in [
+            "template",
+            "preset",
+            "params",
+            "start",
+            "start_after_beat",
+            "end",
+            "duration",
+            "fade_in",
+            "fade_out",
+            "track",
+        ] {
+            assert!(
+                bf_props.contains_key(key),
+                "definitions.brandFrame missing property '{key}'"
+            );
+        }
+
+        for def_name in ["overlay", "shot"] {
+            let def = &schema["definitions"][def_name];
+            let props = def["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("definitions.{def_name}.properties"));
+            for key in ["template", "preset", "params"] {
+                assert!(
+                    props.contains_key(key),
+                    "definitions.{def_name} missing property '{key}'"
+                );
+            }
+            let any_of = def["anyOf"]
+                .as_array()
+                .unwrap_or_else(|| panic!("definitions.{def_name}.anyOf"));
+            assert!(
+                any_of.iter().any(|entry| {
+                    entry["required"]
+                        .as_array()
+                        .is_some_and(|r| r.iter().any(|v| v == "template"))
+                }),
+                "definitions.{def_name}.anyOf must allow required: ['template']"
+            );
+        }
+    }
+
+    #[test]
+    fn storyboard_brand_frame_duration_and_explicit_start_end_semantics() {
+        // Serde checks for BrandFrameDuration: null, "auto", positive seconds, and invalid values.
+        let bf_auto: StoryboardBrandFrame = serde_json::from_value(serde_json::json!({
+            "template": "cinema_frame",
+            "duration": "auto"
+        }))
+        .unwrap();
+        assert_eq!(bf_auto.duration, Some(BrandFrameDuration::Auto));
+
+        let bf_null: StoryboardBrandFrame = serde_json::from_value(serde_json::json!({
+            "template": "cinema_frame",
+            "duration": null
+        }))
+        .unwrap();
+        assert_eq!(bf_null.duration, None);
+
+        let bf_secs: StoryboardBrandFrame = serde_json::from_value(serde_json::json!({
+            "template": "cinema_frame",
+            "duration": 5.5
+        }))
+        .unwrap();
+        assert_eq!(bf_secs.duration, Some(BrandFrameDuration::Seconds(5.5)));
+
+        assert!(
+            serde_json::from_value::<StoryboardBrandFrame>(serde_json::json!({
+                "template": "cinema_frame",
+                "duration": 0.0
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<StoryboardBrandFrame>(serde_json::json!({
+                "template": "cinema_frame",
+                "duration": -2.0
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<StoryboardBrandFrame>(serde_json::json!({
+                "template": "cinema_frame",
+                "duration": "forever"
+            }))
+            .is_err()
+        );
+
+        // Explicit start takes precedence over start_after_beat; explicit duration stops before beat 3
+        // so beat 3's overlay can cleanly stay on V2, and base_dir=None falls back to tts_cache_dir.
+        let cache_dir = std::env::temp_dir().join(format!(
+            "colliecut_sb_bf_cache_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "Explicit Window",
+            "aspect": "9:16",
+            "fps": 30,
+            "normalize_lufs": null,
+            "brand_frame": {
+                "template": "cinema_frame",
+                "preset": "minimal",
+                "start": 1.0,
+                "start_after_beat": 2,
+                "duration": 2.0,
+                "params": { "title": "窗口" }
+            },
+            "beats": [
+                {
+                    "duration": 3.0,
+                    "shots": [{ "template": "story_card", "preset": "paper_prologue", "params": { "lines": ["第一段"] } }]
+                },
+                {
+                    "duration": 3.0,
+                    "shots": [{ "template": "story_card", "preset": "paper_prologue", "params": { "lines": ["第二段"] } }],
+                    "overlays": [{ "template": "story_card", "preset": "paper_prologue", "params": { "lines": ["片尾卡"] } }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut proj = Project::default();
+        compile_storyboard_into_project(&mut proj, &spec, None, Some(&cache_dir)).unwrap();
+        let v2_id = proj.video_tracks[1].id.clone();
+
+        let bf_clip = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.track_id == v2_id
+                    && c.svg_template
+                        .as_ref()
+                        .is_some_and(|t| t.template == "cinema_frame")
+            })
+            .expect("brand_frame on V2");
+        assert_eq!(bf_clip.start_us, 1_000_000);
+        assert_eq!(bf_clip.duration_us, 2_000_000);
+        assert_eq!(bf_clip.end_us(), 3_000_000);
+
+        // Beat 2 starts at 3.0s (right when brand_frame ends), so its overlay stays cleanly on V2!
+        let beat2_ov = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.start_us == 3_000_000
+                    && c.track_id == v2_id
+                    && c.svg_template
+                        .as_ref()
+                        .is_some_and(|t| t.template == "story_card")
+            })
+            .expect("beat 2 overlay on V2 after finite brand_frame ends");
+        assert_eq!(beat2_ov.duration_us, 3_000_000);
+
+        // Template SVGs were written into cache_dir when base_dir is None.
+        let cached_svgs: Vec<_> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("tpl_")
+            })
+            .collect();
+        assert!(!cached_svgs.is_empty(), "expected tpl_*.svg in cache_dir fallback");
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

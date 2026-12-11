@@ -115,6 +115,9 @@
     "cover": {
       "$ref": "#/definitions/cover"
     },
+    "brand_frame": {
+      "$ref": "#/definitions/brandFrame"
+    },
     "normalize_lufs": {
       "type": ["number", "null"],
       "default": -14.0,
@@ -312,6 +315,65 @@
         "out": { "type": "string", "description": "Optional output image path (.jpg or .png)." }
       }
     },
+    "brandFrame": {
+      "type": "object",
+      "description": "Top-level persistent SVG brand frame (e.g. 'cinema_frame') placed on V2 by default. Reserves V2 across its time range so overlapping beat titles and overlays auto-spill onto V3+.",
+      "required": ["template"],
+      "properties": {
+        "template": {
+          "type": "string",
+          "description": "Built-in ('cinema_frame', 'story_card') or external parametric SVG template ID."
+        },
+        "preset": {
+          "type": "string",
+          "description": "Optional template preset (e.g. 'cream', 'dark', 'minimal')."
+        },
+        "params": {
+          "type": "object",
+          "description": "Key-value parameters passed to the parametric SVG template.",
+          "additionalProperties": true
+        },
+        "start": {
+          "type": "number",
+          "minimum": 0.0,
+          "description": "Explicit timeline start in seconds (takes precedence over start_after_beat)."
+        },
+        "start_after_beat": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based beat index after which the brand frame starts (e.g. 1 starts right after beat #1 ends)."
+        },
+        "end": {
+          "type": "number",
+          "minimum": 0.0,
+          "description": "Optional explicit timeline end in seconds."
+        },
+        "duration": {
+          "description": "'auto' (default / null / omitted) extends to timeline end max(beats_end, bgm_end); or explicit positive duration in seconds.",
+          "oneOf": [
+            { "type": "string", "enum": ["auto"] },
+            { "type": "number", "exclusiveMinimum": 0.0 },
+            { "type": "null" }
+          ],
+          "default": "auto"
+        },
+        "fade_in": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.0
+        },
+        "fade_out": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.0
+        },
+        "track": {
+          "type": "string",
+          "default": "V2",
+          "description": "Target video track name (default 'V2')."
+        }
+      }
+    },
     "chromaKey": {
       "type": "object",
       "properties": {
@@ -326,14 +388,18 @@
     },
     "overlay": {
       "type": "object",
-      "description": "Visual overlay (PNG/SVG badge, inline cross-platform SVG frame/seal, PiP video, or Remotion/HTML motion graphic) placed on V2/V3. Provide either 'path' or inline 'svg'.",
+      "description": "Visual overlay (PNG/SVG badge, inline cross-platform SVG frame/seal, parametric SVG template card, PiP video, or Remotion/HTML motion graphic) placed on V2/V3+. Provide 'path', inline 'svg', or parametric 'template'.",
       "anyOf": [
         { "required": ["path"] },
-        { "required": ["svg"] }
+        { "required": ["svg"] },
+        { "required": ["template"] }
       ],
       "properties": {
         "path": { "type": "string", "description": "Path to PNG/JPG/SVG/MP4/MOV overlay file." },
         "svg": { "type": "string", "description": "Inline cross-platform SVG XML rendered natively by CollieCut's built-in Rust SVG engine (resvg + cross-platform CJK fonts)." },
+        "template": { "type": "string", "description": "Parametric SVG template ID (e.g. 'story_card', 'cinema_frame', or external template ID). When set, 'path' and 'svg' may be omitted." },
+        "preset": { "type": "string", "description": "Optional template preset name (e.g. 'paper_prologue', 'cinema_scrim', 'cream', 'dark')." },
+        "params": { "type": "object", "description": "Key-value parameters passed to the parametric SVG template.", "additionalProperties": true },
         "source_start": { "type": "number", "minimum": 0.0, "default": 0.0 },
         "start_offset": { "type": "number", "minimum": 0.0, "default": 0.0 },
         "duration": { "type": "number", "minimum": 0.1 },
@@ -368,14 +434,18 @@
     },
     "shot": {
       "type": "object",
-      "description": "Visual shot placed on V1. Provide either 'path' (video/PNG/JPG/SVG) or inline 'svg'.",
+      "description": "Visual shot placed on V1. Provide 'path' (video/PNG/JPG/SVG), inline 'svg', or parametric 'template'.",
       "anyOf": [
         { "required": ["path"] },
-        { "required": ["svg"] }
+        { "required": ["svg"] },
+        { "required": ["template"] }
       ],
       "properties": {
         "path": { "type": "string" },
         "svg": { "type": "string", "description": "Inline cross-platform SVG XML rendered natively by CollieCut's built-in Rust SVG engine (ideal for title cards, chapter cards, and endcards)." },
+        "template": { "type": "string", "description": "Parametric SVG template ID (e.g. 'story_card', 'cinema_frame', or external template ID). When set, 'path' and 'svg' may be omitted." },
+        "preset": { "type": "string", "description": "Optional template preset name (e.g. 'paper_prologue', 'cinema_scrim', 'cream', 'dark')." },
+        "params": { "type": "object", "description": "Key-value parameters passed to the parametric SVG template.", "additionalProperties": true },
         "source_start": { "type": "number", "minimum": 0.0, "default": 0.0 },
         "source_end": {
           "type": "number",
