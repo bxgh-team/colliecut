@@ -466,6 +466,22 @@ pub(super) fn tool_export_status(host: &SharedProjectHost) -> Result<ToolResult,
     })))
 }
 
+fn resolve_default_download_dir() -> PathBuf {
+    if default_library_db_path().is_file()
+        && let Ok(store) = AssetLibraryStore::open_default()
+        && let Ok((dir, _)) = store.effective_default_dir()
+    {
+        return dir.join("downloads");
+    }
+    if let Ok(env_val) = std::env::var(ENV_LIBRARY_DIR) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return normalize_library_path(Path::new(trimmed)).join("downloads");
+        }
+    }
+    os_default_library_dir().join("downloads")
+}
+
 pub(super) fn tool_download_media(
     host: &SharedProjectHost,
     draft_token: Option<&str>,
@@ -480,6 +496,10 @@ pub(super) fn tool_download_media(
         });
     }
     let folder_opt = opt_str(args, "folder")?.map(str::to_string);
+    let output_dir_opt = opt_str(args, "output_dir")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let local_path: PathBuf = if let Some(file_path) = url.strip_prefix("file://") {
         let decoded = file_path.replace("%20", " ");
@@ -492,12 +512,13 @@ pub(super) fn tool_download_media(
         }
         p
     } else if url.starts_with("http://") || url.starts_with("https://") {
-        let base_dir = host
-            .state()
-            .cache_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_downloads"))
-            .join("downloads");
+        let (base_dir, downloaded_to_default_library) = if let Some(explicit_dir) = output_dir_opt {
+            (explicit_dir, false)
+        } else if let Some(cache_dir) = host.state().cache_dir.clone() {
+            (cache_dir.join("downloads"), false)
+        } else {
+            (resolve_default_download_dir(), true)
+        };
         std::fs::create_dir_all(&base_dir).map_err(|e| {
             McpToolError::OperationFailed(format!("failed to create download dir: {e}"))
         })?;
@@ -542,6 +563,11 @@ pub(super) fn tool_download_media(
         }
         std::fs::write(&dest, &bytes)
             .map_err(|e| McpToolError::OperationFailed(format!("failed to save download: {e}")))?;
+        if (downloaded_to_default_library || default_library_db_path().is_file())
+            && let Ok(store) = AssetLibraryStore::open_default()
+        {
+            let _ = store.index_single_file(&dest, true);
+        }
         dest
     } else {
         return Err(McpToolError::InvalidArg {
@@ -1000,47 +1026,7 @@ pub(super) fn tool_set_effects(
 
     // Support multi-region `delogos: [{ x, y, w, h, feather?, mode? }, ...]` (up to 4 simultaneous
     // GPU watermark removal boxes per clip).
-    let delogos_list: Option<Vec<DelogoRegion>> = match args.get("delogos") {
-        Some(Value::Array(arr)) => {
-            let mut regions = Vec::with_capacity(arr.len().min(4));
-            for item in arr.iter().take(4) {
-                let Some(obj) = item.as_object() else {
-                    return Err(McpToolError::InvalidArg {
-                        name: "delogos",
-                        message: "each element of 'delogos' must be an object".to_string(),
-                    });
-                };
-                let mut reg = DelogoRegion::default();
-                if let Some(v) = obj.get("x").and_then(Value::as_f64) {
-                    reg.x = (v as f32).clamp(0.0, 0.995);
-                }
-                if let Some(v) = obj.get("y").and_then(Value::as_f64) {
-                    reg.y = (v as f32).clamp(0.0, 0.995);
-                }
-                if let Some(v) = obj.get("w").and_then(Value::as_f64) {
-                    reg.w = (v as f32).clamp(0.004, 1.0);
-                }
-                if let Some(v) = obj.get("h").and_then(Value::as_f64) {
-                    reg.h = (v as f32).clamp(0.004, 1.0);
-                }
-                if let Some(v) = obj.get("feather").and_then(Value::as_f64) {
-                    reg.feather = (v as f32).clamp(0.001, 0.08);
-                }
-                if let Some(m) = obj.get("mode").and_then(Value::as_str) {
-                    reg.mode = DelogoMode::from_name(m);
-                }
-                regions.push(reg);
-            }
-            Some(regions)
-        }
-        Some(Value::Null) | None => None,
-        Some(_) => {
-            return Err(McpToolError::InvalidArg {
-                name: "delogos",
-                message: "'delogos' must be an array of delogo region objects".to_string(),
-            });
-        }
-    };
+    let delogos_list = parse_delogos_arg(args, "delogos")?;
 
     // Support both nested `delogo: { enabled, x, y, w, h, feather, mode }` and flat `delogo_*` args.
     let delogo_obj = args.get("delogo").and_then(Value::as_object);
@@ -2440,6 +2426,346 @@ pub(super) fn tool_update_clip_template(
     }
 
     Ok(ToolResult::json(&payload))
+}
+
+// =============================================================================
+// Global Asset Library & Asset Memory Tools (library_config, library_add_root,
+// library_scan, library_search, library_remember)
+// =============================================================================
+
+fn parse_delogos_arg(
+    args: &Value,
+    name: &'static str,
+) -> Result<Option<Vec<DelogoRegion>>, McpToolError> {
+    match args.get(name) {
+        Some(Value::Array(arr)) => {
+            let mut regions = Vec::with_capacity(arr.len().min(4));
+            for item in arr.iter().take(4) {
+                let Some(obj) = item.as_object() else {
+                    return Err(McpToolError::InvalidArg {
+                        name,
+                        message: format!("each element of '{name}' must be an object"),
+                    });
+                };
+                let mut reg = DelogoRegion::default();
+                if let Some(v) = obj.get("x").and_then(Value::as_f64)
+                    && v.is_finite()
+                {
+                    reg.x = (v as f32).clamp(0.0, 0.995);
+                }
+                if let Some(v) = obj.get("y").and_then(Value::as_f64)
+                    && v.is_finite()
+                {
+                    reg.y = (v as f32).clamp(0.0, 0.995);
+                }
+                if let Some(v) = obj.get("w").and_then(Value::as_f64)
+                    && v.is_finite()
+                {
+                    reg.w = (v as f32).clamp(0.004, 1.0);
+                }
+                if let Some(v) = obj.get("h").and_then(Value::as_f64)
+                    && v.is_finite()
+                {
+                    reg.h = (v as f32).clamp(0.004, 1.0);
+                }
+                if let Some(v) = obj.get("feather").and_then(Value::as_f64)
+                    && v.is_finite()
+                {
+                    reg.feather = (v as f32).clamp(0.001, 0.08);
+                }
+                if let Some(m) = obj.get("mode").and_then(Value::as_str) {
+                    reg.mode = DelogoMode::from_name(m);
+                }
+                regions.push(reg);
+            }
+            Ok(Some(regions))
+        }
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(McpToolError::InvalidArg {
+            name,
+            message: format!("'{name}' must be an array of delogo region objects"),
+        }),
+    }
+}
+
+fn parse_library_ranges_arg(
+    args: &Value,
+    name: &'static str,
+) -> Result<Option<Vec<LibraryClipRange>>, McpToolError> {
+    match args.get(name) {
+        Some(Value::Array(arr)) => {
+            let mut ranges = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(obj) = item.as_object() else {
+                    return Err(McpToolError::InvalidArg {
+                        name,
+                        message: format!("each element of '{name}' must be an object"),
+                    });
+                };
+                let start = obj
+                    .get("start")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| McpToolError::InvalidArg {
+                        name,
+                        message: "each range requires a finite numeric 'start'".to_string(),
+                    })?;
+                let end = obj
+                    .get("end")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| McpToolError::InvalidArg {
+                        name,
+                        message: "each range requires a finite numeric 'end'".to_string(),
+                    })?;
+                if start < 0.0 || end <= start {
+                    return Err(McpToolError::InvalidArg {
+                        name,
+                        message: format!(
+                            "invalid range [{start:.3}, {end:.3}]: expected 0 <= start < end"
+                        ),
+                    });
+                }
+                let label = obj
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mood = match obj.get("mood") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| McpToolError::InvalidArg {
+                                name,
+                                message: "range 'mood' must be a string".to_string(),
+                            })?
+                            .trim()
+                            .to_string(),
+                    )
+                    .filter(|s| !s.is_empty()),
+                };
+                ranges.push(LibraryClipRange {
+                    start,
+                    end,
+                    label,
+                    mood,
+                });
+            }
+            Ok(Some(ranges))
+        }
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(McpToolError::InvalidArg {
+            name,
+            message: format!("'{name}' must be an array of range objects"),
+        }),
+    }
+}
+
+pub(super) fn tool_library_config(args: &Value) -> Result<ToolResult, McpToolError> {
+    let default_dir = opt_str(args, "default_dir")?;
+    let reset_default = opt_bool(args, "reset_default")?.unwrap_or(false);
+
+    if reset_default && default_dir.is_some() {
+        return Err(McpToolError::InvalidArg {
+            name: "reset_default",
+            message: "cannot pass both 'default_dir' and 'reset_default=true'".to_string(),
+        });
+    }
+
+    let store = AssetLibraryStore::open_default()
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to open asset library: {e}")))?;
+
+    let report = if reset_default {
+        store.reset_default_dir()
+    } else if let Some(raw_dir) = default_dir {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            return Err(McpToolError::InvalidArg {
+                name: "default_dir",
+                message: "default_dir cannot be empty".to_string(),
+            });
+        }
+        store.set_default_dir(Path::new(trimmed))
+    } else {
+        store.config_report()
+    }
+    .map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
+
+    Ok(ToolResult::json(&json!(report)))
+}
+
+pub(super) fn tool_library_add_root(args: &Value) -> Result<ToolResult, McpToolError> {
+    let raw_path = opt_str(args, "path")?;
+    if let Some(p) = raw_path
+        && p.trim().is_empty()
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "path",
+            message: "path cannot be empty".to_string(),
+        });
+    }
+    let label = opt_str(args, "label")?;
+
+    let store = AssetLibraryStore::open_default()
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to open asset library: {e}")))?;
+    let root = store
+        .add_root(raw_path.map(|p| Path::new(p.trim())), label)
+        .map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
+
+    Ok(ToolResult::json(&json!(root)))
+}
+
+pub(super) fn tool_library_scan(args: &Value) -> Result<ToolResult, McpToolError> {
+    let raw_path = opt_str(args, "path")?;
+    if let Some(p) = raw_path
+        && p.trim().is_empty()
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "path",
+            message: "path cannot be empty".to_string(),
+        });
+    }
+    let fast = opt_bool(args, "fast")?.unwrap_or(false);
+
+    let store = AssetLibraryStore::open_default()
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to open asset library: {e}")))?;
+    let report = store
+        .scan(raw_path.map(|p| Path::new(p.trim())), fast)
+        .map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
+
+    Ok(ToolResult::json(&json!(report)))
+}
+
+pub(super) fn tool_library_search(args: &Value) -> Result<ToolResult, McpToolError> {
+    let query = opt_str(args, "query")?.map(str::to_string);
+    let orientation = match opt_str(args, "orientation")? {
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "landscape" | "portrait" | "square" => Some(norm),
+                other => {
+                    return Err(McpToolError::InvalidArg {
+                        name: "orientation",
+                        message: format!(
+                            "unknown orientation '{other}' (expected landscape, portrait, or square)"
+                        ),
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+    let kind = match opt_str(args, "kind")? {
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "video" | "image" | "audio" => Some(norm),
+                other => {
+                    return Err(McpToolError::InvalidArg {
+                        name: "kind",
+                        message: format!("unknown kind '{other}' (expected video, image, or audio)"),
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+    let tag = opt_str(args, "tag")?.map(str::to_string);
+    let min_duration = opt_f64(args, "min_duration")?;
+    if let Some(d) = min_duration
+        && d < 0.0
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "min_duration",
+            message: "min_duration must be non-negative".to_string(),
+        });
+    }
+    let max_duration = opt_f64(args, "max_duration")?;
+    if let Some(d) = max_duration
+        && d < 0.0
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "max_duration",
+            message: "max_duration must be non-negative".to_string(),
+        });
+    }
+    if let (Some(min_d), Some(max_d)) = (min_duration, max_duration)
+        && min_d > max_d
+    {
+        return Err(McpToolError::InvalidArg {
+            name: "max_duration",
+            message: "max_duration must be >= min_duration".to_string(),
+        });
+    }
+    let has_delogo = opt_bool(args, "has_delogo")?.unwrap_or(false);
+    let limit = opt_u64(args, "limit")?.map(|v| v as usize).unwrap_or(50);
+
+    if !default_library_db_path().is_file() {
+        return Ok(ToolResult::json(&json!({
+            "count": 0,
+            "items": [],
+        })));
+    }
+
+    let store = AssetLibraryStore::open_default()
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to open asset library: {e}")))?;
+    let items = store
+        .search(&LibrarySearchQuery {
+            query,
+            orientation,
+            kind,
+            tag,
+            min_duration,
+            max_duration,
+            has_delogo,
+            include_missing: false,
+            limit,
+        })
+        .map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
+
+    Ok(ToolResult::json(&json!({
+        "count": items.len(),
+        "items": items,
+    })))
+}
+
+pub(super) fn tool_library_remember(args: &Value) -> Result<ToolResult, McpToolError> {
+    let raw_path = req_str(args, "path")?.trim();
+    if raw_path.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "path",
+            message: "path cannot be empty".to_string(),
+        });
+    }
+
+    let update = AssetMemoryUpdate {
+        tags: opt_string_array(args, "tags")?,
+        replace_tags: opt_bool(args, "replace_tags")?.unwrap_or(false),
+        clear_tags: opt_bool(args, "clear_tags")?.unwrap_or(false),
+        notes: opt_str(args, "notes")?.map(str::to_string),
+        delogos: parse_delogos_arg(args, "delogos")?,
+        clear_delogos: opt_bool(args, "clear_delogos")?.unwrap_or(false),
+        ranges: parse_library_ranges_arg(args, "ranges")?,
+        replace_ranges: opt_bool(args, "replace_ranges")?.unwrap_or(false),
+        clear_ranges: opt_bool(args, "clear_ranges")?.unwrap_or(false),
+    };
+
+    let store = AssetLibraryStore::open_default()
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to open asset library: {e}")))?;
+    let mem = store
+        .remember_asset(Path::new(raw_path), &update)
+        .map_err(|e| McpToolError::OperationFailed(e.to_string()))?;
+
+    Ok(ToolResult::json(&json!({
+        "path": normalize_library_path(Path::new(raw_path)).to_string_lossy(),
+        "content_hash": mem.content_hash,
+        "mood_tags": mem.mood_tags,
+        "notes": mem.notes,
+        "delogos": mem.delogos,
+        "ranges": mem.ranges,
+        "updated_at": mem.updated_at,
+    })))
 }
 
 #[cfg(test)]

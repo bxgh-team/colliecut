@@ -50,6 +50,10 @@ use tracing::warn;
 
 use crate::base64::encode_base64;
 use crate::draft::DraftStore;
+use crate::library::{
+    AssetLibraryStore, AssetMemoryUpdate, ENV_LIBRARY_DIR, LibraryClipRange, LibrarySearchQuery,
+    default_library_db_path, normalize_library_path, os_default_library_dir,
+};
 use crate::notes::{MediaNotesStore, NotesError};
 use crate::storyboard::{StoryboardSpec, compile_storyboard_into_project};
 
@@ -168,6 +172,11 @@ pub fn execute_tool(
         "render_template" => tool_render_template(host, args),
         "add_template_clip" => tool_add_template_clip(host, draft_token, args),
         "update_clip_template" => tool_update_clip_template(host, draft_token, args),
+        "library_config" => tool_library_config(args),
+        "library_add_root" => tool_library_add_root(args),
+        "library_scan" => tool_library_scan(args),
+        "library_search" => tool_library_search(args),
+        "library_remember" => tool_library_remember(args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),

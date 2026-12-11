@@ -3,9 +3,41 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use mcp_server::{McpHttpServer, SharedProjectHost};
+use mcp_server::{ENV_LIBRARY_DB, ENV_LIBRARY_DIR, McpHttpServer, SharedProjectHost};
 use project_model::Project;
 use serde_json::{Value, json};
+
+struct LibraryEnvGuard {
+    prev_db: Option<std::ffi::OsString>,
+    prev_dir: Option<std::ffi::OsString>,
+}
+
+impl LibraryEnvGuard {
+    fn set(db_path: &Path, lib_dir: &Path) -> Self {
+        let prev_db = std::env::var_os(ENV_LIBRARY_DB);
+        let prev_dir = std::env::var_os(ENV_LIBRARY_DIR);
+        unsafe {
+            std::env::set_var(ENV_LIBRARY_DB, db_path);
+            std::env::set_var(ENV_LIBRARY_DIR, lib_dir);
+        }
+        Self { prev_db, prev_dir }
+    }
+}
+
+impl Drop for LibraryEnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev_db {
+                Some(v) => std::env::set_var(ENV_LIBRARY_DB, v),
+                None => std::env::remove_var(ENV_LIBRARY_DB),
+            }
+            match &self.prev_dir {
+                Some(v) => std::env::set_var(ENV_LIBRARY_DIR, v),
+                None => std::env::remove_var(ENV_LIBRARY_DIR),
+            }
+        }
+    }
+}
 
 struct TempQaDir {
     path: PathBuf,
@@ -236,6 +268,10 @@ fn call_tool(
 #[test]
 fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
     let qa_dir = TempQaDir::new("colliecut_qa_56_e2e");
+    let _lib_env = LibraryEnvGuard::set(
+        &qa_dir.path.join("asset_library.sqlite"),
+        &qa_dir.path.join("default_library"),
+    );
     let (clip_a_path, clip_b_path, bgm_path, cube_path, _srt_a_path) =
         generate_test_assets(&qa_dir.path);
 
@@ -288,8 +324,8 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         .as_array()
         .expect("tools array");
     assert!(
-        tools_arr.len() >= 56,
-        "expected >= 56 tools, got {}",
+        tools_arr.len() >= 73,
+        "expected >= 73 tools, got {}",
         tools_arr.len()
     );
     let mut catalog_names = HashSet::new();
@@ -1380,6 +1416,75 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         "update_clip_template must bust asset cache with a fresh content-hashed SVG"
     );
 
+    // 69-73. Global Asset Library & Asset Memory tools (library_config, library_add_root, library_scan, library_remember, library_search)
+    let (lib_cfg_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "library_config",
+        json!({}),
+    );
+    assert_eq!(lib_cfg_res["source"], "env");
+
+    let (lib_root_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "library_add_root",
+        json!({
+            "path": qa_dir.path.join("media").to_string_lossy(),
+            "label": "E2E 素材库"
+        }),
+    );
+    assert_eq!(lib_root_res["label"], "E2E 素材库");
+
+    let (lib_scan_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "library_scan",
+        json!({ "fast": true }),
+    );
+    assert!(
+        lib_scan_res["indexed_new_or_updated"].as_u64().unwrap_or(0) >= 2,
+        "library_scan must index media files: {lib_scan_res}"
+    );
+
+    let (lib_rem_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "library_remember",
+        json!({
+            "path": clip_a_path.to_string_lossy(),
+            "tags": ["禅意", "测试"],
+            "notes": "E2E 全局库记忆验证",
+            "delogos": [
+                { "x": 0.78, "y": 0.04, "w": 0.16, "h": 0.08, "mode": "edge_inpaint" }
+            ],
+            "ranges": [
+                { "start": 0.2, "end": 1.4, "label": "高潮片段", "mood": "禅意" }
+            ]
+        }),
+    );
+    assert_eq!(lib_rem_res["delogos"].as_array().unwrap().len(), 1);
+
+    let (lib_search_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "library_search",
+        json!({
+            "query": "禅意",
+            "has_delogo": true,
+            "orientation": "landscape"
+        }),
+    );
+    assert_eq!(
+        lib_search_res["count"], 1,
+        "library_search must find remembered clip_a: {lib_search_res}"
+    );
+
     // Final check: every single tool in tools/list was exercised cleanly!
     let missing: Vec<String> = catalog_names.difference(&called_tools).cloned().collect();
     assert!(
@@ -1390,8 +1495,8 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         missing
     );
     assert!(
-        called_tools.len() >= 68,
-        "expected >= 68 covered tools, got {}",
+        called_tools.len() >= 73,
+        "expected >= 73 covered tools, got {}",
         called_tools.len()
     );
 
