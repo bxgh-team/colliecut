@@ -287,6 +287,26 @@ fn mcp_add_and_update_clip_template_bust_cache_and_undo_cleanly() {
     );
     assert_eq!(host.state().history.undo_len(), 2);
 
+    // 2b. No-op update_clip_template must NOT push a redundant Undo entry
+    let noop_res = execute_tool(
+        &host,
+        None,
+        "update_clip_template",
+        &json!({
+            "clip_id": clip_id_str,
+            "preset": "dark",
+            "params": {
+                "title": "新标题"
+            }
+        }),
+    );
+    let _ = parse_tool_json(&noop_res);
+    assert_eq!(
+        host.state().history.undo_len(),
+        2,
+        "no-op update_clip_template must not create an empty undo entry"
+    );
+
     // 3. Undo restores prior asset_id, preset, and "原标题" cleanly
     let undo_res = execute_tool(&host, None, "history", &json!({ "action": "undo" }));
     let _ = parse_tool_json(&undo_res);
@@ -427,5 +447,52 @@ fn mcp_patch_clip_and_unsaved_project_template_fallback_work() {
     assert!(
         !binding.params.contains_key("subtitle"),
         "null param value removes key during merge"
+    );
+
+    // 2. When host.project_path() is unset, patch_clip still prefers existing clip asset parent dir
+    let custom_proj_file = tmp.path.join("custom_proj").join("demo.ccut.json");
+    let ext_cards_dir = tmp.path.join("custom_proj").join("cards");
+    fs::create_dir_all(&ext_cards_dir).expect("create custom_proj/cards");
+    let mut proj2 = Project::new("NoPathPatch");
+    proj2.width = 1080;
+    proj2.height = 1920;
+    let host_no_path = SharedProjectHost::in_memory(proj2).expect("host2");
+    host_no_path.set_cache_dir(Some(tmp.path.join("other_cache")));
+    host_no_path.set_project_path(Some(custom_proj_file));
+    let added = execute_tool(
+        &host_no_path,
+        None,
+        "add_template_clip",
+        &json!({
+            "template": "cinema_frame",
+            "preset": "cream",
+            "params": { "title": "旧卡片" },
+            "start": 0.0,
+            "duration": 3.0
+        }),
+    );
+    host_no_path.set_project_path(None);
+    let added_json = parse_tool_json(&added);
+    let cid2 = added_json["clip_id"].as_str().unwrap().to_string();
+    let p_initial = PathBuf::from(added_json["path"].as_str().unwrap());
+    assert!(p_initial.starts_with(&ext_cards_dir));
+
+    let patched2 = execute_tool(
+        &host_no_path,
+        None,
+        "patch_clip",
+        &json!({
+            "clip_id": cid2,
+            "template_params": { "title": "同目录补丁" }
+        }),
+    );
+    assert!(!patched2.is_error, "patch_clip should succeed: {patched2:?}");
+    let snap2 = host_no_path.project_snapshot();
+    let c2 = snap2.clip(&ClipId::from(cid2.as_str())).unwrap();
+    let a2 = snap2.asset(c2.asset_id.as_ref().unwrap()).unwrap();
+    assert!(
+        Path::new(&a2.path).starts_with(&ext_cards_dir),
+        "patch_clip must keep existing clip asset parent dir when host project_path is unset, got {}",
+        a2.path
     );
 }

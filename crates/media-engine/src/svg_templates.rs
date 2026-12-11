@@ -1356,7 +1356,27 @@ fn extract_story_lines(params: &BTreeMap<String, serde_json::Value>) -> Vec<Stri
 fn is_cjk_break_after(ch: char) -> bool {
     matches!(
         ch,
-        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '》' | '」' | '』' | ',' | '.' | ';' | '!' | '?'
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '》'
+            | '」'
+            | '』'
+            | '”'
+            | '’'
+            | '】'
+            | '〉'
+            | ')'
+            | ']'
+            | ','
+            | '.'
+            | ';'
+            | '!'
+            | '?'
     )
 }
 
@@ -2049,7 +2069,7 @@ fn expand_lines_tspan(
 
     let mut out = String::new();
     for (idx, line) in lines.iter().enumerate() {
-        let escaped = escape_xml(line);
+        let escaped = escape_xml(line.trim_end_matches('\r'));
         let dy_attr = if idx == 0 {
             "0".to_string()
         } else {
@@ -2103,9 +2123,11 @@ fn render_external_template(
         }
     }
 
-    // 3. Apply caller overrides
+    // 3. Apply caller overrides (null skips overwriting preset/manifest default)
     for (k, v) in params {
-        merged.insert(k.clone(), v.clone());
+        if !v.is_null() {
+            merged.insert(k.clone(), v.clone());
+        }
     }
 
     // 4. Validate color params and warn on missing required params
@@ -2936,5 +2958,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn external_template_null_param_keeps_default_and_crlf_is_stripped() {
+        let project_dir = make_temp_dir("ext_null_crlf");
+        let tpl_dir = project_dir.join("templates");
+        std::fs::create_dir_all(&tpl_dir).unwrap();
+
+        let manifest = json!({
+            "id": "null_crlf_card",
+            "name": "Null CRLF Card",
+            "kind": "overlay",
+            "default_width": 1080,
+            "default_height": 1920,
+            "params": [
+                { "name": "bg_color", "type": "color", "label": "BG", "default": "#FAF6EE" },
+                { "name": "lines", "type": "multiline", "label": "Lines", "default": "" }
+            ]
+        });
+        std::fs::write(
+            tpl_dir.join("null_crlf_card.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let svg_tpl = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920">
+  <rect width="1080" height="1920" fill="{{bg_color}}"/>
+  <text x="540" y="600">{{lines_tspan:x=540,dy=68}}</text>
+</svg>"##;
+        std::fs::write(tpl_dir.join("null_crlf_card.svg"), svg_tpl).unwrap();
+
+        let mut params = BTreeMap::new();
+        params.insert("bg_color".to_string(), serde_json::Value::Null);
+        params.insert("lines".to_string(), json!("第一行\r\n第二行\r"));
+
+        let rendered = render_template_svg(
+            "null_crlf_card",
+            None,
+            &params,
+            Some(1080),
+            Some(1920),
+            Some(&project_dir),
+        )
+        .expect("external template with null color and CRLF lines should render");
+
+        assert!(
+            rendered.svg.contains(r##"fill="#FAF6EE""##),
+            "null bg_color should keep manifest default instead of fill=\"\":\n{}",
+            rendered.svg
+        );
+        assert!(
+            !rendered.svg.contains('\r'),
+            "expand_lines_tspan should strip trailing \\r:\n{}",
+            rendered.svg
+        );
+        for ch in ['”', '’', ')', ']', '】', '〉'] {
+            assert!(
+                is_cjk_break_after(ch),
+                "is_cjk_break_after should include {ch:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&project_dir);
     }
 }

@@ -507,16 +507,17 @@ fn render_svg_template_section(
             }
 
             render_theme_selector(ui, draft, clip_id, lang);
-            render_singleline_param(ui, draft, "eyebrow", tr(lang, TextKey::TemplateEyebrowLabel));
-            render_singleline_param(ui, draft, "title", tr(lang, TextKey::TemplateTitleLabel));
+            render_singleline_param(ui, draft, clip_id, "eyebrow", tr(lang, TextKey::TemplateEyebrowLabel));
+            render_singleline_param(ui, draft, clip_id, "title", tr(lang, TextKey::TemplateTitleLabel));
             render_singleline_param(
                 ui,
                 draft,
+                clip_id,
                 "subtitle",
                 tr(lang, TextKey::TemplateSubtitleLabel),
             );
-            render_singleline_param(ui, draft, "motto", tr(lang, TextKey::TemplateMottoLabel));
-            render_singleline_param(ui, draft, "seal_text", tr(lang, TextKey::TemplateSealLabel));
+            render_singleline_param(ui, draft, clip_id, "motto", tr(lang, TextKey::TemplateMottoLabel));
+            render_singleline_param(ui, draft, clip_id, "seal_text", tr(lang, TextKey::TemplateSealLabel));
             render_bool_param(ui, draft, "sparkles", tr(lang, TextKey::TemplateSparklesToggle));
         }
         "story_card" => {
@@ -541,10 +542,10 @@ fn render_svg_template_section(
             }
 
             render_theme_selector(ui, draft, clip_id, lang);
-            render_singleline_param(ui, draft, "eyebrow", tr(lang, TextKey::TemplateEyebrowLabel));
-            render_multiline_param(ui, draft, "lines", tr(lang, TextKey::TemplateLinesLabel));
-            render_singleline_param(ui, draft, "seal_text", tr(lang, TextKey::TemplateSealLabel));
-            render_singleline_param(ui, draft, "motto", tr(lang, TextKey::TemplateMottoLabel));
+            render_singleline_param(ui, draft, clip_id, "eyebrow", tr(lang, TextKey::TemplateEyebrowLabel));
+            render_multiline_param(ui, draft, clip_id, "lines", tr(lang, TextKey::TemplateLinesLabel));
+            render_singleline_param(ui, draft, clip_id, "seal_text", tr(lang, TextKey::TemplateSealLabel));
+            render_singleline_param(ui, draft, clip_id, "motto", tr(lang, TextKey::TemplateMottoLabel));
             if draft.preset == "cinema_scrim" {
                 let val = draft
                     .number_fields
@@ -567,8 +568,9 @@ fn render_svg_template_section(
                         draft.dirty = true;
                     }
                 });
+            } else {
+                render_bool_param(ui, draft, "sparkles", tr(lang, TextKey::TemplateSparklesToggle));
             }
-            render_bool_param(ui, draft, "sparkles", tr(lang, TextKey::TemplateSparklesToggle));
         }
         _ => {
             if let Some(desc) = draft.descriptor.clone() {
@@ -616,13 +618,13 @@ fn render_svg_template_section(
                     };
                     match spec.kind {
                         TemplateParamType::String => {
-                            render_singleline_param(ui, draft, &spec.name, lbl);
+                            render_singleline_param(ui, draft, clip_id, &spec.name, lbl);
                         }
                         TemplateParamType::Color => {
-                            render_color_param(ui, draft, &spec.name, lbl);
+                            render_color_param(ui, draft, clip_id, &spec.name, lbl);
                         }
                         TemplateParamType::Multiline => {
-                            render_multiline_param(ui, draft, &spec.name, lbl);
+                            render_multiline_param(ui, draft, clip_id, &spec.name, lbl);
                         }
                         TemplateParamType::Bool => {
                             render_bool_param(ui, draft, &spec.name, lbl);
@@ -643,7 +645,7 @@ fn render_svg_template_section(
             } else {
                 let str_keys: Vec<String> = draft.string_fields.keys().cloned().collect();
                 for k in str_keys {
-                    render_singleline_param(ui, draft, &k, &k);
+                    render_singleline_param(ui, draft, clip_id, &k, &k);
                 }
                 let bool_keys: Vec<String> = draft.bool_fields.keys().cloned().collect();
                 for k in bool_keys {
@@ -731,13 +733,18 @@ fn render_theme_selector(
 fn render_singleline_param(
     ui: &mut egui::Ui,
     draft: &mut TemplateEditorDraft,
+    clip_id: &ClipId,
     key: &str,
     label: &str,
 ) {
     let buf = draft.string_fields.entry(key.to_string()).or_default();
     ui.label(RichText::new(label).size(10.5).color(theme::TEXT_MUTED));
     if ui
-        .add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY))
+        .add(
+            egui::TextEdit::singleline(buf)
+                .id_salt(("svg_tpl_param", clip_id.as_str(), key))
+                .desired_width(f32::INFINITY),
+        )
         .changed()
     {
         draft.dirty = true;
@@ -747,6 +754,7 @@ fn render_singleline_param(
 fn render_color_param(
     ui: &mut egui::Ui,
     draft: &mut TemplateEditorDraft,
+    clip_id: &ClipId,
     key: &str,
     label: &str,
 ) {
@@ -755,6 +763,7 @@ fn render_color_param(
     if ui
         .add(
             egui::TextEdit::singleline(buf)
+                .id_salt(("svg_tpl_param", clip_id.as_str(), key))
                 .desired_width(f32::INFINITY)
                 .hint_text("#RRGGBB"),
         )
@@ -767,6 +776,7 @@ fn render_color_param(
 fn render_multiline_param(
     ui: &mut egui::Ui,
     draft: &mut TemplateEditorDraft,
+    clip_id: &ClipId,
     key: &str,
     label: &str,
 ) {
@@ -775,6 +785,7 @@ fn render_multiline_param(
     if ui
         .add(
             egui::TextEdit::multiline(buf)
+                .id_salt(("svg_tpl_param", clip_id.as_str(), key))
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         )

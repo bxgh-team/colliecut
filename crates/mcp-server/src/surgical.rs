@@ -320,7 +320,7 @@ pub struct ClipPatchResult {
     pub updated_fields: Vec<String>,
 }
 
-fn resolve_target_clip_id(project: &Project, patch: &ClipPatchSpec) -> Result<ClipId, String> {
+pub(crate) fn resolve_target_clip_id(project: &Project, patch: &ClipPatchSpec) -> Result<ClipId, String> {
     if let Some(ref cid) = patch.clip_id
         && !cid.trim().is_empty()
     {

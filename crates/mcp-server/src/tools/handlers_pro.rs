@@ -1844,14 +1844,21 @@ pub(super) fn tool_patch_clip(
         .project_path()
         .as_deref()
         .and_then(resolve_project_dir_from_path);
-    let cards_dir = resolve_template_cards_dir(host, project_dir.as_deref());
+    let fallback_cards_dir = resolve_template_cards_dir(host, project_dir.as_deref());
 
     let res = mutate_active(host, draft_token, "Patch clip", |project, _| {
+        let (effective_cards_dir, effective_project_dir) = if project_dir.is_some() {
+            (fallback_cards_dir.clone(), project_dir.clone())
+        } else if let Ok(cid) = crate::surgical::resolve_target_clip_id(project, &patch) {
+            resolve_clip_template_dirs(project, &cid, None, &fallback_cards_dir)
+        } else {
+            (fallback_cards_dir.clone(), None)
+        };
         let out = crate::surgical::apply_clip_patch_with_context(
             project,
             &patch,
-            Some(&cards_dir),
-            project_dir.as_deref(),
+            Some(&effective_cards_dir),
+            effective_project_dir.as_deref(),
         )
         .map_err(McpToolError::OperationFailed)?;
         Ok((true, out))
@@ -2094,9 +2101,11 @@ fn resolve_project_dir_from_path(path: &Path) -> Option<PathBuf> {
     if path.is_dir() || path.extension().is_none() {
         Some(path.to_path_buf())
     } else {
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
+        match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => Some(p.to_path_buf()),
+            Some(_) => Some(PathBuf::from(".")),
+            None => None,
+        }
     }
 }
 
@@ -2124,6 +2133,30 @@ fn resolve_template_cards_dir(host: &SharedProjectHost, project_dir: Option<&Pat
         return cache_dir.join("svg_templates");
     }
     std::env::temp_dir().join("colliecut_svg_templates")
+}
+
+fn resolve_clip_template_dirs(
+    project: &Project,
+    clip_id: &ClipId,
+    project_dir: Option<&Path>,
+    fallback_cards_dir: &Path,
+) -> (PathBuf, Option<PathBuf>) {
+    if let Some(dir) = project_dir {
+        return (fallback_cards_dir.to_path_buf(), Some(dir.to_path_buf()));
+    }
+    let existing_asset_parent = project
+        .clip(clip_id)
+        .and_then(|c| c.asset_id.as_ref())
+        .and_then(|aid| project.asset(aid))
+        .and_then(|a| Path::new(&a.path).parent().map(Path::to_path_buf))
+        .filter(|p| !p.as_os_str().is_empty());
+    let eff_project_dir = existing_asset_parent.as_deref().and_then(|p| {
+        (p.file_name().and_then(|n| n.to_str()) == Some("cards"))
+            .then(|| p.parent().map(Path::to_path_buf))
+            .flatten()
+    });
+    let eff_cards_dir = existing_asset_parent.unwrap_or_else(|| fallback_cards_dir.to_path_buf());
+    (eff_cards_dir, eff_project_dir)
 }
 
 fn parse_optional_params_map(
@@ -2360,20 +2393,18 @@ pub(super) fn tool_update_clip_template(
 
     let (seek_us, payload) =
         mutate_active(host, draft_token, "Update clip template", |project, _| {
-            if project.clip(&clip_id).is_none() {
-                return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
-            }
-            let effective_cards_dir = if project_dir.is_some() {
-                fallback_cards_dir.clone()
-            } else {
-                project
+            let (prev_binding, prev_asset_id) = {
+                let c = project
                     .clip(&clip_id)
-                    .and_then(|c| c.asset_id.as_ref())
-                    .and_then(|aid| project.asset(aid))
-                    .and_then(|a| Path::new(&a.path).parent().map(Path::to_path_buf))
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| fallback_cards_dir.clone())
+                    .ok_or_else(|| McpToolError::ClipNotFound(clip_id.as_str().to_string()))?;
+                (c.svg_template.clone(), c.asset_id.clone())
             };
+            let (effective_cards_dir, effective_project_dir) = resolve_clip_template_dirs(
+                project,
+                &clip_id,
+                project_dir.as_deref(),
+                &fallback_cards_dir,
+            );
 
             let (svg_path, warnings) = crate::surgical::apply_template_update_to_project(
                 project,
@@ -2381,13 +2412,15 @@ pub(super) fn tool_update_clip_template(
                 preset.clone(),
                 params_patch.as_ref(),
                 &effective_cards_dir,
-                project_dir.as_deref(),
+                effective_project_dir.as_deref(),
             )
             .map_err(McpToolError::OperationFailed)?;
 
             let clip = project
                 .clip(&clip_id)
                 .ok_or_else(|| McpToolError::ClipNotFound(clip_id.as_str().to_string()))?;
+            let changed =
+                prev_binding != clip.svg_template || prev_asset_id != clip.asset_id;
             let tr_label = track_label(project, &clip.track_id);
             let out = json!({
                 "clip_id": clip.id.as_str(),
@@ -2399,7 +2432,7 @@ pub(super) fn tool_update_clip_template(
                 "svg_template": clip.svg_template,
                 "warnings": warnings,
             });
-            Ok((true, (clip.start_us, out)))
+            Ok((changed, (clip.start_us, out)))
         })?;
 
     if draft_token.is_none() {
@@ -2407,4 +2440,23 @@ pub(super) fn tool_update_clip_template(
     }
 
     Ok(ToolResult::json(&payload))
+}
+
+#[cfg(test)]
+mod svg_template_handler_tests {
+    use super::resolve_project_dir_from_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resolve_project_dir_handles_bare_relative_filename() {
+        assert_eq!(
+            resolve_project_dir_from_path(Path::new("demo.ccut.json")),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(
+            resolve_project_dir_from_path(Path::new("nested/demo.ccut.json")),
+            Some(PathBuf::from("nested"))
+        );
+        assert_eq!(resolve_project_dir_from_path(Path::new("")), None);
+    }
 }

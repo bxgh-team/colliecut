@@ -254,13 +254,13 @@ impl TemplateEditorDraft {
                 } else {
                     "cream"
                 };
-                let default_sparkles = preset != "cinema_scrim";
                 let theme = binding
                     .params
                     .get("theme")
                     .map(json_val_to_string)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| default_theme.to_string());
+                let default_sparkles = preset != "cinema_scrim" && theme == "cream";
                 string_fields.insert("theme".to_string(), theme);
                 for key in ["eyebrow", "seal_text", "motto"] {
                     let val = binding
@@ -3245,5 +3245,32 @@ mod tests {
         assert_eq!(reloaded, state.recent_projects);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn template_editor_draft_story_card_sparkles_matches_theme() {
+        let mut dark_params = BTreeMap::new();
+        dark_params.insert("theme".to_string(), serde_json::json!("dark"));
+        let dark_binding = project_model::SvgTemplateBinding {
+            template: "story_card".to_string(),
+            preset: Some("paper_prologue".to_string()),
+            width: 1080,
+            height: 1920,
+            params: dark_params,
+        };
+        let dark_draft = TemplateEditorDraft::from_binding(ClipId::new(), &dark_binding, None);
+        assert_eq!(dark_draft.bool_fields.get("sparkles").copied(), Some(false));
+
+        let mut cream_params = BTreeMap::new();
+        cream_params.insert("theme".to_string(), serde_json::json!("cream"));
+        let cream_binding = project_model::SvgTemplateBinding {
+            template: "story_card".to_string(),
+            preset: Some("paper_prologue".to_string()),
+            width: 1080,
+            height: 1920,
+            params: cream_params,
+        };
+        let cream_draft = TemplateEditorDraft::from_binding(ClipId::new(), &cream_binding, None);
+        assert_eq!(cream_draft.bool_fields.get("sparkles").copied(), Some(true));
     }
 }
