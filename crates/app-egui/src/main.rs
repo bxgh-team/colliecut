@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 use app_egui::agent_cli::{
     BuildStoryboardOptions, Cli, CliCommand, DEFAULT_PUBLISH_PLUGIN_ID, publish_exported_video,
     run_align_lyrics, run_audit_media, run_build_storyboard, run_contact_sheet, run_doctor,
-    run_inspect_at, run_install_mcp, run_install_skills, run_list_templates, run_patch_clip,
-    run_preview_range, run_publish, run_publish_kit, run_render_motion, run_render_template,
-    run_search_media, run_setup_publish, run_setup_tts,
+    run_inspect_at, run_install_mcp, run_install_skills, run_library_command,
+    run_list_templates, run_patch_clip, run_preview_range, run_publish, run_publish_kit,
+    run_render_motion, run_render_template, run_search_media, run_setup_publish, run_setup_tts,
 };
 use app_egui::file_dialog;
 use app_egui::headless::{
@@ -2881,6 +2881,20 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            CliCommand::Library { action } => match run_library_command(&action) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    eprintln!("CollieCut library error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
             CliCommand::Doctor => {
                 cli.doctor = true;
             }
@@ -3142,16 +3156,12 @@ fn main() -> ExitCode {
     }
 
     if let Some(ref query) = cli.search_media {
-        let dl_dir = cli
-            .download_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_media_search"));
         match run_search_media(
             query,
             &cli.provider,
             &cli.orientation,
             cli.limit,
-            &dl_dir,
+            cli.download_dir.as_deref(),
             cli.out.as_deref(),
         ) {
             Ok(report) => {
