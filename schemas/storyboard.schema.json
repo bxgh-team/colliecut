@@ -398,7 +398,7 @@
         { "required": ["template"] }
       ],
       "properties": {
-        "path": { "type": "string", "description": "Path to PNG/JPG/SVG/MP4/MOV overlay file." },
+        "path": { "type": "string", "description": "Path to PNG/JPG/SVG/MP4/MOV overlay file (absolute, relative to storyboard, or 'library://<filename-or-query>' resolved zero-copy from the global asset library)." },
         "svg": { "type": "string", "description": "Inline cross-platform SVG XML rendered natively by CollieCut's built-in Rust SVG engine (resvg + cross-platform CJK fonts)." },
         "template": { "type": "string", "description": "Parametric SVG template ID (e.g. 'story_card', 'cinema_frame', or external template ID). When set, 'path' and 'svg' may be omitted." },
         "preset": { "type": "string", "description": "Optional template preset name (e.g. 'paper_prologue', 'cinema_scrim', 'cream', 'dark')." },

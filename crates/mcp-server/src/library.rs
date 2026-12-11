@@ -342,6 +342,34 @@ pub fn default_library_db_path() -> PathBuf {
         .join("asset_library.sqlite")
 }
 
+/// Resolves the effective global asset library directory (`COLLIECUT_LIBRARY_DIR` env >
+/// persisted custom setting in `asset_library.sqlite` > normalized OS default) without
+/// creating an empty SQLite database file if none exists yet.
+pub fn effective_library_dir_readonly() -> PathBuf {
+    if let Ok(env_val) = std::env::var(ENV_LIBRARY_DIR) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return normalize_library_path(Path::new(trimmed));
+        }
+    }
+    if default_library_db_path().is_file()
+        && let Ok(store) = AssetLibraryStore::open_default()
+        && let Ok((dir, _)) = store.effective_default_dir()
+    {
+        return dir;
+    }
+    normalize_library_path(&os_default_library_dir())
+}
+
+fn ensure_non_empty_path(path: &Path, label: &str) -> Result<(), LibraryError> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(LibraryError::InvalidInput(format!(
+            "{label} cannot be empty"
+        )));
+    }
+    Ok(())
+}
+
 fn strip_verbatim_prefix_str(raw: &str) -> String {
     if let Some(rest) = raw
         .strip_prefix(r"\\?\UNC\")
@@ -475,11 +503,17 @@ fn lexical_normalize_native(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Never push `..` onto a root/prefix path (e.g., `/../foo` -> `/foo`).
+                }
+                Some(Component::ParentDir | Component::CurDir) | None => {
                     out.push(comp.as_os_str());
                 }
-            }
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -520,12 +554,13 @@ pub fn normalize_library_path(raw: &Path) -> PathBuf {
         #[cfg(windows)]
         {
             let p = PathBuf::from(&cleaned);
-            if p.exists() {
-                let resolved = canonicalize_deepest_ancestor(&p);
-                return PathBuf::from(normalize_windows_path_str(&resolved.to_string_lossy()));
-            }
+            let resolved = canonicalize_deepest_ancestor(&p);
+            return PathBuf::from(normalize_windows_path_str(&resolved.to_string_lossy()));
         }
-        return PathBuf::from(cleaned);
+        #[cfg(not(windows))]
+        {
+            return PathBuf::from(cleaned);
+        }
     }
 
     let p = PathBuf::from(&expanded);
@@ -702,6 +737,7 @@ impl AssetLibraryStore {
                  auto_tags_json TEXT NOT NULL,
                  searchable_text TEXT NOT NULL,
                  missing INTEGER NOT NULL DEFAULT 0,
+                 fast_only INTEGER NOT NULL DEFAULT 0,
                  indexed_at INTEGER NOT NULL
              );
 
@@ -734,6 +770,25 @@ impl AssetLibraryStore {
                  VALUES (new.id, new.name, new.root_label, new.searchable_text);
              END;",
         )?;
+        self.ensure_fast_only_column()?;
+        Ok(())
+    }
+
+    fn ensure_fast_only_column(&self) -> Result<(), LibraryError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(library_items)")?;
+        let has_fast_only = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|col| col == "fast_only");
+        drop(stmt);
+
+        if !has_fast_only {
+            self.conn.execute(
+                "ALTER TABLE library_items ADD COLUMN fast_only INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -805,11 +860,7 @@ impl AssetLibraryStore {
     /// Sets a custom default library directory (creating it if needed), persists it in
     /// `library_settings`, and auto-registers it in `library_roots` while preserving existing roots.
     pub fn set_default_dir(&self, dir: &Path) -> Result<LibraryConfigReport, LibraryError> {
-        if dir.as_os_str().is_empty() {
-            return Err(LibraryError::InvalidInput(
-                "default library directory cannot be empty".to_string(),
-            ));
-        }
+        ensure_non_empty_path(dir, "default library directory")?;
         let norm = normalize_library_path(dir);
         if norm.exists() && !norm.is_dir() {
             return Err(LibraryError::InvalidInput(format!(
@@ -856,11 +907,7 @@ impl AssetLibraryStore {
     ) -> Result<LibraryRoot, LibraryError> {
         let target = match dir {
             Some(d) => {
-                if d.as_os_str().is_empty() {
-                    return Err(LibraryError::InvalidInput(
-                        "root directory path cannot be empty".to_string(),
-                    ));
-                }
+                ensure_non_empty_path(d, "root directory path")?;
                 let norm = normalize_library_path(d);
                 if !norm.exists() {
                     return Err(LibraryError::NotFound(format!(
@@ -952,6 +999,7 @@ impl AssetLibraryStore {
 
     /// Removes a registered root (cascading its `library_items` rows) without touching `asset_memory`.
     pub fn remove_root(&self, dir: &Path) -> Result<bool, LibraryError> {
+        ensure_non_empty_path(dir, "root directory path")?;
         let norm_str = path_to_string(&normalize_library_path(dir));
         let roots = self.list_roots()?;
         let Some(target) = roots
@@ -1037,6 +1085,7 @@ impl AssetLibraryStore {
                     .collect()
             }
             Some(explicit_dir) => {
+                ensure_non_empty_path(explicit_dir, "scan directory path")?;
                 let norm = normalize_library_path(explicit_dir);
                 if !norm.exists() {
                     return Err(LibraryError::NotFound(format!(
@@ -1155,11 +1204,7 @@ impl AssetLibraryStore {
         path: &Path,
         fast: bool,
     ) -> Result<Option<LibraryItem>, LibraryError> {
-        if path.as_os_str().is_empty() {
-            return Err(LibraryError::InvalidInput(
-                "file path cannot be empty".to_string(),
-            ));
-        }
+        ensure_non_empty_path(path, "file path")?;
         let norm_file = normalize_library_path(path);
         if !norm_file.exists() || !norm_file.is_file() || !is_supported_media_file(&norm_file) {
             return Ok(None);
@@ -1202,17 +1247,18 @@ impl AssetLibraryStore {
         let norm_file_str = path_to_string(norm_file);
         let file_key = file_fingerprint_hash(norm_file);
 
-        let existing: Option<(i64, String, i64)> = self
+        let existing: Option<(i64, String, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT id, file_key, missing FROM library_items WHERE path = ?1",
+                "SELECT id, file_key, missing, fast_only FROM library_items WHERE path = ?1",
                 params![&norm_file_str],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
-        if let Some((id, existing_key, missing)) = existing
+        if let Some((id, existing_key, missing, existing_fast_only)) = existing
             && existing_key == file_key
+            && (fast || existing_fast_only == 0)
         {
             if missing == 0 {
                 return Ok(IndexOutcome::SkippedUnchanged);
@@ -1253,14 +1299,15 @@ impl AssetLibraryStore {
         let searchable_text =
             build_searchable_text(&name, &root.label, &auto_tags, memory.as_ref());
         let auto_tags_json = serde_json::to_string(&auto_tags)?;
+        let fast_only: i64 = if fast { 1 } else { 0 };
         let indexed_at = now_unix_secs();
 
         self.conn.execute(
             "INSERT INTO library_items (
                  path, root_id, root_label, content_hash, file_key, name,
                  media_kind, width, height, duration_us, fps, orientation,
-                 auto_tags_json, searchable_text, missing, indexed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15)
+                 auto_tags_json, searchable_text, missing, fast_only, indexed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?16)
              ON CONFLICT(path) DO UPDATE SET
                  root_id = excluded.root_id,
                  root_label = excluded.root_label,
@@ -1276,6 +1323,7 @@ impl AssetLibraryStore {
                  auto_tags_json = excluded.auto_tags_json,
                  searchable_text = excluded.searchable_text,
                  missing = 0,
+                 fast_only = excluded.fast_only,
                  indexed_at = excluded.indexed_at",
             params![
                 &norm_file_str,
@@ -1292,6 +1340,7 @@ impl AssetLibraryStore {
                 orientation,
                 &auto_tags_json,
                 &searchable_text,
+                fast_only,
                 indexed_at,
             ],
         )?;
@@ -1306,19 +1355,31 @@ impl AssetLibraryStore {
         path: &Path,
         update: &AssetMemoryUpdate,
     ) -> Result<AssetMemory, LibraryError> {
+        ensure_non_empty_path(path, "asset path")?;
         let norm = normalize_library_path(path);
         let content_hash = fast_content_hash(&norm)?;
 
-        let mut memory = self
-            .lookup_memory_by_hash(&content_hash)?
-            .unwrap_or_else(|| AssetMemory {
-                content_hash: content_hash.clone(),
-                delogos: Vec::new(),
-                ranges: Vec::new(),
-                mood_tags: Vec::new(),
-                notes: String::new(),
-                updated_at: 0,
-            });
+        let validated_ranges = if update.clear_ranges {
+            None
+        } else if let Some(ranges) = &update.ranges {
+            Some(validate_ranges(ranges)?)
+        } else {
+            None
+        };
+
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+
+        let mut memory = load_memory_by_hash(&tx, &content_hash)?.unwrap_or_else(|| AssetMemory {
+            content_hash: content_hash.clone(),
+            delogos: Vec::new(),
+            ranges: Vec::new(),
+            mood_tags: Vec::new(),
+            notes: String::new(),
+            updated_at: 0,
+        });
 
         // delogos
         if update.clear_delogos {
@@ -1348,8 +1409,7 @@ impl AssetLibraryStore {
         // ranges
         if update.clear_ranges {
             memory.ranges.clear();
-        } else if let Some(ranges) = &update.ranges {
-            let validated = validate_ranges(ranges)?;
+        } else if let Some(validated) = validated_ranges {
             if update.replace_ranges {
                 let mut next = Vec::new();
                 upsert_ranges(&mut next, validated);
@@ -1365,7 +1425,6 @@ impl AssetLibraryStore {
         let ranges_json = serde_json::to_string(&memory.ranges)?;
         let mood_tags_json = serde_json::to_string(&memory.mood_tags)?;
 
-        let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO asset_memory (
                  content_hash, delogos_json, ranges_json, mood_tags_json, notes, updated_at
@@ -2194,7 +2253,7 @@ fn post_filter_items(
                     .auto_tags
                     .iter()
                     .chain(item.mood_tags.iter())
-                    .any(|t| t.to_lowercase().contains(tag_lower));
+                    .any(|t| t.to_lowercase() == *tag_lower);
                 if !matched {
                     return false;
                 }
@@ -3114,6 +3173,207 @@ mod tests {
         assert!(roots.iter().all(|r| r.item_count == 1));
 
         store.verify_fts_integrity().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn empty_and_whitespace_paths_rejected_in_scan_remove_root_and_remember_asset() {
+        let store = AssetLibraryStore::open_in_memory().unwrap();
+        let update = AssetMemoryUpdate {
+            notes: Some("should fail".to_string()),
+            ..Default::default()
+        };
+
+        for bad in ["", "   ", "\t\n"] {
+            let p = Path::new(bad);
+            assert!(
+                matches!(store.scan(Some(p), true), Err(LibraryError::InvalidInput(_))),
+                "scan(Some({bad:?})) must reject empty/whitespace path"
+            );
+            assert!(
+                matches!(store.remove_root(p), Err(LibraryError::InvalidInput(_))),
+                "remove_root({bad:?}) must reject empty/whitespace path"
+            );
+            assert!(
+                matches!(
+                    store.remember_asset(p, &update),
+                    Err(LibraryError::InvalidInput(_))
+                ),
+                "remember_asset({bad:?}) must reject empty/whitespace path"
+            );
+        }
+        assert!(
+            store.list_roots().unwrap().is_empty(),
+            "rejected empty/whitespace scans must not register CWD as a root"
+        );
+    }
+
+    #[test]
+    fn full_scan_upgrades_fast_only_items_and_migrates_legacy_db_column() {
+        let tmp = make_temp_dir("fast_only_upgrade");
+        let root_dir = tmp.join("lib");
+        let img_path = root_dir.join("sunset_lake.png");
+        write_test_png(&img_path, 320, 180, [240, 180, 60, 255]);
+
+        let store = AssetLibraryStore::open_in_memory()
+            .unwrap()
+            .with_env_dir_override(None)
+            .with_os_default_dir_override(root_dir.clone());
+
+        let indexed = store
+            .index_single_file(&img_path, true)
+            .unwrap()
+            .expect("fast single-file index must succeed");
+        let fast_only_before: i64 = store
+            .conn
+            .query_row(
+                "SELECT fast_only FROM library_items WHERE path = ?1",
+                params![&indexed.path],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fast_only_before, 1);
+
+        // Subsequent fast scan skips unchanged and keeps fast_only = 1.
+        let fast_rescan = store.scan(Some(&root_dir), true).unwrap();
+        assert_eq!(fast_rescan.skipped_unchanged, 1);
+        assert_eq!(fast_rescan.indexed_new_or_updated, 0);
+
+        // Full scan (fast=false) upgrades fast_only=1 item to fast_only=0 with visual SceneTags.
+        let full_scan = store.scan(Some(&root_dir), false).unwrap();
+        assert_eq!(full_scan.indexed_new_or_updated, 1);
+        assert_eq!(full_scan.skipped_unchanged, 0);
+
+        let fast_only_after: i64 = store
+            .conn
+            .query_row(
+                "SELECT fast_only FROM library_items WHERE path = ?1",
+                params![&indexed.path],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fast_only_after, 0);
+
+        // Next full scan skips the now-upgraded item cleanly.
+        let full_rescan = store.scan(Some(&root_dir), false).unwrap();
+        assert_eq!(full_rescan.skipped_unchanged, 1);
+        assert_eq!(full_rescan.indexed_new_or_updated, 0);
+
+        // Verify safe migration when opening a legacy DB missing `fast_only`.
+        let legacy_db = tmp.join("legacy.sqlite");
+        {
+            let conn = Connection::open(&legacy_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE library_roots (
+                     id INTEGER PRIMARY KEY,
+                     path TEXT UNIQUE NOT NULL,
+                     label TEXT NOT NULL,
+                     added_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE library_items (
+                     id INTEGER PRIMARY KEY,
+                     path TEXT UNIQUE NOT NULL,
+                     root_id INTEGER NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+                     root_label TEXT NOT NULL,
+                     content_hash TEXT NOT NULL,
+                     file_key TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     media_kind TEXT NOT NULL,
+                     width INTEGER NOT NULL,
+                     height INTEGER NOT NULL,
+                     duration_us INTEGER NOT NULL,
+                     fps REAL NOT NULL,
+                     orientation TEXT NOT NULL,
+                     auto_tags_json TEXT NOT NULL,
+                     searchable_text TEXT NOT NULL,
+                     missing INTEGER NOT NULL DEFAULT 0,
+                     indexed_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+        let migrated = AssetLibraryStore::open(&legacy_db).unwrap();
+        let has_col: bool = migrated
+            .conn
+            .prepare("PRAGMA table_info(library_items)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .iter()
+            .any(|c| c == "fast_only");
+        assert!(has_col, "legacy DB must be migrated with fast_only column");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn posix_root_parent_dir_normalization_and_exact_case_insensitive_tag_filter() {
+        assert_eq!(
+            lexical_normalize_native(Path::new("/../foo")),
+            PathBuf::from("/foo")
+        );
+        assert_eq!(
+            lexical_normalize_native(Path::new("/a/../../foo")),
+            PathBuf::from("/foo")
+        );
+        assert_eq!(
+            lexical_normalize_native(Path::new("../../foo")),
+            PathBuf::from("../../foo")
+        );
+        #[cfg(unix)]
+        {
+            let norm = normalize_library_path(Path::new("/../foo"));
+            assert!(
+                !norm.to_string_lossy().contains(".."),
+                "normalized root parent path must not retain '..': {}",
+                norm.display()
+            );
+            assert_eq!(norm, PathBuf::from("/foo"));
+        }
+
+        // Exact case-insensitive tag match: "zen" must NOT match "frozen".
+        let tmp = make_temp_dir("exact_tag_match");
+        let zen_img = tmp.join("clip_a.png");
+        let frozen_img = tmp.join("clip_b.png");
+        write_test_png(&zen_img, 320, 180, [40, 120, 80, 255]);
+        write_test_png(&frozen_img, 320, 180, [180, 210, 240, 255]);
+
+        let store = AssetLibraryStore::open_in_memory()
+            .unwrap()
+            .with_env_dir_override(None)
+            .with_os_default_dir_override(tmp.clone());
+        store.scan(Some(&tmp), true).unwrap();
+
+        store
+            .remember_asset(
+                &zen_img,
+                &AssetMemoryUpdate {
+                    tags: Some(vec!["Zen".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .remember_asset(
+                &frozen_img,
+                &AssetMemoryUpdate {
+                    tags: Some(vec!["frozen".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let hits = store
+            .search(&LibrarySearchQuery {
+                tag: Some("zen".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1, "tag='zen' must only match exact tag 'Zen'");
+        assert_eq!(hits[0].name, "clip_a.png");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -16,9 +16,9 @@ use mcp_server::publish_kit::{
     prepare_publish_kit,
 };
 use mcp_server::{
-    AssetLibraryStore, AssetMemoryUpdate, ENV_LIBRARY_DIR, LibraryClipRange, LibrarySearchQuery,
-    StoryboardSpec, compile_storyboard_into_project, default_library_db_path,
-    normalize_library_path, os_default_library_dir,
+    AssetLibraryStore, AssetMemoryUpdate, LibraryClipRange, LibrarySearchQuery, StoryboardSpec,
+    compile_storyboard_into_project, default_library_db_path, effective_library_dir_readonly,
+    normalize_library_path,
 };
 use media_analyzer::{auto_reframe_project, make_contact_sheet_with_grid};
 use media_engine::{DecodeBackend, ExportCodec, ExportQuality, probe_media};
@@ -2201,19 +2201,7 @@ fn download_url_bytes(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String
 /// Resolves the default `downloads` directory inside `<effective_default_library_dir>/downloads`
 /// without creating an empty `asset_library.sqlite` database if none exists yet.
 pub fn resolve_default_search_download_dir() -> PathBuf {
-    if default_library_db_path().is_file()
-        && let Ok(store) = AssetLibraryStore::open_default()
-        && let Ok((dir, _)) = store.effective_default_dir()
-    {
-        return dir.join("downloads");
-    }
-    if let Ok(env_val) = std::env::var(ENV_LIBRARY_DIR) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return normalize_library_path(Path::new(trimmed)).join("downloads");
-        }
-    }
-    os_default_library_dir().join("downloads")
+    effective_library_dir_readonly().join("downloads")
 }
 
 /// Best-effort fast indexing of files downloaded into the default library downloads directory.

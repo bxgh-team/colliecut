@@ -898,6 +898,13 @@ impl<'a> LibraryAccess<'a> {
             Self::Borrowed(store) => Ok(*store),
             Self::LazyDefault(slot) => {
                 if slot.is_none() {
+                    let db_path = default_library_db_path();
+                    if !db_path.is_file() {
+                        return Err(format!(
+                            "{context}: asset library database does not exist at '{}'; cannot resolve library:// URI (run `colliecut library scan` first)",
+                            db_path.display()
+                        ));
+                    }
                     *slot = Some(AssetLibraryStore::open_default().map_err(|e| e.to_string()));
                 }
                 match slot.as_ref() {
@@ -4305,6 +4312,13 @@ mod tests {
         assert!(
             path_desc.contains("library://"),
             "shot.path description must document library:// URIs, got: {path_desc}"
+        );
+        let overlay_path_desc = schema["definitions"]["overlay"]["properties"]["path"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            overlay_path_desc.contains("library://"),
+            "overlay.path description must document library:// URIs, got: {overlay_path_desc}"
         );
     }
 }

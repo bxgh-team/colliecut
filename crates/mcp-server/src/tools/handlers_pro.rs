@@ -467,19 +467,7 @@ pub(super) fn tool_export_status(host: &SharedProjectHost) -> Result<ToolResult,
 }
 
 fn resolve_default_download_dir() -> PathBuf {
-    if default_library_db_path().is_file()
-        && let Ok(store) = AssetLibraryStore::open_default()
-        && let Ok((dir, _)) = store.effective_default_dir()
-    {
-        return dir.join("downloads");
-    }
-    if let Ok(env_val) = std::env::var(ENV_LIBRARY_DIR) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return normalize_library_path(Path::new(trimmed)).join("downloads");
-        }
-    }
-    os_default_library_dir().join("downloads")
+    effective_library_dir_readonly().join("downloads")
 }
 
 pub(super) fn tool_download_media(
@@ -563,7 +551,7 @@ pub(super) fn tool_download_media(
         }
         std::fs::write(&dest, &bytes)
             .map_err(|e| McpToolError::OperationFailed(format!("failed to save download: {e}")))?;
-        if (downloaded_to_default_library || default_library_db_path().is_file())
+        if downloaded_to_default_library
             && let Ok(store) = AssetLibraryStore::open_default()
         {
             let _ = store.index_single_file(&dest, true);
@@ -2526,12 +2514,17 @@ fn parse_library_ranges_arg(
                         ),
                     });
                 }
-                let label = obj
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                let label = match obj.get("label") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| McpToolError::InvalidArg {
+                            name,
+                            message: "range 'label' must be a string".to_string(),
+                        })?
+                        .trim()
+                        .to_string(),
+                };
                 let mood = match obj.get("mood") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(

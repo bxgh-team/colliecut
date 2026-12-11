@@ -174,7 +174,7 @@ pub fn show_mode_switch(ui: &mut egui::Ui, state: &mut EditorState) {
                 .clicked()
             {
                 state.media_bin_mode = mode;
-                if mode == MediaBinMode::Library && !state.library_loaded_once {
+                if mode == MediaBinMode::Library && (!active || !state.library_loaded_once) {
                     state.library_needs_reload = true;
                 }
             }
@@ -370,13 +370,12 @@ pub fn show_library_tab(ui: &mut egui::Ui, state: &mut EditorState, actions: &mu
         return;
     }
 
-    let items_snapshot = state.library_items.clone();
     egui::ScrollArea::vertical()
         .id_salt("media_bin_library_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            for item in &items_snapshot {
+            for item in &state.library_items {
                 let card_frame = egui::Frame::new()
                     .fill(theme::BG_SURFACE)
                     .stroke(Stroke::new(1.0, theme::BORDER))
@@ -1367,5 +1366,100 @@ mod tests {
             );
             assert!(actions.import_paths.is_empty());
         }
+    }
+
+    #[test]
+    fn switching_project_to_library_tab_marks_library_for_reload() {
+        let mut state = EditorState::new();
+        state.media_bin_mode = MediaBinMode::Project;
+        state.library_loaded_once = true;
+        state.library_needs_reload = false;
+
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(300.0, 200.0)));
+        let mut switch_rect = Rect::NOTHING;
+
+        // Pass 1: lay out mode switcher inside a bounded panel to get its exact rect.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_mode_switch(ui, &mut state);
+                    switch_rect = ui.min_rect();
+                });
+            },
+        );
+
+        let click_pos = pos2(
+            switch_rect.left() + switch_rect.width() * 0.75,
+            switch_rect.top() + 11.0,
+        );
+
+        // Pass 2: hover over the Library segment.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![egui::Event::PointerMoved(click_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_mode_switch(ui, &mut state);
+                });
+            },
+        );
+
+        // Pass 3: press primary button.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_mode_switch(ui, &mut state);
+                });
+            },
+        );
+
+        // Pass 4: release primary button -> triggers `.clicked()`.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_mode_switch(ui, &mut state);
+                });
+            },
+        );
+
+        assert_eq!(state.media_bin_mode, MediaBinMode::Library);
+        assert!(
+            state.library_needs_reload,
+            "transitioning from Project -> Library must mark library_needs_reload even when already loaded once"
+        );
     }
 }

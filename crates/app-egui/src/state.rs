@@ -6,10 +6,9 @@ use std::time::Instant;
 use audio_engine::{apply_dialogue_ducking, decode_audio_48k_stereo};
 use magic_agent::{MagicConfig, MagicMode, MagicOutcome, MagicPointers, ProbeReport};
 use mcp_server::{
-    AssetLibraryStore, AssetMemoryUpdate, ENV_LIBRARY_DIR, LibraryItem, LibrarySearchQuery,
-    MediaNotesStore, StoryboardSpec, apply_template_update_to_project,
-    compile_storyboard_into_project, default_library_db_path, normalize_library_path,
-    os_default_library_dir,
+    AssetLibraryStore, AssetMemoryUpdate, LibraryItem, LibrarySearchQuery, MediaNotesStore,
+    StoryboardSpec, apply_template_update_to_project, compile_storyboard_into_project,
+    default_library_db_path, effective_library_dir_readonly,
 };
 use media_engine::svg_templates::{SvgTemplateDescriptor, TemplateParamType, list_templates};
 use media_engine::{
@@ -1589,19 +1588,7 @@ impl EditorState {
     /// Resolves the effective global asset library directory without creating an empty SQLite DB
     /// if none exists yet.
     pub fn effective_library_dir_readonly() -> PathBuf {
-        if default_library_db_path().is_file()
-            && let Ok(store) = AssetLibraryStore::open_default()
-            && let Ok((dir, _)) = store.effective_default_dir()
-        {
-            return dir;
-        }
-        if let Ok(env_val) = std::env::var(ENV_LIBRARY_DIR) {
-            let trimmed = env_val.trim();
-            if !trimmed.is_empty() {
-                return normalize_library_path(Path::new(trimmed));
-            }
-        }
-        os_default_library_dir()
+        effective_library_dir_readonly()
     }
 
     /// Reloads the cached Global Asset Library items and default directory from SQLite once.
@@ -3668,7 +3655,9 @@ mod tests {
         assert!(state.library_items.is_empty());
         assert_eq!(
             state.library_default_dir,
-            normalize_library_path(&custom_dir).display().to_string()
+            mcp_server::normalize_library_path(&custom_dir)
+                .display()
+                .to_string()
         );
         assert!(
             !db_path.exists(),

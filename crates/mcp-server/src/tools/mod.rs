@@ -51,8 +51,8 @@ use tracing::warn;
 use crate::base64::encode_base64;
 use crate::draft::DraftStore;
 use crate::library::{
-    AssetLibraryStore, AssetMemoryUpdate, ENV_LIBRARY_DIR, LibraryClipRange, LibrarySearchQuery,
-    default_library_db_path, normalize_library_path, os_default_library_dir,
+    AssetLibraryStore, AssetMemoryUpdate, LibraryClipRange, LibrarySearchQuery,
+    default_library_db_path, effective_library_dir_readonly, normalize_library_path,
 };
 use crate::notes::{MediaNotesStore, NotesError};
 use crate::storyboard::{StoryboardSpec, compile_storyboard_into_project};

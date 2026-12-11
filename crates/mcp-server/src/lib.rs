@@ -21,8 +21,8 @@ pub use library::{
     AssetLibraryStore, AssetMemory, AssetMemoryUpdate, DefaultDirSource, ENV_LIBRARY_DB,
     ENV_LIBRARY_DIR, LibraryClipRange, LibraryConfigReport, LibraryError, LibraryItem,
     LibraryRoot, LibraryScanReport, LibrarySearchQuery, PlatformEnv, TargetPlatform,
-    default_library_db_path, normalize_library_path, os_default_library_dir,
-    os_default_library_dir_for,
+    default_library_db_path, effective_library_dir_readonly, normalize_library_path,
+    os_default_library_dir, os_default_library_dir_for,
 };
 pub use notes::{MediaNotesStore, NoteHit, NotesError, default_notes_db_path};
 pub use protocol::{

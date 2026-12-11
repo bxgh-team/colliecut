@@ -7,8 +7,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
 use mcp_server::{
-    ENV_LIBRARY_DB, ENV_LIBRARY_DIR, SharedProjectHost, ToolContent, execute_tool,
-    tool_definitions,
+    ENV_LIBRARY_DB, ENV_LIBRARY_DIR, SharedProjectHost, StoryboardSpec, ToolContent,
+    compile_storyboard_into_project, execute_tool, tool_definitions,
 };
 use project_model::{ClipKind, DelogoMode, Project};
 use serde_json::{Value, json};
@@ -449,7 +449,12 @@ fn mcp_download_media_defaults_to_library_downloads_and_indexes() {
         "downloaded media must be indexed in asset library: {hits}"
     );
 
-    // Explicit output_dir override must take precedence over default library dir.
+    // Explicit output_dir override must take precedence over default library dir,
+    // and must NOT pollute library_roots or auto-index into the library even when DB already exists.
+    assert!(
+        db_path.is_file(),
+        "asset_library.sqlite must already exist before explicit output_dir download"
+    );
     let explicit_dir = tmp.path.join("explicit_downloads");
     let dl2 = call_json(
         &host,
@@ -464,6 +469,31 @@ fn mcp_download_media_defaults_to_library_downloads_and_indexes() {
         expected_explicit_dest.is_file(),
         "expected explicit output_dir download at {}, got: {dl2}",
         expected_explicit_dest.display()
+    );
+
+    let cfg_after_explicit = call_json(&host, "library_config", json!({}));
+    let roots_after = cfg_after_explicit["roots"]
+        .as_array()
+        .expect("roots array");
+    assert_eq!(
+        roots_after.len(),
+        1,
+        "explicit output_dir must NOT add a new library_root: {cfg_after_explicit}"
+    );
+    assert!(
+        roots_after
+            .iter()
+            .all(|r| !r["path"].as_str().unwrap_or("").contains("explicit_downloads")),
+        "explicit_downloads must not be registered in library_roots: {cfg_after_explicit}"
+    );
+    let explicit_hits = call_json(
+        &host,
+        "library_search",
+        json!({ "query": "custom_place" }),
+    );
+    assert_eq!(
+        explicit_hits["count"], 0,
+        "explicit output_dir download must not be indexed into asset library: {explicit_hits}"
     );
 
     let _ = server_handle.join();
@@ -503,5 +533,63 @@ fn mcp_add_clip_and_search_without_db_do_not_create_empty_sqlite_file() {
     assert!(
         !db_path.exists(),
         "add_clip must not create an empty SQLite file when library DB does not exist"
+    );
+
+    // Compiling a storyboard with library://missing.mp4 when DB does not exist must fail
+    // AND must NOT create an empty asset_library.sqlite file.
+    let spec: StoryboardSpec = serde_json::from_value(json!({
+        "name": "Missing Library DB",
+        "normalize_lufs": null,
+        "beats": [{
+            "duration": 1.0,
+            "shots": [{ "path": "library://missing.mp4" }]
+        }]
+    }))
+    .expect("valid storyboard spec");
+    let mut project = Project::new("Missing Library URI");
+    let err = compile_storyboard_into_project(&mut project, &spec, Some(&tmp.path), Some(&tmp.path))
+        .expect_err("compiling library:// URI without existing DB must fail");
+    assert!(
+        err.contains("library://") || err.contains("asset library"),
+        "expected clear missing-library error, got: {err}"
+    );
+    assert!(
+        !db_path.exists(),
+        "compiling library://missing.mp4 must not create an empty SQLite file when DB does not exist"
+    );
+}
+
+#[test]
+fn mcp_library_remember_rejects_non_string_range_label() {
+    let tmp = TempDir::new("colliecut_lib_bad_range_label");
+    let db_path = tmp.path.join("asset_library.sqlite");
+    let lib_dir = tmp.path.join("lib");
+    fs::create_dir_all(&lib_dir).expect("create lib dir");
+    let _env = LibraryEnvGuard::set(&db_path, Some(&lib_dir));
+
+    let clip_mp4 = lib_dir.join("sample.mp4");
+    generate_video(&clip_mp4, 640, 360, "#224466", 1);
+
+    let host = SharedProjectHost::in_memory(Project::new("Bad Range Label"))
+        .expect("in-memory host");
+    let res = execute_tool(
+        &host,
+        None,
+        "library_remember",
+        &json!({
+            "path": clip_mp4.to_string_lossy(),
+            "ranges": [
+                { "start": 0.0, "end": 0.5, "label": 123 }
+            ]
+        }),
+    );
+    assert!(
+        res.is_error,
+        "non-string range label must be rejected with InvalidArg: {:?}",
+        res.content
+    );
+    assert!(
+        !db_path.exists(),
+        "invalid argument must be rejected before opening/creating SQLite DB"
     );
 }
