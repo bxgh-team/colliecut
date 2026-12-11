@@ -627,6 +627,141 @@ fn paint_telemetry_hud(
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+struct TransportBarMetrics {
+    left_used: Rect,
+    center_used: Rect,
+    right_used: Rect,
+    play_btn: Rect,
+    vu_meter: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TransportBarLayout {
+    left_rect: Rect,
+    center_rect: Rect,
+    right_rect: Rect,
+    show_vu: bool,
+    show_duration: bool,
+    show_copy_pins: bool,
+    show_mark_buttons: bool,
+}
+
+fn measure_single_line_width(ui: &egui::Ui, text: &str, font: FontId) -> f32 {
+    ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_transport_bar_layout(
+    total_rect: Rect,
+    cur_tc_w: f32,
+    dur_tc_w: f32,
+    vu_slot_w: f32,
+    center_w: f32,
+    scale_w: f32,
+    mark_buttons_w: f32,
+    copy_pins_w: f32,
+) -> TransportBarLayout {
+    let total_w = total_rect.width().max(0.0);
+    let zone_gap = 8.0_f32;
+
+    let mut show_vu = true;
+    let mut show_duration = true;
+    let mut show_copy_pins = copy_pins_w > 0.0;
+    let mut show_mark_buttons = true;
+
+    let calc_widths = |show_dur: bool, show_v: bool, show_pins: bool, show_marks: bool| {
+        let left_w = cur_tc_w
+            + if show_dur { dur_tc_w } else { 0.0 }
+            + if show_v { vu_slot_w } else { 0.0 };
+        let right_w = scale_w
+            + if show_marks { mark_buttons_w } else { 0.0 }
+            + if show_pins { copy_pins_w } else { 0.0 };
+        (left_w, right_w)
+    };
+
+    let fits = |show_dur: bool, show_v: bool, show_pins: bool, show_marks: bool| {
+        let (lw, rw) = calc_widths(show_dur, show_v, show_pins, show_marks);
+        lw + center_w + rw + zone_gap * 2.0 <= total_w
+    };
+
+    // Shed lower-priority / redundant items gracefully before letting zones crowd or clip.
+    // 1. Transport VU meter (the monitor viewport already draws the vertical stereo VU meter)
+    if !fits(show_duration, show_vu, show_copy_pins, show_mark_buttons) {
+        show_vu = false;
+    }
+    // 2. Total duration suffix on the timecode (full timecode remains in hover tooltip)
+    if !fits(show_duration, show_vu, show_copy_pins, show_mark_buttons) {
+        show_duration = false;
+    }
+    // 3. Review pin copy pill
+    if show_copy_pins && !fits(show_duration, show_vu, show_copy_pins, show_mark_buttons) {
+        show_copy_pins = false;
+    }
+    // 4. Compact In/Out/Marker buttons on very narrow monitor panes (< ~460px)
+    if !fits(show_duration, show_vu, show_copy_pins, show_mark_buttons) {
+        show_mark_buttons = false;
+    }
+
+    let (left_w, right_w) = calc_widths(show_duration, show_vu, show_copy_pins, show_mark_buttons);
+    let min_center_x = total_rect.min.x + left_w + zone_gap;
+    let max_center_x = total_rect.max.x - right_w - zone_gap - center_w;
+
+    let (left_rect, center_rect, right_rect) = if min_center_x <= max_center_x {
+        // Keep transport buttons dead-center whenever room allows, otherwise slide cleanly into
+        // available space between Left and Right without overlapping either side.
+        let ideal_center_x = total_rect.center().x - center_w * 0.5;
+        let center_min_x = ideal_center_x.clamp(min_center_x, max_center_x);
+        let center_max_x = center_min_x + center_w;
+        (
+            Rect::from_min_max(
+                pos2(total_rect.min.x, total_rect.min.y),
+                pos2((center_min_x - zone_gap).max(total_rect.min.x), total_rect.max.y),
+            ),
+            Rect::from_min_max(
+                pos2(center_min_x, total_rect.min.y),
+                pos2(center_max_x, total_rect.max.y),
+            ),
+            Rect::from_min_max(
+                pos2((center_max_x + zone_gap).min(total_rect.max.x), total_rect.min.y),
+                pos2(total_rect.max.x, total_rect.max.y),
+            ),
+        )
+    } else {
+        // Extreme narrow fallback: partition total_rect into strictly disjoint slices.
+        let rem = (total_w - center_w).max(0.0);
+        let left_slice = (rem * 0.5).min(left_w);
+        let gap = if rem > 8.0 { 4.0 } else { 0.0 };
+        let center_min_x = (total_rect.min.x + left_slice + gap).min(total_rect.max.x);
+        let center_max_x = (center_min_x + center_w).min(total_rect.max.x);
+        (
+            Rect::from_min_max(
+                pos2(total_rect.min.x, total_rect.min.y),
+                pos2((center_min_x - gap).max(total_rect.min.x), total_rect.max.y),
+            ),
+            Rect::from_min_max(
+                pos2(center_min_x, total_rect.min.y),
+                pos2(center_max_x, total_rect.max.y),
+            ),
+            Rect::from_min_max(
+                pos2((center_max_x + gap).min(total_rect.max.x), total_rect.min.y),
+                pos2(total_rect.max.x, total_rect.max.y),
+            ),
+        )
+    };
+
+    TransportBarLayout {
+        left_rect,
+        center_rect,
+        right_rect,
+        show_vu,
+        show_duration,
+        show_copy_pins,
+        show_mark_buttons,
+    }
+}
+
 fn render_transport_bar(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -635,40 +770,87 @@ fn render_transport_bar(
     has_in: bool,
     has_out: bool,
     actions: &mut UiActions,
-) {
+) -> TransportBarMetrics {
     let lang = state.lang;
     let total_rect = ui.max_rect();
 
-    // Left: Monospace SMPTE timecode HH:MM:SS:FF / HH:MM:SS:FF
     let cur_tc = EditorState::format_timecode(state.playhead_us, fps);
     let dur_tc = EditorState::format_timecode(duration_us, fps);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.label(
-            RichText::new(cur_tc)
-                .monospace()
-                .size(12.5)
-                .color(theme::TEXT_PRIMARY),
-        );
-        ui.label(
-            RichText::new(format!(" / {dur_tc}"))
+    let dur_suffix = format!(" / {dur_tc}");
+    let scale_label = scale_mode_label(lang, state.scale_mode);
+    let pin_count = state.active_project().markers.len();
+    let copy_lbl = if pin_count > 0 {
+        Some(if lang == Lang::ZhCn {
+            format!("复制{pin_count}批注")
+        } else {
+            format!("Copy {pin_count} Pins")
+        })
+    } else {
+        None
+    };
+
+    // Measure actual glyph widths so the 3 zones stay strictly non-overlapping in any language.
+    let cur_tc_w = measure_single_line_width(ui, &cur_tc, FontId::monospace(12.5)) + 2.0;
+    let dur_tc_w = measure_single_line_width(ui, &dur_suffix, FontId::monospace(12.0)) + 4.0;
+    let vu_slot_w = 66.0 + 8.0; // 66px meter + 8px gap after timecode
+    let center_w = 28.0 * 4.0 + 30.0 + 6.0 * 4.0; // 4 icon buttons + 30px play button + 4 gaps = 166px
+    let scale_w = (measure_single_line_width(ui, scale_label, FontId::proportional(11.5)) + 34.0)
+        .max(76.0);
+    let mark_buttons_w = 24.0 * 4.0 + 4.0 * 4.0; // [, ], ×, M + 4 item spacings = 112px
+    let copy_pins_w = copy_lbl.as_ref().map_or(0.0, |lbl| {
+        let text_w = measure_single_line_width(ui, lbl, FontId::proportional(10.5));
+        (text_w + ui.spacing().button_padding.x * 2.0 + 4.0).max(66.0) + 4.0
+    });
+
+    let layout = compute_transport_bar_layout(
+        total_rect,
+        cur_tc_w,
+        dur_tc_w,
+        vu_slot_w,
+        center_w,
+        scale_w,
+        mark_buttons_w,
+        copy_pins_w,
+    );
+
+    // Left: Monospace SMPTE timecode (+ balanced Live Audio VU Level Meter when room permits)
+    let mut vu_meter = None;
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(layout.left_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    left_ui.set_clip_rect(left_ui.clip_rect().intersect(layout.left_rect));
+    left_ui.spacing_mut().item_spacing.x = 2.0;
+    let cur_tc_resp = left_ui.label(
+        RichText::new(&cur_tc)
+            .monospace()
+            .size(12.5)
+            .color(theme::TEXT_PRIMARY),
+    );
+    if !layout.show_duration {
+        cur_tc_resp.on_hover_text(format!("{cur_tc}{dur_suffix}"));
+    } else {
+        left_ui.label(
+            RichText::new(&dur_suffix)
                 .monospace()
                 .size(12.0)
                 .color(theme::TEXT_MUTED),
         );
-    });
+    }
+    if layout.show_vu {
+        left_ui.add_space(6.0);
+        vu_meter = Some(paint_live_vu_meter(&mut left_ui, state));
+    }
+    let left_used = left_ui.min_rect();
 
-    // Center: Transport buttons centered horizontally across the bar
-    let center_w = 188.0;
-    let center_rect = Rect::from_center_size(
-        total_rect.center(),
-        Vec2::new(center_w, total_rect.height()),
-    );
+    // Center: Transport buttons centered horizontally across the bar (clamped to avoid overlap)
     let mut center_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(center_rect)
+            .max_rect(layout.center_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
+    center_ui.set_clip_rect(center_ui.clip_rect().intersect(layout.center_rect));
     center_ui.spacing_mut().item_spacing.x = 6.0;
 
     if transport_icon_btn(&mut center_ui, "|<", tr(lang, TextKey::PrevEdit)).clicked() {
@@ -677,7 +859,8 @@ fn render_transport_bar(
     if transport_icon_btn(&mut center_ui, "<", tr(lang, TextKey::StepBack)).clicked() {
         actions.step_frames -= 1;
     }
-    if circular_play_button(&mut center_ui, state.playing, lang).clicked() {
+    let play_resp = circular_play_button(&mut center_ui, state.playing, lang);
+    if play_resp.clicked() {
         actions.toggle_play = true;
     }
     if transport_icon_btn(&mut center_ui, ">", tr(lang, TextKey::StepForward)).clicked() {
@@ -686,37 +869,37 @@ fn render_transport_bar(
     if transport_icon_btn(&mut center_ui, ">|", tr(lang, TextKey::NextEdit)).clicked() {
         actions.jump_next_edit = true;
     }
+    let center_used = center_ui.min_rect();
 
-    // Right: In/Out, Clear I/O, Marker, ScaleMode selector
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    // Right: ScaleMode selector, Review Pin Copy, Marker, Clear I/O, In/Out
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(layout.right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right_ui.set_clip_rect(right_ui.clip_rect().intersect(layout.right_rect));
+    right_ui.spacing_mut().item_spacing.x = 4.0;
 
-        let scale_label = scale_mode_label(lang, state.scale_mode);
-        egui::ComboBox::from_id_salt("monitor_scale_mode")
-            .selected_text(RichText::new(scale_label).size(11.5))
-            .width(72.0)
-            .show_ui(ui, |ui| {
-                for mode in ScaleMode::ALL {
-                    if ui
-                        .selectable_label(state.scale_mode == mode, scale_mode_label(lang, mode))
-                        .clicked()
-                    {
-                        state.scale_mode = mode;
-                    }
+    egui::ComboBox::from_id_salt("monitor_scale_mode")
+        .selected_text(RichText::new(scale_label).size(11.5))
+        .width(72.0)
+        .show_ui(&mut right_ui, |ui| {
+            for mode in ScaleMode::ALL {
+                if ui
+                    .selectable_label(state.scale_mode == mode, scale_mode_label(lang, mode))
+                    .clicked()
+                {
+                    state.scale_mode = mode;
                 }
-            });
+            }
+        });
 
-        let pin_count = state.active_project().markers.len();
-        if pin_count > 0 {
-            let copy_lbl = if lang == Lang::ZhCn {
-                format!("复制{pin_count}批注")
-            } else {
-                format!("Copy {pin_count} Pins")
-            };
-            if ui
+    if layout.show_copy_pins {
+        if let Some(lbl) = copy_lbl {
+            if right_ui
                 .add(
                     egui::Button::new(
-                        RichText::new(copy_lbl)
+                        RichText::new(lbl)
                             .size(10.5)
                             .color(Color32::from_rgb(255, 210, 64)),
                     )
@@ -728,7 +911,7 @@ fn render_transport_bar(
                 .clicked()
             {
                 let md = EditorState::export_review_pins_markdown(state.active_project());
-                ui.ctx().copy_text(md);
+                right_ui.ctx().copy_text(md);
                 state.set_status(if lang == Lang::ZhCn {
                     format!("已复制 {pin_count} 条审片批注（Markdown），可直接粘贴给 AI 返工")
                 } else {
@@ -736,12 +919,14 @@ fn render_transport_bar(
                 });
             }
         }
+    }
 
-        if compact_mark_btn(ui, "M", false, tr(lang, TextKey::AddMarker)).clicked() {
+    if layout.show_mark_buttons {
+        if compact_mark_btn(&mut right_ui, "M", false, tr(lang, TextKey::AddMarker)).clicked() {
             actions.add_marker = true;
         }
 
-        let clear_resp = ui
+        let clear_resp = right_ui
             .add_enabled(
                 has_in || has_out,
                 egui::Button::new(RichText::new("×").size(12.0))
@@ -754,17 +939,22 @@ fn render_transport_bar(
             actions.clear_in_out = true;
         }
 
-        if compact_mark_btn(ui, "]", has_out, tr(lang, TextKey::SetOutPoint)).clicked() {
+        if compact_mark_btn(&mut right_ui, "]", has_out, tr(lang, TextKey::SetOutPoint)).clicked() {
             actions.set_out_point = true;
         }
-        if compact_mark_btn(ui, "[", has_in, tr(lang, TextKey::SetInPoint)).clicked() {
+        if compact_mark_btn(&mut right_ui, "[", has_in, tr(lang, TextKey::SetInPoint)).clicked() {
             actions.set_in_point = true;
         }
+    }
+    let right_used = right_ui.min_rect();
 
-        // Live Audio VU Level Meter (computed from active audible clip waveforms × gain × fades)
-        ui.add_space(6.0);
-        paint_live_vu_meter(ui, state);
-    });
+    TransportBarMetrics {
+        left_used,
+        center_used,
+        right_used,
+        play_btn: play_resp.rect,
+        vu_meter,
+    }
 }
 
 /// Computes instantaneous audible mix level in `[0.0, 1.2]` at `state.playhead_us` using cached
@@ -806,7 +996,7 @@ fn compute_live_audio_level(state: &EditorState) -> f32 {
     combined.clamp(0.0, 1.25)
 }
 
-fn paint_live_vu_meter(ui: &mut egui::Ui, state: &EditorState) {
+fn paint_live_vu_meter(ui: &mut egui::Ui, state: &EditorState) -> Rect {
     let level = compute_live_audio_level(state);
     let db = if level > 1e-4 {
         (20.0 * level.log10()).clamp(-60.0, 6.0)
@@ -844,6 +1034,7 @@ fn paint_live_vu_meter(ui: &mut egui::Ui, state: &EditorState) {
         format!("Live Audio Level: {db:.1} dBFS")
     };
     resp.on_hover_text(tip);
+    rect
 }
 
 fn scale_mode_label(lang: Lang, mode: ScaleMode) -> &'static str {
@@ -1505,5 +1696,144 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
                 cyan,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_model::Marker;
+
+    fn run_transport_bar_frame(
+        width: f32,
+        pin_count: usize,
+        lang: Lang,
+        scale_mode: ScaleMode,
+    ) -> TransportBarMetrics {
+        let ctx = egui::Context::default();
+        let mut proj = Project::default();
+        for i in 0..pin_count {
+            proj.markers.push(Marker {
+                id: format!("m{i}").into(),
+                time_us: (i as i64) * 1_000_000,
+                name: format!("Mark {i}"),
+                tint: Default::default(),
+            });
+        }
+        let mut state = EditorState::new();
+        state.history = project_model::ProjectHistory::new(proj);
+        state.lang = lang;
+        state.scale_mode = scale_mode;
+        let mut actions = UiActions::default();
+        let mut captured = None;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 40.0, 120.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let bar_rect = Rect::from_min_size(pos2(12.0, 10.0), vec2(width, TRANSPORT_HEIGHT));
+                    let mut child_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(bar_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    captured = Some(render_transport_bar(
+                        &mut child_ui,
+                        &mut state,
+                        FrameRate { num: 30, den: 1 },
+                        180_000_000,
+                        true,
+                        true,
+                        &mut actions,
+                    ));
+                });
+        });
+        captured.expect("transport bar should render")
+    }
+
+    #[test]
+    fn transport_bar_zones_never_overlap_across_widths_and_pin_counts() {
+        for lang in [Lang::En, Lang::ZhCn] {
+            for scale_mode in ScaleMode::ALL {
+                for pin_count in [0usize, 20usize, 999usize] {
+                    for width in [380.0_f32, 480.0, 580.0, 680.0, 740.0, 860.0, 1040.0] {
+                        let m = run_transport_bar_frame(width, pin_count, lang, scale_mode);
+                        let bar_min_x = 12.0_f32;
+                        let bar_max_x = 12.0 + width;
+                        assert!(
+                            m.left_used.min.x >= bar_min_x - 0.5,
+                            "left spilled before bar start: {:?}",
+                            m.left_used
+                        );
+                        assert!(
+                            m.right_used.max.x <= bar_max_x + 0.5,
+                            "right spilled past bar end ({bar_max_x}): {:?}",
+                            m.right_used
+                        );
+                        assert!(
+                            m.left_used.max.x <= m.center_used.min.x + 0.5,
+                            "left ({:.1}..{:.1}) overlapped center ({:.1}..{:.1}) at width={width}, pins={pin_count}, lang={lang:?}, scale={scale_mode:?}",
+                            m.left_used.min.x,
+                            m.left_used.max.x,
+                            m.center_used.min.x,
+                            m.center_used.max.x,
+                        );
+                        assert!(
+                            m.center_used.max.x <= m.right_used.min.x + 0.5,
+                            "center ({:.1}..{:.1}) overlapped right ({:.1}..{:.1}) at width={width}, pins={pin_count}, lang={lang:?}, scale={scale_mode:?}",
+                            m.center_used.min.x,
+                            m.center_used.max.x,
+                            m.right_used.min.x,
+                            m.right_used.max.x,
+                        );
+                        if let Some(vu) = m.vu_meter {
+                            assert!(
+                                !vu.intersects(m.center_used),
+                                "VU meter ({vu:?}) intersected center ({:?}) at width={width}, pins={pin_count}, lang={lang:?}",
+                                m.center_used
+                            );
+                            assert!(
+                                !vu.intersects(m.play_btn),
+                                "VU meter ({vu:?}) intersected play button ({:?}) at width={width}, pins={pin_count}, lang={lang:?}",
+                                m.play_btn
+                            );
+                            assert!(
+                                !vu.intersects(m.right_used),
+                                "VU meter ({vu:?}) intersected right ({:?}) at width={width}, pins={pin_count}, lang={lang:?}",
+                                m.right_used
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // At wide viewport widths, the circular play button stays dead-center and VU meter is shown.
+        let wide = run_transport_bar_frame(1040.0, 20, Lang::En, ScaleMode::Auto);
+        let bar_center_x = 12.0 + 1040.0 * 0.5;
+        assert!(
+            (wide.play_btn.center().x - bar_center_x).abs() <= 1.0,
+            "play button center {:.1} drifted from bar center {:.1}",
+            wide.play_btn.center().x,
+            bar_center_x
+        );
+        assert!(
+            wide.vu_meter.is_some(),
+            "VU meter should be visible on wide transport bar"
+        );
+
+        // At typical 740px monitor bar width with 20 pins, VU meter also fits cleanly without overlap.
+        let typical = run_transport_bar_frame(740.0, 20, Lang::En, ScaleMode::Auto);
+        assert!(
+            typical.vu_meter.is_some(),
+            "VU meter should still fit at typical 740px bar width with 20 pins"
+        );
+
+        // Extreme narrow widths must never panic or produce inverted rects.
+        let tiny = run_transport_bar_frame(240.0, 20, Lang::ZhCn, ScaleMode::Half);
+        assert!(tiny.left_used.width() >= 0.0 && tiny.center_used.width() >= 0.0 && tiny.right_used.width() >= 0.0);
     }
 }
