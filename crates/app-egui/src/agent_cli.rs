@@ -24,8 +24,8 @@ use project_model::{
 };
 use serde_json::{Value, json};
 use speech_engine::{
-    AsrBackendKind, PublishPlatform, all_plugins, default_plugins_dir, detect_asr_backend,
-    models_dir, sync_publish_plugin_bundle,
+    AsrBackendKind, PublishManifest, PublishPlatform, all_plugins, default_plugins_dir,
+    detect_asr_backend, models_dir, sync_publish_plugin_bundle,
 };
 use timeline_engine::{
     ProjectExportConfig, SmartExportReport, apply_self_critique_fixes,
@@ -1672,26 +1672,6 @@ fn parse_publish_platforms_csv(raw: Option<&str>) -> Result<Vec<PublishPlatform>
     Ok(out)
 }
 
-fn parse_publish_platform_names_csv(raw: Option<&str>) -> Vec<String> {
-    let Some(csv) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for token in csv.split(',') {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let key = PublishPlatform::parse_key(trimmed)
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_else(|| trimmed.to_string());
-        if !out.contains(&key) {
-            out.push(key);
-        }
-    }
-    out
-}
-
 /// Runs `colliecut publish-kit <INPUT> ...`: derives multi-aspect covers, generates/merges
 /// `publish.json` + `publish_summary.md`, and runs compliance linting.
 pub fn run_publish_kit(
@@ -1704,9 +1684,9 @@ pub fn run_publish_kit(
     cover_anchor: &str,
 ) -> Result<Value, String> {
     if let Some(sec) = cover_at
-        && sec < 0.0
+        && (!sec.is_finite() || sec < 0.0)
     {
-        return Err("--cover-at must be non-negative".to_string());
+        return Err("--cover-at must be a finite non-negative number".to_string());
     }
     let anchor = CoverCropAnchor::parse_key(cover_anchor).ok_or_else(|| {
         format!("invalid --cover-anchor '{cover_anchor}' (expected smart, top, or center)")
@@ -1743,7 +1723,10 @@ pub fn run_publish(
     chrome_profile: Option<&str>,
     skip_check: bool,
 ) -> Result<Value, String> {
-    let platforms = parse_publish_platform_names_csv(platforms_csv);
+    let platforms: Vec<String> = parse_publish_platforms_csv(platforms_csv)?
+        .into_iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
     execute_publish(&ExecutePublishOptions {
         manifest_path: publish_json.to_path_buf(),
         plugin_id: plugin
@@ -1760,13 +1743,43 @@ pub fn run_publish(
     })
 }
 
-/// GUI export hook helper: if `<export_dir>/publish/publish.json` exists, invokes
-/// `execute_publish` directly; otherwise runs `prepare_publish_kit` with default copy first
-/// and then calls `execute_publish`.
-pub fn publish_exported_video(
+fn manifest_needs_refresh(
+    existing_manifest_path: &Path,
+    existing: &PublishManifest,
+    video_path: &Path,
+) -> bool {
+    let current_canon =
+        std::fs::canonicalize(video_path).unwrap_or_else(|_| video_path.to_path_buf());
+    let manifest_video = Path::new(&existing.video.path);
+    let manifest_canon =
+        std::fs::canonicalize(manifest_video).unwrap_or_else(|_| manifest_video.to_path_buf());
+    if current_canon != manifest_canon {
+        return true;
+    }
+    let Ok(video_meta) = std::fs::metadata(video_path) else {
+        return true;
+    };
+    if video_meta.len() != existing.video.size_bytes {
+        return true;
+    }
+    if let (Ok(video_mtime), Ok(manifest_mtime)) = (
+        video_meta.modified(),
+        std::fs::metadata(existing_manifest_path).and_then(|m| m.modified()),
+    ) && video_mtime > manifest_mtime
+    {
+        return true;
+    }
+    false
+}
+
+/// Ensures `<export_dir>/publish/publish.json` is up to date for `video_path`.
+/// If `publish.json` is missing or stale (different exported video path, changed size, or newer
+/// MP4 mtime), refreshes `video`, `covers`, and `compliance` via `prepare_publish_kit` with
+/// `overwrite: false` while preserving existing `platforms` selection and authored copy.
+fn ensure_exported_video_manifest(
     video_path: &Path,
     project_path: Option<&Path>,
-) -> Result<Value, String> {
+) -> Result<PathBuf, String> {
     let export_dir = video_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1774,23 +1787,45 @@ pub fn publish_exported_video(
     let publish_dir = export_dir.join("publish");
     let existing_manifest = publish_dir.join("publish.json");
 
-    let manifest_path = if existing_manifest.is_file() {
-        existing_manifest
-    } else {
-        let input_path = project_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| video_path.to_path_buf());
-        let kit = prepare_publish_kit(&PreparePublishKitOptions {
-            input_path,
-            video_path: Some(video_path.to_path_buf()),
-            out_dir: Some(publish_dir),
-            platforms: Vec::new(),
-            overwrite: false,
-            cover_at_sec: None,
-            cover_crop_anchor: CoverCropAnchor::Smart,
-        })?;
-        kit.manifest_path
-    };
+    let mut preserved_platforms = Vec::new();
+    if existing_manifest.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&existing_manifest)
+        && let Ok(parsed) = serde_json::from_str::<PublishManifest>(&raw)
+    {
+        if !manifest_needs_refresh(&existing_manifest, &parsed, video_path) {
+            return Ok(existing_manifest);
+        }
+        preserved_platforms = parsed
+            .platforms
+            .keys()
+            .filter_map(|k| PublishPlatform::parse_key(k))
+            .collect();
+    }
+
+    let input_path = project_path
+        .filter(|p| p.exists())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| video_path.to_path_buf());
+    let kit = prepare_publish_kit(&PreparePublishKitOptions {
+        input_path,
+        video_path: Some(video_path.to_path_buf()),
+        out_dir: Some(publish_dir),
+        platforms: preserved_platforms,
+        overwrite: false,
+        cover_at_sec: None,
+        cover_crop_anchor: CoverCropAnchor::Smart,
+    })?;
+    Ok(kit.manifest_path)
+}
+
+/// GUI export hook helper: ensures `<export_dir>/publish/publish.json` is fresh for
+/// `video_path` (refreshing video/covers/compliance losslessly after re-export while keeping
+/// authored copy and platform selection), then calls `execute_publish`.
+pub fn publish_exported_video(
+    video_path: &Path,
+    project_path: Option<&Path>,
+) -> Result<Value, String> {
+    let manifest_path = ensure_exported_video_manifest(video_path, project_path)?;
 
     execute_publish(&ExecutePublishOptions {
         manifest_path,
@@ -2645,8 +2680,109 @@ mod tests {
             .expect_err("negative cover_at should fail");
         assert!(err_neg.contains("--cover-at"));
 
+        let err_nan = run_publish_kit(dummy, None, None, None, false, Some(f64::NAN), "smart")
+            .expect_err("NaN cover_at should fail");
+        assert!(err_nan.contains("--cover-at"));
+
+        let err_inf = run_publish_kit(dummy, None, None, None, false, Some(f64::INFINITY), "smart")
+            .expect_err("infinite cover_at should fail");
+        assert!(err_inf.contains("--cover-at"));
+
         let err_plat = run_publish_kit(dummy, None, None, Some("douyin,tiktok"), false, None, "smart")
             .expect_err("unknown platform should fail");
         assert!(err_plat.contains("unknown platform 'tiktok'"));
+
+        let err_pub_typo = run_publish(dummy, None, Some("duoyin"), None, false)
+            .expect_err("unknown platform in `colliecut publish` should fail");
+        assert!(err_pub_typo.contains("unknown platform 'duoyin'"));
+    }
+
+    #[test]
+    fn ensure_exported_video_manifest_refreshes_reexported_v2_while_preserving_copy() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_reexport_refresh_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_mp4 = |path: &Path, color: &str| {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:s=360x640:r=15:d=0.6"),
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(path)
+                .status()
+                .expect("spawn ffmpeg");
+            assert!(status.success(), "ffmpeg failed for {}", path.display());
+        };
+
+        let v1_path = dir.join("v1.mp4");
+        make_mp4(&v1_path, "#204080");
+
+        // Initial publish kit with only douyin + xiaohongshu selected
+        let initial = prepare_publish_kit(&PreparePublishKitOptions {
+            input_path: v1_path.clone(),
+            video_path: Some(v1_path.clone()),
+            out_dir: Some(dir.join("publish")),
+            platforms: vec![PublishPlatform::Douyin, PublishPlatform::Xiaohongshu],
+            overwrite: true,
+            cover_at_sec: Some(0.1),
+            cover_crop_anchor: CoverCropAnchor::Smart,
+        })
+        .expect("initial prepare_publish_kit");
+
+        // Simulate user editing authored copy & disabling xiaohongshu
+        let mut authored: PublishManifest =
+            serde_json::from_str(&std::fs::read_to_string(&initial.manifest_path).unwrap())
+                .unwrap();
+        authored.platforms.get_mut("douyin").unwrap().title = "手工精修抖音标题".to_string();
+        authored.platforms.get_mut("douyin").unwrap().description = "保留的原创文案".to_string();
+        authored.platforms.get_mut("xiaohongshu").unwrap().enabled = false;
+        std::fs::write(
+            &initial.manifest_path,
+            serde_json::to_string_pretty(&authored).unwrap(),
+        )
+        .unwrap();
+
+        // Re-export v2.mp4 into the same folder, with a nonexistent project_path
+        let v2_path = dir.join("v2.mp4");
+        make_mp4(&v2_path, "#803020");
+        let missing_project = dir.join("deleted_project.ccut.json");
+
+        let refreshed_path = ensure_exported_video_manifest(&v2_path, Some(&missing_project))
+            .expect("ensure_exported_video_manifest should refresh for v2.mp4");
+        assert_eq!(refreshed_path, initial.manifest_path);
+
+        let refreshed: PublishManifest =
+            serde_json::from_str(&std::fs::read_to_string(&refreshed_path).unwrap()).unwrap();
+        let canon_v2 = std::fs::canonicalize(&v2_path).unwrap();
+        assert_eq!(PathBuf::from(&refreshed.video.path), canon_v2);
+        assert_eq!(
+            refreshed.video.size_bytes,
+            std::fs::metadata(&v2_path).unwrap().len()
+        );
+        assert_eq!(refreshed.platforms["douyin"].title, "手工精修抖音标题");
+        assert_eq!(refreshed.platforms["douyin"].description, "保留的原创文案");
+        assert!(!refreshed.platforms["xiaohongshu"].enabled);
+        assert_eq!(
+            refreshed.platforms.len(),
+            2,
+            "existing platform selection must be preserved without re-adding unselected platforms"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

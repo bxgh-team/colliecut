@@ -30,7 +30,8 @@ pub use plugins::{
 pub use publish::{
     PUBLISH_SCHEMA_VERSION, PlatformPublishSpec, PublishCompliance, PublishManifest,
     PublishPlatform, PublishVideoInfo, default_platform_spec, lint_publish_manifest,
-    load_custom_blocklist, merge_publish_manifest, render_publish_summary_md,
+    lint_publish_manifest_for_platforms, load_custom_blocklist, merge_publish_manifest,
+    render_publish_summary_md,
 };
 use thiserror::Error;
 pub use tts::{

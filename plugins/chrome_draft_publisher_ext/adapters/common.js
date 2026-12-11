@@ -364,7 +364,7 @@
         if (msg.type === "FILE_CHUNK") {
           try {
             const bytes = base64ToUint8Array(msg.base64 || "");
-            parts.push(bytes);
+            parts.push(new Blob([bytes]));
             receivedBytes += bytes.byteLength;
             if (typeof opts.onProgress === "function") {
               const percent = totalBytes > 0 ? Math.min(99, (receivedBytes / totalBytes) * 100) : 50;

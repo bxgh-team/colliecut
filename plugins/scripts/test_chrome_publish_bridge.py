@@ -368,6 +368,17 @@ class TestBridgeServerEndpoints(unittest.TestCase):
             "草稿已就绪，请人工确认发布",
         )
 
+    def test_launch_handles_null_numeric_video_fields(self) -> None:
+        self.state.manifest["video"]["duration_sec"] = None
+        self.state.manifest["video"]["size_bytes"] = None
+        self.state.manifest["video"]["width"] = None
+        self.state.manifest["video"]["height"] = None
+        status, _, html_bytes = _http_request(f"{self.base_url}/launch?token={self.token}")
+        self.assertEqual(status, 200)
+        html_text = html_bytes.decode("utf-8")
+        self.assertIn("0.0s", html_text)
+        self.assertIn("?×?", html_text)
+
 
 class TestLauncherAndLifecycle(unittest.TestCase):
     def setUp(self) -> None:
@@ -875,6 +886,71 @@ class TestChromeCommandBuilderAndManifest(unittest.TestCase):
                 "{{chrome_profile}}",
             ],
         )
+
+    def test_render_launch_html_handles_null_numeric_fields_and_script_escaping(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="colliecut_launch_null_") as tmp_str:
+            root = Path(tmp_str)
+            missing_video = root / "missing.mp4"
+            manifest = {
+                "schema_version": "1.0",
+                "title": "Null Fields </script><img onerror=1>",
+                "project_dir": str(root),
+                "video": {
+                    "path": str(missing_video),
+                    "width": None,
+                    "height": None,
+                    "duration_sec": None,
+                    "size_bytes": None,
+                },
+                "covers": {},
+                "platforms": {
+                    "douyin": {
+                        "enabled": True,
+                        "title": "测试标题",
+                        "description": "测试简介",
+                        "tags": [],
+                        "cover_ratio": "9:16",
+                    }
+                },
+            }
+            state = bridge.BridgeState(
+                manifest_path=root / "publish.json",
+                manifest=manifest,
+                platforms_queued=["douyin"],
+                video_path=missing_video,
+                canonical_covers={},
+                cover_lookup={},
+                token="tok123",
+                port=43210,
+                idle_timeout=60.0,
+                extension_dir=root / "ext",
+            )
+            rendered = bridge.render_launch_html(state)
+            self.assertIn("0.0s", rendered)
+            self.assertIn("0.0 MB", rendered)
+            self.assertIn("?×?", rendered)
+
+            escaped_json = bridge._safe_json_for_script({"x": "</script><!--"})
+            self.assertNotIn("<", escaped_json)
+            self.assertIn("\\u003c/script>", escaped_json)
+            self.assertEqual(json.loads(escaped_json), {"x": "</script><!--"})
+
+    def test_cors_origin_fullmatch_rejects_spoofed_prefixes(self) -> None:
+        self.assertTrue(bridge._is_allowed_cors_origin("http://127.0.0.1"))
+        self.assertTrue(bridge._is_allowed_cors_origin("http://127.0.0.1:43210"))
+        self.assertTrue(
+            bridge._is_allowed_cors_origin("chrome-extension://abcdefghijklmnopabcdefghijklmnop")
+        )
+        self.assertFalse(bridge._is_allowed_cors_origin("http://127.0.0.1:8080.evil.com"))
+        self.assertFalse(bridge._is_allowed_cors_origin("http://127.0.0.1.evil.com"))
+        self.assertFalse(bridge._is_allowed_cors_origin("chrome-extension://not32chars"))
+        self.assertFalse(
+            bridge._is_allowed_cors_origin(
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/extra"
+            )
+        )
+        self.assertFalse(bridge._is_allowed_cors_origin("https://evil.example.com"))
+        self.assertFalse(bridge._is_allowed_cors_origin(None))
 
 
 if __name__ == "__main__":

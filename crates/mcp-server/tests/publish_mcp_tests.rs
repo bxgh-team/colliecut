@@ -303,3 +303,111 @@ fn publish_video_blocks_forbidden_short_drama_token_and_persists_manifest() {
     assert!(!updated.compliance.passed);
     assert!(updated.compliance.errors.iter().any(|e| e.contains("卷一")));
 }
+
+#[test]
+fn publish_video_rejects_unknown_platforms_before_writing_and_supports_skip_check() {
+    let dir = TempDirGuard::new("publish_unknown_and_skip");
+    let video_path = dir.path.join("clip_MV.mp4");
+    fs::write(&video_path, b"dummy mp4").unwrap();
+
+    let covers_dir = dir.path.join("publish").join("covers");
+    fs::create_dir_all(&covers_dir).unwrap();
+    let c9 = covers_dir.join("cover_9x16.jpg");
+    let c3 = covers_dir.join("cover_3x4.jpg");
+    let c16 = covers_dir.join("cover_16x9.jpg");
+    fs::write(&c9, b"jpg").unwrap();
+    fs::write(&c3, b"jpg").unwrap();
+    fs::write(&c16, b"jpg").unwrap();
+
+    let mut covers = BTreeMap::new();
+    covers.insert("9:16".to_string(), c9.to_string_lossy().into_owned());
+    covers.insert("3:4".to_string(), c3.to_string_lossy().into_owned());
+    covers.insert("16:9".to_string(), c16.to_string_lossy().into_owned());
+
+    let mut platforms = BTreeMap::new();
+    for &p in PublishPlatform::all() {
+        platforms.insert(
+            p.as_str().to_string(),
+            default_platform_spec(p, "晚风里的歌", "正常文案", false),
+        );
+    }
+
+    let manifest = PublishManifest {
+        schema_version: PUBLISH_SCHEMA_VERSION.to_string(),
+        title: "晚风里的歌".to_string(),
+        project_dir: dir.path.to_string_lossy().into_owned(),
+        video: PublishVideoInfo {
+            path: video_path.to_string_lossy().into_owned(),
+            width: 1080,
+            height: 1920,
+            duration_sec: 45.0,
+            size_bytes: 9,
+        },
+        covers,
+        compliance: PublishCompliance {
+            passed: true,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        },
+        platforms,
+    };
+    let manifest_path = dir.path.join("publish").join("publish.json");
+    let original_json = serde_json::to_string_pretty(&manifest).unwrap();
+    fs::write(&manifest_path, &original_json).unwrap();
+
+    let host = SharedProjectHost::in_memory(Project::new("PublishUnknownSkip")).unwrap();
+
+    // 1. Unknown platform typos ("duoyin", "xhs") must be rejected before modifying publish.json
+    for typo in ["duoyin", "xhs"] {
+        let res = execute_tool(
+            &host,
+            None,
+            "publish_video",
+            &json!({
+                "manifest_path": manifest_path.to_string_lossy(),
+                "platforms": [typo],
+                "platform_overrides": {
+                    "douyin": { "title": "不应被写入" }
+                }
+            }),
+        );
+        let err = error_text(&res);
+        assert!(
+            err.contains("unknown platform") && err.contains(typo),
+            "expected invalid-arg error for typo '{typo}', got: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            original_json,
+            "publish.json must remain untouched after rejecting unknown platform '{typo}'"
+        );
+    }
+
+    // 2. skip_check: true bypasses compliance failure and proceeds to plugin dispatch
+    let skip_res = execute_tool(
+        &host,
+        None,
+        "publish_video",
+        &json!({
+            "manifest_path": manifest_path.to_string_lossy(),
+            "plugin_id": "nonexistent_skip_check_probe_plugin",
+            "platforms": ["douyin"],
+            "skip_check": true,
+            "platform_overrides": {
+                "douyin": { "title": "第一幕 跳过预检测试" }
+            }
+        }),
+    );
+    let skip_err = error_text(&skip_res);
+    assert!(
+        skip_err.contains("nonexistent_skip_check_probe_plugin")
+            && !skip_err.contains("publish compliance check failed"),
+        "expected skip_check=true to bypass compliance block and reach plugin lookup, got: {skip_err}"
+    );
+
+    // Compliance result must still be persisted in publish.json even when skip_check=true
+    let updated: PublishManifest =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert!(!updated.compliance.passed);
+    assert!(updated.compliance.errors.iter().any(|e| e.contains("第一幕")));
+}

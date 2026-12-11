@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use speech_engine::publish::{
     PUBLISH_SCHEMA_VERSION, PlatformPublishSpec, PublishCompliance, PublishManifest,
     PublishPlatform, PublishVideoInfo, default_platform_spec, lint_publish_manifest,
-    load_custom_blocklist, merge_publish_manifest, render_publish_summary_md,
+    lint_publish_manifest_for_platforms, load_custom_blocklist, merge_publish_manifest,
+    render_publish_summary_md,
 };
 use speech_engine::run_publish_plugin;
 
@@ -320,8 +321,70 @@ pub fn execute_publish(opts: &ExecutePublishOptions) -> Result<Value, String> {
         )
     })?;
 
+    // Validate explicitly requested platforms BEFORE applying overrides or writing publish.json.
+    let requested_platforms: Vec<String> = if opts.platforms.is_empty() {
+        Vec::new()
+    } else {
+        let mut normalized = Vec::with_capacity(opts.platforms.len());
+        for raw_plat in &opts.platforms {
+            let trimmed = raw_plat.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = if let Some(known) = PublishPlatform::parse_key(trimmed) {
+                known.as_str().to_string()
+            } else if let Some(existing_key) = manifest
+                .platforms
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(trimmed))
+            {
+                existing_key.clone()
+            } else {
+                return Err(format!(
+                    "unknown platform '{trimmed}' (expected one of: douyin, xiaohongshu, weixin_channels, bilibili)"
+                ));
+            };
+            if !normalized.contains(&key) {
+                normalized.push(key);
+            }
+        }
+        if normalized.is_empty() {
+            return Err(
+                "platforms argument contained no valid platform names (expected one of: douyin, xiaohongshu, weixin_channels, bilibili)"
+                    .to_string(),
+            );
+        }
+        normalized
+    };
+
     if let Some(ref overrides) = opts.platform_overrides {
         apply_platform_overrides(&mut manifest, overrides)?;
+    }
+
+    let target_platforms: Vec<String> = if !requested_platforms.is_empty() {
+        for plat in &requested_platforms {
+            if !manifest.platforms.contains_key(plat) {
+                return Err(format!(
+                    "requested platform '{plat}' is not configured in '{}'",
+                    opts.manifest_path.display()
+                ));
+            }
+        }
+        requested_platforms
+    } else {
+        manifest
+            .platforms
+            .iter()
+            .filter(|(_, spec)| spec.enabled)
+            .map(|(k, _)| k.clone())
+            .collect()
+    };
+
+    if target_platforms.is_empty() {
+        return Err(format!(
+            "no target platforms enabled or specified in '{}'; enable at least one platform or pass explicit platforms",
+            opts.manifest_path.display()
+        ));
     }
 
     let project_dir = Path::new(&manifest.project_dir);
@@ -333,7 +396,12 @@ pub fn execute_publish(opts: &ExecutePublishOptions) -> Result<Value, String> {
     };
 
     let extra_blocklist = load_custom_blocklist(None);
-    let compliance = lint_publish_manifest(&mut manifest, srt_text.as_deref(), &extra_blocklist);
+    let compliance = lint_publish_manifest_for_platforms(
+        &mut manifest,
+        srt_text.as_deref(),
+        &extra_blocklist,
+        &target_platforms,
+    );
 
     let summary_path = opts.manifest_path.with_file_name("publish_summary.md");
     persist_manifest_and_summary(&manifest, &opts.manifest_path, &summary_path)?;
@@ -346,20 +414,12 @@ pub fn execute_publish(opts: &ExecutePublishOptions) -> Result<Value, String> {
         ));
     }
 
-    let target_platforms: Vec<String> = if !opts.platforms.is_empty() {
-        opts.platforms.clone()
-    } else {
-        manifest
-            .platforms
-            .iter()
-            .filter(|(_, spec)| spec.enabled)
-            .map(|(k, _)| k.clone())
-            .collect()
-    };
+    let canonical_manifest_path =
+        fs::canonicalize(&opts.manifest_path).unwrap_or_else(|_| opts.manifest_path.clone());
 
     let report = run_publish_plugin(
         opts.plugin_id.as_deref(),
-        &opts.manifest_path,
+        &canonical_manifest_path,
         &target_platforms,
         opts.chrome_profile.as_deref(),
     )
@@ -2088,6 +2148,117 @@ mod tests {
             px[1] > 180 && px[0] < 80,
             "expected green V2 frame covering t=1.0s, got {:?}",
             px
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_publish_fails_fast_on_empty_targets_unknown_platform_and_disabled_invalid_target() {
+        let dir = unique_temp_dir("exec_target_guards");
+        let video_path = dir.join("demo_MV.mp4");
+        fs::write(&video_path, b"dummy mp4").unwrap();
+
+        let covers_dir = dir.join("publish").join("covers");
+        fs::create_dir_all(&covers_dir).unwrap();
+        let c9 = covers_dir.join("cover_9x16.jpg");
+        let c3 = covers_dir.join("cover_3x4.jpg");
+        let c16 = covers_dir.join("cover_16x9.jpg");
+        fs::write(&c9, b"jpg").unwrap();
+        fs::write(&c3, b"jpg").unwrap();
+        fs::write(&c16, b"jpg").unwrap();
+
+        let mut covers = BTreeMap::new();
+        covers.insert("9:16".to_string(), c9.to_string_lossy().into_owned());
+        covers.insert("3:4".to_string(), c3.to_string_lossy().into_owned());
+        covers.insert("16:9".to_string(), c16.to_string_lossy().into_owned());
+
+        // All platforms disabled; xiaohongshu has an over-length title (> 20 chars)
+        let mut platforms = BTreeMap::new();
+        for &p in PublishPlatform::all() {
+            let mut spec = default_platform_spec(p, "晚风里的歌", "正常简介", false);
+            spec.enabled = false;
+            if p == PublishPlatform::Xiaohongshu {
+                spec.title = "超".repeat(25);
+            }
+            platforms.insert(p.as_str().to_string(), spec);
+        }
+
+        let manifest = PublishManifest {
+            schema_version: PUBLISH_SCHEMA_VERSION.to_string(),
+            title: "晚风里的歌".to_string(),
+            project_dir: dir.to_string_lossy().into_owned(),
+            video: PublishVideoInfo {
+                path: video_path.to_string_lossy().into_owned(),
+                width: 1080,
+                height: 1920,
+                duration_sec: 120.0,
+                size_bytes: 9,
+            },
+            covers,
+            compliance: PublishCompliance {
+                passed: true,
+                errors: Vec::new(),
+                warnings: Vec::new(),
+            },
+            platforms,
+        };
+        let manifest_path = dir.join("publish").join("publish.json");
+        let original_json = serde_json::to_string_pretty(&manifest).unwrap();
+        fs::write(&manifest_path, &original_json).unwrap();
+
+        // 1. Unknown platform typo ("duoyin") must fail BEFORE mutating publish.json
+        let mut overrides = BTreeMap::new();
+        overrides.insert("douyin".to_string(), serde_json::json!({ "title": "不应被写入" }));
+        let err_typo = execute_publish(&ExecutePublishOptions {
+            manifest_path: manifest_path.clone(),
+            plugin_id: Some("must-never-run".to_string()),
+            platforms: vec!["duoyin".to_string()],
+            platform_overrides: Some(overrides),
+            chrome_profile: None,
+            skip_check: false,
+        })
+        .expect_err("unknown platform typo must fail");
+        assert!(
+            err_typo.contains("unknown platform 'duoyin'"),
+            "unexpected typo error: {err_typo}"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            original_json,
+            "publish.json must remain untouched when unknown platform is rejected"
+        );
+
+        // 2. Empty target_platforms (all disabled and no explicit platforms) must fail fast
+        let err_empty = execute_publish(&ExecutePublishOptions {
+            manifest_path: manifest_path.clone(),
+            plugin_id: Some("must-never-run".to_string()),
+            platforms: Vec::new(),
+            platform_overrides: None,
+            chrome_profile: None,
+            skip_check: false,
+        })
+        .expect_err("empty target_platforms must fail fast");
+        assert!(
+            err_empty.contains("no target platforms") && !err_empty.contains("must-never-run"),
+            "expected empty target_platforms fail-fast, got: {err_empty}"
+        );
+
+        // 3. Targeting disabled xiaohongshu with invalid >20-char title must fail compliance
+        let err_disabled = execute_publish(&ExecutePublishOptions {
+            manifest_path: manifest_path.clone(),
+            plugin_id: Some("must-never-run".to_string()),
+            platforms: vec!["xiaohongshu".to_string()],
+            platform_overrides: None,
+            chrome_profile: None,
+            skip_check: false,
+        })
+        .expect_err("targeting disabled platform with invalid copy must fail compliance");
+        assert!(
+            err_disabled.contains("xiaohongshu")
+                && err_disabled.contains("20")
+                && !err_disabled.contains("must-never-run"),
+            "expected compliance rejection for targeted disabled platform, got: {err_disabled}"
         );
 
         let _ = fs::remove_dir_all(&dir);

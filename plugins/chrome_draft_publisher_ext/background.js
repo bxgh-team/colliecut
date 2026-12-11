@@ -230,22 +230,31 @@ async function runSequentialPlatformQueue(session) {
     const studioUrl = PLATFORM_STUDIO_URLS[platform];
     if (!studioUrl) {
       await postBridgeStatus(
-        session,
+        active,
         platform,
         "failed",
         ["未识别的平台标识"],
         `不支持的平台: ${platform}`
       );
+      const afterUnsupported = await loadSession();
+      if (!afterUnsupported || afterUnsupported.sessionId !== session.sessionId) {
+        return;
+      }
       continue;
     }
 
     await postBridgeStatus(
-      session,
+      active,
       platform,
       "opening",
       ["正在打开创作者后台标签页"],
       `准备打开 ${platform} 创作后台`
     );
+
+    const beforeCreate = await loadSession();
+    if (!beforeCreate || beforeCreate.sessionId !== session.sessionId) {
+      return;
+    }
 
     let tab = null;
     try {
@@ -254,17 +263,28 @@ async function runSequentialPlatformQueue(session) {
         active: i === 0,
       });
     } catch (err) {
+      const onErrSession = await loadSession();
+      if (!onErrSession || onErrSession.sessionId !== session.sessionId) {
+        return;
+      }
       await postBridgeStatus(
-        session,
+        onErrSession,
         platform,
         "failed",
         ["打开标签页失败"],
         err instanceof Error ? err.message : String(err)
       );
+      const afterErr = await loadSession();
+      if (!afterErr || afterErr.sessionId !== session.sessionId) {
+        return;
+      }
       continue;
     }
 
-    const latest = (await loadSession()) || session;
+    const latest = await loadSession();
+    if (!latest || latest.sessionId !== session.sessionId) {
+      return;
+    }
     latest.tabMap = latest.tabMap || {};
     latest.platformTabs = latest.platformTabs || {};
     latest.tabMap[String(tab.id)] = {
@@ -275,16 +295,26 @@ async function runSequentialPlatformQueue(session) {
     latest.platformTabs[platform] = tab.id;
     await saveSession(latest);
 
+    const afterSave = await loadSession();
+    if (!afterSave || afterSave.sessionId !== session.sessionId) {
+      return;
+    }
+
     if (PHASE1_ADAPTER_PLATFORMS.has(platform)) {
-      await waitForVideoAckOrTimeout(latest.sessionId, platform, VIDEO_ACK_TIMEOUT_MS);
+      await waitForVideoAckOrTimeout(afterSave.sessionId, platform, VIDEO_ACK_TIMEOUT_MS);
     } else {
       await postBridgeStatus(
-        latest,
+        afterSave,
         platform,
         "partial_fallback",
         ["已打开平台创作页（Phase 1 暂未内置该平台自动预填适配器）"],
         "请使用发布控制台的一键复制按钮完成标题、正文与封面填写"
       );
+    }
+
+    const afterPlatform = await loadSession();
+    if (!afterPlatform || afterPlatform.sessionId !== session.sessionId) {
+      return;
     }
 
     if (i < queued.length - 1) {
@@ -714,6 +744,9 @@ function attachFileStreamPort(port) {
           const slice = takeExactBytes(pendingChunks, pendingBytes);
           pendingBytes = 0;
           totalSent += slice.byteLength;
+          if (msg.kind === "video" && totalSent > MAX_AUTO_INJECT_BYTES) {
+            throw new Error("FILE_TOO_LARGE");
+          }
           const ackPromise = waitForChunkAck();
           port.postMessage({
             type: "FILE_CHUNK",
@@ -727,9 +760,15 @@ function attachFileStreamPort(port) {
         }
       } else {
         const allBytes = new Uint8Array(await resp.arrayBuffer());
+        if (msg.kind === "video" && allBytes.byteLength > MAX_AUTO_INJECT_BYTES) {
+          throw new Error("FILE_TOO_LARGE");
+        }
         for (let offset = 0; offset < allBytes.length && !disconnected; offset += STREAM_CHUNK_BYTES) {
           const slice = allBytes.subarray(offset, offset + STREAM_CHUNK_BYTES);
           totalSent += slice.byteLength;
+          if (msg.kind === "video" && totalSent > MAX_AUTO_INJECT_BYTES) {
+            throw new Error("FILE_TOO_LARGE");
+          }
           const ackPromise = waitForChunkAck();
           port.postMessage({
             type: "FILE_CHUNK",

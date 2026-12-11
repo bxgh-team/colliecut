@@ -395,6 +395,45 @@ class ChromeExtensionIntegrityTests(unittest.TestCase):
             "hud.js must restore downloadCoverBtn.textContent before flashButton on success path",
         )
 
+        # 5. runSequentialPlatformQueue must never fall back to `|| session` or resurrect cleared sessions
+        queue_match = re.search(
+            r"async function runSequentialPlatformQueue\(session\)\s*\{.*?\n\}",
+            bg_src,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(queue_match, "runSequentialPlatformQueue not found in background.js")
+        queue_body = queue_match.group(0)
+        self.assertNotIn("|| session", queue_body)
+        self.assertNotRegex(queue_body, r"postBridgeStatus\s*\(\s*session\b")
+        self.assertGreaterEqual(
+            queue_body.count("sessionId !== session.sessionId"),
+            5,
+            "runSequentialPlatformQueue must re-verify sessionId after every await",
+        )
+
+        # 6. Extension hygiene invariants (memory-safe Blob chunks, HUD multiline warning, /auth pattern)
+        common_src = (EXT_DIR / "adapters" / "common.js").read_text(encoding="utf-8")
+        self.assertIn("parts.push(new Blob([bytes]))", common_src)
+        self.assertIn("white-space: pre-line;", hud_css)
+        xhs_login_match = re.search(
+            r"const LOGIN_PATTERNS\s*=\s*\[.*?\];", xhs_src, flags=re.DOTALL
+        )
+        self.assertIsNotNone(xhs_login_match, "LOGIN_PATTERNS not found in xiaohongshu.js")
+        self.assertIn('"/auth"', xhs_login_match.group(0))
+        self.assertNotIn('"auth"', xhs_login_match.group(0))
+        self.assertGreaterEqual(
+            bg_src.count('throw new Error("FILE_TOO_LARGE")'),
+            3,
+            "attachFileStreamPort must enforce MAX_AUTO_INJECT_BYTES on streaming, trailing, and arrayBuffer chunks",
+        )
+
+        # 7. Windows Inno Setup installer must bundle plugins/
+        iss_path = REPO_ROOT / "packaging" / "windows" / "colliecut.iss"
+        if iss_path.is_file():
+            iss_text = iss_path.read_text(encoding="utf-8")
+            self.assertIn(r'Source: "{#StageDir}\plugins\*"', iss_text)
+            self.assertIn(r'DestDir: "{app}\plugins"', iss_text)
+
     def test_setup_publish_end_to_end_syncs_extension_bundle(self) -> None:
         """Runs `colliecut --setup-publish` with COLLIECUT_PLUGINS_DIR pointed at a temp dir
         and verifies the real chrome_draft_publisher bundle + extension are synced cleanly.

@@ -1954,11 +1954,11 @@ pub(super) fn tool_prepare_publish_kit(
     let overwrite = opt_bool(args, "overwrite")?.unwrap_or(false);
     let cover_at_sec = opt_f64(args, "cover_at_sec")?;
     if let Some(sec) = cover_at_sec
-        && sec < 0.0
+        && (!sec.is_finite() || sec < 0.0)
     {
         return Err(McpToolError::InvalidArg {
             name: "cover_at_sec",
-            message: "must be non-negative".to_string(),
+            message: "must be a finite non-negative number".to_string(),
         });
     }
 
@@ -2020,9 +2020,14 @@ pub(super) fn tool_publish_video(args: &Value) -> Result<ToolResult, McpToolErro
                 if trimmed.is_empty() {
                     continue;
                 }
-                let key = PublishPlatform::parse_key(trimmed)
-                    .map(|p| p.as_str().to_string())
-                    .unwrap_or_else(|| trimmed.to_string());
+                let platform =
+                    PublishPlatform::parse_key(trimmed).ok_or_else(|| McpToolError::InvalidArg {
+                        name: "platforms",
+                        message: format!(
+                            "unknown platform '{trimmed}'; expected one of 'douyin', 'xiaohongshu', 'weixin_channels', 'bilibili'"
+                        ),
+                    })?;
+                let key = platform.as_str().to_string();
                 if !normalized.contains(&key) {
                     normalized.push(key);
                 }

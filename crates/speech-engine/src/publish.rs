@@ -306,12 +306,53 @@ fn scan_forbidden_tokens(
     }
 }
 
+/// Builds the combined description + appended `#tag` string matching the browser adapter
+/// (`buildDescriptionWithTags` in `adapters/common.js`): trims description, normalizes
+/// each non-empty tag with a leading `#`, omits tags already contained in `description`,
+/// and joins missing tags separated by `\n\n` when description is non-empty.
+fn build_description_with_tags(description: &str, tags: &[String]) -> String {
+    let desc = description.trim();
+    let missing: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            if t.starts_with('#') {
+                t.to_string()
+            } else {
+                format!("#{t}")
+            }
+        })
+        .filter(|tag| !desc.contains(tag.as_str()))
+        .collect();
+    if missing.is_empty() {
+        return desc.to_string();
+    }
+    let joined = missing.join(" ");
+    if desc.is_empty() {
+        joined
+    } else {
+        format!("{desc}\n\n{joined}")
+    }
+}
+
 /// Lint video/cover files, platform Unicode character limits, forbidden redline tokens
 /// (across copy and optional `.srt`), and inject AI declaration checklist reminders.
 pub fn lint_publish_manifest(
     manifest: &mut PublishManifest,
     srt_text: Option<&str>,
     extra_blocklist: &[String],
+) -> PublishCompliance {
+    lint_publish_manifest_for_platforms(manifest, srt_text, extra_blocklist, &[])
+}
+
+/// Lint a publish manifest, treating every platform in `forced_active_platforms` as active
+/// even if its `enabled` flag in `publish.json` is `false`.
+pub fn lint_publish_manifest_for_platforms(
+    manifest: &mut PublishManifest,
+    srt_text: Option<&str>,
+    extra_blocklist: &[String],
+    forced_active_platforms: &[String],
 ) -> PublishCompliance {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -362,7 +403,11 @@ pub fn lint_publish_manifest(
             );
         }
 
-        if !spec.enabled {
+        let is_active = spec.enabled
+            || forced_active_platforms
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(key));
+        if !is_active {
             continue;
         }
 
@@ -397,6 +442,17 @@ pub fn lint_publish_manifest(
                     errors.push(format!(
                         "platforms.{key}.description exceeds max length ({desc_chars} > {max_desc} chars)"
                     ));
+                } else if matches!(
+                    platform,
+                    PublishPlatform::Douyin | PublishPlatform::Xiaohongshu
+                ) {
+                    let combined = build_description_with_tags(&spec.description, &spec.tags);
+                    let combined_chars = combined.chars().count();
+                    if combined_chars > max_desc {
+                        errors.push(format!(
+                            "platforms.{key}.description + #tags exceeds max length ({combined_chars} > {max_desc} chars)"
+                        ));
+                    }
                 }
             }
             if let Some(max_tags) = limits.max_tags
@@ -1028,6 +1084,105 @@ mod tests {
         assert!(md.contains("生日快乐"));
         assert!(md.contains("douyin"));
         assert!(md.contains("FAILED"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lint_checks_combined_description_and_tags_length_for_douyin_and_xhs() {
+        let dir = unique_temp_dir("combined_desc_tags");
+        let mut manifest = make_valid_manifest(&dir);
+
+        // Description is 995 chars (<= 1000 alone), but appending "\n\n#原创音乐 #低速滑行"
+        // pushes combined length to 995 + 2 + 11 = 1008 > 1000 chars.
+        {
+            let douyin = manifest.platforms.get_mut("douyin").unwrap();
+            douyin.description = "风".repeat(995);
+            douyin.tags = vec!["原创音乐".to_string(), "低速滑行".to_string()];
+        }
+        {
+            let xhs = manifest.platforms.get_mut("xiaohongshu").unwrap();
+            xhs.description = "夜".repeat(996);
+            xhs.tags = vec!["#深夜歌单".to_string()];
+        }
+
+        let res = lint_publish_manifest(&mut manifest, None, &[]);
+        assert!(!res.passed);
+        assert!(
+            res.errors
+                .iter()
+                .any(|e| e.contains("douyin") && e.contains("#tags") && e.contains("1000")),
+            "expected douyin combined description + #tags error, got: {:?}",
+            res.errors
+        );
+        assert!(
+            res.errors
+                .iter()
+                .any(|e| e.contains("xiaohongshu") && e.contains("#tags") && e.contains("1000")),
+            "expected xiaohongshu combined description + #tags error, got: {:?}",
+            res.errors
+        );
+
+        // If the tag is already embedded in description and total <= 1000, it must pass.
+        {
+            let douyin = manifest.platforms.get_mut("douyin").unwrap();
+            douyin.description = format!("{} #原创音乐", "风".repeat(990));
+            douyin.tags = vec!["原创音乐".to_string()];
+        }
+        {
+            let xhs = manifest.platforms.get_mut("xiaohongshu").unwrap();
+            xhs.description = "短正文".to_string();
+            xhs.tags = vec!["深夜歌单".to_string()];
+        }
+        let res_ok = lint_publish_manifest(&mut manifest, None, &[]);
+        assert!(
+            res_ok.passed,
+            "expected embedded/short tags to pass, got: {:?}",
+            res_ok.errors
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lint_for_platforms_validates_disabled_platform_when_explicitly_targeted() {
+        let dir = unique_temp_dir("forced_active");
+        let mut manifest = make_valid_manifest(&dir);
+
+        {
+            let xhs = manifest.platforms.get_mut("xiaohongshu").unwrap();
+            xhs.enabled = false;
+            xhs.title = "超".repeat(25); // exceeds Xiaohongshu's 20-char limit
+        }
+
+        // Standard lint skips disabled xiaohongshu
+        let res_default = lint_publish_manifest(&mut manifest, None, &[]);
+        assert!(
+            res_default.passed,
+            "disabled platform should be skipped by default: {:?}",
+            res_default.errors
+        );
+
+        // Targeting xiaohongshu explicitly must lint it as active without mutating `enabled`
+        let res_forced = lint_publish_manifest_for_platforms(
+            &mut manifest,
+            None,
+            &[],
+            &["xiaohongshu".to_string()],
+        );
+        assert!(!res_forced.passed);
+        assert!(
+            res_forced
+                .errors
+                .iter()
+                .any(|e| e.contains("xiaohongshu") && e.contains("20")),
+            "expected xiaohongshu title limit error when targeted, got: {:?}",
+            res_forced.errors
+        );
+        assert!(
+            !manifest.platforms["xiaohongshu"].enabled,
+            "enabled flag in manifest should not be mutated"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

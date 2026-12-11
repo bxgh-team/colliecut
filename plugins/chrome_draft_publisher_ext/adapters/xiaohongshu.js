@@ -24,7 +24,7 @@
     "/login",
     "/passport",
     "signin",
-    "auth",
+    "/auth",
     "qrcode",
   ];
 

@@ -722,6 +722,7 @@ pub fn plugin_base_dir(plugin: &ColliePluginManifest) -> PathBuf {
         .source_path
         .as_ref()
         .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(default_plugins_dir)
 }

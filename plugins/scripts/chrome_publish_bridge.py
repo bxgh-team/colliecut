@@ -317,14 +317,15 @@ def _header_safe_filename(filename: str) -> str:
     return urllib.parse.quote(clean, safe="")
 
 
+ALLOWED_CORS_ORIGIN_RE = re.compile(
+    r"chrome-extension://[a-p]{32}|http://127\.0\.0\.1(?::\d{1,5})?"
+)
+
+
 def _is_allowed_cors_origin(origin: str | None) -> bool:
     if not origin:
         return False
-    return (
-        origin.startswith("chrome-extension://")
-        or origin.startswith("http://127.0.0.1:")
-        or origin == "http://127.0.0.1"
-    )
+    return ALLOWED_CORS_ORIGIN_RE.fullmatch(origin) is not None
 
 
 def _guess_image_content_type(path: Path) -> str:
@@ -349,7 +350,7 @@ def _guess_video_content_type(path: Path) -> str:
 
 
 def _safe_json_for_script(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+    return json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c")
 
 
 class BridgeState:
@@ -469,10 +470,10 @@ def render_launch_html(state: BridgeState) -> str:
     video_size_mb = (
         state.video_path.stat().st_size / (1024 * 1024)
         if state.video_path.is_file()
-        else float(video_meta.get("size_bytes", 0)) / (1024 * 1024)
+        else float(video_meta.get("size_bytes") or 0) / (1024 * 1024)
     )
-    video_res = f"{video_meta.get('width', '?')}×{video_meta.get('height', '?')}"
-    video_dur = f"{float(video_meta.get('duration_sec', 0.0)):.1f}s"
+    video_res = f"{video_meta.get('width') or '?'}×{video_meta.get('height') or '?'}"
+    video_dur = f"{float(video_meta.get('duration_sec') or 0.0):.1f}s"
 
     platforms_map = state.manifest.get("platforms") or {}
     covers_map = state.manifest.get("covers") or {}
@@ -928,9 +929,10 @@ class BridgeRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(size))
         self.send_header("X-Filename", safe_name)
+        cd_name = safe_name.replace("\\", "\\\\").replace('"', '\\"')
         self.send_header(
             "Content-Disposition",
-            f'inline; filename="{safe_name}"; filename*=UTF-8\'\'{utf8_name}',
+            f'inline; filename="{cd_name}"; filename*=UTF-8\'\'{utf8_name}',
         )
         self.end_headers()
         try:
