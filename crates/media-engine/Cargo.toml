@@ -10,5 +10,7 @@ ffmpeg-next.workspace = true
 image.workspace = true
 project-model = { path = "../project-model" }
 resvg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

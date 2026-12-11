@@ -6,6 +6,7 @@ pub mod proxy;
 pub mod scheduler;
 pub mod scrub_cache;
 pub mod svg_loader;
+pub mod svg_templates;
 pub mod waveform;
 
 pub use decoder::{DecodeBackend, DecodedFrame, PixelLayout, VideoDecoder};
@@ -26,6 +27,11 @@ pub use svg_loader::{
     MAX_SVG_DIMENSION, is_svg_extension, load_svg_rgba, measure_svg_text_width,
     probe_svg_dimensions, render_svg_bytes_rgba, render_svg_file_to_png, render_svg_str_rgba,
     render_svg_to_png,
+};
+pub use svg_templates::{
+    BUILTIN_TEMPLATE_IDS, RenderedTemplate, SvgTemplateDescriptor, TemplateParamSpec,
+    TemplateParamType, default_templates_dir, list_templates, materialize_template_svg,
+    render_template_svg, render_template_to_file,
 };
 pub use waveform::extract_waveform_peaks;
 
