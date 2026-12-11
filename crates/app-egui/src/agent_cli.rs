@@ -1104,6 +1104,13 @@ pub fn run_inspect_at(
     Ok(info)
 }
 
+fn resolve_parent_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 /// Applies a strongly-typed surgical clip patch (inline JSON or path to a JSON file) to
 /// `project_path`, saves to `save_out` (or in-place), writes `<saved>.focus.json` for live
 /// `--watch` GUI auto-seek, and returns `(report_json, saved_path, seek_us)`.
@@ -1125,16 +1132,13 @@ pub fn run_patch_clip(
         .map_err(|e| format!("failed to load project '{}': {e}", project_path.display()))?
         .project;
     let target_path = save_out.unwrap_or(project_path).to_path_buf();
-    let project_dir = target_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| project_path.parent().filter(|p| !p.as_os_str().is_empty()));
-    let cards_dir = project_dir.map(|d| d.join("cards"));
+    let project_dir = resolve_parent_dir(project_path);
+    let cards_dir = resolve_parent_dir(&target_path).join("cards");
     let res = mcp_server::apply_clip_patch_with_context(
         &mut project,
         &patch,
-        cards_dir.as_deref(),
-        project_dir,
+        Some(cards_dir.as_path()),
+        Some(project_dir.as_path()),
     )?;
 
     ensure_parent_dir(&target_path)?;
@@ -3099,5 +3103,106 @@ mod tests {
         assert!(std::fs::read_to_string(&asset_path).unwrap().contains("新标题"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_patch_clip_resolves_source_templates_dir_and_target_cards_dir_and_cwd_fallback() {
+        assert_eq!(resolve_parent_dir(Path::new("demo.ccut.json")), PathBuf::from("."));
+        assert_eq!(resolve_parent_dir(Path::new("/a/b/demo.ccut.json")), PathBuf::from("/a/b"));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "colliecut_patch_crossdir_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let src_dir = base.join("source_proj");
+        let out_dir = base.join("export_copy");
+        std::fs::create_dir_all(src_dir.join("templates")).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        std::fs::write(
+            src_dir.join("templates").join("custom_tag.json"),
+            r#"{
+                "id": "custom_tag",
+                "name": "Custom Tag",
+                "kind": "overlay",
+                "default_width": 1080,
+                "default_height": 1920,
+                "params": [
+                    { "name": "label", "type": "string", "label": "Label", "default": "INIT" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join("templates").join("custom_tag.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920"><text x="540" y="200">{{label}}</text></svg>"#,
+        )
+        .unwrap();
+
+        let mut project = Project::new("Cross Dir Patch");
+        project.width = 1080;
+        project.height = 1920;
+        let v1 = project.video_tracks[0].id.clone();
+        let binding = project_model::SvgTemplateBinding {
+            template: "custom_tag".to_string(),
+            preset: None,
+            width: 1080,
+            height: 1920,
+            params: BTreeMap::from([("label".to_string(), json!("BEFORE"))]),
+        };
+        let (init_svg, _) = media_engine::svg_templates::materialize_template_svg(
+            &binding,
+            &src_dir.join("cards"),
+            Some(&src_dir),
+        )
+        .expect("materialize initial custom template");
+        let aid = mcp_server::register_or_reuse_svg_template_asset(&mut project, &init_svg, 1080, 1920);
+        let mut clip = project_model::Clip::new(
+            v1,
+            project_model::ClipKind::Image,
+            Some(aid),
+            0,
+            5_000_000,
+        );
+        clip.svg_template = Some(binding);
+        let cid = clip.id.clone();
+        project.clips.push(clip);
+
+        let src_proj = src_dir.join("proj.ccut.json");
+        let out_proj = out_dir.join("proj_out.ccut.json");
+        save_project(&project, &src_proj).expect("save src project");
+
+        let patch_json = json!({
+            "clip_id": cid.as_str(),
+            "template_params": { "label": "AFTER_CROSS_DIR" }
+        })
+        .to_string();
+        let (_report, saved_path, _seek_us) =
+            run_patch_clip(&src_proj, &patch_json, Some(&out_proj))
+                .expect("run_patch_clip across dirs should discover source template");
+        assert_eq!(saved_path, out_proj);
+
+        let reloaded = load_project(&out_proj).expect("reload out project").project;
+        let asset = reloaded
+            .asset(reloaded.clip(&cid).unwrap().asset_id.as_ref().unwrap())
+            .expect("updated asset");
+        let asset_path = PathBuf::from(&asset.path);
+        assert!(
+            asset_path.starts_with(out_dir.join("cards")),
+            "expected updated svg in target cards_dir, got {}",
+            asset_path.display()
+        );
+        assert!(
+            std::fs::read_to_string(&asset_path)
+                .unwrap()
+                .contains("AFTER_CROSS_DIR")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

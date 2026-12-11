@@ -183,6 +183,7 @@ pub fn has_inspector_content(state: &EditorState) -> bool {
 /// transcription, SRT import, or Whisper model download).
 pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions) {
     let Some(clip_id) = inspected_clip_id(state) else {
+        state.template_editor_draft = None;
         if has_inspector_content(state) {
             render_multi_selection_inspector(ui, state);
         }
@@ -294,6 +295,8 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                     actions,
                 );
                 ui.separator();
+            } else {
+                state.template_editor_draft = None;
             }
 
             // 1. Playback / Speed (Video / Audio / Image)
@@ -3078,11 +3081,11 @@ mod tests {
             width: 1080,
             height: 1920,
             params: BTreeMap::from([
-                ("eyebrow".to_string(), json!("低速滑行 · 夏日")),
-                ("title".to_string(), json!("我在朋友的梦里开车去他家")),
+                ("eyebrow".to_string(), json!("夏日单曲 · 试听")),
+                ("title".to_string(), json!("夏夜公路")),
                 ("subtitle".to_string(), json!("一脚油门")),
                 ("motto".to_string(), json!("夏风吹过篱笆")),
-                ("seal_text".to_string(), json!("低速滑行")),
+                ("seal_text".to_string(), json!("测试印章")),
                 ("sparkles".to_string(), json!(true)),
             ]),
         };
@@ -3094,7 +3097,7 @@ mod tests {
             params: BTreeMap::from([
                 ("eyebrow".to_string(), json!("序")),
                 ("lines".to_string(), json!(["第一行", "第二行"])),
-                ("seal_text".to_string(), json!("低速滑行")),
+                ("seal_text".to_string(), json!("测试印章")),
                 ("scrim_opacity".to_string(), json!(0.6)),
             ]),
         };
@@ -3298,6 +3301,7 @@ mod tests {
         assert_eq!(draft.number_fields.get("opacity"), Some(&0.85));
 
         let (preset, patch) = draft.build_params_patch();
+        assert_eq!(patch.get("opacity"), Some(&json!(0.85)));
         let (svg_path, _) = state
             .apply_clip_template_update(&clip_id, preset, &patch)
             .expect("apply external template update");
@@ -3307,5 +3311,108 @@ mod tests {
         assert!(svg_xml.contains("#111111"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspector_clears_template_draft_when_switching_to_non_template_clip() {
+        let mut state = EditorState::new();
+        let mut project = Project::new("Draft Clearing Test");
+        project.width = 1080;
+        project.height = 1920;
+        let v1 = project.video_tracks[0].id.clone();
+
+        let mut tpl_clip = Clip::new(v1.clone(), ClipKind::Image, None, 0, 5_000_000);
+        tpl_clip.svg_template = Some(SvgTemplateBinding {
+            template: "cinema_frame".to_string(),
+            preset: Some("cream".to_string()),
+            width: 1080,
+            height: 1920,
+            params: BTreeMap::from([("title".to_string(), json!("原始标题"))]),
+        });
+        let tpl_id = tpl_clip.id.clone();
+
+        let video_clip = Clip::new(v1, ClipKind::Video, None, 5_000_000, 5_000_000);
+        let video_id = video_clip.id.clone();
+
+        project.clips.push(tpl_clip);
+        project.clips.push(video_clip);
+        state.history = project_model::ProjectHistory::new(project);
+        state.select_clip(&tpl_id, false, false);
+
+        let ctx = egui::Context::default();
+        let mut actions = UiActions::default();
+
+        // 1. Render Template A -> draft syncs to "原始标题"
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::SidePanel::right("test_switch_1")
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    show_with_actions(ui, &mut state, &mut actions);
+                });
+        });
+        {
+            let draft = state
+                .template_editor_draft
+                .as_mut()
+                .expect("draft synced for Template A");
+            assert_eq!(
+                draft.string_fields.get("title").map(String::as_str),
+                Some("原始标题")
+            );
+            // Simulate uncommitted typing
+            draft
+                .string_fields
+                .insert("title".to_string(), "未提交草稿".to_string());
+            draft.dirty = true;
+        }
+
+        // 2. Switch to non-template Video B -> draft must clear
+        state.select_clip(&video_id, false, false);
+        assert!(
+            state.template_editor_draft.is_none(),
+            "selecting a non-template clip should clear draft immediately"
+        );
+        // Also verify Inspector clears a stale draft even if selected_clips was mutated directly
+        state.template_editor_draft = Some(TemplateEditorDraft::from_binding(
+            tpl_id.clone(),
+            state
+                .active_project()
+                .clip(&tpl_id)
+                .unwrap()
+                .svg_template
+                .as_ref()
+                .unwrap(),
+            None,
+        ));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::SidePanel::right("test_switch_2")
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    show_with_actions(ui, &mut state, &mut actions);
+                });
+        });
+        assert!(
+            state.template_editor_draft.is_none(),
+            "rendering Inspector for a non-template clip must clear stale draft"
+        );
+
+        // 3. Switch back to Template A -> draft re-syncs to committed "原始标题"
+        state.select_clip(&tpl_id, false, false);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::SidePanel::right("test_switch_3")
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    show_with_actions(ui, &mut state, &mut actions);
+                });
+        });
+        let resynced = state
+            .template_editor_draft
+            .as_ref()
+            .expect("draft resynced for Template A");
+        assert_eq!(
+            resynced.string_fields.get("title").map(String::as_str),
+            Some("原始标题")
+        );
+        assert!(!resynced.dirty);
     }
 }

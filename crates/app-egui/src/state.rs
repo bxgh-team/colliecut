@@ -187,7 +187,7 @@ pub struct TemplateEditorDraft {
     pub preset: String,
     pub string_fields: BTreeMap<String, String>,
     pub bool_fields: BTreeMap<String, bool>,
-    pub number_fields: BTreeMap<String, f32>,
+    pub number_fields: BTreeMap<String, f64>,
     pub descriptor: Option<SvgTemplateDescriptor>,
     pub dirty: bool,
 }
@@ -286,7 +286,7 @@ impl TemplateEditorDraft {
                 let scrim_opacity = binding
                     .params
                     .get("scrim_opacity")
-                    .and_then(json_val_to_f32)
+                    .and_then(json_val_to_f64)
                     .unwrap_or(0.58)
                     .clamp(0.0, 1.0);
                 number_fields.insert("scrim_opacity".to_string(), scrim_opacity);
@@ -317,7 +317,7 @@ impl TemplateEditorDraft {
                             TemplateParamType::Number => {
                                 number_fields.insert(
                                     spec.name.clone(),
-                                    initial.and_then(json_val_to_f32).unwrap_or(0.0),
+                                    initial.and_then(json_val_to_f64).unwrap_or(0.0),
                                 );
                             }
                         }
@@ -329,7 +329,7 @@ impl TemplateEditorDraft {
                                 bool_fields.insert(k.clone(), *b);
                             }
                             serde_json::Value::Number(n) => {
-                                number_fields.insert(k.clone(), n.as_f64().unwrap_or(0.0) as f32);
+                                number_fields.insert(k.clone(), n.as_f64().unwrap_or(0.0));
                             }
                             _ => {
                                 string_fields.insert(k.clone(), json_val_to_string(v));
@@ -386,7 +386,7 @@ impl TemplateEditorDraft {
                                 self.bool_fields.insert(k, b);
                             }
                         } else if self.number_fields.contains_key(&k) {
-                            if let Some(n) = json_val_to_f32(&v) {
+                            if let Some(n) = json_val_to_f64(&v) {
                                 self.number_fields.insert(k, n);
                             }
                         } else if self.string_fields.contains_key(&k) {
@@ -432,7 +432,7 @@ impl TemplateEditorDraft {
                     .copied()
                     .unwrap_or(0.58)
                     .clamp(0.0, 1.0);
-                let rounded = (f64::from(scrim) * 100.0).round() / 100.0;
+                let rounded = (scrim * 100.0).round() / 100.0;
                 params.insert("scrim_opacity".to_string(), serde_json::json!(rounded));
                 let sparkles = self.bool_fields.get("sparkles").copied().unwrap_or(false);
                 params.insert("sparkles".to_string(), serde_json::Value::Bool(sparkles));
@@ -488,7 +488,7 @@ impl TemplateEditorDraft {
                             }
                             TemplateParamType::Number => {
                                 let n = self.number_fields.get(&spec.name).copied().unwrap_or(0.0);
-                                params.insert(spec.name.clone(), serde_json::json!(f64::from(n)));
+                                params.insert(spec.name.clone(), serde_json::json!(n));
                             }
                         }
                     }
@@ -500,7 +500,7 @@ impl TemplateEditorDraft {
                         params.insert(k.clone(), serde_json::Value::Bool(*v));
                     }
                     for (k, v) in &self.number_fields {
-                        params.insert(k.clone(), serde_json::json!(f64::from(*v)));
+                        params.insert(k.clone(), serde_json::json!(*v));
                     }
                 }
             }
@@ -536,10 +536,10 @@ fn json_val_to_bool(v: &serde_json::Value) -> Option<bool> {
     }
 }
 
-fn json_val_to_f32(v: &serde_json::Value) -> Option<f32> {
+fn json_val_to_f64(v: &serde_json::Value) -> Option<f64> {
     match v {
-        serde_json::Value::Number(n) => n.as_f64().map(|x| x as f32).filter(|x| x.is_finite()),
-        serde_json::Value::String(s) => s.trim().parse::<f32>().ok().filter(|x| x.is_finite()),
+        serde_json::Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
         _ => None,
     }
 }
@@ -1943,11 +1943,12 @@ impl EditorState {
     }
 
     /// Returns the parent directory of the currently open `.ccut.json` project, if saved on disk.
+    /// Bare relative filenames (e.g. `"demo.ccut.json"`) resolve to `"."`.
     pub fn project_dir(&self) -> Option<&Path> {
-        self.project_path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
+        self.project_path.as_deref().map(|p| match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        })
     }
 
     /// Atomically updates an existing parametric SVG template clip inside a single Undo step:
@@ -2013,6 +2014,20 @@ impl EditorState {
         Ok((svg_path, warnings))
     }
 
+    fn prune_template_editor_draft(&mut self) {
+        if let Some(ref draft) = self.template_editor_draft {
+            let project = self.active_project();
+            let still_active = self.selected_clips.len() == 1
+                && self.selected_clips.contains(&draft.clip_id)
+                && project
+                    .clip(&draft.clip_id)
+                    .is_some_and(|c| c.svg_template.is_some());
+            if !still_active {
+                self.template_editor_draft = None;
+            }
+        }
+    }
+
     fn prune_selection(&mut self) {
         let current = self.history.current();
         self.selected_clips.retain(|cid| current.clip(cid).is_some());
@@ -2024,6 +2039,7 @@ impl EditorState {
         {
             self.selected_asset = None;
         }
+        self.prune_template_editor_draft();
     }
 
     pub fn undo(&mut self) -> bool {
@@ -2076,11 +2092,13 @@ impl EditorState {
             self.selected_clips.extend(target_set);
         }
         self.show_inspector = !self.selected_clips.is_empty();
+        self.prune_template_editor_draft();
     }
 
     pub fn clear_selection(&mut self) {
         self.selected_clips.clear();
         self.show_inspector = false;
+        self.template_editor_draft = None;
     }
 
     pub fn split_at_playhead(&mut self) -> Vec<ClipId> {
