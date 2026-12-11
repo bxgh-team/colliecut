@@ -175,7 +175,10 @@
       "type": "object",
       "required": ["path"],
       "properties": {
-        "path": { "type": "string" },
+        "path": {
+          "type": "string",
+          "description": "Background music audio path (absolute, relative to storyboard, or 'library://<filename-or-query>' resolved zero-copy from the global asset library)."
+        },
         "source_start": { "type": "number", "minimum": 0.0, "default": 0.0 },
         "gain_db": { "type": "number", "minimum": -48.0, "maximum": 12.0, "default": -11.0 },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.35 },
@@ -441,7 +444,10 @@
         { "required": ["template"] }
       ],
       "properties": {
-        "path": { "type": "string" },
+        "path": {
+          "type": "string",
+          "description": "Media file path (absolute, relative to storyboard, or 'library://<filename-or-query>' resolved zero-copy from the global asset library)."
+        },
         "svg": { "type": "string", "description": "Inline cross-platform SVG XML rendered natively by CollieCut's built-in Rust SVG engine (ideal for title cards, chapter cards, and endcards)." },
         "template": { "type": "string", "description": "Parametric SVG template ID (e.g. 'story_card', 'cinema_frame', or external template ID). When set, 'path' and 'svg' may be omitted." },
         "preset": { "type": "string", "description": "Optional template preset name (e.g. 'paper_prologue', 'cinema_scrim', 'cream', 'dark')." },
@@ -493,6 +499,11 @@
           "maxItems": 4,
           "description": "Up to 4 simultaneous real-time GPU watermark/logo removal regions per clip.",
           "items": { "$ref": "#/definitions/delogo" }
+        },
+        "inherit_delogo": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true (default) and neither 'delogo' nor 'delogos' is specified, automatically inherits remembered delogo regions from the global asset library matched by content hash."
         },
         "transition": { "$ref": "#/definitions/transition" },
         "sfx": { "$ref": "#/definitions/sfx" }

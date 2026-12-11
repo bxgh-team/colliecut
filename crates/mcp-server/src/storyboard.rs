@@ -24,6 +24,8 @@ use project_model::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use speech_engine::{TtsProvider, TtsRequest, synthesize_tts, write_canonical_wav_48k_stereo};
 
+use crate::library::{AssetLibraryStore, default_library_db_path};
+
 /// Top-level declarative storyboard document compiled into a CollieCut [`Project`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoryboardSpec {
@@ -365,6 +367,10 @@ pub struct StoryboardShot {
     /// Up to 4 simultaneous GPU watermark/logo removal regions (merged with `delogo` if both set).
     #[serde(default)]
     pub delogos: Vec<StoryboardDelogo>,
+    /// Automatically inherit remembered delogo regions from the global asset library (matched by
+    /// `fast_content_hash`) when neither `delogo` nor `delogos` is specified (default `true`).
+    #[serde(default = "default_true")]
+    pub inherit_delogo: bool,
     #[serde(default)]
     pub transition: Option<StoryboardTransition>,
     /// Optional shot-entry sound effect (external file or built-in preset) placed on `A4`.
@@ -877,6 +883,68 @@ fn resolve_media_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
     }
 }
 
+enum LibraryAccess<'a> {
+    Unavailable,
+    Borrowed(&'a AssetLibraryStore),
+    LazyDefault(Option<Result<AssetLibraryStore, String>>),
+}
+
+impl<'a> LibraryAccess<'a> {
+    fn require_store(&mut self, context: &str) -> Result<&AssetLibraryStore, String> {
+        match self {
+            Self::Unavailable => Err(format!(
+                "{context}: asset library is unavailable to resolve library:// URI"
+            )),
+            Self::Borrowed(store) => Ok(*store),
+            Self::LazyDefault(slot) => {
+                if slot.is_none() {
+                    *slot = Some(AssetLibraryStore::open_default().map_err(|e| e.to_string()));
+                }
+                match slot.as_ref() {
+                    Some(Ok(store)) => Ok(store),
+                    Some(Err(err)) => {
+                        Err(format!("{context}: failed to open asset library: {err}"))
+                    }
+                    None => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn try_store(&mut self) -> Option<&AssetLibraryStore> {
+        match self {
+            Self::Unavailable => None,
+            Self::Borrowed(store) => Some(*store),
+            Self::LazyDefault(slot) => {
+                if slot.is_none() {
+                    let db_path = default_library_db_path();
+                    if !db_path.is_file() {
+                        return None;
+                    }
+                    *slot = Some(AssetLibraryStore::open_default().map_err(|e| e.to_string()));
+                }
+                slot.as_ref().and_then(|res| res.as_ref().ok())
+            }
+        }
+    }
+}
+
+fn resolve_storyboard_media_path(
+    raw: &str,
+    base_dir: Option<&Path>,
+    library: &mut LibraryAccess<'_>,
+    context: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("library://") {
+        let store = library.require_store(context)?;
+        return store
+            .resolve_library_uri(trimmed)
+            .map_err(|e| format!("{context}: failed to resolve '{trimmed}': {e}"));
+    }
+    Ok(resolve_media_path(trimmed, base_dir))
+}
+
 fn ensure_imported_asset(
     project: &mut Project,
     path: &Path,
@@ -1370,6 +1438,38 @@ pub fn compile_storyboard_into_project(
     base_dir: Option<&Path>,
     tts_cache_dir: Option<&Path>,
 ) -> Result<StoryboardCompileReport, String> {
+    compile_storyboard_into_project_inner(
+        project,
+        spec,
+        base_dir,
+        tts_cache_dir,
+        LibraryAccess::LazyDefault(None),
+    )
+}
+
+/// Compiles a [`StoryboardSpec`] using an explicit optional [`AssetLibraryStore`] reference
+/// instead of opening the default OS database (useful for isolated tests and callers holding a store).
+pub fn compile_storyboard_into_project_with_library(
+    project: &mut Project,
+    spec: &StoryboardSpec,
+    base_dir: Option<&Path>,
+    tts_cache_dir: Option<&Path>,
+    library: Option<&AssetLibraryStore>,
+) -> Result<StoryboardCompileReport, String> {
+    let access = match library {
+        Some(store) => LibraryAccess::Borrowed(store),
+        None => LibraryAccess::Unavailable,
+    };
+    compile_storyboard_into_project_inner(project, spec, base_dir, tts_cache_dir, access)
+}
+
+fn compile_storyboard_into_project_inner(
+    project: &mut Project,
+    spec: &StoryboardSpec,
+    base_dir: Option<&Path>,
+    tts_cache_dir: Option<&Path>,
+    mut library: LibraryAccess<'_>,
+) -> Result<StoryboardCompileReport, String> {
     if spec.beats.is_empty() {
         return Err("storyboard requires at least one beat".to_string());
     }
@@ -1714,6 +1814,7 @@ pub fn compile_storyboard_into_project(
                     .max(100_000.0) as Micros
             };
             let mut shot_template_binding: Option<SvgTemplateBinding> = None;
+            let mut is_file_backed_shot = false;
             let media_path = if let Some(ref tpl_id) = shot.template
                 && !tpl_id.trim().is_empty()
             {
@@ -1746,7 +1847,13 @@ pub fn compile_storyboard_into_project(
             } else if let Some(ref inline_svg) = shot.svg {
                 materialize_inline_svg(inline_svg, &sfx_cache_dir, "shot")?
             } else if !shot.path.trim().is_empty() {
-                resolve_media_path(&shot.path, base_dir)
+                is_file_backed_shot = true;
+                resolve_storyboard_media_path(
+                    &shot.path,
+                    base_dir,
+                    &mut library,
+                    &format!("beat #{} shot #{}", idx + 1, s_idx + 1),
+                )?
             } else {
                 return Err(format!(
                     "beat #{} shot #{} must specify 'path', 'svg', or 'template'",
@@ -1922,6 +2029,21 @@ pub fn compile_storyboard_into_project(
                     ));
                     merged_delogos.truncate(4);
                 }
+                if merged_delogos.is_empty()
+                    && shot.inherit_delogo
+                    && is_file_backed_shot
+                    && let Some(store) = library.try_store()
+                    && let Ok(Some(memory)) = store.lookup_memory_by_path(&media_path)
+                    && !memory.delogos.is_empty()
+                {
+                    merged_delogos.extend(memory.delogos.into_iter().take(4));
+                    warnings.push(format!(
+                        "beat #{} shot #{} inherited {} delogo region(s) from asset library",
+                        idx + 1,
+                        s_idx + 1,
+                        merged_delogos.len()
+                    ));
+                }
                 if !merged_delogos.is_empty() {
                     delogo_count += merged_delogos.len();
                     fx.set_delogos(&merged_delogos);
@@ -2087,7 +2209,12 @@ pub fn compile_storyboard_into_project(
             } else if let Some(ref inline_svg) = ov.svg {
                 materialize_inline_svg(inline_svg, &sfx_cache_dir, "overlay")?
             } else if !ov.path.trim().is_empty() {
-                resolve_media_path(&ov.path, base_dir)
+                resolve_storyboard_media_path(
+                    &ov.path,
+                    base_dir,
+                    &mut library,
+                    &format!("beat #{} overlay #{}", idx + 1, o_idx + 1),
+                )?
             } else {
                 return Err(format!(
                     "beat #{} overlay #{} must specify 'path', 'svg', or 'template'",
@@ -2270,7 +2397,8 @@ pub fn compile_storyboard_into_project(
     // 4c. Optional BGM bed on A3 (placed before brand_frame so total_timeline_us includes BGM tail_pad)
     let mut bgm_end_us: Micros = 0;
     if let Some(ref bgm) = spec.bgm {
-        let bgm_path = resolve_media_path(&bgm.path, base_dir);
+        let bgm_path =
+            resolve_storyboard_media_path(&bgm.path, base_dir, &mut library, "storyboard.bgm")?;
         let bgm_asset_id = ensure_imported_asset(project, &bgm_path, &mut asset_cache)?;
         let bgm_dur_us = cursor_us.saturating_add(secs_to_us(bgm.tail_pad.max(0.0)));
         let inserted = project.insert_asset_at(&bgm_asset_id, Some(&a3_id), 0);
@@ -2898,6 +3026,7 @@ mod tests {
                             mode: Some(DelogoMode::EdgeInpaint),
                         }),
                         delogos: vec![],
+                        inherit_delogo: true,
                         transition: None,
                         sfx: None,
                     }],
@@ -2948,6 +3077,7 @@ mod tests {
                         rotation_deg: None,
                         delogo: None,
                         delogos: vec![],
+                        inherit_delogo: true,
                         transition: Some(StoryboardTransition {
                             kind: "whip_pan".to_string(),
                             duration: 0.3,
@@ -3888,5 +4018,293 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_resolves_library_uri_and_inherits_delogos_by_content_hash() {
+        use crate::library::{AssetLibraryStore, AssetMemoryUpdate, normalize_library_path};
+
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_sb_lib_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let lib_dir = dir.join("zen_lib");
+        let copy_dir = dir.join("project_media");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&copy_dir).unwrap();
+
+        let orig_path = lib_dir.join("05_竹叶水滴微距慢镜.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([28, 76, 52, 255]))
+            .save(&orig_path)
+            .unwrap();
+        let tags_only_path = lib_dir.join("06_tags_only.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([90, 40, 120, 255]))
+            .save(&tags_only_path)
+            .unwrap();
+        let copied_path = copy_dir.join("renamed_zen_copy.png");
+        std::fs::copy(&orig_path, &copied_path).unwrap();
+
+        let store = AssetLibraryStore::open_in_memory().unwrap();
+        store.add_root(Some(&lib_dir), Some("禅意素材库")).unwrap();
+        let scan_rep = store.scan(Some(&lib_dir), true).unwrap();
+        assert_eq!(scan_rep.indexed_new_or_updated, 2);
+
+        let remembered_delogos = vec![
+            DelogoRegion {
+                x: 0.02,
+                y: 0.03,
+                w: 0.18,
+                h: 0.07,
+                feather: 0.016,
+                mode: DelogoMode::EdgeInpaint,
+            },
+            DelogoRegion {
+                x: 0.78,
+                y: 0.85,
+                w: 0.20,
+                h: 0.09,
+                feather: 0.018,
+                mode: DelogoMode::SoftBlur,
+            },
+        ];
+        store
+            .remember_asset(
+                &orig_path,
+                &AssetMemoryUpdate {
+                    delogos: Some(remembered_delogos.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .remember_asset(
+                &tags_only_path,
+                &AssetMemoryUpdate {
+                    tags: Some(vec!["禅意".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "Library URI + Delogo Inheritance",
+            "aspect": "16:9",
+            "fps": 30,
+            "normalize_lufs": null,
+            "beats": [
+                {
+                    "duration": 5.0,
+                    "shots": [
+                        {
+                            "path": "library://05_竹叶水滴微距慢镜.png",
+                            "fraction": 1.0
+                        },
+                        {
+                            "path": copied_path.to_string_lossy(),
+                            "fraction": 1.0,
+                            "inherit_delogo": false
+                        },
+                        {
+                            "path": copied_path.to_string_lossy(),
+                            "fraction": 1.0,
+                            "delogos": [
+                                { "x": 0.40, "y": 0.40, "w": 0.15, "h": 0.08, "mode": "mosaic" }
+                            ]
+                        },
+                        {
+                            "path": copied_path.to_string_lossy(),
+                            "fraction": 1.0,
+                            "delogo": { "x": 0.10, "y": 0.10, "w": 0.12, "h": 0.06, "mode": "soft_blur" }
+                        },
+                        {
+                            "path": "library://06_tags_only.png",
+                            "fraction": 1.0
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        assert!(spec.beats[0].shots[0].inherit_delogo);
+        assert!(!spec.beats[0].shots[1].inherit_delogo);
+        assert!(spec.beats[0].shots[2].inherit_delogo);
+
+        let mut proj = Project::default();
+        let report = compile_storyboard_into_project_with_library(
+            &mut proj,
+            &spec,
+            Some(&dir),
+            Some(&dir),
+            Some(&store),
+        )
+        .unwrap();
+
+        assert_eq!(report.shot_count, 5);
+        assert_eq!(report.delogo_count, 4);
+        assert!(
+            report.warnings.iter().any(|w| {
+                w == "beat #1 shot #1 inherited 2 delogo region(s) from asset library"
+            }),
+            "expected delogo inheritance warning, got: {:?}",
+            report.warnings
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("shot #2 inherited")),
+            "shot #2 opted out of inherit_delogo"
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("shot #3 inherited")),
+            "shot #3 had explicit delogos"
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("shot #4 inherited")),
+            "shot #4 had explicit singular delogo"
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("shot #5 inherited")),
+            "shot #5 has no delogos in asset memory"
+        );
+
+        let v1_id = proj.video_tracks[0].id.clone();
+        let mut v1_clips: Vec<_> = proj
+            .clips
+            .iter()
+            .filter(|c| c.track_id == v1_id)
+            .collect();
+        v1_clips.sort_by_key(|c| c.start_us);
+        assert_eq!(v1_clips.len(), 5);
+
+        // Shot 1: resolved from library:// to orig_path & inherited 2 delogo regions.
+        let s1_asset = proj
+            .assets
+            .iter()
+            .find(|a| Some(&a.id) == v1_clips[0].asset_id.as_ref())
+            .expect("shot 1 asset");
+        assert_eq!(
+            normalize_library_path(Path::new(&s1_asset.path)),
+            normalize_library_path(&orig_path)
+        );
+        let s1_delogos = v1_clips[0]
+            .effects
+            .expect("shot 1 must inherit effects")
+            .all_delogos();
+        assert_eq!(s1_delogos.len(), 2);
+        assert_eq!(s1_delogos[0].mode, DelogoMode::EdgeInpaint);
+        assert_eq!(s1_delogos[1].mode, DelogoMode::SoftBlur);
+
+        // Shot 2: inherit_delogo: false -> 0 delogos despite identical content hash.
+        assert!(
+            v1_clips[1]
+                .effects
+                .is_none_or(|fx| fx.all_delogos().is_empty()),
+            "shot 2 with inherit_delogo: false must have 0 delogos"
+        );
+
+        // Shot 3: explicit delogos wins over inherited 2 regions.
+        let s3_delogos = v1_clips[2]
+            .effects
+            .expect("shot 3 must have explicit delogo")
+            .all_delogos();
+        assert_eq!(s3_delogos.len(), 1);
+        assert_eq!(s3_delogos[0].mode, DelogoMode::Mosaic);
+        assert!((s3_delogos[0].x - 0.40).abs() < 1e-5);
+
+        // Shot 4: explicit singular delogo wins over inherited 2 regions.
+        let s4_delogos = v1_clips[3]
+            .effects
+            .expect("shot 4 must have explicit singular delogo")
+            .all_delogos();
+        assert_eq!(s4_delogos.len(), 1);
+        assert_eq!(s4_delogos[0].mode, DelogoMode::SoftBlur);
+        assert!((s4_delogos[0].x - 0.10).abs() < 1e-5);
+
+        // Shot 5: tags-only memory -> 0 delogos and no warning.
+        assert!(
+            v1_clips[4]
+                .effects
+                .is_none_or(|fx| fx.all_delogos().is_empty()),
+            "shot 5 with empty memory.delogos must have 0 delogos"
+        );
+
+        // Also verify library:// fails clearly when library is unavailable,
+        // while normal paths degrade gracefully.
+        let missing_lib_spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "Missing Library URI",
+            "normalize_lufs": null,
+            "beats": [{
+                "duration": 1.0,
+                "shots": [{ "path": "library://05_竹叶水滴微距慢镜.png" }]
+            }]
+        }))
+        .unwrap();
+        let mut bad_proj = Project::default();
+        let err = compile_storyboard_into_project_with_library(
+            &mut bad_proj,
+            &missing_lib_spec,
+            Some(&dir),
+            Some(&dir),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("library://"),
+            "missing library URI error should reference library://, got: {err}"
+        );
+
+        let offline_spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "Graceful Offline Compile",
+            "normalize_lufs": null,
+            "beats": [{
+                "duration": 1.0,
+                "shots": [{ "path": copied_path.to_string_lossy() }]
+            }]
+        }))
+        .unwrap();
+        let mut ok_proj = Project::default();
+        let ok_rep = compile_storyboard_into_project_with_library(
+            &mut ok_proj,
+            &offline_spec,
+            Some(&dir),
+            Some(&dir),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok_rep.delogo_count, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_schema_includes_shot_inherit_delogo() {
+        let schema_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("storyboard.schema.json");
+        let raw = std::fs::read_to_string(&schema_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+        let schema: serde_json::Value =
+            serde_json::from_str(&raw).expect("storyboard.schema.json must be valid JSON");
+
+        let shot_props = schema["definitions"]["shot"]["properties"]
+            .as_object()
+            .expect("shot properties");
+        let inherit = shot_props
+            .get("inherit_delogo")
+            .expect("shot properties must declare inherit_delogo");
+        assert_eq!(inherit["type"], "boolean");
+        assert_eq!(inherit["default"], true);
+        let path_desc = shot_props["path"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            path_desc.contains("library://"),
+            "shot.path description must document library:// URIs, got: {path_desc}"
+        );
     }
 }
