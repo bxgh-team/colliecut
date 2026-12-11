@@ -529,13 +529,13 @@ pub fn normalize_library_path(raw: &Path) -> PathBuf {
     }
 
     let p = PathBuf::from(&expanded);
-    let abs = if p.is_absolute() {
+    let abs = lexical_normalize_native(&if p.is_absolute() {
         p
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(p)
-    };
+    });
     let resolved = canonicalize_deepest_ancestor(&abs);
     let resolved_str = resolved.to_string_lossy();
     if is_windows_style_path(&resolved_str) {
@@ -1083,10 +1083,17 @@ impl AssetLibraryStore {
 
             let mut seen_paths = HashSet::with_capacity(discovered.len());
             for file_path in discovered {
-                report.scanned_files += 1;
                 let norm_file = normalize_library_path(&file_path);
                 let norm_file_str = path_to_string(&norm_file);
-                seen_paths.insert(norm_file_str.clone());
+                if !is_same_or_subpath(&norm_file_str, &root.path)
+                    || !is_same_or_subpath(&norm_file_str, &scan_dir_str)
+                {
+                    continue;
+                }
+                if !seen_paths.insert(norm_file_str.clone()) {
+                    continue;
+                }
+                report.scanned_files += 1;
 
                 match self.index_file_under_root(&norm_file, &root, fast) {
                     Ok(IndexOutcome::SkippedUnchanged) => {
@@ -1148,10 +1155,15 @@ impl AssetLibraryStore {
         path: &Path,
         fast: bool,
     ) -> Result<Option<LibraryItem>, LibraryError> {
-        if !path.exists() || !path.is_file() || !is_supported_media_file(path) {
-            return Ok(None);
+        if path.as_os_str().is_empty() {
+            return Err(LibraryError::InvalidInput(
+                "file path cannot be empty".to_string(),
+            ));
         }
         let norm_file = normalize_library_path(path);
+        if !norm_file.exists() || !norm_file.is_file() || !is_supported_media_file(&norm_file) {
+            return Ok(None);
+        }
         let norm_file_str = path_to_string(&norm_file);
 
         let root = match self
@@ -1215,7 +1227,7 @@ impl AssetLibraryStore {
         let content_hash = fast_content_hash(norm_file)?;
         let probed = probe_media_with_fallback(norm_file)?;
         let media_kind_str = media_kind_to_str(probed.kind);
-        let orientation = classify_orientation(probed.width, probed.height);
+        let orientation = classify_orientation(probed.kind, probed.width, probed.height);
         let name = norm_file
             .file_name()
             .and_then(|s| s.to_str())
@@ -1714,9 +1726,12 @@ fn media_kind_to_str(kind: MediaKind) -> &'static str {
     }
 }
 
-fn classify_orientation(width: u32, height: u32) -> &'static str {
+fn classify_orientation(kind: MediaKind, width: u32, height: u32) -> &'static str {
+    if kind == MediaKind::Audio {
+        return "audio";
+    }
     if width == 0 || height == 0 {
-        return "square";
+        return "unknown";
     }
     let ratio = f64::from(width) / f64::from(height);
     if ratio > 1.05 {
@@ -2915,6 +2930,188 @@ mod tests {
             .expect("downloaded media should be indexed");
         assert_eq!(indexed.name, "fresh_clip.png");
         assert_eq!(indexed.orientation, "landscape");
+
+        store.verify_fts_integrity().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn write_test_wav(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        let sample_rate: u32 = 48_000;
+        let num_channels: u16 = 1;
+        let bits_per_sample: u16 = 16;
+        let num_samples: u32 = 4_800; // 0.1s
+        let data_size = num_samples * u32::from(num_channels) * u32::from(bits_per_sample / 8);
+        let byte_rate = sample_rate * u32::from(num_channels) * u32::from(bits_per_sample / 8);
+        let block_align = num_channels * (bits_per_sample / 8);
+        let mut buf = Vec::with_capacity(44 + data_size as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_size).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&num_channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        buf.resize(44 + data_size as usize, 0u8);
+        std::fs::write(path, buf).expect("write test wav");
+    }
+
+    #[test]
+    fn audio_orientation_is_audio_not_square_and_zero_dim_is_unknown() {
+        assert_eq!(classify_orientation(MediaKind::Audio, 0, 0), "audio");
+        assert_eq!(classify_orientation(MediaKind::Audio, 1920, 1080), "audio");
+        assert_eq!(classify_orientation(MediaKind::Video, 0, 0), "unknown");
+        assert_eq!(classify_orientation(MediaKind::Image, 0, 100), "unknown");
+        assert_eq!(classify_orientation(MediaKind::Image, 200, 200), "square");
+
+        let tmp = make_temp_dir("audio_orientation");
+        let wav_path = tmp.join("zen_bell.wav");
+        let square_path = tmp.join("square_still.png");
+        write_test_wav(&wav_path);
+        write_test_png(&square_path, 200, 200, [100, 100, 100, 255]);
+
+        let store = AssetLibraryStore::open_in_memory()
+            .unwrap()
+            .with_env_dir_override(None)
+            .with_os_default_dir_override(tmp.clone());
+
+        let report = store.scan(Some(&tmp), true).unwrap();
+        assert_eq!(report.indexed_new_or_updated, 2);
+
+        let square_hits = store
+            .search(&LibrarySearchQuery {
+                orientation: Some("square".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(square_hits.len(), 1);
+        assert_eq!(square_hits[0].name, "square_still.png");
+
+        let audio_hits = store
+            .search(&LibrarySearchQuery {
+                orientation: Some("audio".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(audio_hits.len(), 1);
+        assert_eq!(audio_hits[0].name, "zen_bell.wav");
+        assert_eq!(audio_hits[0].media_kind, "audio");
+        assert_eq!(audio_hits[0].orientation, "audio");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn index_single_file_normalizes_path_before_existence_checks() {
+        let tmp = make_temp_dir("index_single_norm");
+        let root_dir = tmp.join("lib_root");
+        let real_file = root_dir.join("clip_norm.png");
+        write_test_png(&real_file, 320, 180, [80, 150, 90, 255]);
+
+        let store = AssetLibraryStore::open_in_memory()
+            .unwrap()
+            .with_env_dir_override(None)
+            .with_os_default_dir_override(root_dir.clone());
+
+        // Empty path is explicitly rejected
+        assert!(matches!(
+            store.index_single_file(Path::new(""), true),
+            Err(LibraryError::InvalidInput(_))
+        ));
+
+        // Path with non-existent intermediate segment + `..` fails raw `Path::exists()` on POSIX,
+        // but succeeds when `normalize_library_path` runs first.
+        let unnormalized = root_dir.join("nonexistent_seg/../clip_norm.png");
+        let indexed = store
+            .index_single_file(&unnormalized, true)
+            .unwrap()
+            .expect("normalized path must resolve and index");
+        assert_eq!(
+            indexed.path,
+            normalize_library_path(&real_file).to_string_lossy()
+        );
+        assert_eq!(indexed.name, "clip_norm.png");
+
+        // Non-existent or unsupported files still return Ok(None)
+        assert!(
+            store
+                .index_single_file(&root_dir.join("missing.png"), true)
+                .unwrap()
+                .is_none()
+        );
+        let txt = root_dir.join("notes.txt");
+        std::fs::write(&txt, "not media").unwrap();
+        assert!(store.index_single_file(&txt, true).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_external_symlinks_to_preserve_root_containment() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = make_temp_dir("symlink_containment");
+        let root_a = tmp.join("root_a");
+        let root_b = tmp.join("root_b");
+        let external_dir = tmp.join("external_unregistered");
+
+        let img_a = root_a.join("owned_by_a.png");
+        let img_b = root_b.join("owned_by_b.png");
+        let img_ext = external_dir.join("outside.png");
+        write_test_png(&img_a, 320, 180, [50, 100, 150, 255]);
+        write_test_png(&img_b, 320, 180, [150, 100, 50, 255]);
+        write_test_png(&img_ext, 320, 180, [200, 200, 200, 255]);
+
+        let store = AssetLibraryStore::open_in_memory()
+            .unwrap()
+            .with_env_dir_override(None)
+            .with_os_default_dir_override(root_a.clone());
+
+        store.add_root(Some(&root_a), Some("RootA")).unwrap();
+        store.add_root(Some(&root_b), Some("RootB")).unwrap();
+        store.scan(None, true).unwrap();
+
+        // Create external symlinks inside root_a pointing to root_b and an unregistered directory
+        symlink(&img_b, root_a.join("link_to_b.png")).unwrap();
+        symlink(&img_ext, root_a.join("link_to_outside.png")).unwrap();
+
+        let report_a = store.scan(Some(&root_a), true).unwrap();
+        assert_eq!(report_a.scanned_files, 1);
+        assert_eq!(report_a.skipped_unchanged, 1);
+        assert_eq!(report_a.indexed_new_or_updated, 0);
+        assert_eq!(report_a.marked_missing, 0);
+
+        // root_b's item must still belong to RootB (not stolen by RootA)
+        let hits_b = store
+            .search(&LibrarySearchQuery {
+                query: Some("owned_by_b".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits_b.len(), 1);
+        assert_eq!(hits_b[0].root_label, "RootB");
+
+        // Unregistered external file must never be indexed via symlink
+        let hits_ext = store
+            .search(&LibrarySearchQuery {
+                query: Some("outside".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(hits_ext.is_empty());
+
+        let roots = store.list_roots().unwrap();
+        assert_eq!(roots.len(), 2);
+        assert!(roots.iter().all(|r| r.item_count == 1));
 
         store.verify_fts_integrity().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
