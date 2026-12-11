@@ -3680,8 +3680,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    static LIB_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct LibraryEnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         prev_db: Option<std::ffi::OsString>,
@@ -3690,7 +3688,7 @@ mod tests {
 
     impl LibraryEnvGuard {
         fn set(db_path: Option<&Path>, lib_dir: Option<&Path>) -> Self {
-            let lock = LIB_ENV_LOCK
+            let lock = crate::LIB_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let prev_db = std::env::var_os(mcp_server::ENV_LIBRARY_DB);

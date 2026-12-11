@@ -2469,6 +2469,26 @@ fn render_effects_section(
                 },
             );
         }
+
+        let has_asset = state
+            .active_project()
+            .clip(clip_id)
+            .is_some_and(|c| c.asset_id.is_some());
+        if has_asset {
+            ui.add_space(4.0);
+            let save_btn = egui::Button::new(
+                RichText::new(tr(lang, TextKey::DelogoSaveToLibraryBtn))
+                    .size(11.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .fill(theme::BG_ELEVATED)
+            .stroke(Stroke::new(1.0, theme::ACCENT))
+            .corner_radius(CornerRadius::same(4));
+            if ui.add(save_btn).clicked() {
+                actions.save_clip_delogo_to_library = Some(clip_id.clone());
+            }
+        }
     }
 }
 
@@ -3425,5 +3445,51 @@ mod tests {
             Some("原始标题")
         );
         assert!(!resynced.dirty);
+    }
+
+    #[test]
+    fn inspector_delogo_save_to_library_renders_in_both_languages() {
+        let mut state = EditorState::new();
+        let mut project = Project::new("Delogo Save Test");
+        let v1 = project.video_tracks[0].id.clone();
+        let asset = project_model::MediaAsset {
+            id: project_model::AssetId::new(),
+            path: "/tmp/demo_clip.mp4".to_string(),
+            relative_path: None,
+            name: "demo_clip.mp4".to_string(),
+            kind: project_model::MediaKind::Video,
+            duration_us: 4_000_000,
+            width: 1920,
+            height: 1080,
+            fps: project_model::time::FrameRate { num: 30, den: 1 },
+            has_audio: false,
+        };
+        let aid = asset.id.clone();
+        project.assets.push(asset);
+
+        let mut clip = Clip::new(v1, ClipKind::Video, Some(aid), 0, 4_000_000);
+        let mut fx = ClipEffects::default();
+        fx.set_delogos(&[DelogoRegion::default()]);
+        clip.effects = Some(fx);
+        let cid = clip.id.clone();
+        project.clips.push(clip);
+
+        state.history = project_model::ProjectHistory::new(project);
+        state.select_clip(&cid, false, false);
+
+        for lang in [Lang::ZhCn, Lang::En] {
+            state.lang = lang;
+            let ctx = egui::Context::default();
+            let mut actions = UiActions::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::SidePanel::right(egui::Id::new(("test_delogo_save", lang)))
+                    .default_width(280.0)
+                    .show(ctx, |ui| {
+                        show_with_actions(ui, &mut state, &mut actions);
+                    });
+            });
+            assert!(!out.shapes.is_empty());
+            assert!(actions.save_clip_delogo_to_library.is_none());
+        }
     }
 }

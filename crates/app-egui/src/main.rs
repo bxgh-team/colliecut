@@ -12,10 +12,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use app_egui::agent_cli::{
     BuildStoryboardOptions, Cli, CliCommand, DEFAULT_PUBLISH_PLUGIN_ID, publish_exported_video,
-    run_align_lyrics, run_audit_media, run_build_storyboard, run_contact_sheet, run_doctor,
-    run_inspect_at, run_install_mcp, run_install_skills, run_library_command,
-    run_list_templates, run_patch_clip, run_preview_range, run_publish, run_publish_kit,
-    run_render_motion, run_render_template, run_search_media, run_setup_publish, run_setup_tts,
+    resolve_default_search_download_dir, run_align_lyrics, run_audit_media, run_build_storyboard,
+    run_contact_sheet, run_doctor, run_inspect_at, run_install_mcp, run_install_skills,
+    run_library_command, run_list_templates, run_patch_clip, run_preview_range, run_publish,
+    run_publish_kit, run_render_motion, run_render_template, run_search_media, run_setup_publish,
+    run_setup_tts,
 };
 use app_egui::file_dialog;
 use app_egui::headless::{
@@ -45,7 +46,10 @@ use app_egui::ui::{self, UiActions};
 use clap::Parser;
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use magic_agent::{MagicMode, MagicOutcome, MagicProgressEvent};
-use mcp_server::{McpHttpServer, MediaNotesStore, PlaybackCommand, SharedProjectHost};
+use mcp_server::{
+    AssetLibraryStore, LibraryScanReport, McpHttpServer, MediaNotesStore, PlaybackCommand,
+    SharedProjectHost,
+};
 use media_engine::{ExportCodec, ExportError, generate_720p_proxy, needs_proxy};
 use project_model::time::Micros;
 use project_model::{AssetId, Transcript, parse_srt};
@@ -72,6 +76,14 @@ enum PendingDialogResult {
     ExportTimelineSrt(Option<PathBuf>),
     ImportPlugin(Option<PathBuf>),
     PickTtsRefAudio(Option<PathBuf>),
+    PickLibraryDefaultDir(Option<PathBuf>),
+    PickLibraryAddFolder(Option<PathBuf>),
+}
+
+enum LibraryBgAction {
+    RefreshAll,
+    SetDefaultDirAndScan(PathBuf),
+    AddRootAndScan(PathBuf),
 }
 
 enum BgUtilityOutcome {
@@ -86,6 +98,11 @@ enum BgUtilityOutcome {
     },
     MediaDownloaded(Result<PathBuf, String>),
     Published(Result<String, String>),
+    LibraryScanned {
+        action_zh: &'static str,
+        action_en: &'static str,
+        result: Result<LibraryScanReport, String>,
+    },
 }
 
 struct BgUtilityJob {
@@ -1150,6 +1167,14 @@ impl CollieCutApp {
                 self.state.tts_reference_audio = Some(path);
             }
             PendingDialogResult::PickTtsRefAudio(None) => {}
+            PendingDialogResult::PickLibraryDefaultDir(Some(dir)) => {
+                self.start_library_scan(LibraryBgAction::SetDefaultDirAndScan(dir));
+            }
+            PendingDialogResult::PickLibraryDefaultDir(None) => {}
+            PendingDialogResult::PickLibraryAddFolder(Some(dir)) => {
+                self.start_library_scan(LibraryBgAction::AddRootAndScan(dir));
+            }
+            PendingDialogResult::PickLibraryAddFolder(None) => {}
         }
         ctx.request_repaint();
     }
@@ -1492,6 +1517,51 @@ impl CollieCutApp {
                 self.mark_thumbs_pending();
                 self.mark_preview_pending();
             }
+        }
+        if actions.library_change_default_dir
+            && self.pending_dialog.is_none()
+            && self.bg_util_job.is_none()
+        {
+            let initial_dir = Some(PathBuf::from(&self.state.library_default_dir))
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+            let title = match self.state.lang {
+                Lang::ZhCn => "选择默认素材库目录",
+                Lang::En => "Choose Default Asset Library Folder",
+            };
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::PickLibraryDefaultDir(file_dialog::pick_folder_in(
+                    initial_dir.as_deref(),
+                    title,
+                ))
+            });
+        }
+        if actions.library_add_folder
+            && self.pending_dialog.is_none()
+            && self.bg_util_job.is_none()
+        {
+            let initial_dir = Some(PathBuf::from(&self.state.library_default_dir))
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+            let title = match self.state.lang {
+                Lang::ZhCn => "添加素材库目录",
+                Lang::En => "Add Asset Library Folder",
+            };
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::PickLibraryAddFolder(file_dialog::pick_folder_in(
+                    initial_dir.as_deref(),
+                    title,
+                ))
+            });
+        }
+        if actions.library_refresh_scan {
+            self.start_library_scan(LibraryBgAction::RefreshAll);
+        }
+        if let Some(clip_id) = actions.save_clip_delogo_to_library
+            && let Err(err) = self.state.save_clip_delogo_to_library(&clip_id)
+        {
+            self.state.status_message = Some(match self.state.lang {
+                Lang::ZhCn => format!("保存去水印到素材库失败：{err}"),
+                Lang::En => format!("Failed to save Delogo to library: {err}"),
+            });
         }
 
         if actions.toggle_play {
@@ -1969,6 +2039,59 @@ impl CollieCutApp {
         }));
     }
 
+    fn start_library_scan(&mut self, action: LibraryBgAction) {
+        if self.bg_util_job.is_some() {
+            return;
+        }
+        let (running_zh, running_en, action_zh, action_en) = match &action {
+            LibraryBgAction::RefreshAll => (
+                "正在后台刷新扫描全局素材库...",
+                "Scanning global asset library...",
+                "素材库扫描完成",
+                "Library scan complete",
+            ),
+            LibraryBgAction::SetDefaultDirAndScan(_) => (
+                "正在切换默认素材库目录并扫描...",
+                "Updating default library folder & scanning...",
+                "已更新默认素材库并扫描",
+                "Default library folder updated & scanned",
+            ),
+            LibraryBgAction::AddRootAndScan(_) => (
+                "正在添加素材库目录并扫描...",
+                "Adding library folder & scanning...",
+                "已添加素材库目录并扫描",
+                "Library folder added & scanned",
+            ),
+        };
+        self.state.bg_task_running = Some(match self.state.lang {
+            Lang::ZhCn => running_zh.to_string(),
+            Lang::En => running_en.to_string(),
+        });
+        self.bg_util_job = Some(BgUtilityJob::spawn(move || {
+            let result = (|| -> Result<LibraryScanReport, String> {
+                let store = AssetLibraryStore::open_default().map_err(|e| e.to_string())?;
+                match action {
+                    LibraryBgAction::RefreshAll => {
+                        store.scan(None, false).map_err(|e| e.to_string())
+                    }
+                    LibraryBgAction::SetDefaultDirAndScan(dir) => {
+                        store.set_default_dir(&dir).map_err(|e| e.to_string())?;
+                        store.scan(Some(&dir), false).map_err(|e| e.to_string())
+                    }
+                    LibraryBgAction::AddRootAndScan(dir) => {
+                        store.add_root(Some(&dir), None).map_err(|e| e.to_string())?;
+                        store.scan(Some(&dir), false).map_err(|e| e.to_string())
+                    }
+                }
+            })();
+            BgUtilityOutcome::LibraryScanned {
+                action_zh,
+                action_en,
+                result,
+            }
+        }));
+    }
+
     fn start_download_media_url(&mut self, url: String) {
         if self.bg_util_job.is_some() {
             return;
@@ -1980,7 +2103,7 @@ impl CollieCutApp {
         self.bg_util_job = Some(BgUtilityJob::spawn(move || {
             let res = (|| -> Result<PathBuf, String> {
                 use std::io::Read as _;
-                let dl_dir = std::env::temp_dir().join("colliecut_downloads");
+                let dl_dir = resolve_default_search_download_dir();
                 std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
                 let raw_name = url
                     .split('?')
@@ -2018,6 +2141,9 @@ impl CollieCutApp {
                     return Err("downloaded file is empty".to_string());
                 }
                 std::fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+                if let Ok(store) = AssetLibraryStore::open_default() {
+                    let _ = store.index_single_file(&out_path, true);
+                }
                 Ok(out_path)
             })();
             BgUtilityOutcome::MediaDownloaded(res)
@@ -2124,6 +2250,7 @@ impl CollieCutApp {
             }
             BgUtilityOutcome::MediaDownloaded(res) => match res {
                 Ok(path) => {
+                    self.state.library_needs_reload = true;
                     if self.state.import_media_paths(std::slice::from_ref(&path)) > 0 {
                         self.mark_thumbs_pending();
                         self.state.status_message = Some(match self.state.lang {
@@ -2150,6 +2277,37 @@ impl CollieCutApp {
                     self.state.status_message = Some(formatted);
                 }
             },
+            BgUtilityOutcome::LibraryScanned {
+                action_zh,
+                action_en,
+                result,
+            } => {
+                self.state.library_needs_reload = true;
+                match result {
+                    Ok(report) => {
+                        self.state.status_message = Some(match self.state.lang {
+                            Lang::ZhCn => format!(
+                                "{action_zh}：共 {} 项（新增/更新 {}，跳过 {}）",
+                                report.scanned_files,
+                                report.indexed_new_or_updated,
+                                report.skipped_unchanged
+                            ),
+                            Lang::En => format!(
+                                "{action_en}: {} file(s) ({} indexed, {} unchanged)",
+                                report.scanned_files,
+                                report.indexed_new_or_updated,
+                                report.skipped_unchanged
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        self.state.status_message = Some(match self.state.lang {
+                            Lang::ZhCn => format!("素材库扫描失败：{err}"),
+                            Lang::En => format!("Library scan failed: {err}"),
+                        });
+                    }
+                }
+            }
         }
     }
 }
