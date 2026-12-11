@@ -4,14 +4,17 @@
 //! (`inspect_at(139.0)` -> `patch_clip(...)`) without re-compiling or re-synthesizing unaffected
 //! beats, and signals any watching CollieCut GUI window to seek straight to the modified moment.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use media_engine::svg_templates::materialize_template_svg;
 use project_model::keyframes::{ClipKeyframes, EasingKind};
-use project_model::time::{MICROS_PER_SEC, Micros};
+use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    ClipId, ClipKind, DelogoMode, DelogoRegion, FitMode, Project, TrackKind, Transition,
-    TransitionKind, ZoomMode, ZoomMove, active_caption_at, join_spoken_tokens,
+    AssetId, ClipId, ClipKind, DelogoMode, DelogoRegion, FitMode, MediaAsset, MediaKind, Project,
+    TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove, active_caption_at,
+    join_spoken_tokens,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -187,6 +190,7 @@ pub fn inspect_project_at(project: &Project, time_s: f64) -> Value {
                 "kind": format!("{:?}", t.kind),
                 "duration_s": us_to_s(t.duration_us),
             })),
+            "svg_template": clip.svg_template,
         }));
     }
 
@@ -294,6 +298,12 @@ pub struct ClipPatchSpec {
     pub transition_duration_s: Option<f64>,
     #[serde(default)]
     pub delogos: Option<Vec<PatchDelogoSpec>>,
+    /// Optional SVG template preset override (e.g. `"cream"`, `"dark"`, `"paper_prologue"`, `"cinema_scrim"`).
+    #[serde(default)]
+    pub template_preset: Option<String>,
+    /// Optional partial parameter map merged into `clip.svg_template.params` before regenerating `.svg`.
+    #[serde(default)]
+    pub template_params: Option<BTreeMap<String, Value>>,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -370,9 +380,161 @@ fn resolve_target_clip_id(project: &Project, patch: &ClipPatchSpec) -> Result<Cl
         })
 }
 
+const DEFAULT_TEMPLATE_IMAGE_DURATION_US: Micros = 5 * MICROS_PER_SEC;
+const DEFAULT_TEMPLATE_MEDIA_FPS: FrameRate = FrameRate { num: 30, den: 1 };
+
+/// Registers or reuses a [`MediaAsset`] in `project.assets` for a materialized `.svg` template file.
+pub fn register_or_reuse_svg_template_asset(
+    project: &mut Project,
+    svg_path: &Path,
+    width: u32,
+    height: u32,
+) -> AssetId {
+    let target_canon = svg_path
+        .canonicalize()
+        .unwrap_or_else(|_| svg_path.to_path_buf());
+    if let Some(existing) = project.assets.iter().find(|a| {
+        let ap = Path::new(&a.path);
+        ap == svg_path
+            || ap == target_canon
+            || ap
+                .canonicalize()
+                .map(|c| c == target_canon)
+                .unwrap_or(false)
+    }) {
+        return existing.id.clone();
+    }
+
+    let name = svg_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "template.svg".to_string());
+    let w = if width > 0 { width } else { project.width.max(1) };
+    let h = if height > 0 { height } else { project.height.max(1) };
+    let fps = if project.fps.num > 0 && project.fps.den > 0 {
+        project.fps
+    } else {
+        DEFAULT_TEMPLATE_MEDIA_FPS
+    };
+    let asset = MediaAsset {
+        id: AssetId::new(),
+        path: svg_path.to_string_lossy().into_owned(),
+        relative_path: None,
+        name,
+        kind: MediaKind::Image,
+        duration_us: DEFAULT_TEMPLATE_IMAGE_DURATION_US,
+        width: w,
+        height: h,
+        fps,
+        has_audio: false,
+    };
+    let id = asset.id.clone();
+    project.assets.push(asset);
+    id
+}
+
+/// Updates an existing parametric SVG template clip in `project` by merging `preset` and
+/// `params_patch`, materializing a fresh content-hashed `.svg` file into `cards_dir`
+/// (guaranteeing cache invalidation across GPU compositor & Smart Render), registering/reusing
+/// its [`MediaAsset`], and updating `clip.asset_id` + `clip.svg_template`.
+pub fn apply_template_update_to_project(
+    project: &mut Project,
+    clip_id: &ClipId,
+    preset: Option<String>,
+    params_patch: Option<&BTreeMap<String, Value>>,
+    cards_dir: &Path,
+    project_dir: Option<&Path>,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let existing_binding = {
+        let clip = project
+            .clip(clip_id)
+            .ok_or_else(|| format!("clip '{}' not found in project", clip_id.as_str()))?;
+        clip.svg_template.clone().ok_or_else(|| {
+            format!(
+                "clip '{}' is not a parametric SVG template clip (missing svg_template binding)",
+                clip_id.as_str()
+            )
+        })?
+    };
+
+    let mut updated_binding = existing_binding;
+    if let Some(p) = preset {
+        let trimmed = p.trim();
+        updated_binding.preset = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(patch_map) = params_patch {
+        for (k, v) in patch_map {
+            if v.is_null() {
+                updated_binding.params.remove(k);
+            } else {
+                updated_binding.params.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if updated_binding.width == 0 {
+        updated_binding.width = project.width;
+    }
+    if updated_binding.height == 0 {
+        updated_binding.height = project.height;
+    }
+
+    let (svg_path, warnings) =
+        materialize_template_svg(&updated_binding, cards_dir, project_dir).map_err(|e| {
+            format!(
+                "failed to render SVG template '{}': {e}",
+                updated_binding.template
+            )
+        })?;
+
+    let asset_id = register_or_reuse_svg_template_asset(
+        project,
+        &svg_path,
+        updated_binding.width,
+        updated_binding.height,
+    );
+
+    let clip = project
+        .clip_mut(clip_id)
+        .ok_or_else(|| format!("clip '{}' disappeared", clip_id.as_str()))?;
+    clip.asset_id = Some(asset_id);
+    clip.svg_template = Some(updated_binding);
+
+    Ok((svg_path, warnings))
+}
+
 /// Applies a strongly-typed partial [`ClipPatchSpec`] to a single clip in `project`.
-pub fn apply_clip_patch(project: &mut Project, patch: &ClipPatchSpec) -> Result<ClipPatchResult, String> {
+pub fn apply_clip_patch(
+    project: &mut Project,
+    patch: &ClipPatchSpec,
+) -> Result<ClipPatchResult, String> {
+    apply_clip_patch_with_context(project, patch, None, None)
+}
+
+/// Applies a strongly-typed partial [`ClipPatchSpec`] to a single clip in `project`, using
+/// optional `cards_dir` and `project_dir` when regenerating parametric SVG templates.
+pub fn apply_clip_patch_with_context(
+    project: &mut Project,
+    patch: &ClipPatchSpec,
+    cards_dir: Option<&Path>,
+    project_dir: Option<&Path>,
+) -> Result<ClipPatchResult, String> {
     let cid = resolve_target_clip_id(project, patch)?;
+    let has_template_patch = patch.template_preset.is_some() || patch.template_params.is_some();
+    if has_template_patch {
+        let is_tpl = project
+            .clip(&cid)
+            .is_some_and(|c| c.svg_template.is_some());
+        if !is_tpl {
+            return Err(format!(
+                "clip '{}' is not a parametric SVG template clip (missing svg_template binding)",
+                cid.as_str()
+            ));
+        }
+    }
     let mut updated = Vec::new();
 
     let (track_id, start_us, end_us) = {
@@ -595,6 +757,43 @@ pub fn apply_clip_patch(project: &mut Project, patch: &ClipPatchSpec) -> Result<
         (clip.track_id.clone(), clip.start_us, clip.end_us())
     };
 
+    if has_template_patch {
+        let existing_asset_parent = project
+            .clip(&cid)
+            .and_then(|c| c.asset_id.as_ref())
+            .and_then(|aid| project.asset(aid))
+            .and_then(|a| Path::new(&a.path).parent().map(Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty());
+
+        let eff_cards_dir = cards_dir
+            .map(Path::to_path_buf)
+            .or_else(|| existing_asset_parent.clone())
+            .or_else(|| project_dir.map(|d| d.join("cards")))
+            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_svg_templates"));
+        let eff_project_dir = project_dir.map(Path::to_path_buf).or_else(|| {
+            existing_asset_parent.as_deref().and_then(|p| {
+                (p.file_name().and_then(|n| n.to_str()) == Some("cards"))
+                    .then(|| p.parent().map(Path::to_path_buf))
+                    .flatten()
+            })
+        });
+
+        apply_template_update_to_project(
+            project,
+            &cid,
+            patch.template_preset.clone(),
+            patch.template_params.as_ref(),
+            &eff_cards_dir,
+            eff_project_dir.as_deref(),
+        )?;
+        if patch.template_preset.is_some() {
+            updated.push("template_preset".to_string());
+        }
+        if patch.template_params.is_some() {
+            updated.push("template_params".to_string());
+        }
+    }
+
     let track_label = track_label_for_id(project, &track_id)
         .map(|(l, _, _)| l)
         .unwrap_or_else(|| "?".to_string());
@@ -699,5 +898,126 @@ mod tests {
         let snap2 = inspect_project_at(&proj, 14.5);
         assert!((snap2["clips"][0]["transform"]["scale"].as_f64().unwrap() - 0.94).abs() < 1e-4);
         assert_eq!(snap2["clips"][0]["effects"]["fit_mode"], "contain_blurred_bg");
+    }
+
+    #[test]
+    fn surgical_patch_updates_clip_template_params_and_regenerates_svg() {
+        use std::collections::BTreeMap;
+        use media_engine::svg_templates::materialize_template_svg;
+        use project_model::SvgTemplateBinding;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_surgical_tpl_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let cards_dir = dir.join("cards");
+        std::fs::create_dir_all(&cards_dir).expect("create cards dir");
+
+        let mut proj = Project::new("SurgicalTemplateTest");
+        proj.width = 1080;
+        proj.height = 1920;
+        let v2 = proj.video_tracks[1].id.clone();
+
+        let mut init_params = BTreeMap::new();
+        init_params.insert("title".to_string(), json!("初版标题"));
+        init_params.insert("seal_text".to_string(), json!("测试印章"));
+        let init_binding = SvgTemplateBinding {
+            template: "cinema_frame".to_string(),
+            preset: Some("cream".to_string()),
+            width: 1080,
+            height: 1920,
+            params: init_params,
+        };
+        let (old_svg_path, _) =
+            materialize_template_svg(&init_binding, &cards_dir, Some(&dir)).expect("materialize");
+        let old_asset_id = AssetId::new();
+        proj.assets.push(MediaAsset {
+            id: old_asset_id.clone(),
+            path: old_svg_path.to_string_lossy().into_owned(),
+            relative_path: None,
+            name: old_svg_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            kind: MediaKind::Image,
+            duration_us: 5 * MICROS_PER_SEC,
+            width: 1080,
+            height: 1920,
+            fps: proj.fps,
+            has_audio: false,
+        });
+        let mut clip = Clip::new(
+            v2,
+            ClipKind::Image,
+            Some(old_asset_id.clone()),
+            0,
+            10 * MICROS_PER_SEC,
+        );
+        clip.svg_template = Some(init_binding);
+        let clip_id = clip.id.clone();
+        proj.clips.push(clip);
+
+        let mut patch_params = BTreeMap::new();
+        patch_params.insert("title".to_string(), json!("修订标题"));
+        let patch = ClipPatchSpec {
+            clip_id: Some(clip_id.as_str().to_string()),
+            template_preset: Some("dark".to_string()),
+            template_params: Some(patch_params),
+            ..Default::default()
+        };
+
+        let res = apply_clip_patch(&mut proj, &patch).expect("apply template surgical patch");
+        assert!(res.updated_fields.contains(&"template_preset".to_string()));
+        assert!(res.updated_fields.contains(&"template_params".to_string()));
+
+        let updated_clip = proj.clip(&clip_id).expect("clip exists");
+        let new_asset_id = updated_clip.asset_id.clone().expect("asset_id set");
+        assert_ne!(
+            new_asset_id, old_asset_id,
+            "surgical template patch must produce a fresh asset_id"
+        );
+        let new_asset = proj.asset(&new_asset_id).expect("new asset registered");
+        let new_svg_path = PathBuf::from(&new_asset.path);
+        assert_ne!(new_svg_path, old_svg_path);
+        assert!(new_svg_path.is_file(), "regenerated SVG must exist on disk");
+        let svg_text = std::fs::read_to_string(&new_svg_path).expect("read regenerated svg");
+        assert!(svg_text.contains("修订标题"));
+
+        let updated_binding = updated_clip
+            .svg_template
+            .as_ref()
+            .expect("svg_template preserved");
+        assert_eq!(updated_binding.preset.as_deref(), Some("dark"));
+        assert_eq!(updated_binding.params.get("title"), Some(&json!("修订标题")));
+        assert_eq!(
+            updated_binding.params.get("seal_text"),
+            Some(&json!("测试印章")),
+            "unpatched params must be preserved"
+        );
+
+        // Plain non-template clip rejects template_params without mutating other fields
+        let mut plain_proj = sample_project();
+        let plain_cid = plain_proj.clips[0].id.clone();
+        let bad_patch = ClipPatchSpec {
+            clip_id: Some(plain_cid.as_str().to_string()),
+            scale: Some(1.5),
+            template_params: Some(BTreeMap::from([("title".to_string(), json!("Bad"))])),
+            ..Default::default()
+        };
+        let err = apply_clip_patch(&mut plain_proj, &bad_patch)
+            .expect_err("plain clip must reject template_params");
+        assert!(err.contains("svg_template"));
+        assert!(
+            plain_proj.clip(&plain_cid).unwrap().transform.is_none(),
+            "failed template patch must not partially mutate transform"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

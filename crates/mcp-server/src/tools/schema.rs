@@ -962,6 +962,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "opacity": { "type": "number" },
                     "transition_in": { "type": "string", "enum": ["dissolve", "whip_pan", "zoom_blur", "none"] },
                     "transition_duration_s": { "type": "number" },
+                    "template_preset": { "type": "string", "description": "Optional SVG template preset override for parametric template clips (pass empty string to clear)." },
+                    "template_params": { "type": "object", "description": "Optional partial parameter map merged into clip.svg_template.params before regenerating the content-hashed .svg." },
                     "note": { "type": "string", "description": "Short note displayed in the live review GUI banner." }
                 }),
                 &[],
@@ -1026,6 +1028,71 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "skip_check": { "type": "boolean", "description": "Bypass compliance blocking on errors (not recommended; default false)." }
                 }),
                 &["manifest_path"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "list_templates",
+            title: "List parametric SVG brand/card templates",
+            description: "Lists all built-in parametric SVG templates (cinema_frame, story_card) and external user templates (<project_dir>/templates and global templates dir) along with presets and typed parameter specs.",
+            input_schema: schema_obj(
+                json!({
+                    "project_path": { "type": "string", "description": "Optional project directory or .ccut.json path to also discover project-local templates in <project_dir>/templates/." }
+                }),
+                &[],
+            ),
+            read_only: true,
+        },
+        ToolDefinition {
+            name: "render_template",
+            title: "Render a parametric SVG template to .svg or .png",
+            description: "Renders a built-in or external parametric SVG template to a standalone .svg or rasterized .png file on disk and returns its path, dimensions, and any warnings.",
+            input_schema: schema_obj(
+                json!({
+                    "template": { "type": "string", "description": "Template ID (e.g. 'cinema_frame', 'story_card', or an external template ID)." },
+                    "preset": { "type": "string", "description": "Optional template preset (e.g. 'cream', 'dark', 'minimal', 'paper_prologue', 'cinema_scrim')." },
+                    "params": { "type": "object", "description": "Optional key-value template parameters (title, eyebrow, subtitle, motto, seal_text, lines, body, theme, font, etc.)." },
+                    "width": { "type": "integer", "description": "Optional output width in pixels (defaults to template default, e.g. 1080)." },
+                    "height": { "type": "integer", "description": "Optional output height in pixels (defaults to template default, e.g. 1920)." },
+                    "out_path": { "type": "string", "description": "Destination file path ending in .svg or .png." },
+                    "project_path": { "type": "string", "description": "Optional project directory or .ccut.json path for discovering project-local external templates." }
+                }),
+                &["template", "out_path"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "add_template_clip",
+            title: "Insert an editable parametric SVG template clip",
+            description: "Materializes a content-hashed .svg from a parametric template, registers it as a MediaAsset, inserts a ClipKind::Image with SvgTemplateBinding attached in 1 atomic Undo step, and seeks the live GUI playhead to start.",
+            input_schema: schema_obj(
+                json!({
+                    "template": { "type": "string", "description": "Template ID (e.g. 'cinema_frame', 'story_card', or external template ID)." },
+                    "preset": { "type": "string", "description": "Optional template preset (e.g. 'cream', 'dark', 'paper_prologue', 'cinema_scrim')." },
+                    "params": { "type": "object", "description": "Optional key-value template parameters." },
+                    "start": { "type": "number", "description": "Timeline start time in seconds." },
+                    "duration": { "type": "number", "description": "Clip duration in seconds (must be positive)." },
+                    "track": { "type": "string", "description": "Target video track label (defaults to 'V2', auto-creating tracks if needed)." },
+                    "fade_in": { "type": "number", "description": "Optional fade-in duration in seconds." },
+                    "fade_out": { "type": "number", "description": "Optional fade-out duration in seconds." },
+                    "width": { "type": "integer", "description": "Optional render width in pixels (defaults to active sequence width)." },
+                    "height": { "type": "integer", "description": "Optional render height in pixels (defaults to active sequence height)." }
+                }),
+                &["template", "start", "duration"],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "update_clip_template",
+            title: "Update parameters/preset on an existing template clip in place",
+            description: "Merges updated preset and/or partial params into an existing template clip's svg_template binding, materializes a fresh content-hashed .svg to bust GPU/Smart-Render caches, updates clip.asset_id and clip.svg_template in 1 atomic Undo step (in memory without implicitly overwriting .ccut.json on disk), and seeks the live GUI playhead to the clip start.",
+            input_schema: schema_obj(
+                json!({
+                    "clip_id": { "type": "string", "description": "Target template clip ID (must have an attached svg_template binding)." },
+                    "preset": { "type": "string", "description": "Optional updated preset name (pass empty string \"\" to clear preset)." },
+                    "params": { "type": "object", "description": "Optional partial parameter map merged into existing clip.svg_template.params (pass null for a key to clear it)." }
+                }),
+                &["clip_id"],
             ),
             read_only: false,
         },

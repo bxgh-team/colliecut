@@ -1300,6 +1300,86 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
     assert_eq!(pub_res["compliance"]["passed"], true);
     assert_eq!(pub_res["plugin_report"]["status"], "session_accepted");
 
+    // 65-68. SVG brand/card template tools (list_templates, render_template, add_template_clip, update_clip_template)
+    let (tpl_list_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "list_templates",
+        json!({}),
+    );
+    let tpl_arr = tpl_list_res["templates"]
+        .as_array()
+        .expect("list_templates must return templates array");
+    assert!(tpl_arr.iter().any(|t| t["id"] == "cinema_frame"));
+    assert!(tpl_arr.iter().any(|t| t["id"] == "story_card"));
+
+    let tpl_png = qa_dir.path.join("e2e_story_card.png");
+    let (tpl_render_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "render_template",
+        json!({
+            "template": "story_card",
+            "preset": "paper_prologue",
+            "params": {
+                "eyebrow": "E2E",
+                "lines": ["第一行测试", "第二行测试"]
+            },
+            "width": 540,
+            "height": 960,
+            "out_path": tpl_png.to_string_lossy()
+        }),
+    );
+    assert_eq!(tpl_render_res["width"], 540);
+    assert_eq!(tpl_render_res["height"], 960);
+    assert!(tpl_png.is_file());
+
+    let (tpl_add_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "add_template_clip",
+        json!({
+            "template": "story_card",
+            "preset": "paper_prologue",
+            "params": {
+                "eyebrow": "E2E",
+                "lines": ["原始序言"]
+            },
+            "start": 0.0,
+            "duration": 2.0,
+            "track": "V3"
+        }),
+    );
+    let tpl_clip_id = tpl_add_res["clip_id"]
+        .as_str()
+        .expect("add_template_clip clip_id")
+        .to_string();
+    let tpl_old_asset = tpl_add_res["asset_id"]
+        .as_str()
+        .expect("add_template_clip asset_id")
+        .to_string();
+
+    let (tpl_upd_res, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "update_clip_template",
+        json!({
+            "clip_id": tpl_clip_id,
+            "params": {
+                "lines": ["更新序言"]
+            }
+        }),
+    );
+    assert_ne!(
+        tpl_upd_res["asset_id"].as_str().unwrap_or_default(),
+        tpl_old_asset.as_str(),
+        "update_clip_template must bust asset cache with a fresh content-hashed SVG"
+    );
+
     // Final check: every single tool in tools/list was exercised cleanly!
     let missing: Vec<String> = catalog_names.difference(&called_tools).cloned().collect();
     assert!(
@@ -1310,8 +1390,8 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         missing
     );
     assert!(
-        called_tools.len() >= 64,
-        "expected >= 64 covered tools, got {}",
+        called_tools.len() >= 68,
+        "expected >= 68 covered tools, got {}",
         called_tools.len()
     );
 

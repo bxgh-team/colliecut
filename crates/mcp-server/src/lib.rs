@@ -37,8 +37,9 @@ pub use studio::{
 };
 pub use surgical::{
     ClipPatchResult, ClipPatchSpec, WatchFocusSignal, apply_clip_patch,
-    first_changed_clip_start_us, focus_sidecar_path, inspect_project_at, read_focus_sidecar,
-    write_focus_sidecar,
+    apply_clip_patch_with_context, apply_template_update_to_project, first_changed_clip_start_us,
+    focus_sidecar_path, inspect_project_at, read_focus_sidecar,
+    register_or_reuse_svg_template_asset, write_focus_sidecar,
 };
 pub use tools::{
     AgentPresenceEvent, ExportJobStatus, HostState, McpToolError, PlaybackCommand,

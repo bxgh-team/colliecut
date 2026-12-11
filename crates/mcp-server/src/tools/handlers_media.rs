@@ -112,6 +112,7 @@ pub(super) fn tool_get_project(
                 "reversed": c.reversed,
                 "has_speed_ramp": c.speed_ramp.is_some(),
                 "freeze_frame_s": c.freeze_frame_us.map(us_to_secs),
+                "svg_template": c.svg_template,
             })
         })
         .collect();

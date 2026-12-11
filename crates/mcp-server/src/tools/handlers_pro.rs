@@ -1840,9 +1840,20 @@ pub(super) fn tool_patch_clip(
             message: format!("invalid clip patch payload: {e}"),
         })?;
 
+    let project_dir = host
+        .project_path()
+        .as_deref()
+        .and_then(resolve_project_dir_from_path);
+    let cards_dir = resolve_template_cards_dir(host, project_dir.as_deref());
+
     let res = mutate_active(host, draft_token, "Patch clip", |project, _| {
-        let out = crate::surgical::apply_clip_patch(project, &patch)
-            .map_err(McpToolError::OperationFailed)?;
+        let out = crate::surgical::apply_clip_patch_with_context(
+            project,
+            &patch,
+            Some(&cards_dir),
+            project_dir.as_deref(),
+        )
+        .map_err(McpToolError::OperationFailed)?;
         Ok((true, out))
     })?;
 
@@ -2074,4 +2085,326 @@ pub(super) fn tool_publish_video(args: &Value) -> Result<ToolResult, McpToolErro
     .map_err(McpToolError::OperationFailed)?;
 
     Ok(ToolResult::json(&result))
+}
+
+fn resolve_project_dir_from_path(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.is_dir() || path.extension().is_none() {
+        Some(path.to_path_buf())
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+}
+
+fn resolve_template_project_dir(
+    host: &SharedProjectHost,
+    args: &Value,
+) -> Result<Option<PathBuf>, McpToolError> {
+    if let Some(raw) = opt_str(args, "project_path")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(resolve_project_dir_from_path(Path::new(raw)));
+    }
+    Ok(host
+        .project_path()
+        .as_deref()
+        .and_then(resolve_project_dir_from_path))
+}
+
+fn resolve_template_cards_dir(host: &SharedProjectHost, project_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = project_dir {
+        return dir.join("cards");
+    }
+    if let Some(cache_dir) = host.state().cache_dir.clone() {
+        return cache_dir.join("svg_templates");
+    }
+    std::env::temp_dir().join("colliecut_svg_templates")
+}
+
+fn parse_optional_params_map(
+    args: &Value,
+    name: &'static str,
+) -> Result<Option<std::collections::BTreeMap<String, Value>>, McpToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), v.clone());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(McpToolError::InvalidArg {
+            name,
+            message: "expected JSON object".to_string(),
+        }),
+    }
+}
+
+fn parse_optional_dim(args: &Value, name: &'static str) -> Result<Option<u32>, McpToolError> {
+    match opt_u64(args, name)? {
+        None => Ok(None),
+        Some(0) => Err(McpToolError::InvalidArg {
+            name,
+            message: "must be > 0".to_string(),
+        }),
+        Some(v) => u32::try_from(v)
+            .map(Some)
+            .map_err(|_| McpToolError::InvalidArg {
+                name,
+                message: format!("value {v} exceeds u32 range"),
+            }),
+    }
+}
+
+pub(super) fn tool_list_templates(
+    host: &SharedProjectHost,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let project_dir = resolve_template_project_dir(host, args)?;
+    let templates = media_engine::svg_templates::list_templates(project_dir.as_deref());
+    let default_dir = media_engine::svg_templates::default_templates_dir();
+
+    Ok(ToolResult::json(&json!({
+        "count": templates.len(),
+        "default_templates_dir": default_dir.to_string_lossy(),
+        "templates": templates,
+    })))
+}
+
+pub(super) fn tool_render_template(
+    host: &SharedProjectHost,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let template = req_str(args, "template")?.trim();
+    if template.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "template",
+            message: "template cannot be empty".to_string(),
+        });
+    }
+    let out_raw = req_str(args, "out_path")?.trim();
+    if out_raw.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "out_path",
+            message: "out_path cannot be empty".to_string(),
+        });
+    }
+    let out_path = PathBuf::from(out_raw);
+    let preset = opt_str(args, "preset")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let params = parse_optional_params_map(args, "params")?.unwrap_or_default();
+    let width = parse_optional_dim(args, "width")?;
+    let height = parse_optional_dim(args, "height")?;
+    let project_dir = resolve_template_project_dir(host, args)?;
+
+    let (rendered_w, rendered_h, warnings) = media_engine::svg_templates::render_template_to_file(
+        template,
+        preset.as_deref(),
+        &params,
+        width,
+        height,
+        &out_path,
+        project_dir.as_deref(),
+    )
+    .map_err(|e| McpToolError::OperationFailed(format!("render_template failed: {e}")))?;
+
+    Ok(ToolResult::json(&json!({
+        "path": out_path.to_string_lossy(),
+        "template": template,
+        "preset": preset,
+        "width": rendered_w,
+        "height": rendered_h,
+        "warnings": warnings,
+    })))
+}
+
+pub(super) fn tool_add_template_clip(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let template = req_str(args, "template")?.trim().to_string();
+    if template.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "template",
+            message: "template cannot be empty".to_string(),
+        });
+    }
+    let preset = opt_str(args, "preset")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let params = parse_optional_params_map(args, "params")?.unwrap_or_default();
+    let start_us = non_neg_secs_to_us("start", req_f64(args, "start")?)?;
+    let dur_us = secs_to_us("duration", req_f64(args, "duration")?)?;
+    if dur_us <= 0 {
+        return Err(McpToolError::InvalidArg {
+            name: "duration",
+            message: "duration must be positive".to_string(),
+        });
+    }
+    let track_spec = opt_str(args, "track")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("V2")
+        .to_string();
+    let fade_in_us = opt_f64(args, "fade_in")?
+        .map(|s| non_neg_secs_to_us("fade_in", s))
+        .transpose()?;
+    let fade_out_us = opt_f64(args, "fade_out")?
+        .map(|s| non_neg_secs_to_us("fade_out", s))
+        .transpose()?;
+    let req_width = parse_optional_dim(args, "width")?;
+    let req_height = parse_optional_dim(args, "height")?;
+
+    let project_dir = host
+        .project_path()
+        .as_deref()
+        .and_then(resolve_project_dir_from_path);
+    let cards_dir = resolve_template_cards_dir(host, project_dir.as_deref());
+
+    let (seek_us, payload) = mutate_active(host, draft_token, "Add template clip", |project, _| {
+        let w = req_width.unwrap_or(project.width);
+        let h = req_height.unwrap_or(project.height);
+        let binding = project_model::SvgTemplateBinding {
+            template: template.clone(),
+            preset: preset.clone(),
+            width: w,
+            height: h,
+            params: params.clone(),
+        };
+
+        let (svg_path, warnings) = media_engine::svg_templates::materialize_template_svg(
+            &binding,
+            &cards_dir,
+            project_dir.as_deref(),
+        )
+        .map_err(|e| McpToolError::OperationFailed(format!("failed to render template '{template}': {e}")))?;
+
+        let asset_id =
+            crate::surgical::register_or_reuse_svg_template_asset(project, &svg_path, w, h);
+        let target_track = resolve_track(project, &track_spec, TrackKind::Video, true)?;
+        let final_dur_us = dur_us.max(project.min_clip_duration_us());
+
+        let mut clip = Clip::new(
+            target_track.clone(),
+            ClipKind::Image,
+            Some(asset_id.clone()),
+            start_us,
+            final_dur_us,
+        );
+        clip.svg_template = Some(binding.clone());
+        if let Some(fi) = fade_in_us {
+            clip.fade_in_us = fi;
+        }
+        if let Some(fo) = fade_out_us {
+            clip.fade_out_us = fo;
+        }
+        clip.clamp_fades();
+        let cid = clip.id.clone();
+
+        project.clips.push(clip);
+        project.resolve_overlaps(&HashSet::from([cid.clone()]));
+
+        let tr_label = track_label(project, &target_track);
+        let out = json!({
+            "clip_id": cid.as_str(),
+            "asset_id": asset_id.as_str(),
+            "path": svg_path.to_string_lossy(),
+            "track": tr_label,
+            "start": us_to_secs(start_us),
+            "end": us_to_secs(start_us.saturating_add(final_dur_us)),
+            "duration": us_to_secs(final_dur_us),
+            "svg_template": binding,
+            "warnings": warnings,
+        });
+        Ok((true, (start_us, out)))
+    })?;
+
+    if draft_token.is_none() {
+        host.push_playback_command(PlaybackCommand::Seek(seek_us));
+    }
+
+    Ok(ToolResult::json(&payload))
+}
+
+pub(super) fn tool_update_clip_template(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let raw_clip_id = req_str(args, "clip_id")?.trim();
+    if raw_clip_id.is_empty() {
+        return Err(McpToolError::InvalidArg {
+            name: "clip_id",
+            message: "clip_id cannot be empty".to_string(),
+        });
+    }
+    let clip_id = ClipId::from_string(raw_clip_id);
+    let preset = opt_str(args, "preset")?.map(str::to_string);
+    let params_patch = parse_optional_params_map(args, "params")?;
+
+    let project_dir = host
+        .project_path()
+        .as_deref()
+        .and_then(resolve_project_dir_from_path);
+    let fallback_cards_dir = resolve_template_cards_dir(host, project_dir.as_deref());
+
+    let (seek_us, payload) =
+        mutate_active(host, draft_token, "Update clip template", |project, _| {
+            if project.clip(&clip_id).is_none() {
+                return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+            }
+            let effective_cards_dir = if project_dir.is_some() {
+                fallback_cards_dir.clone()
+            } else {
+                project
+                    .clip(&clip_id)
+                    .and_then(|c| c.asset_id.as_ref())
+                    .and_then(|aid| project.asset(aid))
+                    .and_then(|a| Path::new(&a.path).parent().map(Path::to_path_buf))
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| fallback_cards_dir.clone())
+            };
+
+            let (svg_path, warnings) = crate::surgical::apply_template_update_to_project(
+                project,
+                &clip_id,
+                preset.clone(),
+                params_patch.as_ref(),
+                &effective_cards_dir,
+                project_dir.as_deref(),
+            )
+            .map_err(McpToolError::OperationFailed)?;
+
+            let clip = project
+                .clip(&clip_id)
+                .ok_or_else(|| McpToolError::ClipNotFound(clip_id.as_str().to_string()))?;
+            let tr_label = track_label(project, &clip.track_id);
+            let out = json!({
+                "clip_id": clip.id.as_str(),
+                "asset_id": clip.asset_id.as_ref().map(AssetId::as_str),
+                "path": svg_path.to_string_lossy(),
+                "track": tr_label,
+                "start": us_to_secs(clip.start_us),
+                "end": us_to_secs(clip.end_us()),
+                "svg_template": clip.svg_template,
+                "warnings": warnings,
+            });
+            Ok((true, (clip.start_us, out)))
+        })?;
+
+    if draft_token.is_none() {
+        host.push_playback_command(PlaybackCommand::Seek(seek_us));
+    }
+
+    Ok(ToolResult::json(&payload))
 }
