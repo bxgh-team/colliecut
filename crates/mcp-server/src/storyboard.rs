@@ -821,6 +821,8 @@ fn parse_aspect_preset(raw: &str) -> Option<AspectPreset> {
     }
 }
 
+const MAX_BRAND_FRAME_TRACK: usize = 16;
+
 fn parse_brand_frame_track_index(raw: Option<&str>) -> Result<usize, String> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(1); // Default V2
@@ -828,12 +830,12 @@ fn parse_brand_frame_track_index(raw: Option<&str>) -> Result<usize, String> {
     let upper = trimmed.to_ascii_uppercase();
     if let Some(num_str) = upper.strip_prefix('V')
         && let Ok(num) = num_str.parse::<usize>()
-        && num >= 2
+        && (2..=MAX_BRAND_FRAME_TRACK).contains(&num)
     {
         return Ok(num - 1);
     }
     Err(format!(
-        "unsupported brand_frame.track '{trimmed}' (expected 'V2', 'V3', ...)"
+        "unsupported brand_frame.track '{trimmed}' (expected 'V2'..'V{MAX_BRAND_FRAME_TRACK}')"
     ))
 }
 
@@ -1444,8 +1446,10 @@ pub fn compile_storyboard_into_project(
     }
 
     // Ensure dedicated tracks: V1 (primary video), V2 (titles/overlays), V3 (secondary overlays),
-    // A1 (source audio), A2 (voiceover), A3 (BGM), A4 (SFX).
-    while project.video_tracks.len() < 3 {
+    // plus any higher target track requested by `brand_frame.track` (e.g. V4) BEFORE the beat loop
+    // and post-beat letterbox/subtitles/title_cards tracks are appended, plus A1..A4.
+    let min_video_tracks = brand_frame_track_idx.map_or(3, |idx| (idx + 1).max(3));
+    while project.video_tracks.len() < min_video_tracks {
         project.add_track(TrackKind::Video);
     }
     while project.audio_tracks.len() < 4 {
@@ -2263,7 +2267,132 @@ pub fn compile_storyboard_into_project(
         c.clamp_fades();
     }
 
-    // 4c. Optional cinema letterbox matte (placed above video shots & overlays, below subtitles/titles)
+    // 4c. Optional BGM bed on A3 (placed before brand_frame so total_timeline_us includes BGM tail_pad)
+    let mut bgm_end_us: Micros = 0;
+    if let Some(ref bgm) = spec.bgm {
+        let bgm_path = resolve_media_path(&bgm.path, base_dir);
+        let bgm_asset_id = ensure_imported_asset(project, &bgm_path, &mut asset_cache)?;
+        let bgm_dur_us = cursor_us.saturating_add(secs_to_us(bgm.tail_pad.max(0.0)));
+        let inserted = project.insert_asset_at(&bgm_asset_id, Some(&a3_id), 0);
+        if let Some(bgm_cid) = inserted.first()
+            && let Some(bc) = project.clip_mut(bgm_cid)
+        {
+            bc.source_start_us = secs_to_us(bgm.source_start);
+            bc.duration_us = bgm_dur_us.max(100_000);
+            bc.gain_db = bgm.gain_db.clamp(-48.0, 12.0);
+            bc.fade_in_us = secs_to_us(bgm.fade_in);
+            bc.fade_out_us = secs_to_us(bgm.fade_out);
+            bc.clamp_fades();
+            bgm_end_us = bc.end_us();
+        }
+    }
+
+    // 4d. Optional top-level persistent brand_frame (placed on V2 by default, below letterbox/subtitles/title_cards)
+    if let Some(ref bf) = spec.brand_frame
+        && let Some(target_idx) = brand_frame_track_idx
+    {
+        let total_timeline_us = cursor_us.max(bgm_end_us);
+        let bf_start_us = bf_known_start_us.unwrap_or(0);
+        let bf_end_us = match bf.duration {
+            Some(BrandFrameDuration::Seconds(d)) => bf_start_us.saturating_add(secs_to_us(d)),
+            _ => match bf.end {
+                Some(end_s) => {
+                    let end_us = secs_to_us(end_s);
+                    if end_us <= bf_start_us {
+                        return Err(format!(
+                            "brand_frame.end ({end_s}s) must be greater than brand_frame start ({:.2}s)",
+                            us_to_secs(bf_start_us)
+                        ));
+                    }
+                    end_us
+                }
+                None => total_timeline_us,
+            },
+        };
+        if bf_end_us <= bf_start_us {
+            return Err(format!(
+                "brand_frame start ({:.2}s) is at or past timeline end ({:.2}s); specify an explicit duration or earlier start",
+                us_to_secs(bf_start_us),
+                us_to_secs(total_timeline_us)
+            ));
+        }
+        let bf_dur_us = bf_end_us.saturating_sub(bf_start_us).max(100_000);
+        let bf_clip_end_us = bf_start_us.saturating_add(bf_dur_us);
+
+        let binding = SvgTemplateBinding {
+            template: bf.template.trim().to_string(),
+            preset: bf
+                .preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            width: project.width,
+            height: project.height,
+            params: bf.params.clone(),
+        };
+        let (bf_svg_path, tpl_warnings) =
+            materialize_template_svg(&binding, &cards_dir, base_dir)
+                .map_err(|e| format!("brand_frame template '{}' failed: {e}", binding.template))?;
+        for w in tpl_warnings {
+            warnings.push(format!("brand_frame: {w}"));
+        }
+
+        let bf_asset_id = ensure_imported_asset(project, &bf_svg_path, &mut asset_cache)?;
+        let target_track_id = project.video_tracks[target_idx].id.clone();
+
+        // Relocate any clips already on `target_track_id` that overlap `[bf_start_us, bf_clip_end_us)`
+        // (e.g., an earlier beat overlay whose explicit duration extends into a `start_after_beat >= 2`
+        // brand frame, or pre-existing clips when `clear_existing: false`) to the first non-overlapping
+        // video track strictly above `target_idx`.
+        let overlapping_indices: Vec<usize> = project
+            .clips
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                (c.track_id == target_track_id
+                    && c.start_us < bf_clip_end_us
+                    && c.end_us() > bf_start_us)
+                    .then_some(i)
+            })
+            .collect();
+        for clip_idx in overlapping_indices {
+            let clip_start = project.clips[clip_idx].start_us;
+            let clip_end = project.clips[clip_idx].end_us();
+            let mut dest_track_id = None;
+            for track in project.video_tracks.iter().skip(target_idx + 1) {
+                let overlaps = project.clips.iter().enumerate().any(|(other_idx, c)| {
+                    other_idx != clip_idx
+                        && c.track_id == track.id
+                        && c.start_us < clip_end
+                        && c.end_us() > clip_start
+                });
+                if !overlaps {
+                    dest_track_id = Some(track.id.clone());
+                    break;
+                }
+            }
+            let dest_track_id =
+                dest_track_id.unwrap_or_else(|| project.add_track(TrackKind::Video));
+            project.clips[clip_idx].track_id = dest_track_id;
+        }
+
+        let mut bf_clip = Clip::new(
+            target_track_id,
+            ClipKind::Image,
+            Some(bf_asset_id),
+            bf_start_us,
+            bf_dur_us,
+        );
+        bf_clip.fade_in_us = secs_to_us(bf.fade_in.max(0.0));
+        bf_clip.fade_out_us = secs_to_us(bf.fade_out.max(0.0));
+        bf_clip.clamp_fades();
+        bf_clip.svg_template = Some(binding);
+        project.clips.push(bf_clip);
+        overlay_count += 1;
+    }
+
+    // 4e. Optional cinema letterbox matte (placed above video shots, overlays & brand_frame, below subtitles/titles)
     if let Some(ref lb_ratio) = spec.letterbox {
         match generate_letterbox_png(project.width, project.height, lb_ratio, &sfx_cache_dir) {
             Ok(Some(lb_path)) => {
@@ -2429,97 +2558,6 @@ pub fn compile_storyboard_into_project(
                 }
             }
         }
-    }
-
-    // 5. Optional BGM bed on A3
-    let mut bgm_end_us: Micros = 0;
-    if let Some(ref bgm) = spec.bgm {
-        let bgm_path = resolve_media_path(&bgm.path, base_dir);
-        let bgm_asset_id = ensure_imported_asset(project, &bgm_path, &mut asset_cache)?;
-        let bgm_dur_us = cursor_us.saturating_add(secs_to_us(bgm.tail_pad.max(0.0)));
-        let inserted = project.insert_asset_at(&bgm_asset_id, Some(&a3_id), 0);
-        if let Some(bgm_cid) = inserted.first()
-            && let Some(bc) = project.clip_mut(bgm_cid)
-        {
-            bc.source_start_us = secs_to_us(bgm.source_start);
-            bc.duration_us = bgm_dur_us.max(100_000);
-            bc.gain_db = bgm.gain_db.clamp(-48.0, 12.0);
-            bc.fade_in_us = secs_to_us(bgm.fade_in);
-            bc.fade_out_us = secs_to_us(bgm.fade_out);
-            bc.clamp_fades();
-            bgm_end_us = bc.end_us();
-        }
-    }
-
-    // 5b. Optional top-level persistent brand_frame (placed on V2 by default after total timeline end is known)
-    if let Some(ref bf) = spec.brand_frame
-        && let Some(target_idx) = brand_frame_track_idx
-    {
-        let total_timeline_us = cursor_us.max(bgm_end_us);
-        let bf_start_us = bf_known_start_us.unwrap_or(0);
-        let bf_end_us = match bf.duration {
-            Some(BrandFrameDuration::Seconds(d)) => bf_start_us.saturating_add(secs_to_us(d)),
-            _ => match bf.end {
-                Some(end_s) => {
-                    let end_us = secs_to_us(end_s);
-                    if end_us <= bf_start_us {
-                        return Err(format!(
-                            "brand_frame.end ({end_s}s) must be greater than brand_frame start ({:.2}s)",
-                            us_to_secs(bf_start_us)
-                        ));
-                    }
-                    end_us
-                }
-                None => total_timeline_us,
-            },
-        };
-        if bf_end_us <= bf_start_us {
-            return Err(format!(
-                "brand_frame start ({:.2}s) is at or past timeline end ({:.2}s); specify an explicit duration or earlier start",
-                us_to_secs(bf_start_us),
-                us_to_secs(total_timeline_us)
-            ));
-        }
-        let bf_dur_us = bf_end_us.saturating_sub(bf_start_us).max(100_000);
-
-        let binding = SvgTemplateBinding {
-            template: bf.template.trim().to_string(),
-            preset: bf
-                .preset
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            width: project.width,
-            height: project.height,
-            params: bf.params.clone(),
-        };
-        let (bf_svg_path, tpl_warnings) =
-            materialize_template_svg(&binding, &cards_dir, base_dir)
-                .map_err(|e| format!("brand_frame template '{}' failed: {e}", binding.template))?;
-        for w in tpl_warnings {
-            warnings.push(format!("brand_frame: {w}"));
-        }
-
-        let bf_asset_id = ensure_imported_asset(project, &bf_svg_path, &mut asset_cache)?;
-        while project.video_tracks.len() <= target_idx {
-            project.add_track(TrackKind::Video);
-        }
-        let target_track_id = project.video_tracks[target_idx].id.clone();
-
-        let mut bf_clip = Clip::new(
-            target_track_id,
-            ClipKind::Image,
-            Some(bf_asset_id),
-            bf_start_us,
-            bf_dur_us,
-        );
-        bf_clip.fade_in_us = secs_to_us(bf.fade_in.max(0.0));
-        bf_clip.fade_out_us = secs_to_us(bf.fade_out.max(0.0));
-        bf_clip.clamp_fades();
-        bf_clip.svg_template = Some(binding);
-        project.clips.push(bf_clip);
-        overlay_count += 1;
     }
 
     // 6. Karaoke captions configuration
@@ -3607,5 +3645,248 @@ mod tests {
         assert!(!cached_svgs.is_empty(), "expected tpl_*.svg in cache_dir fallback");
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn storyboard_brand_frame_track_v4_stays_below_subtitles_and_caps_huge_track_numbers() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_sb_bf_v4_sub_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot_path = dir.join("shot.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 30, 40, 255]))
+            .save(&shot_path)
+            .unwrap();
+        let srt_path = dir.join("lyrics.srt");
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:00,500 --> 00:00:02,500\n第一句歌词\n\n2\n00:00:03,000 --> 00:00:05,000\n第二句歌词\n",
+        )
+        .unwrap();
+
+        let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "Brand Frame V4 + Subtitles",
+            "aspect": "9:16",
+            "fps": 30,
+            "normalize_lufs": null,
+            "subtitles": {
+                "path": "lyrics.srt"
+            },
+            "brand_frame": {
+                "template": "cinema_frame",
+                "preset": "cream",
+                "track": "V4",
+                "duration": "auto",
+                "params": { "title": "夏夜" }
+            },
+            "beats": [
+                { "duration": 3.0, "shots": [{ "path": "shot.png" }] },
+                { "duration": 3.0, "shots": [{ "path": "shot.png" }] }
+            ]
+        }))
+        .unwrap();
+
+        let mut proj = Project::default();
+        compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir)).unwrap();
+
+        assert!(
+            proj.video_tracks.len() >= 5,
+            "expected V1..V4 plus subtitles track on V5+"
+        );
+        let v4_id = proj.video_tracks[3].id.clone();
+        let bf_clip = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.svg_template
+                    .as_ref()
+                    .is_some_and(|t| t.template == "cinema_frame")
+            })
+            .expect("brand_frame clip");
+        assert_eq!(bf_clip.track_id, v4_id, "brand_frame must sit on V4");
+
+        let sub_clips: Vec<_> = proj
+            .clips
+            .iter()
+            .filter(|c| c.kind == ClipKind::Text && c.text.text.contains("歌词"))
+            .collect();
+        assert_eq!(sub_clips.len(), 2);
+        for sc in &sub_clips {
+            let sub_idx = proj
+                .video_tracks
+                .iter()
+                .position(|t| t.id == sc.track_id)
+                .expect("subtitle video track");
+            assert!(
+                sub_idx > 3,
+                "subtitles must sit strictly above brand_frame on V4 (got track index {sub_idx})"
+            );
+        }
+
+        // Verify zero same-track overlap across all video tracks.
+        for track in &proj.video_tracks {
+            let mut track_clips: Vec<_> = proj
+                .clips
+                .iter()
+                .filter(|c| c.track_id == track.id)
+                .collect();
+            track_clips.sort_by_key(|c| c.start_us);
+            for pair in track_clips.windows(2) {
+                assert!(
+                    pair[0].end_us() <= pair[1].start_us,
+                    "overlap detected on track {:?}: [{}..{}] vs [{}..{}]",
+                    track.id,
+                    pair[0].start_us,
+                    pair[0].end_us(),
+                    pair[1].start_us,
+                    pair[1].end_us()
+                );
+            }
+        }
+
+        // Malformed huge track number and V1 must error cleanly without huge allocation.
+        for bad_track in ["V1", "V17", "V1000000000", "A2"] {
+            let bad_spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+                "name": "Bad Track",
+                "aspect": "9:16",
+                "fps": 30,
+                "normalize_lufs": null,
+                "brand_frame": {
+                    "template": "cinema_frame",
+                    "track": bad_track,
+                    "params": { "title": "测试" }
+                },
+                "beats": [{ "duration": 2.0, "shots": [{ "path": "shot.png" }] }]
+            }))
+            .unwrap();
+            let mut bad_proj = Project::default();
+            let err = compile_storyboard_into_project(&mut bad_proj, &bad_spec, Some(&dir), Some(&dir))
+                .expect_err("invalid brand_frame.track must error");
+            assert!(
+                err.contains("brand_frame.track"),
+                "expected clear track error for '{bad_track}', got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_brand_frame_start_after_beat_2_relocates_overlapping_earlier_long_overlay() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_sb_bf_reloc_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot_path = dir.join("shot.png");
+        image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 30, 40, 255]))
+            .save(&shot_path)
+            .unwrap();
+
+        let spec: StoryboardSpec = serde_json::from_value(serde_json::json!({
+            "name": "Long Earlier Overlay Relocation",
+            "aspect": "9:16",
+            "fps": 30,
+            "normalize_lufs": null,
+            "brand_frame": {
+                "template": "cinema_frame",
+                "preset": "dark",
+                "start_after_beat": 2,
+                "duration": "auto",
+                "params": { "title": "远行" }
+            },
+            "beats": [
+                {
+                    "duration": 2.0,
+                    "shots": [{ "path": "shot.png" }],
+                    "overlays": [
+                        {
+                            "template": "story_card",
+                            "preset": "paper_prologue",
+                            "duration": 5.0,
+                            "params": { "lines": ["跨越两段的长序言"] }
+                        }
+                    ]
+                },
+                {
+                    "duration": 2.0,
+                    "shots": [{ "path": "shot.png" }]
+                },
+                {
+                    "duration": 3.0,
+                    "shots": [{ "path": "shot.png" }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut proj = Project::default();
+        compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir)).unwrap();
+
+        let v2_id = proj.video_tracks[1].id.clone();
+
+        let bf_clip = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.svg_template
+                    .as_ref()
+                    .is_some_and(|t| t.template == "cinema_frame")
+            })
+            .expect("brand_frame clip");
+        assert_eq!(bf_clip.track_id, v2_id);
+        assert_eq!(bf_clip.start_us, 4_000_000);
+        assert_eq!(bf_clip.end_us(), 7_000_000);
+
+        let long_ov = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.svg_template
+                    .as_ref()
+                    .is_some_and(|t| t.template == "story_card")
+            })
+            .expect("beat 1 long overlay");
+        let long_ov_track_idx = proj
+            .video_tracks
+            .iter()
+            .position(|t| t.id == long_ov.track_id)
+            .expect("long overlay track");
+        assert!(
+            long_ov_track_idx > 1,
+            "long earlier overlay overlapping brand_frame must be relocated above V2 (got index {long_ov_track_idx})"
+        );
+        assert_eq!(long_ov.start_us, 0);
+        assert_eq!(long_ov.duration_us, 5_000_000);
+
+        // Verify zero same-track overlap on V2 (and every video track).
+        for track in &proj.video_tracks {
+            let mut track_clips: Vec<_> = proj
+                .clips
+                .iter()
+                .filter(|c| c.track_id == track.id)
+                .collect();
+            track_clips.sort_by_key(|c| c.start_us);
+            for pair in track_clips.windows(2) {
+                assert!(
+                    pair[0].end_us() <= pair[1].start_us,
+                    "overlap detected on track {:?}: [{}..{}] vs [{}..{}]",
+                    track.id,
+                    pair[0].start_us,
+                    pair[0].end_us(),
+                    pair[1].start_us,
+                    pair[1].end_us()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
