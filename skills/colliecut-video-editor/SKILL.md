@@ -1,6 +1,6 @@
 ---
 name: colliecut-video-editor
-description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, or producing promo/story/social videos using CollieCut (declarative storyboard.json, CLI surgical patch & smart-render, or 62 MCP tools), from raw footage and creative brief to verified final render.
+description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, or producing promo/story/social videos using CollieCut (declarative storyboard.json, native SVG brand_frame/story_card templates, CLI surgical patch & smart-render, or 68 MCP tools), from raw footage and creative brief to verified final render.
 ---
 
 # CollieCut AI-Native Video Editing Workflow
@@ -16,7 +16,7 @@ Think and work like a senior commercial film editor wielding a programmable Rust
 
 - Turning raw clips, photos, or screen recordings into a promo, documentary, tutorial, vlog, or social reel in CollieCut.
 - Re-cutting, dubbing (TTS voiceover), removing watermarks (GPU Delogo), or reframing (16:9 / 9:16 / 1:1 / 4:5) an existing `.ccut.json` project.
-- Driving CollieCut headlessly via CLI (`colliecut --build`, `--smart-render`, `--inspect-at`, `--patch`, `--preview-range`, `--gui-mode review|live`, `--contact-sheet`, `--doctor`) or live via its 62 MCP tools (`colliecut --mcp`).
+- Driving CollieCut headlessly via CLI (`colliecut --build`, `--smart-render`, `--inspect-at`, `--patch`, `--preview-range`, `--gui-mode review|live`, `--contact-sheet`, `templates`, `render-template`, `--doctor`) or live via its 68 MCP tools (`colliecut --mcp`).
 
 For specialized formats, also check sibling skills:
 - `colliecut-product-promo` — SaaS/app launch trailers & feature showcases.
@@ -68,7 +68,32 @@ Instead of issuing 40+ error-prone imperative timeline tool calls, author a sing
 - **Content-Addressed TTS Cache (`v0.4.0`)** — `--build` automatically caches synthesized voiceover WAV + transcript JSON by 128-bit FNV-1a hash (`tts_cache_hits` / `tts_cache_misses`), so tweaking one beat never re-synthesizes unchanged lines.
 - **`delogos: [...]`** — erase up to **4 simultaneous watermarks/logos per shot** in one WGSL GPU pass (e.g. top-left AI tag + top-right platform watermark).
 - **`source_end`** — hard source-out boundary guard on any shot; prevents clips from accidentally spilling past the intended scene window (auto-adjusts speed & logs a compile warning).
-- **`overlays: [...]` & Native Cross-Platform SVG (`v0.6.3`)** — declarative `V2`/`V3` PNG/SVG badges, transparent cinema frames, stamps/seals, PiP videos, or Chroma-Key (`#00B140`) graphics on any beat. Both `shots` and `overlays` accept `.svg`/`.svgz` files OR inline `"svg": "<svg ...>...</svg>"` XML rendered natively by CollieCut's built-in pure-Rust `resvg` engine with automatic cross-platform CJK font fallback (`Songti SC` / `PingFang SC` / `Kaiti SC` ↔ `Source Han` / `Noto CJK` / `Microsoft YaHei` / `SimSun`). Use `colliecut render-svg card.svg --out preview.png` to visually inspect any SVG card. **NEVER write macOS-only `.swift`/`osascript` or OS-dependent Python Pillow/Playwright scripts to draw graphic overlays or title cards** — always use CollieCut's built-in SVG engine so every workflow works identically on macOS, Windows, and Linux.
+- **`brand_frame` & `story_card` Parametric SVG Templates (`v0.6.4`)** — zero external Swift/Pillow scripts! Declare persistent portrait letterbox frames and multi-line story/prologue cards directly in `storyboard.json` using CollieCut's built-in Rust OpenType-measured SVG template engine (or external `<id>.json` + `<id>.svg` templates in `<project_dir>/templates/` or the global templates directory):
+  - Top-level **`brand_frame`** (default track `V2`, auto-extending via `"duration": "auto"` or starting cleanly after a prologue via `"start_after_beat": 1`):
+    ```json
+    "brand_frame": {
+      "template": "cinema_frame",
+      "preset": "cream",
+      "start_after_beat": 1,
+      "duration": "auto",
+      "params": {
+        "eyebrow": "STUDIO  ·  SHORT FILM",
+        "title": "My Film Title",
+        "subtitle": "Optional subtitle",
+        "motto": "Bottom editorial motto",
+        "seal_text": ""
+      }
+    }
+    ```
+    Presets: `"cream"`, `"dark"`, `"minimal"`. Supports adaptive title sizing + optional 2×2 stamp seal (`seal_text`, up to 4 chars; omitted when empty).
+  - Beat-level **`story_card`** (inside `beats[].shots` or `beats[].overlays` with `"template": "story_card"`):
+    - `"preset": "paper_prologue"` — full-bleed cream/dark letterpress card (works on `9:16`, `16:9`, `1:1`, `4:5`) with eyebrow, auto-wrapped `lines`, optional `seal_text`/`motto`.
+    - `"preset": "cinema_scrim"` — portrait translucent dark scrim (`scrim_opacity`, default `0.58`) inside the centered `16:9` window with champagne-gold eyebrow & centered poetic `lines` over video footage.
+  - **CLI & MCP Template Workflow**:
+    - Discover templates & typed schemas: `colliecut templates [--project-dir <DIR>]` (MCP: `list_templates`).
+    - Preview/render standalone `.png`/`.svg`: `colliecut render-template cinema_frame --preset cream --params '{"title":"Hello"}' --out /tmp/preview.png` (MCP: `render_template`).
+    - Live/surgical editing on existing `.ccut.json` projects: MCP `add_template_clip` & `update_clip_template` (or CLI `--patch` with `template_preset`/`template_params`, or CollieCut GUI Inspector's in-place SVG Template editor) — automatically regenerates a content-hashed SVG to bust GPU & Smart-Render caches in 1 atomic Undo step.
+- **`overlays: [...]` & Native Cross-Platform SVG (`v0.6.3`)** — declarative `V2`/`V3` PNG/SVG badges, transparent cinema frames, stamps/seals, PiP videos, or Chroma-Key (`#00B140`) graphics on any beat. Both `shots` and `overlays` accept `.svg`/`.svgz` files, inline `"svg": "<svg ...>...</svg>"` XML, OR parametric `"template"` bindings rendered natively by CollieCut's built-in pure-Rust `resvg` engine with automatic cross-platform CJK font fallback (`Songti SC` / `PingFang SC` / `Kaiti SC` ↔ `Source Han` / `Noto CJK` / `Microsoft YaHei` / `SimSun`). Use `colliecut render-svg card.svg --out preview.png` or `colliecut render-template ... --out preview.png` to visually inspect any SVG card. **NEVER write macOS-only `.swift`/`osascript` or OS-dependent Python Pillow/Playwright scripts to draw graphic overlays or title cards** — always use CollieCut's built-in SVG / parametric template engine so every workflow works identically on macOS, Windows, and Linux.
 - **`sfx`** — beat-level or shot-level sound effects on `A4`/`A5+` (external file `path` OR built-in pure-Rust 48kHz stereo presets: `"whoosh"`, `"riser"`, `"pop"`, `"chime"`).
 - **`captions.preset`** — 4 studio caption presets: `"cinema_minimal"` (sleek A24/Keynote tracking + shadow), `"viral_pop"` (bold Shorts karaoke + `1.12x` word pop), `"clean_box"` (frosted rounded lower-third pill), `"editorial_gold"` (warm ivory + burnished gold ribbon). Master export bus automatically applies a `-1.5 dBFS` 4× oversampled True-Peak Limiter.
 
@@ -154,7 +179,7 @@ Instead of issuing 40+ error-prone imperative timeline tool calls, author a sing
      colliecut --project project.ccut.json --smart-render --render output.mp4
      ```
 - **MCP (Live GUI or Draft-Isolated):**
-  Call `begin_draft` -> `apply_storyboard(storyboard_path="...")` -> fine-tune individual clips if needed (`inspect_at`, `patch_clip`, `preview_range`, `set_keyframes`, `set_effects`, `set_title_style`) -> `commit_draft` (1 atomic Undo step!).
+  Call `begin_draft` -> `apply_storyboard(storyboard_path="...")` -> fine-tune individual clips if needed (`inspect_at`, `patch_clip`, `preview_range`, `add_template_clip`, `update_clip_template`, `set_keyframes`, `set_effects`, `set_title_style`) -> `commit_draft` (1 atomic Undo step!).
 
 **Pacing discipline:**
 - Voiceover leads picture automatically in `storyboard.json` (`beat_duration = lead_pad + actual_vo_duration + tail_breath`).
