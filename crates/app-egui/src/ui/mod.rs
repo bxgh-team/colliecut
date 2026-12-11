@@ -14,9 +14,18 @@ pub mod timeline;
 pub mod top_bar;
 pub mod tts_modal;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use project_model::{AssetId, time::Micros};
+use project_model::{AssetId, ClipId, time::Micros};
+
+/// Deferred SVG template edit submitted from the Inspector's in-place template editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApplyClipTemplateAction {
+    pub clip_id: ClipId,
+    pub preset: Option<String>,
+    pub params_patch: BTreeMap<String, serde_json::Value>,
+}
 
 /// Deferred side-effecting intents emitted by UI panels for `CollieCutApp` to execute cleanly.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -76,4 +85,5 @@ pub struct UiActions {
     pub open_settings_modal: bool,
     pub save_settings: bool,
     pub test_magic_connection: bool,
+    pub apply_clip_template: Option<ApplyClipTemplateAction>,
 }

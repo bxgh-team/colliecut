@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 use app_egui::agent_cli::{
     BuildStoryboardOptions, Cli, CliCommand, DEFAULT_PUBLISH_PLUGIN_ID, publish_exported_video,
     run_align_lyrics, run_audit_media, run_build_storyboard, run_contact_sheet, run_doctor,
-    run_inspect_at, run_install_mcp, run_install_skills, run_patch_clip, run_preview_range,
-    run_publish, run_publish_kit, run_render_motion, run_search_media, run_setup_publish,
-    run_setup_tts,
+    run_inspect_at, run_install_mcp, run_install_skills, run_list_templates, run_patch_clip,
+    run_preview_range, run_publish, run_publish_kit, run_render_motion, run_render_template,
+    run_search_media, run_setup_publish, run_setup_tts,
 };
 use app_egui::file_dialog;
 use app_egui::headless::{
@@ -1232,6 +1232,7 @@ impl CollieCutApp {
                 || actions.add_solid_at_playhead
                 || actions.append_asset.is_some()
                 || actions.open_recent_project.is_some()
+                || actions.apply_clip_template.is_some()
                 || !actions.import_paths.is_empty();
             if state_mutated || conflicting_action {
                 self.cancel_magic_show();
@@ -1480,6 +1481,17 @@ impl CollieCutApp {
         }
         if let Some((aid, note_text)) = actions.save_asset_note {
             self.save_asset_note_to_store(&aid, &note_text);
+        }
+        if let Some(req) = actions.apply_clip_template {
+            if let Ok((_svg_path, _warnings)) = self.state.apply_clip_template_update(
+                &req.clip_id,
+                req.preset,
+                &req.params_patch,
+            ) {
+                self.renderer.invalidate_preview();
+                self.mark_thumbs_pending();
+                self.mark_preview_pending();
+            }
         }
 
         if actions.toggle_play {
@@ -2765,6 +2777,46 @@ fn main() -> ExitCode {
                     }
                     Err(err) => {
                         eprintln!("CollieCut render-svg error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            CliCommand::Templates { project_dir } => {
+                let report = run_list_templates(project_dir.as_deref());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                return ExitCode::SUCCESS;
+            }
+            CliCommand::RenderTemplate {
+                template,
+                preset,
+                params,
+                width,
+                height,
+                out,
+                project_dir,
+            } => {
+                match run_render_template(
+                    &template,
+                    preset.as_deref(),
+                    params.as_deref(),
+                    width,
+                    height,
+                    &out,
+                    project_dir.as_deref(),
+                ) {
+                    Ok(report) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("CollieCut render-template error: {err}");
                         return ExitCode::FAILURE;
                     }
                 }

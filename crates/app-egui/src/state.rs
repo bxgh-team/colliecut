@@ -1,11 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use audio_engine::{apply_dialogue_ducking, decode_audio_48k_stereo};
 use magic_agent::{MagicConfig, MagicMode, MagicOutcome, MagicPointers, ProbeReport};
-use mcp_server::{MediaNotesStore, StoryboardSpec, compile_storyboard_into_project};
+use mcp_server::{
+    MediaNotesStore, StoryboardSpec, apply_template_update_to_project,
+    compile_storyboard_into_project,
+};
+use media_engine::svg_templates::{SvgTemplateDescriptor, TemplateParamType, list_templates};
 use media_engine::{
     DecodeBackend, ExportCodec, ExportQuality, ExportReport, PreviewScale, RgbaFrame, ScrubCache,
     extract_waveform_peaks, load_image_rgba, probe_media,
@@ -13,7 +17,8 @@ use media_engine::{
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
     AspectPreset, AssetId, ClipId, EasingKind, FolderId, MarkerId, MarkerTint, MediaAsset,
-    MediaKind, Project, ProjectHistory, ProjectIoError, Rgba, TrackId, TrackKind,
+    MediaKind, Project, ProjectHistory, ProjectIoError, Rgba, SvgTemplateBinding, TrackId,
+    TrackKind,
 };
 use speech_engine::{
     ColliePluginManifest, TtsOutput, TtsProvider, TtsVoiceInfo, all_plugins,
@@ -170,6 +175,375 @@ pub enum ExportUiState {
     Failed(String),
 }
 
+/// Lightweight Inspector form draft for in-place editing of a clip's `SvgTemplateBinding`.
+///
+/// Keyed by `(clip_id, binding_signature)` so typing never pushes per-keystroke Undo entries,
+/// while switching clips or running Undo/Redo automatically resyncs the form cleanly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateEditorDraft {
+    pub clip_id: ClipId,
+    pub template: String,
+    pub binding_signature: String,
+    pub preset: String,
+    pub string_fields: BTreeMap<String, String>,
+    pub bool_fields: BTreeMap<String, bool>,
+    pub number_fields: BTreeMap<String, f32>,
+    pub descriptor: Option<SvgTemplateDescriptor>,
+    pub dirty: bool,
+}
+
+impl TemplateEditorDraft {
+    pub fn signature_for(binding: &SvgTemplateBinding) -> String {
+        serde_json::to_string(binding).unwrap_or_default()
+    }
+
+    pub fn from_binding(
+        clip_id: ClipId,
+        binding: &SvgTemplateBinding,
+        project_dir: Option<&Path>,
+    ) -> Self {
+        let descriptor = list_templates(project_dir)
+            .into_iter()
+            .find(|d| d.id == binding.template);
+        let binding_signature = Self::signature_for(binding);
+        let preset = binding
+            .preset
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| match binding.template.as_str() {
+                "cinema_frame" => "cream".to_string(),
+                "story_card" => "paper_prologue".to_string(),
+                _ => String::new(),
+            });
+
+        let mut string_fields = BTreeMap::new();
+        let mut bool_fields = BTreeMap::new();
+        let mut number_fields = BTreeMap::new();
+
+        let preset_defaults = descriptor.as_ref().and_then(|d| d.presets.get(&preset));
+
+        match binding.template.as_str() {
+            "cinema_frame" => {
+                let default_theme = if preset == "cream" { "cream" } else { "dark" };
+                let default_sparkles = preset == "cream";
+                let theme = binding
+                    .params
+                    .get("theme")
+                    .map(json_val_to_string)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_theme.to_string());
+                string_fields.insert("theme".to_string(), theme);
+                for key in ["eyebrow", "title", "subtitle", "motto", "seal_text"] {
+                    let val = binding
+                        .params
+                        .get(key)
+                        .map(json_val_to_string)
+                        .unwrap_or_default();
+                    string_fields.insert(key.to_string(), val);
+                }
+                let sparkles = binding
+                    .params
+                    .get("sparkles")
+                    .and_then(json_val_to_bool)
+                    .unwrap_or(default_sparkles);
+                bool_fields.insert("sparkles".to_string(), sparkles);
+            }
+            "story_card" => {
+                let default_theme = if preset == "cinema_scrim" {
+                    "dark"
+                } else {
+                    "cream"
+                };
+                let default_sparkles = preset != "cinema_scrim";
+                let theme = binding
+                    .params
+                    .get("theme")
+                    .map(json_val_to_string)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_theme.to_string());
+                string_fields.insert("theme".to_string(), theme);
+                for key in ["eyebrow", "seal_text", "motto"] {
+                    let val = binding
+                        .params
+                        .get(key)
+                        .map(json_val_to_string)
+                        .unwrap_or_default();
+                    string_fields.insert(key.to_string(), val);
+                }
+                let lines = binding
+                    .params
+                    .get("lines")
+                    .or_else(|| binding.params.get("body"))
+                    .map(json_val_to_string)
+                    .unwrap_or_default();
+                string_fields.insert("lines".to_string(), lines);
+                let sparkles = binding
+                    .params
+                    .get("sparkles")
+                    .and_then(json_val_to_bool)
+                    .unwrap_or(default_sparkles);
+                bool_fields.insert("sparkles".to_string(), sparkles);
+                let scrim_opacity = binding
+                    .params
+                    .get("scrim_opacity")
+                    .and_then(json_val_to_f32)
+                    .unwrap_or(0.58)
+                    .clamp(0.0, 1.0);
+                number_fields.insert("scrim_opacity".to_string(), scrim_opacity);
+            }
+            _ => {
+                if let Some(ref desc) = descriptor {
+                    for spec in &desc.params {
+                        let initial = binding
+                            .params
+                            .get(&spec.name)
+                            .or_else(|| preset_defaults.and_then(|m| m.get(&spec.name)))
+                            .or(spec.default.as_ref());
+                        match spec.kind {
+                            TemplateParamType::String
+                            | TemplateParamType::Multiline
+                            | TemplateParamType::Color => {
+                                string_fields.insert(
+                                    spec.name.clone(),
+                                    initial.map(json_val_to_string).unwrap_or_default(),
+                                );
+                            }
+                            TemplateParamType::Bool => {
+                                bool_fields.insert(
+                                    spec.name.clone(),
+                                    initial.and_then(json_val_to_bool).unwrap_or(false),
+                                );
+                            }
+                            TemplateParamType::Number => {
+                                number_fields.insert(
+                                    spec.name.clone(),
+                                    initial.and_then(json_val_to_f32).unwrap_or(0.0),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for (k, v) in &binding.params {
+                        match v {
+                            serde_json::Value::Bool(b) => {
+                                bool_fields.insert(k.clone(), *b);
+                            }
+                            serde_json::Value::Number(n) => {
+                                number_fields.insert(k.clone(), n.as_f64().unwrap_or(0.0) as f32);
+                            }
+                            _ => {
+                                string_fields.insert(k.clone(), json_val_to_string(v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            clip_id,
+            template: binding.template.clone(),
+            binding_signature,
+            preset,
+            string_fields,
+            bool_fields,
+            number_fields,
+            descriptor,
+            dirty: false,
+        }
+    }
+
+    pub fn apply_preset_selection(&mut self, new_preset: &str) {
+        self.preset = new_preset.to_string();
+        self.dirty = true;
+        match self.template.as_str() {
+            "cinema_frame" => {
+                let is_cream = new_preset == "cream";
+                self.string_fields.insert(
+                    "theme".to_string(),
+                    if is_cream { "cream" } else { "dark" }.to_string(),
+                );
+                self.bool_fields.insert("sparkles".to_string(), is_cream);
+            }
+            "story_card" => {
+                let is_scrim = new_preset == "cinema_scrim";
+                self.string_fields.insert(
+                    "theme".to_string(),
+                    if is_scrim { "dark" } else { "cream" }.to_string(),
+                );
+                self.bool_fields.insert("sparkles".to_string(), !is_scrim);
+            }
+            _ => {
+                if let Some(preset_map) = self
+                    .descriptor
+                    .as_ref()
+                    .and_then(|d| d.presets.get(new_preset))
+                    .cloned()
+                {
+                    for (k, v) in preset_map {
+                        if self.bool_fields.contains_key(&k) {
+                            if let Some(b) = json_val_to_bool(&v) {
+                                self.bool_fields.insert(k, b);
+                            }
+                        } else if self.number_fields.contains_key(&k) {
+                            if let Some(n) = json_val_to_f32(&v) {
+                                self.number_fields.insert(k, n);
+                            }
+                        } else if self.string_fields.contains_key(&k) {
+                            self.string_fields.insert(k, json_val_to_string(&v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn build_params_patch(&self) -> (Option<String>, BTreeMap<String, serde_json::Value>) {
+        let mut params = BTreeMap::new();
+        match self.template.as_str() {
+            "cinema_frame" => {
+                for key in ["theme", "eyebrow", "title", "subtitle", "motto", "seal_text"] {
+                    let val = self.string_fields.get(key).cloned().unwrap_or_default();
+                    params.insert(key.to_string(), serde_json::Value::String(val));
+                }
+                let sparkles = self.bool_fields.get("sparkles").copied().unwrap_or(false);
+                params.insert("sparkles".to_string(), serde_json::Value::Bool(sparkles));
+            }
+            "story_card" => {
+                for key in ["theme", "eyebrow", "seal_text", "motto"] {
+                    let val = self.string_fields.get(key).cloned().unwrap_or_default();
+                    params.insert(key.to_string(), serde_json::Value::String(val));
+                }
+                let raw_lines = self.string_fields.get("lines").cloned().unwrap_or_default();
+                let line_values: Vec<serde_json::Value> = if raw_lines.is_empty() {
+                    Vec::new()
+                } else {
+                    raw_lines
+                        .split('\n')
+                        .map(|l| serde_json::Value::String(l.trim_end_matches('\r').to_string()))
+                        .collect()
+                };
+                params.insert("lines".to_string(), serde_json::Value::Array(line_values));
+                // Clear legacy `body` key so edited `lines` is authoritative.
+                params.insert("body".to_string(), serde_json::Value::Null);
+                let scrim = self
+                    .number_fields
+                    .get("scrim_opacity")
+                    .copied()
+                    .unwrap_or(0.58)
+                    .clamp(0.0, 1.0);
+                let rounded = (f64::from(scrim) * 100.0).round() / 100.0;
+                params.insert("scrim_opacity".to_string(), serde_json::json!(rounded));
+                let sparkles = self.bool_fields.get("sparkles").copied().unwrap_or(false);
+                params.insert("sparkles".to_string(), serde_json::Value::Bool(sparkles));
+            }
+            _ => {
+                if let Some(ref desc) = self.descriptor {
+                    for spec in &desc.params {
+                        match spec.kind {
+                            TemplateParamType::String => {
+                                let val =
+                                    self.string_fields.get(&spec.name).cloned().unwrap_or_default();
+                                params.insert(spec.name.clone(), serde_json::Value::String(val));
+                            }
+                            TemplateParamType::Color => {
+                                let val = self
+                                    .string_fields
+                                    .get(&spec.name)
+                                    .map(|s| s.trim().to_string())
+                                    .unwrap_or_default();
+                                if val.is_empty() {
+                                    params.insert(spec.name.clone(), serde_json::Value::Null);
+                                } else {
+                                    params.insert(
+                                        spec.name.clone(),
+                                        serde_json::Value::String(val),
+                                    );
+                                }
+                            }
+                            TemplateParamType::Multiline => {
+                                let raw =
+                                    self.string_fields.get(&spec.name).cloned().unwrap_or_default();
+                                if spec.name == "lines" {
+                                    let arr: Vec<serde_json::Value> = if raw.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        raw.split('\n')
+                                            .map(|l| {
+                                                serde_json::Value::String(
+                                                    l.trim_end_matches('\r').to_string(),
+                                                )
+                                            })
+                                            .collect()
+                                    };
+                                    params.insert(spec.name.clone(), serde_json::Value::Array(arr));
+                                } else {
+                                    params
+                                        .insert(spec.name.clone(), serde_json::Value::String(raw));
+                                }
+                            }
+                            TemplateParamType::Bool => {
+                                let b = self.bool_fields.get(&spec.name).copied().unwrap_or(false);
+                                params.insert(spec.name.clone(), serde_json::Value::Bool(b));
+                            }
+                            TemplateParamType::Number => {
+                                let n = self.number_fields.get(&spec.name).copied().unwrap_or(0.0);
+                                params.insert(spec.name.clone(), serde_json::json!(f64::from(n)));
+                            }
+                        }
+                    }
+                } else {
+                    for (k, v) in &self.string_fields {
+                        params.insert(k.clone(), serde_json::Value::String(v.clone()));
+                    }
+                    for (k, v) in &self.bool_fields {
+                        params.insert(k.clone(), serde_json::Value::Bool(*v));
+                    }
+                    for (k, v) in &self.number_fields {
+                        params.insert(k.clone(), serde_json::json!(f64::from(*v)));
+                    }
+                }
+            }
+        }
+        (Some(self.preset.clone()), params)
+    }
+}
+
+fn json_val_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .map(json_val_to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn json_val_to_bool(v: &serde_json::Value) -> Option<bool> {
+    match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn json_val_to_f32(v: &serde_json::Value) -> Option<f32> {
+    match v {
+        serde_json::Value::Number(n) => n.as_f64().map(|x| x as f32).filter(|x| x.is_finite()),
+        serde_json::Value::String(s) => s.trim().parse::<f32>().ok().filter(|x| x.is_finite()),
+        _ => None,
+    }
+}
+
 pub struct EditorState {
     pub history: ProjectHistory,
     pub project_path: Option<PathBuf>,
@@ -289,6 +663,9 @@ pub struct EditorState {
 
     // Persisted MRU list of recently opened or saved projects (`.ccut.json` / `storyboard.json`)
     pub recent_projects: Vec<PathBuf>,
+
+    // Inspector in-place parametric SVG template form draft (keyed by clip_id + binding signature)
+    pub template_editor_draft: Option<TemplateEditorDraft>,
 }
 
 impl Default for EditorState {
@@ -410,6 +787,7 @@ impl EditorState {
             clipboard_clips: Vec::new(),
             clipboard_attrs: None,
             recent_projects: Vec::new(),
+            template_editor_draft: None,
         }
     }
 
@@ -900,6 +1278,7 @@ impl EditorState {
         self.selected_asset = None;
         self.asset_cache.clear();
         self.asset_notes_cache.clear();
+        self.template_editor_draft = None;
         self.magic_last_summary = None;
         self.magic_last_changed = false;
         self.magic_last_error = None;
@@ -921,6 +1300,7 @@ impl EditorState {
         self.show_inspector = false;
         self.selected_asset = None;
         self.asset_cache.clear();
+        self.template_editor_draft = None;
 
         let assets = self.history.current().assets.clone();
         for asset in &assets {
@@ -973,6 +1353,7 @@ impl EditorState {
         self.show_inspector = false;
         self.selected_asset = None;
         self.asset_cache.clear();
+        self.template_editor_draft = None;
 
         let assets = self.history.current().assets.clone();
         for asset in &assets {
@@ -1559,6 +1940,77 @@ impl EditorState {
 
     pub fn commit_edit(&mut self, label: impl Into<String>, f: impl FnOnce(&mut Project)) {
         self.commit_project_edit(label, f);
+    }
+
+    /// Returns the parent directory of the currently open `.ccut.json` project, if saved on disk.
+    pub fn project_dir(&self) -> Option<&Path> {
+        self.project_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+
+    /// Atomically updates an existing parametric SVG template clip inside a single Undo step:
+    /// writes the content-hashed `.svg` into `<project_dir>/cards/` (or a temp cache dir for
+    /// unsaved projects), updates the clip's `asset_id` + `svg_template`, refreshes still-image
+    /// thumbnail cache, bumps `live_revision`, and updates `status_message`.
+    pub fn apply_clip_template_update(
+        &mut self,
+        clip_id: &ClipId,
+        preset: Option<String>,
+        params_patch: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<(PathBuf, Vec<String>), String> {
+        if self.is_dragging_edit() {
+            self.finish_drag_edit("Edit");
+        }
+        let project_dir = self.project_dir().map(Path::to_path_buf);
+        let cards_dir = project_dir
+            .as_deref()
+            .map(|d| d.join("cards"))
+            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_svg_templates"));
+
+        let mut next = (**self.history.current()).clone();
+        let (svg_path, warnings) = apply_template_update_to_project(
+            &mut next,
+            clip_id,
+            preset,
+            Some(params_patch),
+            &cards_dir,
+            project_dir.as_deref(),
+        )
+        .map_err(|err| {
+            self.status_message = Some(format!(
+                "{}: {err}",
+                tr(self.lang, TextKey::TemplateStatusUpdateFailed)
+            ));
+            err
+        })?;
+
+        if &next != self.history.current().as_ref() {
+            self.history.commit(next, "Update SVG Template");
+            if let Some(asset) = self
+                .history
+                .current()
+                .clip(clip_id)
+                .and_then(|c| c.asset_id.as_ref())
+                .and_then(|aid| self.history.current().asset(aid))
+                .cloned()
+            {
+                self.asset_cache.still_thumbs.remove(&asset.id);
+                self.asset_cache.load_asset_extras(&asset);
+            }
+            self.prune_selection();
+            self.bump_live_revision();
+        }
+
+        self.template_editor_draft = None;
+        let base_msg = tr(self.lang, TextKey::TemplateStatusUpdated);
+        self.status_message = Some(if let Some(first_warn) = warnings.first() {
+            format!("{base_msg} ({first_warn})")
+        } else {
+            base_msg.to_string()
+        });
+        Ok((svg_path, warnings))
     }
 
     fn prune_selection(&mut self) {

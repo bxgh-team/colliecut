@@ -6,7 +6,7 @@
 //! - `--install-skills [--skills-dir DIR]` — installs bundled CollieCut agent skills into `~/.agents/skills/` (and `~/.claude/skills/`).
 //! - `--install-mcp <claude|cursor|codex|antigravity|all>` — registers CollieCut's `--mcp` stdio server non-destructively.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -130,6 +130,35 @@ pub enum CliCommand {
         /// Optional target output height in pixels (preserves aspect ratio if `--width` is omitted).
         #[arg(long)]
         height: Option<u32>,
+    },
+    /// List available built-in and external parametric SVG templates as structured JSON.
+    Templates {
+        /// Optional project directory to also scan `<project_dir>/templates/`.
+        #[arg(long, value_name = "DIR")]
+        project_dir: Option<PathBuf>,
+    },
+    /// Render a parametric SVG template (`cinema_frame`, `story_card`, or custom) to `.svg` or `.png`.
+    RenderTemplate {
+        /// Template ID (e.g. `cinema_frame`, `story_card`, or custom external template ID).
+        template: String,
+        /// Optional preset name (e.g. `cream`, `dark`, `minimal`, `paper_prologue`, `cinema_scrim`).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Optional inline JSON object string or path to a `.json` file containing template parameters.
+        #[arg(long, value_name = "JSON_OR_FILE")]
+        params: Option<String>,
+        /// Optional target output width in pixels.
+        #[arg(long)]
+        width: Option<u32>,
+        /// Optional target output height in pixels.
+        #[arg(long)]
+        height: Option<u32>,
+        /// Output `.svg` or `.png` file path.
+        #[arg(short, long, value_name = "FILE")]
+        out: PathBuf,
+        /// Optional project directory to resolve `<project_dir>/templates/`.
+        #[arg(long, value_name = "DIR")]
+        project_dir: Option<PathBuf>,
     },
     /// Prepare a multi-platform publish kit (`publish.json`, `publish_summary.md`, and 9:16/3:4/16:9 covers).
     PublishKit {
@@ -1095,9 +1124,19 @@ pub fn run_patch_clip(
     let mut project = load_project(project_path)
         .map_err(|e| format!("failed to load project '{}': {e}", project_path.display()))?
         .project;
-    let res = mcp_server::apply_clip_patch(&mut project, &patch)?;
-
     let target_path = save_out.unwrap_or(project_path).to_path_buf();
+    let project_dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| project_path.parent().filter(|p| !p.as_os_str().is_empty()));
+    let cards_dir = project_dir.map(|d| d.join("cards"));
+    let res = mcp_server::apply_clip_patch_with_context(
+        &mut project,
+        &patch,
+        cards_dir.as_deref(),
+        project_dir,
+    )?;
+
     ensure_parent_dir(&target_path)?;
     save_project(&project, &target_path)
         .map_err(|e| format!("failed to save patched project '{}': {e}", target_path.display()))?;
@@ -2464,6 +2503,73 @@ pub fn run_audit_media(
     }))
 }
 
+/// Runs `colliecut templates [--project-dir <DIR>]` and returns a structured JSON list of all
+/// built-in and discovered external SVG templates.
+pub fn run_list_templates(project_dir: Option<&Path>) -> Value {
+    let templates = media_engine::svg_templates::list_templates(project_dir);
+    let default_dir = media_engine::svg_templates::default_templates_dir();
+    json!({
+        "count": templates.len(),
+        "default_templates_dir": default_dir.to_string_lossy(),
+        "templates": templates,
+    })
+}
+
+fn parse_template_params_arg(raw: Option<&str>) -> Result<BTreeMap<String, Value>, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(BTreeMap::new());
+    };
+    let json_text = if Path::new(text).is_file() {
+        std::fs::read_to_string(text)
+            .map_err(|e| format!("failed to read --params file '{text}': {e}"))?
+    } else {
+        text.to_string()
+    };
+    let parsed: Value =
+        serde_json::from_str(&json_text).map_err(|e| format!("invalid --params JSON: {e}"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| "--params must be a JSON object (e.g. '{\"title\":\"Hello\"}')".to_string())?;
+    Ok(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// Runs `colliecut render-template <TEMPLATE_ID> [--preset P] [--params JSON_OR_FILE] [--width W] [--height H] --out <FILE> [--project-dir DIR]`.
+pub fn run_render_template(
+    template: &str,
+    preset: Option<&str>,
+    params_raw: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    out_path: &Path,
+    project_dir: Option<&Path>,
+) -> Result<Value, String> {
+    let template_id = template.trim();
+    if template_id.is_empty() {
+        return Err("template ID cannot be empty".to_string());
+    }
+    let preset_norm = preset.map(str::trim).filter(|s| !s.is_empty());
+    let params = parse_template_params_arg(params_raw)?;
+    let (rendered_w, rendered_h, warnings) = media_engine::svg_templates::render_template_to_file(
+        template_id,
+        preset_norm,
+        &params,
+        width,
+        height,
+        out_path,
+        project_dir,
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "template": template_id,
+        "preset": preset_norm,
+        "out": out_path.to_string_lossy(),
+        "width": rendered_w,
+        "height": rendered_h,
+        "warnings": warnings,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2782,6 +2888,215 @@ mod tests {
             2,
             "existing platform selection must be preserved without re-adding unselected platforms"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_templates_and_render_template_subcommands() {
+        let parsed_list = Cli::try_parse_from(["colliecut", "templates"])
+            .expect("parse templates subcommand");
+        match parsed_list.command {
+            Some(CliCommand::Templates { project_dir }) => {
+                assert!(project_dir.is_none());
+            }
+            other => panic!("expected Templates, got {other:?}"),
+        }
+
+        let parsed_list_dir =
+            Cli::try_parse_from(["colliecut", "templates", "--project-dir", "/tmp/my_proj"])
+                .expect("parse templates --project-dir");
+        match parsed_list_dir.command {
+            Some(CliCommand::Templates { project_dir }) => {
+                assert_eq!(project_dir, Some(PathBuf::from("/tmp/my_proj")));
+            }
+            other => panic!("expected Templates with project_dir, got {other:?}"),
+        }
+
+        let parsed_render = Cli::try_parse_from([
+            "colliecut",
+            "render-template",
+            "cinema_frame",
+            "--preset",
+            "cream",
+            "--params",
+            "{\"title\":\"测试\"}",
+            "--out",
+            "/tmp/out.png",
+        ])
+        .expect("parse render-template subcommand");
+        match parsed_render.command {
+            Some(CliCommand::RenderTemplate {
+                template,
+                preset,
+                params,
+                width,
+                height,
+                out,
+                project_dir,
+            }) => {
+                assert_eq!(template, "cinema_frame");
+                assert_eq!(preset.as_deref(), Some("cream"));
+                assert_eq!(params.as_deref(), Some("{\"title\":\"测试\"}"));
+                assert!(width.is_none());
+                assert!(height.is_none());
+                assert_eq!(out, PathBuf::from("/tmp/out.png"));
+                assert!(project_dir.is_none());
+            }
+            other => panic!("expected RenderTemplate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_render_template_writes_valid_png_and_svg() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_render_template_cli_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listed = run_list_templates(Some(&dir));
+        let templates = listed["templates"].as_array().expect("templates array");
+        assert!(templates.iter().any(|t| t["id"] == "cinema_frame"));
+        assert!(templates.iter().any(|t| t["id"] == "story_card"));
+
+        let svg_out = dir.join("frame.svg");
+        let svg_rep = run_render_template(
+            "cinema_frame",
+            Some("cream"),
+            Some(r#"{"title":"夏夜","seal_text":"测试印章"}"#),
+            Some(1080),
+            Some(1920),
+            &svg_out,
+            Some(&dir),
+        )
+        .expect("render-template .svg should succeed");
+        assert_eq!(svg_rep["template"], "cinema_frame");
+        assert_eq!(svg_rep["preset"], "cream");
+        assert_eq!(svg_rep["width"], 1080);
+        assert_eq!(svg_rep["height"], 1920);
+        assert_eq!(svg_rep["out"], svg_out.to_string_lossy().as_ref());
+        assert!(svg_rep["warnings"].is_array());
+        let svg_text = std::fs::read_to_string(&svg_out).expect("read rendered svg");
+        assert!(svg_text.contains("夏夜"));
+
+        let params_file = dir.join("story_params.json");
+        std::fs::write(
+            &params_file,
+            r#"{"eyebrow":"序章","lines":["第一行诗","第二行诗"]}"#,
+        )
+        .unwrap();
+        let png_out = dir.join("prologue.png");
+        let png_rep = run_render_template(
+            "story_card",
+            Some("paper_prologue"),
+            Some(&params_file.to_string_lossy()),
+            Some(540),
+            Some(960),
+            &png_out,
+            Some(&dir),
+        )
+        .expect("render-template .png from JSON file should succeed");
+        assert_eq!(png_rep["template"], "story_card");
+        assert_eq!(png_rep["preset"], "paper_prologue");
+        assert_eq!(png_rep["width"], 540);
+        assert_eq!(png_rep["height"], 960);
+        let png_img = image::open(&png_out).expect("open rendered png");
+        assert_eq!(png_img.width(), 540);
+        assert_eq!(png_img.height(), 960);
+
+        let err_non_obj = run_render_template(
+            "cinema_frame",
+            Some("cream"),
+            Some("[1, 2, 3]"),
+            None,
+            None,
+            &dir.join("bad.svg"),
+            None,
+        )
+        .expect_err("non-object --params must fail");
+        assert!(err_non_obj.contains("JSON object"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_patch_clip_updates_svg_template_into_project_cards_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_patch_template_cli_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut project = Project::new("Template Patch CLI");
+        project.width = 1080;
+        project.height = 1920;
+        let v1 = project.video_tracks[0].id.clone();
+        let mut binding = project_model::SvgTemplateBinding {
+            template: "cinema_frame".to_string(),
+            preset: Some("cream".to_string()),
+            width: 1080,
+            height: 1920,
+            params: std::collections::BTreeMap::from([(
+                "title".to_string(),
+                json!("旧标题"),
+            )]),
+        };
+        let (init_svg, _) = media_engine::svg_templates::materialize_template_svg(
+            &binding,
+            &dir.join("cards"),
+            Some(&dir),
+        )
+        .expect("materialize initial svg");
+        let aid = mcp_server::register_or_reuse_svg_template_asset(&mut project, &init_svg, 1080, 1920);
+        let mut clip = project_model::Clip::new(
+            v1,
+            project_model::ClipKind::Image,
+            Some(aid),
+            0,
+            5_000_000,
+        );
+        clip.svg_template = Some(binding.clone());
+        let cid = clip.id.clone();
+        project.clips.push(clip);
+
+        let proj_path = dir.join("demo.ccut.json");
+        save_project(&project, &proj_path).expect("save project");
+
+        let patch_json = json!({
+            "clip_id": cid.as_str(),
+            "template_preset": "dark",
+            "template_params": { "title": "新标题" }
+        })
+        .to_string();
+        let (_report, saved_path, _seek_us) =
+            run_patch_clip(&proj_path, &patch_json, None).expect("run_patch_clip");
+        assert_eq!(saved_path, proj_path);
+
+        let reloaded = load_project(&proj_path).expect("reload project").project;
+        let updated_clip = reloaded.clip(&cid).expect("updated clip");
+        binding.preset = Some("dark".to_string());
+        binding
+            .params
+            .insert("title".to_string(), json!("新标题"));
+        assert_eq!(updated_clip.svg_template.as_ref(), Some(&binding));
+        let asset = reloaded
+            .asset(updated_clip.asset_id.as_ref().unwrap())
+            .expect("updated asset");
+        let asset_path = PathBuf::from(&asset.path);
+        assert!(asset_path.starts_with(dir.join("cards")));
+        assert!(asset_path.is_file());
+        assert!(std::fs::read_to_string(&asset_path).unwrap().contains("新标题"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

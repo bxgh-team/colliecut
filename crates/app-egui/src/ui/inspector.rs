@@ -4,19 +4,20 @@ use std::ops::RangeInclusive;
 use audio_engine::{apply_dialogue_ducking, normalize_project_loudness};
 use egui::{Align, Color32, CornerRadius, Layout, RichText, SliderClamping, Stroke, Vec2};
 use gpu_compositor::LookId;
+use media_engine::svg_templates::TemplateParamType;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
     CaptionFix, CaptionPreset, CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind,
     ClipTransform, ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, EasingKind, FadeCurve,
-    LogProfile, Project, Rgba, SpeedRamp, TrackId, Transition, TransitionKind, ZoomMode, ZoomMove,
-    derive_caption_blocks, export_ass, export_srt,
+    LogProfile, Project, Rgba, SpeedRamp, SvgTemplateBinding, TrackId, Transition, TransitionKind,
+    ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_srt,
 };
 use speech_engine::{AsrBackendKind, detect_asr_backend};
 
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::EditorState;
+use crate::state::{EditorState, TemplateEditorDraft};
 use crate::theme;
-use crate::ui::UiActions;
+use crate::ui::{ApplyClipTemplateAction, UiActions};
 
 const TEXT_COLOR_PRESETS: [(&str, Rgba); 5] = [
     ("White", Rgba::WHITE),
@@ -276,6 +277,25 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 
+            // 0. Parametric SVG Template in-place editor (when clip carries `svg_template`)
+            if let Some(ref binding) = clip.svg_template {
+                let reset_draft = section_header(
+                    ui,
+                    tr(lang, TextKey::SectionSvgTemplate),
+                    Some(tr(lang, TextKey::TemplateResetDraftBtn)),
+                );
+                render_svg_template_section(
+                    ui,
+                    state,
+                    &clip_id,
+                    binding,
+                    reset_draft,
+                    lang,
+                    actions,
+                );
+                ui.separator();
+            }
+
             // 1. Playback / Speed (Video / Audio / Image)
             if matches!(clip.kind, ClipKind::Video | ClipKind::Audio | ClipKind::Image) {
                 section_header(ui, tr(lang, TextKey::SectionPlayback), None);
@@ -397,6 +417,380 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
             section_header(ui, tr(lang, TextKey::SectionReviewPins), None);
             render_review_pins_section(ui, state, lang);
         });
+}
+
+fn render_svg_template_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    binding: &SvgTemplateBinding,
+    reset_draft: bool,
+    lang: Lang,
+    actions: &mut UiActions,
+) {
+    let sig = TemplateEditorDraft::signature_for(binding);
+    let needs_sync = reset_draft
+        || state
+            .template_editor_draft
+            .as_ref()
+            .is_none_or(|d| d.clip_id != *clip_id || d.binding_signature != sig);
+    if needs_sync {
+        let project_dir = state.project_dir().map(std::path::Path::to_path_buf);
+        state.template_editor_draft = Some(TemplateEditorDraft::from_binding(
+            clip_id.clone(),
+            binding,
+            project_dir.as_deref(),
+        ));
+    }
+
+    let Some(draft) = state.template_editor_draft.as_mut() else {
+        return;
+    };
+
+    let template_display = draft
+        .descriptor
+        .as_ref()
+        .map(|d| {
+            if lang == Lang::ZhCn {
+                d.name_zh.as_deref().unwrap_or(&d.name)
+            } else {
+                d.name.as_str()
+            }
+        })
+        .unwrap_or(draft.template.as_str())
+        .to_string();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::TemplateNameLabel))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.label(
+            RichText::new(&template_display)
+                .strong()
+                .size(11.5)
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(format!("({})", draft.template))
+                .monospace()
+                .size(10.0)
+                .color(theme::TEXT_MUTED),
+        );
+    });
+
+    let template_id = draft.template.clone();
+    match template_id.as_str() {
+        "cinema_frame" => {
+            let mut chosen_preset = draft.preset.clone();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, TextKey::TemplatePresetLabel))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                egui::ComboBox::from_id_salt(("svg_tpl_preset", clip_id.as_str()))
+                    .width(150.0)
+                    .selected_text(chosen_preset.as_str())
+                    .show_ui(ui, |ui| {
+                        for preset in ["cream", "dark", "minimal"] {
+                            ui.selectable_value(&mut chosen_preset, preset.to_string(), preset);
+                        }
+                    });
+            });
+            if chosen_preset != draft.preset {
+                draft.apply_preset_selection(&chosen_preset);
+            }
+
+            render_theme_selector(ui, draft, clip_id, lang);
+            render_singleline_param(ui, draft, "eyebrow", tr(lang, TextKey::TemplateEyebrowLabel));
+            render_singleline_param(ui, draft, "title", tr(lang, TextKey::TemplateTitleLabel));
+            render_singleline_param(
+                ui,
+                draft,
+                "subtitle",
+                tr(lang, TextKey::TemplateSubtitleLabel),
+            );
+            render_singleline_param(ui, draft, "motto", tr(lang, TextKey::TemplateMottoLabel));
+            render_singleline_param(ui, draft, "seal_text", tr(lang, TextKey::TemplateSealLabel));
+            render_bool_param(ui, draft, "sparkles", tr(lang, TextKey::TemplateSparklesToggle));
+        }
+        "story_card" => {
+            let mut chosen_preset = draft.preset.clone();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, TextKey::TemplatePresetLabel))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                egui::ComboBox::from_id_salt(("svg_tpl_preset", clip_id.as_str()))
+                    .width(150.0)
+                    .selected_text(chosen_preset.as_str())
+                    .show_ui(ui, |ui| {
+                        for preset in ["paper_prologue", "cinema_scrim"] {
+                            ui.selectable_value(&mut chosen_preset, preset.to_string(), preset);
+                        }
+                    });
+            });
+            if chosen_preset != draft.preset {
+                draft.apply_preset_selection(&chosen_preset);
+            }
+
+            render_theme_selector(ui, draft, clip_id, lang);
+            render_singleline_param(ui, draft, "eyebrow", tr(lang, TextKey::TemplateEyebrowLabel));
+            render_multiline_param(ui, draft, "lines", tr(lang, TextKey::TemplateLinesLabel));
+            render_singleline_param(ui, draft, "seal_text", tr(lang, TextKey::TemplateSealLabel));
+            render_singleline_param(ui, draft, "motto", tr(lang, TextKey::TemplateMottoLabel));
+            if draft.preset == "cinema_scrim" {
+                let val = draft
+                    .number_fields
+                    .entry("scrim_opacity".to_string())
+                    .or_insert(0.58);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::TemplateScrimOpacityLabel))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(val, 0.0..=1.0)
+                                .step_by(0.02)
+                                .max_decimals(2),
+                        )
+                        .changed()
+                    {
+                        draft.dirty = true;
+                    }
+                });
+            }
+            render_bool_param(ui, draft, "sparkles", tr(lang, TextKey::TemplateSparklesToggle));
+        }
+        _ => {
+            if let Some(desc) = draft.descriptor.clone() {
+                if !desc.presets.is_empty() {
+                    let mut chosen_preset = draft.preset.clone();
+                    let selected_lbl = if chosen_preset.is_empty() {
+                        tr(lang, TextKey::TemplateCustomPresetNone).to_string()
+                    } else {
+                        chosen_preset.clone()
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, TextKey::TemplatePresetLabel))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        egui::ComboBox::from_id_salt(("svg_tpl_ext_preset", clip_id.as_str()))
+                            .width(150.0)
+                            .selected_text(selected_lbl)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut chosen_preset,
+                                    String::new(),
+                                    tr(lang, TextKey::TemplateCustomPresetNone),
+                                );
+                                for preset_name in desc.presets.keys() {
+                                    ui.selectable_value(
+                                        &mut chosen_preset,
+                                        preset_name.clone(),
+                                        preset_name,
+                                    );
+                                }
+                            });
+                    });
+                    if chosen_preset != draft.preset {
+                        draft.apply_preset_selection(&chosen_preset);
+                    }
+                }
+
+                for spec in &desc.params {
+                    let lbl = if spec.label.trim().is_empty() {
+                        spec.name.as_str()
+                    } else {
+                        spec.label.as_str()
+                    };
+                    match spec.kind {
+                        TemplateParamType::String => {
+                            render_singleline_param(ui, draft, &spec.name, lbl);
+                        }
+                        TemplateParamType::Color => {
+                            render_color_param(ui, draft, &spec.name, lbl);
+                        }
+                        TemplateParamType::Multiline => {
+                            render_multiline_param(ui, draft, &spec.name, lbl);
+                        }
+                        TemplateParamType::Bool => {
+                            render_bool_param(ui, draft, &spec.name, lbl);
+                        }
+                        TemplateParamType::Number => {
+                            let val = draft.number_fields.entry(spec.name.clone()).or_insert(0.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(lbl).size(11.0).color(theme::TEXT_MUTED),
+                                );
+                                if ui.add(egui::DragValue::new(val).speed(0.05)).changed() {
+                                    draft.dirty = true;
+                                }
+                            });
+                        }
+                    }
+                }
+            } else {
+                let str_keys: Vec<String> = draft.string_fields.keys().cloned().collect();
+                for k in str_keys {
+                    render_singleline_param(ui, draft, &k, &k);
+                }
+                let bool_keys: Vec<String> = draft.bool_fields.keys().cloned().collect();
+                for k in bool_keys {
+                    render_bool_param(ui, draft, &k, &k);
+                }
+                let num_keys: Vec<String> = draft.number_fields.keys().cloned().collect();
+                for k in num_keys {
+                    let val = draft.number_fields.entry(k.clone()).or_insert(0.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&k).size(11.0).color(theme::TEXT_MUTED));
+                        if ui.add(egui::DragValue::new(val).speed(0.05)).changed() {
+                            draft.dirty = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let apply_btn = egui::Button::new(
+            RichText::new(tr(lang, TextKey::TemplateApplyBtn))
+                .size(11.5)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(theme::ACCENT)
+        .corner_radius(CornerRadius::same(5));
+        if ui.add(apply_btn).clicked() {
+            let (preset, params_patch) = draft.build_params_patch();
+            actions.apply_clip_template = Some(ApplyClipTemplateAction {
+                clip_id: clip_id.clone(),
+                preset,
+                params_patch,
+            });
+        }
+    });
+}
+
+fn render_theme_selector(
+    ui: &mut egui::Ui,
+    draft: &mut TemplateEditorDraft,
+    clip_id: &ClipId,
+    lang: Lang,
+) {
+    let mut theme_val = draft
+        .string_fields
+        .get("theme")
+        .cloned()
+        .unwrap_or_else(|| "cream".to_string());
+    let prev = theme_val.clone();
+    let label_for = |t: &str| match t {
+        "dark" => tr(lang, TextKey::TemplateThemeDark),
+        _ => tr(lang, TextKey::TemplateThemeCream),
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::TemplateThemeLabel))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+        egui::ComboBox::from_id_salt(("svg_tpl_theme", clip_id.as_str()))
+            .width(150.0)
+            .selected_text(label_for(&theme_val))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut theme_val,
+                    "cream".to_string(),
+                    tr(lang, TextKey::TemplateThemeCream),
+                );
+                ui.selectable_value(
+                    &mut theme_val,
+                    "dark".to_string(),
+                    tr(lang, TextKey::TemplateThemeDark),
+                );
+            });
+    });
+    if theme_val != prev {
+        draft.string_fields.insert("theme".to_string(), theme_val);
+        draft.dirty = true;
+    }
+}
+
+fn render_singleline_param(
+    ui: &mut egui::Ui,
+    draft: &mut TemplateEditorDraft,
+    key: &str,
+    label: &str,
+) {
+    let buf = draft.string_fields.entry(key.to_string()).or_default();
+    ui.label(RichText::new(label).size(10.5).color(theme::TEXT_MUTED));
+    if ui
+        .add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY))
+        .changed()
+    {
+        draft.dirty = true;
+    }
+}
+
+fn render_color_param(
+    ui: &mut egui::Ui,
+    draft: &mut TemplateEditorDraft,
+    key: &str,
+    label: &str,
+) {
+    let buf = draft.string_fields.entry(key.to_string()).or_default();
+    ui.label(RichText::new(label).size(10.5).color(theme::TEXT_MUTED));
+    if ui
+        .add(
+            egui::TextEdit::singleline(buf)
+                .desired_width(f32::INFINITY)
+                .hint_text("#RRGGBB"),
+        )
+        .changed()
+    {
+        draft.dirty = true;
+    }
+}
+
+fn render_multiline_param(
+    ui: &mut egui::Ui,
+    draft: &mut TemplateEditorDraft,
+    key: &str,
+    label: &str,
+) {
+    let buf = draft.string_fields.entry(key.to_string()).or_default();
+    ui.label(RichText::new(label).size(10.5).color(theme::TEXT_MUTED));
+    if ui
+        .add(
+            egui::TextEdit::multiline(buf)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    {
+        draft.dirty = true;
+    }
+}
+
+fn render_bool_param(
+    ui: &mut egui::Ui,
+    draft: &mut TemplateEditorDraft,
+    key: &str,
+    label: &str,
+) {
+    let val = draft.bool_fields.entry(key.to_string()).or_insert(false);
+    if ui.checkbox(val, label).changed() {
+        draft.dirty = true;
+    }
 }
 
 fn render_review_pins_section(ui: &mut egui::Ui, state: &mut EditorState, lang: Lang) {
@@ -2647,5 +3041,271 @@ fn render_multi_selection_inspector(ui: &mut egui::Ui, state: &mut EditorState) 
         state.commit_edit("Reset Group Speed 1.0x", |p| {
             p.set_clips_speed(&ids, 1.0);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use project_model::{Clip, ClipKind, Project, SvgTemplateBinding};
+    use serde_json::json;
+
+    use super::*;
+
+    fn make_state_with_template_clip(binding: SvgTemplateBinding) -> (EditorState, ClipId) {
+        let mut state = EditorState::new();
+        let mut project = Project::new("Template Test");
+        project.width = 1080;
+        project.height = 1920;
+        let v1 = project.video_tracks[0].id.clone();
+        let mut clip = Clip::new(v1, ClipKind::Image, None, 0, 5_000_000);
+        clip.svg_template = Some(binding);
+        let clip_id = clip.id.clone();
+        project.clips.push(clip);
+        state.history = project_model::ProjectHistory::new(project);
+        state.selected_clips.insert(clip_id.clone());
+        state.show_inspector = true;
+        (state, clip_id)
+    }
+
+    #[test]
+    fn inspector_renders_svg_template_editor_in_both_languages() {
+        let ctx = egui::Context::default();
+        let cinema_binding = SvgTemplateBinding {
+            template: "cinema_frame".to_string(),
+            preset: Some("cream".to_string()),
+            width: 1080,
+            height: 1920,
+            params: BTreeMap::from([
+                ("eyebrow".to_string(), json!("低速滑行 · 夏日")),
+                ("title".to_string(), json!("我在朋友的梦里开车去他家")),
+                ("subtitle".to_string(), json!("一脚油门")),
+                ("motto".to_string(), json!("夏风吹过篱笆")),
+                ("seal_text".to_string(), json!("低速滑行")),
+                ("sparkles".to_string(), json!(true)),
+            ]),
+        };
+        let story_binding = SvgTemplateBinding {
+            template: "story_card".to_string(),
+            preset: Some("paper_prologue".to_string()),
+            width: 1080,
+            height: 1920,
+            params: BTreeMap::from([
+                ("eyebrow".to_string(), json!("序")),
+                ("lines".to_string(), json!(["第一行", "第二行"])),
+                ("seal_text".to_string(), json!("低速滑行")),
+                ("scrim_opacity".to_string(), json!(0.6)),
+            ]),
+        };
+
+        for binding in [cinema_binding, story_binding] {
+            for lang in [Lang::ZhCn, Lang::En] {
+                let (mut state, clip_id) = make_state_with_template_clip(binding.clone());
+                state.lang = lang;
+                let mut actions = UiActions::default();
+
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::SidePanel::right("test_inspector")
+                        .default_width(300.0)
+                        .show(ctx, |ui| {
+                            show_with_actions(ui, &mut state, &mut actions);
+                        });
+                });
+
+                assert!(
+                    !state.history.can_undo(),
+                    "rendering template editor must not push Undo entries"
+                );
+                let draft = state
+                    .template_editor_draft
+                    .as_ref()
+                    .expect("draft should sync to selected template clip");
+                assert_eq!(draft.clip_id, clip_id);
+                assert_eq!(draft.template, binding.template);
+                assert!(actions.apply_clip_template.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn apply_clip_template_update_is_atomic_undo_and_resyncs_draft() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_gui_template_apply_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let binding = SvgTemplateBinding {
+            template: "cinema_frame".to_string(),
+            preset: Some("cream".to_string()),
+            width: 1080,
+            height: 1920,
+            params: BTreeMap::from([("title".to_string(), json!("原标题"))]),
+        };
+        let (mut state, clip_id) = make_state_with_template_clip(binding);
+        state.project_path = Some(dir.join("test.ccut.json"));
+        state.lang = Lang::ZhCn;
+
+        let patch = BTreeMap::from([
+            ("title".to_string(), json!("改后标题")),
+            ("theme".to_string(), json!("dark")),
+        ]);
+        let (svg_path, _warnings) = state
+            .apply_clip_template_update(&clip_id, Some("dark".to_string()), &patch)
+            .expect("apply_clip_template_update should succeed");
+
+        assert!(svg_path.starts_with(dir.join("cards")));
+        assert!(svg_path.is_file());
+        assert_eq!(state.history.undo_len(), 1);
+        assert_eq!(
+            state
+                .active_project()
+                .clip(&clip_id)
+                .unwrap()
+                .svg_template
+                .as_ref()
+                .unwrap()
+                .params
+                .get("title")
+                .and_then(|v| v.as_str()),
+            Some("改后标题")
+        );
+        let new_asset_id = state
+            .active_project()
+            .clip(&clip_id)
+            .unwrap()
+            .asset_id
+            .clone()
+            .expect("asset_id set");
+        assert!(state.asset_cache.still_thumbs.contains_key(&new_asset_id));
+
+        // Undo must revert atomically and headless render must resync the draft back to "原标题"
+        assert!(state.undo());
+        assert_eq!(
+            state
+                .active_project()
+                .clip(&clip_id)
+                .unwrap()
+                .svg_template
+                .as_ref()
+                .unwrap()
+                .params
+                .get("title")
+                .and_then(|v| v.as_str()),
+            Some("原标题")
+        );
+
+        let ctx = egui::Context::default();
+        let mut actions = UiActions::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::SidePanel::right("test_inspector_undo")
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    show_with_actions(ui, &mut state, &mut actions);
+                });
+        });
+        assert_eq!(
+            state
+                .template_editor_draft
+                .as_ref()
+                .and_then(|d| d.string_fields.get("title"))
+                .map(String::as_str),
+            Some("原标题")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspector_renders_external_custom_template_dynamically() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_gui_ext_template_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let tpl_dir = dir.join("templates");
+        std::fs::create_dir_all(&tpl_dir).unwrap();
+        std::fs::write(
+            tpl_dir.join("my_badge.json"),
+            r##"{
+                "id": "my_badge",
+                "name": "Channel Badge",
+                "name_zh": "频道角标",
+                "kind": "overlay",
+                "default_width": 1080,
+                "default_height": 1920,
+                "presets": { "dark": { "bg_color": "#111111" } },
+                "params": [
+                    { "name": "title", "type": "string", "label": "标题", "default": "默认标题", "required": true },
+                    { "name": "lines", "type": "multiline", "label": "正文", "default": "A\nB" },
+                    { "name": "bg_color", "type": "color", "label": "背景色", "default": "#222222" },
+                    { "name": "show_icon", "type": "bool", "label": "图标", "default": true },
+                    { "name": "opacity", "type": "number", "label": "透明度", "default": 0.85 }
+                ]
+            }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            tpl_dir.join("my_badge.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920" viewBox="0 0 1080 1920"><rect width="1080" height="1920" fill="{{bg_color}}"/><text x="540" y="200">{{title}}</text><text x="540" y="300">{{lines_tspan:x=540,dy=48}}</text></svg>"#,
+        )
+        .unwrap();
+
+        let binding = SvgTemplateBinding {
+            template: "my_badge".to_string(),
+            preset: Some("dark".to_string()),
+            width: 1080,
+            height: 1920,
+            params: BTreeMap::from([("title".to_string(), json!("定制角标"))]),
+        };
+        let (mut state, clip_id) = make_state_with_template_clip(binding);
+        state.project_path = Some(dir.join("proj.ccut.json"));
+
+        let ctx = egui::Context::default();
+        let mut actions = UiActions::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::SidePanel::right("test_inspector_ext")
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    show_with_actions(ui, &mut state, &mut actions);
+                });
+        });
+
+        let draft = state
+            .template_editor_draft
+            .as_ref()
+            .expect("external template draft synced");
+        assert!(draft.descriptor.is_some());
+        assert_eq!(
+            draft.string_fields.get("title").map(String::as_str),
+            Some("定制角标")
+        );
+        assert_eq!(
+            draft.string_fields.get("bg_color").map(String::as_str),
+            Some("#111111")
+        );
+        assert_eq!(draft.bool_fields.get("show_icon"), Some(&true));
+        assert_eq!(draft.number_fields.get("opacity"), Some(&0.85));
+
+        let (preset, patch) = draft.build_params_patch();
+        let (svg_path, _) = state
+            .apply_clip_template_update(&clip_id, preset, &patch)
+            .expect("apply external template update");
+        assert!(svg_path.is_file());
+        let svg_xml = std::fs::read_to_string(&svg_path).unwrap();
+        assert!(svg_xml.contains("定制角标"));
+        assert!(svg_xml.contains("#111111"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
