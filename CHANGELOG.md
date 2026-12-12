@@ -2,6 +2,16 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.7.1] - 2026-12-12
+
+### Added
+- **One-Click AI Vocal & Accompaniment Separation in GUI (`speech-engine`, `app-egui`, `plugins/`)**:
+  - Added **Separate Vocals / BGM (`分离人声 / 伴奏`)** button directly inside the right Inspector audio section and the timeline right-click context menu for any selected Video (with audio) or Audio clip.
+  - Automatically slices the exact trimmed clip range into a clean 48kHz stereo WAV (so QuickTime `.mov` screen recordings and trimmed voice-sampling clips separate rapidly without codec issues), runs the installed `AudioSeparate` plugin (`demucs_vocals`) on a background thread, saves `<name>_vocals.wav` + `<name>_accompaniment.wav` into `stems/`, imports both into the Media Bin, places them aligned on independent Audio tracks, and digitally silences (`-60 dB`) the original clip cleanly in one atomic Undo step.
+  - Bundled `plugins/demucs_vocals.json` and dual-stem `plugins/scripts/demucs_separate.py` supporting `COLLIECUT_ACCOMPANIMENT_OUT` / `--accompaniment` and automatic `.mov`/`.mp4` audio extraction.
+
+---
+
 ## [0.7.0] - 2026-12-12
 
 ### Added
