@@ -2,6 +2,17 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.7.2] - 2026-12-12
+
+### Fixed
+- **Prevent Unintended Multi-Track Split (`app-egui`)**:
+  - Fixed `split_at_playhead` silently falling back to splitting every track in the entire project when a clip was selected but the playhead sat elsewhere on the same track (e.g., making a second cut after a prior split). When a selection exists, splitting is now strictly scoped to the selected track(s) (plus linked partners), never slicing unrelated video/audio/subtitle tracks.
+- **Flush Touching Clip Rendering & Close Gaps Polish (`app-egui`)**:
+  - Adjacent flush clips on the same track (such as after **Close Gaps / 消除间隙**) now render with `0px` square flush corners and a single subtle `1px` cut hairline instead of `4px` rounded capsule notches and double borders, making closed vs gapped edits immediately unmistakable.
+  - Included dedicated `Text` tracks (`T1..Tn`) in `close_gaps_for_selected_or_all` and added clear status-bar feedback.
+
+---
+
 ## [0.7.1] - 2026-12-12
 
 ### Added
