@@ -1059,7 +1059,7 @@ pub(super) fn render_and_interact_lanes(
                         if let Some(c) = p.clip_mut(&cid_t)
                             && let Some(ref mut tr) = c.transition_in
                         {
-                            let max_dur = (c.duration_us / 2).max(50_000).min(3_000_000);
+                            let max_dur = (c.duration_us / 2).clamp(50_000, 3_000_000);
                             tr.duration_us =
                                 origin_dur_us.saturating_add(delta_us).clamp(50_000, max_dur);
                         }

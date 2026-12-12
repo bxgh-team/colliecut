@@ -2648,7 +2648,6 @@ pub fn run_search_media(
     } else if prov == "mixkit" {
         // Built-in: Mixkit free stock videos (no API key required)
         let slug_q = query
-            .trim()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join("-");
@@ -2822,8 +2821,8 @@ pub fn run_search_media(
         ensure_parent_dir(sheet_out)?;
         let tile_w: u32 = 480;
         let tile_h: u32 = 270;
-        let cols: u32 = (picked.len() as u32).min(3).max(1);
-        let rows: u32 = ((picked.len() as u32) + cols - 1) / cols;
+        let cols: u32 = (picked.len() as u32).clamp(1, 3);
+        let rows: u32 = (picked.len() as u32).div_ceil(cols);
         let pad: u32 = 6;
         let canvas_w = cols * tile_w + (cols + 1) * pad;
         let canvas_h = rows * tile_h + (rows + 1) * pad;

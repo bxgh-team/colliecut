@@ -1546,16 +1546,16 @@ impl CollieCutApp {
         if let Some((aid, note_text)) = actions.save_asset_note {
             self.save_asset_note_to_store(&aid, &note_text);
         }
-        if let Some(req) = actions.apply_clip_template {
-            if let Ok((_svg_path, _warnings)) = self.state.apply_clip_template_update(
+        if let Some(req) = actions.apply_clip_template
+            && let Ok((_svg_path, _warnings)) = self.state.apply_clip_template_update(
                 &req.clip_id,
                 req.preset,
                 &req.params_patch,
-            ) {
-                self.renderer.invalidate_preview();
-                self.mark_thumbs_pending();
-                self.mark_preview_pending();
-            }
+            )
+        {
+            self.renderer.invalidate_preview();
+            self.mark_thumbs_pending();
+            self.mark_preview_pending();
         }
         if actions.library_change_default_dir
             && self.pending_dialog.is_none()
@@ -2034,10 +2034,9 @@ impl CollieCutApp {
             .project_dir()
             .map(|d| d.join("stems"))
             .unwrap_or_else(|| {
-                let base = std::env::var_os("HOME")
+                std::env::var_os("HOME")
                     .map(|h| PathBuf::from(h).join("Movies").join("CollieCut").join("stems"))
-                    .unwrap_or_else(|| std::env::temp_dir().join("colliecut_stems"));
-                base
+                    .unwrap_or_else(|| std::env::temp_dir().join("colliecut_stems"))
             });
         let raw_stem = PathBuf::from(&asset_name)
             .file_stem()

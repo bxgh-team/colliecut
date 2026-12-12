@@ -894,31 +894,29 @@ fn render_transport_bar(
             }
         });
 
-    if layout.show_copy_pins {
-        if let Some(lbl) = copy_lbl {
-            if right_ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(lbl)
-                            .size(10.5)
-                            .color(Color32::from_rgb(255, 210, 64)),
-                    )
-                    .fill(Color32::from_rgb(44, 38, 22))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(175, 138, 42)))
-                    .min_size(Vec2::new(64.0, 24.0)),
+    if layout.show_copy_pins
+        && let Some(lbl) = copy_lbl
+        && right_ui
+            .add(
+                egui::Button::new(
+                    RichText::new(lbl)
+                        .size(10.5)
+                        .color(Color32::from_rgb(255, 210, 64)),
                 )
-                .on_hover_text(tr(lang, TextKey::ReviewPinCopyBtn))
-                .clicked()
-            {
-                let md = EditorState::export_review_pins_markdown(state.active_project());
-                right_ui.ctx().copy_text(md);
-                state.set_status(if lang == Lang::ZhCn {
-                    format!("已复制 {pin_count} 条审片批注（Markdown），可直接粘贴给 AI 返工")
-                } else {
-                    format!("Copied {pin_count} review pins (Markdown) for AI Agent")
-                });
-            }
-        }
+                .fill(Color32::from_rgb(44, 38, 22))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(175, 138, 42)))
+                .min_size(Vec2::new(64.0, 24.0)),
+            )
+            .on_hover_text(tr(lang, TextKey::ReviewPinCopyBtn))
+            .clicked()
+    {
+        let md = EditorState::export_review_pins_markdown(state.active_project());
+        right_ui.ctx().copy_text(md);
+        state.set_status(if lang == Lang::ZhCn {
+            format!("已复制 {pin_count} 条审片批注（Markdown），可直接粘贴给 AI 返工")
+        } else {
+            format!("Copied {pin_count} review pins (Markdown) for AI Agent")
+        });
     }
 
     if layout.show_mark_buttons {

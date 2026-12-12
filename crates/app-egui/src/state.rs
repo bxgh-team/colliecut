@@ -389,16 +389,16 @@ impl TemplateEditorDraft {
                     .cloned()
                 {
                     for (k, v) in preset_map {
-                        if self.bool_fields.contains_key(&k) {
+                        if let Some(slot) = self.bool_fields.get_mut(&k) {
                             if let Some(b) = json_val_to_bool(&v) {
-                                self.bool_fields.insert(k, b);
+                                *slot = b;
                             }
-                        } else if self.number_fields.contains_key(&k) {
+                        } else if let Some(slot) = self.number_fields.get_mut(&k) {
                             if let Some(n) = json_val_to_f64(&v) {
-                                self.number_fields.insert(k, n);
+                                *slot = n;
                             }
-                        } else if self.string_fields.contains_key(&k) {
-                            self.string_fields.insert(k, json_val_to_string(&v));
+                        } else if let Some(slot) = self.string_fields.get_mut(&k) {
+                            *slot = json_val_to_string(&v);
                         }
                     }
                 }
@@ -3438,31 +3438,31 @@ mod tests {
 
         // 1. Direct `.ccut.json` file opens as project
         assert_eq!(
-            classify_dropped_paths(&[ccut.clone()]),
+            classify_dropped_paths(std::slice::from_ref(&ccut)),
             DroppedAction::OpenProject(ccut.clone())
         );
 
         // 2. Direct `storyboard.json` file opens as project/storyboard
         assert_eq!(
-            classify_dropped_paths(&[sb_only.clone()]),
+            classify_dropped_paths(std::slice::from_ref(&sb_only)),
             DroppedAction::OpenProject(sb_only.clone())
         );
 
         // 3. Dropped project folder prefers `.ccut.json` over `storyboard.json`
         assert_eq!(
-            classify_dropped_paths(&[proj_dir.clone()]),
+            classify_dropped_paths(std::slice::from_ref(&proj_dir)),
             DroppedAction::OpenProject(ccut.clone())
         );
 
         // 4. Dropped folder with only `storyboard.json` opens it
         assert_eq!(
-            classify_dropped_paths(&[sb_dir.clone()]),
+            classify_dropped_paths(std::slice::from_ref(&sb_dir)),
             DroppedAction::OpenProject(sb_only.clone())
         );
 
         // 5. Dropped media-only folder expands to media files (skipping non-media `.txt`)
         assert_eq!(
-            classify_dropped_paths(&[media_dir.clone()]),
+            classify_dropped_paths(std::slice::from_ref(&media_dir)),
             DroppedAction::ImportMedia(vec![img.clone()])
         );
 
@@ -3567,9 +3567,11 @@ mod tests {
 
         let s1_c = s1.clone();
         state.commit_edit("Style s1", |p| {
-            let mut fx = project_model::ClipEffects::default();
-            fx.bloom = 0.6;
-            fx.light_leak = 0.4;
+            let fx = project_model::ClipEffects {
+                bloom: 0.6,
+                light_leak: 0.4,
+                ..Default::default()
+            };
             p.clip_mut(&s1_c).unwrap().effects = Some(fx);
         });
 

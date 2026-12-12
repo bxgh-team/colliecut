@@ -412,7 +412,7 @@ pub fn snap_lines_to_vad_onsets(
         let mut best: Option<(Micros, Micros)> = None; // (abs_dist, candidate_start)
         for sp in speech_spans {
             let delta = sp.start_us - cur_start;
-            if delta >= -MAX_EARLY_US && delta <= MAX_LATE_US {
+            if (-MAX_EARLY_US..=MAX_LATE_US).contains(&delta) {
                 let candidate = sp.start_us.max(prev_min_end);
                 if candidate + MIN_LINE_DUR_US <= cur_end {
                     let dist = (candidate - cur_start).abs();
@@ -486,17 +486,22 @@ pub fn refine_line_durations_with_vad(
                     .sum::<usize>()
                     .max(1);
                 let mut cursor = run_origin;
-                for k in run_start..run_end {
+                for (k, line) in lines
+                    .iter_mut()
+                    .enumerate()
+                    .take(run_end)
+                    .skip(run_start)
+                {
                     let share = ((target_span as f64)
-                        * (lines[k].total_chars.max(2) as f64 / sum_chars as f64))
+                        * (line.total_chars.max(2) as f64 / sum_chars as f64))
                         .round() as Micros;
                     let s = cursor;
                     let mut e = (s + share.max(400_000)).min(next_limit);
                     if k + 1 < run_end && e > s + 450_000 {
                         e = e.saturating_sub(40_000);
                     }
-                    lines[k].start_us = s;
-                    lines[k].end_us = e.max(s + 300_000);
+                    line.start_us = s;
+                    line.end_us = e.max(s + 300_000);
                     cursor = e.saturating_add(40_000).min(next_limit);
                 }
             }

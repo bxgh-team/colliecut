@@ -1013,9 +1013,9 @@ fn decoded_frame_to_rgba(frame: &DecodedFrame) -> Result<RgbaImage, String> {
                 }
                 let y_row = &frame.y_plane[y_row_off..y_row_off + w];
                 let uv_row = &frame.uv_plane[uv_row_off..uv_row_off + chroma_w * 2];
-                for sx in 0..w {
+                for (sx, &y_val) in y_row.iter().enumerate() {
                     let cx = (sx / 2).min(chroma_w - 1);
-                    let y_norm = (f32::from(y_row[sx]) - 16.0) / 219.0;
+                    let y_norm = (f32::from(y_val) - 16.0) / 219.0;
                     let cb = (f32::from(uv_row[cx * 2]) - 128.0) / 224.0;
                     let cr = (f32::from(uv_row[cx * 2 + 1]) - 128.0) / 224.0;
                     let [r, g, b] = yuv_to_srgb8(y_norm, cb, cr, frame.color_space);

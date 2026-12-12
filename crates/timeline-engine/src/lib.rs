@@ -646,8 +646,10 @@ fn resolve_clip_effects_and_pipeline(
     active_transition: Option<(TransitionKind, f32)>,
 ) -> (LayerEffects, LogProfile, Option<String>) {
     let local_us = timeline_t_us.saturating_sub(clip.start_us);
-    let mut fx = LayerEffects::default();
-    fx.time_sec = (timeline_t_us.max(0) as f32) / 1_000_000.0;
+    let mut fx = LayerEffects {
+        time_sec: (timeline_t_us.max(0) as f32) / 1_000_000.0,
+        ..Default::default()
+    };
 
     if let Some(ref e) = clip.effects {
         fx.rotation_rad = e.rotation_deg.to_radians();

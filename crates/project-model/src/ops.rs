@@ -1157,10 +1157,7 @@ impl Project {
                         self.clips[i].start_us.saturating_add(shift).max(0);
                     shift = shift.saturating_add(new_dur - old_dur);
                     changed = true;
-                } else if is_target {
-                    self.clips[i].start_us =
-                        self.clips[i].start_us.saturating_add(shift).max(0);
-                } else if shift != 0 {
+                } else if is_target || shift != 0 {
                     self.clips[i].start_us =
                         self.clips[i].start_us.saturating_add(shift).max(0);
                 }
@@ -1407,48 +1404,45 @@ impl Project {
             return None;
         }
 
-        match transition.kind {
-            _ => {
-                let min_span = self.fps.frame_duration_us().max(1);
-                let want = transition
-                    .duration_us
-                    .min(outgoing.duration_us)
-                    .min(incoming.duration_us);
-                if want < min_span {
-                    return None;
-                }
-                let cut = incoming.start_us;
-                let tail = self.tail_room_us(outgoing);
-                let head = self.head_room_us(incoming);
+        let _ = transition.kind;
+        let min_span = self.fps.frame_duration_us().max(1);
+        let want = transition
+            .duration_us
+            .min(outgoing.duration_us)
+            .min(incoming.duration_us);
+        if want < min_span {
+            return None;
+        }
+        let cut = incoming.start_us;
+        let tail = self.tail_room_us(outgoing);
+        let head = self.head_room_us(incoming);
 
-                if tail >= want {
-                    Some(TransitionSpan {
-                        start_us: cut,
-                        end_us: cut.saturating_add(want),
-                        from_head: false,
-                    })
-                } else if head >= want {
-                    Some(TransitionSpan {
-                        start_us: cut.saturating_sub(want).max(0),
-                        end_us: cut,
-                        from_head: true,
-                    })
-                } else if head > tail && head >= min_span {
-                    Some(TransitionSpan {
-                        start_us: cut.saturating_sub(head).max(0),
-                        end_us: cut,
-                        from_head: true,
-                    })
-                } else {
-                    // Extend outgoing across `[cut, cut + want)` (holding tail frame if source ends)
-                    // so full-length clips back-to-back still cross-dissolve cleanly.
-                    Some(TransitionSpan {
-                        start_us: cut,
-                        end_us: cut.saturating_add(want),
-                        from_head: false,
-                    })
-                }
-            }
+        if tail >= want {
+            Some(TransitionSpan {
+                start_us: cut,
+                end_us: cut.saturating_add(want),
+                from_head: false,
+            })
+        } else if head >= want {
+            Some(TransitionSpan {
+                start_us: cut.saturating_sub(want).max(0),
+                end_us: cut,
+                from_head: true,
+            })
+        } else if head > tail && head >= min_span {
+            Some(TransitionSpan {
+                start_us: cut.saturating_sub(head).max(0),
+                end_us: cut,
+                from_head: true,
+            })
+        } else {
+            // Extend outgoing across `[cut, cut + want)` (holding tail frame if source ends)
+            // so full-length clips back-to-back still cross-dissolve cleanly.
+            Some(TransitionSpan {
+                start_us: cut,
+                end_us: cut.saturating_add(want),
+                from_head: false,
+            })
         }
     }
 
