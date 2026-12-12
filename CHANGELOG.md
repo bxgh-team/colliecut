@@ -2,6 +2,28 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.7.0] - 2026-12-12
+
+### Added
+- **Dedicated Text / Subtitle Tracks (`T1..Tn`) & Unified Font Selector (`project-model`, `gpu-compositor`, `mcp-server`, `app-egui`)**:
+  - Added first-class `TrackKind::Text` (`T1..Tn`) tracks composited strictly above all video tracks with `+字幕轨` / `+T` timeline toolbar button, warm gold track headers, and full backward compatibility with legacy `Video`-track text clips.
+  - Added searchable **Inspector Font Selector** with macOS 15+ MobileAsset CJK font discovery (`WeibeiSC-Bold`, `Xingkai`, `Kaiti`, `Baoli`, `Songti SC`, `PingFang SC`, etc.), user font directories (`~/Library/Fonts`, `CollieCut/fonts`), and native **Browse…** `.ttf`/`.otf`/`.ttc` file picker.
+  - Consolidated all text & subtitle visual styling (font, size, bold, color, position, GPU animations) into the right Inspector as the single source of truth, preserving per-clip independence while adding **track-scoped style sync** (`Apply Style to All on T?`) and **multi-selection batch text styling**.
+  - Streamlined the left Subtitle panel into a track-filtered text & timing editor (with compact `Import SRT` / `Export` utilities creating dedicated subtitle tracks) and renamed toolbar `CC Captions` to **AI Captions / AI 语音字幕** to eliminate confusion.
+  - Added optional `title_cards[].track` grouping and `animation` in `storyboard.json` & schema so opening titles, prologues, and lyrics land cleanly on separate `T1/T2/T3` tracks.
+- **Global Asset Library & Content-Hash Delogo Memory (`media-analyzer`, `mcp-server`, `app-egui`)**:
+  - Added SQLite-backed global asset library with path-independent `fast_content_hash`, customizable default library directory, Media Bin **Library** tab, `colliecut library` CLI subcommands, and 5 MCP library tools.
+  - Added `library://` URI resolution in `storyboard.json`, automatic content-hash delogo inheritance, and one-click **Save Delogo to Library** in the GUI Inspector.
+- **Parameterized SVG Brand Frame & Story Card Templates (`media-engine`, `mcp-server`, `app-egui`)**:
+  - Added dual-track SVG template engine (`cinema_frame`, `story_card`, and external templates) with `usvg` CJK glyph width measurement, top-level `brand_frame` auto-duration & track reservation, `colliecut templates` / `render-template` CLI, MCP template tools, surgical template patching, and an in-place Inspector template editor.
+- **Multi-Platform Publish Plugin & Chrome Draft Publisher (`mcp-server`, `app-egui`, `plugins/`)**:
+  - Added `PluginCategory::Publish`, multi-aspect (`9:16` / `3:4` / `16:9`) cover derivation, compliance linter, `colliecut publish-kit` / `publish` / `setup-publish` CLI & MCP tools, detached loopback bridge, and native MV3 Chrome draft publisher extension (Douyin / Xiaohongshu adapters + fallback HUD).
+
+### Fixed
+- Prevented transport bar stereo VU meter and playback controls from overlapping at narrow window widths (`app-egui`).
+
+---
+
 ## [0.6.4] - 2026-12-10
 
 ### Fixed
