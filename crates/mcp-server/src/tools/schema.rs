@@ -403,10 +403,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "add_track",
             title: "Add track",
-            description: "Appends a new empty video or audio track.",
+            description: "Appends a new empty video, audio, or text/subtitle track.",
             input_schema: schema_obj(
                 json!({
-                    "kind": { "type": "string", "enum": ["video", "audio"], "description": "Track kind." }
+                    "kind": { "type": "string", "enum": ["video", "audio", "text"], "description": "Track kind." }
                 }),
                 &["kind"],
             ),

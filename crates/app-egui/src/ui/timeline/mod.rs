@@ -25,6 +25,7 @@ use crate::ui::magic_show::{MagicShowVisualMask, UiLayoutAnchors, paint_dashed_r
 pub const HEADER_WIDTH: f32 = 132.0;
 pub const TOOLBAR_HEIGHT: f32 = 32.0;
 pub const RULER_HEIGHT: f32 = 24.0;
+pub const TEXT_TRACK_HEIGHT: f32 = 36.0;
 pub const VIDEO_TRACK_HEIGHT: f32 = 54.0;
 pub const AUDIO_TRACK_HEIGHT: f32 = 46.0;
 pub const TRACK_GAP: f32 = 2.0;
@@ -331,7 +332,7 @@ pub fn show(
     ui.separator();
 
     // Snapshot key project metadata needed for ruler & lane layout
-    let (fps, duration_us, in_point_us, out_point_us, markers, video_tracks, audio_tracks) = {
+    let (fps, duration_us, in_point_us, out_point_us, markers, text_tracks, video_tracks, audio_tracks) = {
         let p = magic_preview
             .map(|(proj, _)| proj)
             .unwrap_or_else(|| state.active_project());
@@ -341,6 +342,7 @@ pub fn show(
             p.in_point_us,
             p.out_point_us,
             p.markers.clone(),
+            p.text_tracks.clone(),
             p.video_tracks.clone(),
             p.audio_tracks.clone(),
         )
@@ -360,7 +362,13 @@ pub fn show(
     );
     let lane_left_x = ruler_rect.min.x;
 
-    paint_ruler_corner(ui, header_corner_rect, video_tracks.len(), audio_tracks.len());
+    paint_ruler_corner(
+        ui,
+        header_corner_rect,
+        text_tracks.len(),
+        video_tracks.len(),
+        audio_tracks.len(),
+    );
 
     let mut remove_marker_id: Option<MarkerId> = None;
     render_ruler(
@@ -512,7 +520,8 @@ pub fn show(
             } else {
                 Vec::new()
             };
-            let mut rows = Vec::with_capacity(video_tracks.len() + audio_tracks.len());
+            let mut rows =
+                Vec::with_capacity(text_tracks.len() + video_tracks.len() + audio_tracks.len());
             let mut total_h = 0.0_f32;
             let caption_row_y: Option<(f32, f32)> = if caption_track_opt.is_some() {
                 let y_min = total_h;
@@ -522,6 +531,21 @@ pub fn show(
             } else {
                 None
             };
+            // Dedicated Text/Subtitle tracks stacked top-to-bottom: Tn .. T1 (above all video tracks)
+            let t_count = text_tracks.len();
+            for rev_i in (0..t_count).rev() {
+                let y_min = total_h;
+                let y_max = y_min + TEXT_TRACK_HEIGHT;
+                rows.push(LaneRowMeta {
+                    track: text_tracks[rev_i].clone(),
+                    track_index: rev_i,
+                    label: format!("T{}", rev_i + 1),
+                    y_min,
+                    y_max,
+                    can_remove: true,
+                });
+                total_h = y_max + TRACK_GAP;
+            }
             let v_count = video_tracks.len();
             for rev_i in (0..v_count).rev() {
                 let y_min = total_h;

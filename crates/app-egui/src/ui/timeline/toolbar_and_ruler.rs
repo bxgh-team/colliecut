@@ -122,6 +122,11 @@ pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_vi
                         p.add_track(TrackKind::Video);
                     });
                 }
+                if toolbar_btn(ui, tr(lang, TextKey::AddTextTrack), true).clicked() {
+                    state.commit_edit("Add Subtitle Track", |p| {
+                        p.add_track(TrackKind::Text);
+                    });
+                }
                 if toolbar_btn(ui, &format!("Aa {}", tr(lang, TextKey::AddTextClip)), true).clicked()
                 {
                     state.add_text_at_playhead();
@@ -305,14 +310,25 @@ pub(super) fn compact_icon_btn(ui: &mut egui::Ui, glyph: &str) -> egui::Response
     )
 }
 
-pub(super) fn paint_ruler_corner(ui: &egui::Ui, rect: Rect, v_count: usize, a_count: usize) {
+pub(super) fn paint_ruler_corner(
+    ui: &egui::Ui,
+    rect: Rect,
+    t_count: usize,
+    v_count: usize,
+    a_count: usize,
+) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::ZERO, theme::BG_PANEL);
+    let summary = if t_count > 0 {
+        format!("{t_count}T / {v_count}V / {a_count}A")
+    } else {
+        format!("{v_count}V / {a_count}A")
+    };
     painter.text(
         pos2(rect.min.x + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
-        format!("{v_count}V / {a_count}A"),
-        FontId::monospace(10.5),
+        summary,
+        FontId::monospace(10.0),
         theme::TEXT_MUTED,
     );
     painter.line_segment(
@@ -567,6 +583,56 @@ pub(super) fn render_track_header(
     child.spacing_mut().item_spacing = vec2(3.0, 2.0);
 
     match row.track.kind {
+        TrackKind::Text => {
+            child.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&row.label)
+                        .monospace()
+                        .strong()
+                        .size(11.5)
+                        .color(if row.track.hidden {
+                            theme::TEXT_MUTED
+                        } else {
+                            Color32::from_rgb(0xE8, 0xB8, 0x6D)
+                        }),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if row.can_remove
+                        && header_tiny_btn(
+                            ui,
+                            "×",
+                            false,
+                            tr(lang, TextKey::DeleteEmptyTrackTip),
+                        )
+                        .clicked()
+                    {
+                        *deferred_remove = Some(row.track.id.clone());
+                    }
+                    if header_tiny_btn(
+                        ui,
+                        "L",
+                        row.track.locked,
+                        tr(lang, TextKey::TrackLock),
+                    )
+                    .clicked()
+                    {
+                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Lock));
+                    }
+                    if header_tiny_btn(
+                        ui,
+                        if row.track.hidden { "—" } else { "◉" },
+                        row.track.hidden,
+                        tr(lang, TextKey::TrackHide),
+                    )
+                    .clicked()
+                    {
+                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Hide));
+                    }
+                });
+            });
+        }
         TrackKind::Video => {
             child.horizontal(|ui| {
                 ui.label(

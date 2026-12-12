@@ -660,6 +660,8 @@ pub struct EditorState {
     pub left_panel_tab: LeftPanelTab,
     pub effects_filter_tab: EffectsFilterTab,
     pub subtitle_search_query: String,
+    pub subtitle_track_filter: Option<TrackId>,
+    pub font_search_query: String,
     pub subtitle_shift_ms_input: String,
     pub subtitle_editing_clip: Option<ClipId>,
     pub subtitle_editing_buf: String,
@@ -798,6 +800,8 @@ impl EditorState {
             left_panel_tab: LeftPanelTab::Media,
             effects_filter_tab: EffectsFilterTab::All,
             subtitle_search_query: String::new(),
+            subtitle_track_filter: None,
+            font_search_query: String::new(),
             subtitle_shift_ms_input: "100".to_string(),
             subtitle_editing_clip: None,
             subtitle_editing_buf: String::new(),
@@ -1840,29 +1844,91 @@ impl EditorState {
         true
     }
 
-    /// Shifts every `ClipKind::Text` clip on the timeline by `delta_ms` in one atomic Undo step.
-    pub fn shift_all_subtitles_ms(&mut self, delta_ms: i64) -> usize {
+    /// Shifts `ClipKind::Text` clips (optionally limited to `track_filter`) by `delta_ms` in one
+    /// atomic Undo step.
+    pub fn shift_subtitles_on_track_ms(
+        &mut self,
+        track_filter: Option<&TrackId>,
+        delta_ms: i64,
+    ) -> usize {
         if delta_ms == 0 {
             return 0;
         }
         let delta_us = delta_ms.saturating_mul(1_000);
+        let filter = track_filter.cloned();
         let count = self
             .active_project()
             .clips
             .iter()
-            .filter(|c| c.kind == project_model::ClipKind::Text)
+            .filter(|c| {
+                c.kind == project_model::ClipKind::Text
+                    && filter.as_ref().is_none_or(|tid| &c.track_id == tid)
+            })
             .count();
         if count == 0 {
             return 0;
         }
-        self.commit_edit("Shift All Subtitles", |p| {
+        self.commit_edit("Shift Subtitles", |p| {
             for c in &mut p.clips {
-                if c.kind == project_model::ClipKind::Text {
+                if c.kind == project_model::ClipKind::Text
+                    && filter.as_ref().is_none_or(|tid| &c.track_id == tid)
+                {
                     c.start_us = (c.start_us + delta_us).max(0);
                 }
             }
         });
         count
+    }
+
+    /// Shifts every `ClipKind::Text` clip on the timeline by `delta_ms` in one atomic Undo step.
+    pub fn shift_all_subtitles_ms(&mut self, delta_ms: i64) -> usize {
+        self.shift_subtitles_on_track_ms(None, delta_ms)
+    }
+
+    /// Copies typography, color, position, animation, and fade timing from `source_clip_id` to
+    /// all other `ClipKind::Text` clips ON THE SAME TRACK in one atomic Undo step.
+    pub fn sync_text_style_to_track(&mut self, source_clip_id: &ClipId) -> usize {
+        let Some((track_id, template_style, fade_in, fade_out)) = self
+            .active_project()
+            .clip(source_clip_id)
+            .filter(|c| c.kind == project_model::ClipKind::Text)
+            .map(|c| (c.track_id.clone(), c.text.clone(), c.fade_in_us, c.fade_out_us))
+        else {
+            return 0;
+        };
+        let other_count = self
+            .active_project()
+            .clips
+            .iter()
+            .filter(|c| {
+                c.kind == project_model::ClipKind::Text
+                    && c.track_id == track_id
+                    && c.id != *source_clip_id
+            })
+            .count();
+        if other_count == 0 {
+            return 0;
+        }
+        let src_id = source_clip_id.clone();
+        self.commit_edit("Sync Text Style to Track", |p| {
+            for c in &mut p.clips {
+                if c.kind == project_model::ClipKind::Text
+                    && c.track_id == track_id
+                    && c.id != src_id
+                {
+                    c.text.font_name = template_style.font_name.clone();
+                    c.text.bold = template_style.bold;
+                    c.text.size = template_style.size;
+                    c.text.color = template_style.color;
+                    c.text.x = template_style.x;
+                    c.text.y = template_style.y;
+                    c.text.animation = template_style.animation;
+                    c.fade_in_us = fade_in;
+                    c.fade_out_us = fade_out;
+                }
+            }
+        });
+        other_count
     }
 
     /// Copies typography, color, position, and fade timing from `source_clip_id` to all other
@@ -1904,34 +1970,44 @@ impl EditorState {
         other_count
     }
 
-    /// Adds a new subtitle clip at the current playhead, inheriting style and track from an
-    /// existing subtitle clip if available (otherwise using crisp lower-third subtitle defaults).
+    /// Adds a new subtitle clip at the current playhead on the active/filtered Text track
+    /// (creating `T1` automatically if no Text track exists), inheriting style from that track.
     pub fn add_subtitle_at_playhead(&mut self) -> Option<ClipId> {
         let start = self.playhead_us.max(0);
+        let filtered_tid = self.subtitle_track_filter.clone().filter(|tid| {
+            self.active_project()
+                .track(tid)
+                .is_some_and(|t| !t.locked && project_model::ClipKind::Text.is_compatible_with(t.kind))
+        });
         let template = self
             .selected_clips
             .iter()
             .find_map(|id| {
                 self.active_project()
                     .clip(id)
-                    .filter(|c| c.kind == project_model::ClipKind::Text)
+                    .filter(|c| {
+                        c.kind == project_model::ClipKind::Text
+                            && filtered_tid.as_ref().is_none_or(|tid| &c.track_id == tid)
+                    })
             })
             .or_else(|| {
-                self.active_project()
-                    .clips
-                    .iter()
-                    .find(|c| c.kind == project_model::ClipKind::Text)
+                self.active_project().clips.iter().find(|c| {
+                    c.kind == project_model::ClipKind::Text
+                        && filtered_tid.as_ref().is_none_or(|tid| &c.track_id == tid)
+                })
             })
             .map(|c| (c.track_id.clone(), c.text.clone(), c.fade_in_us, c.fade_out_us));
 
-        let target_track = template.as_ref().map(|t| t.0.clone()).or_else(|| {
-            self.active_project()
-                .tracks(TrackKind::Video)
-                .into_iter()
-                .rev()
-                .find(|t| !t.locked)
-                .map(|t| t.id.clone())
-        })?;
+        let preferred_track = filtered_tid
+            .or_else(|| template.as_ref().map(|t| t.0.clone()))
+            .or_else(|| {
+                self.active_project()
+                    .tracks(TrackKind::Text)
+                    .iter()
+                    .rev()
+                    .find(|t| !t.locked)
+                    .map(|t| t.id.clone())
+            });
 
         let default_label = match self.lang {
             Lang::ZhCn => "新字幕",
@@ -1939,6 +2015,7 @@ impl EditorState {
         };
         let mut clip_id = None;
         self.commit_edit("Add Subtitle", |p| {
+            let target_track = preferred_track.unwrap_or_else(|| p.add_track(TrackKind::Text));
             let mut clip = project_model::Clip::new(
                 target_track,
                 project_model::ClipKind::Text,
@@ -1981,8 +2058,8 @@ impl EditorState {
         true
     }
 
-    /// Parses standard `.srt` cues and inserts them as editable `ClipKind::Text` clips on the
-    /// timeline in one atomic Undo step.
+    /// Parses standard `.srt` cues and inserts them as editable `ClipKind::Text` clips onto a
+    /// dedicated `TrackKind::Text` subtitle track in one atomic Undo step.
     pub fn import_srt_as_text_clips(&mut self, srt_content: &str) -> usize {
         let cues = parse_srt_cues_lossless(srt_content);
         if cues.is_empty() {
@@ -1993,22 +2070,30 @@ impl EditorState {
             .clips
             .iter()
             .find(|c| c.kind == project_model::ClipKind::Text)
-            .map(|c| (c.track_id.clone(), c.text.clone(), c.fade_in_us, c.fade_out_us));
+            .map(|c| (c.text.clone(), c.fade_in_us, c.fade_out_us));
 
-        let target_track = template.as_ref().map(|t| t.0.clone()).or_else(|| {
-            self.active_project()
-                .tracks(TrackKind::Video)
-                .into_iter()
-                .rev()
-                .find(|t| !t.locked)
-                .map(|t| t.id.clone())
-        });
-        let Some(track_id) = target_track else {
-            return 0;
-        };
+        // Reuse an empty unlocked Text track if one exists; otherwise create a dedicated new Text track
+        // so imported subtitles never collide with existing title/prologue tracks.
+        let existing_empty_text_track = self
+            .active_project()
+            .tracks(TrackKind::Text)
+            .iter()
+            .find(|t| {
+                !t.locked
+                    && !self
+                        .active_project()
+                        .clips
+                        .iter()
+                        .any(|c| c.track_id == t.id)
+            })
+            .map(|t| t.id.clone());
 
         let imported = cues.len();
+        let mut created_track_id: Option<TrackId> = None;
         self.commit_edit("Import SRT Subtitles", |p| {
+            let track_id = existing_empty_text_track
+                .unwrap_or_else(|| p.add_track(TrackKind::Text));
+            created_track_id = Some(track_id.clone());
             for (start_us, end_us, text) in cues {
                 let dur = (end_us - start_us).max(100_000);
                 let mut clip = project_model::Clip::new(
@@ -2018,7 +2103,7 @@ impl EditorState {
                     start_us.max(0),
                     dur,
                 );
-                if let Some((_, ref style, fi, fo)) = template {
+                if let Some((ref style, fi, fo)) = template {
                     clip.text = style.clone();
                     clip.fade_in_us = fi;
                     clip.fade_out_us = fo;
@@ -2031,6 +2116,9 @@ impl EditorState {
                 p.clips.push(clip);
             }
         });
+        if created_track_id.is_some() {
+            self.subtitle_track_filter = created_track_id;
+        }
         imported
     }
 
@@ -2475,17 +2563,20 @@ impl EditorState {
             for mut clip in template_clips {
                 let track_ok = p.track(&clip.track_id).is_some_and(|t| !t.locked);
                 if !track_ok {
-                    let want_kind = if clip.kind == project_model::ClipKind::Audio {
-                        TrackKind::Audio
-                    } else {
-                        TrackKind::Video
-                    };
-                    let Some(fallback) = p
+                    let want_kind = clip.kind.track_kind();
+                    let fallback = p
                         .tracks(want_kind)
-                        .into_iter()
+                        .iter()
                         .find(|t| !t.locked)
                         .map(|t| t.id.clone())
-                    else {
+                        .or_else(|| {
+                            if want_kind == TrackKind::Text {
+                                Some(p.add_track(TrackKind::Text))
+                            } else {
+                                None
+                            }
+                        });
+                    let Some(fallback) = fallback else {
                         continue;
                     };
                     clip.track_id = fallback;

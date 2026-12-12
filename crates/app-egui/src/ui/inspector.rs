@@ -3,14 +3,14 @@ use std::ops::RangeInclusive;
 
 use audio_engine::{apply_dialogue_ducking, normalize_project_loudness};
 use egui::{Align, Color32, CornerRadius, Layout, RichText, SliderClamping, Stroke, Vec2};
-use gpu_compositor::LookId;
+use gpu_compositor::{LookId, discover_system_fonts};
 use media_engine::svg_templates::TemplateParamType;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
     CaptionFix, CaptionPreset, CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind,
     ClipTransform, ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, EasingKind, FadeCurve,
-    LogProfile, Project, Rgba, SpeedRamp, SvgTemplateBinding, TrackId, Transition, TransitionKind,
-    ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_srt,
+    LogProfile, Project, Rgba, SpeedRamp, SvgTemplateBinding, TextAnimation, TrackId, Transition,
+    TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_srt,
 };
 use speech_engine::{AsrBackendKind, detect_asr_backend};
 
@@ -146,8 +146,11 @@ fn linked_audio_clip_id(project: &Project, clip_id: &ClipId) -> Option<ClipId> {
         .map(|c| c.id.clone())
 }
 
-/// Formats the short track badge label (`V1`, `V2`, `A1`, `A2`, ...) for `track_id`.
+/// Formats the short track badge label (`T1`, `V1`, `A1`, ...) for `track_id`.
 pub fn track_badge_label(project: &Project, track_id: &TrackId) -> String {
+    if let Some(idx) = project.text_tracks.iter().position(|t| &t.id == track_id) {
+        return format!("T{}", idx + 1);
+    }
     if let Some(idx) = project.video_tracks.iter().position(|t| &t.id == track_id) {
         return format!("V{}", idx + 1);
     }
@@ -185,7 +188,7 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
     let Some(clip_id) = inspected_clip_id(state) else {
         state.template_editor_draft = None;
         if has_inspector_content(state) {
-            render_multi_selection_inspector(ui, state);
+            render_multi_selection_inspector(ui, state, actions);
         }
         return;
     };
@@ -397,10 +400,19 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                 ui.separator();
             }
 
-            // 4. Text (Text clips)
+            // 4. Text (Text clips) — Single Source of Truth for Text & Subtitle styling
             if clip.kind == ClipKind::Text {
                 section_header(ui, tr(lang, TextKey::SectionText), None);
-                render_text_section(ui, state, &clip_id, &clip.text, lang);
+                render_text_section(
+                    ui,
+                    state,
+                    &clip_id,
+                    &clip.track_id,
+                    &track_badge,
+                    &clip.text,
+                    lang,
+                    actions,
+                );
                 ui.separator();
             }
 
@@ -2681,13 +2693,159 @@ fn render_fade_transition_section(
     }
 }
 
+fn text_animation_label(anim: TextAnimation, zh: bool) -> &'static str {
+    match (zh, anim) {
+        (true, TextAnimation::None) => "无动效",
+        (false, TextAnimation::None) => "None",
+        (true, TextAnimation::FadeUp) => "上滑渐显",
+        (false, TextAnimation::FadeUp) => "Fade Up",
+        (true, TextAnimation::PopBounce) => "弹性弹出",
+        (false, TextAnimation::PopBounce) => "Pop Bounce",
+        (true, TextAnimation::SlideLeft) => "右侧滑入",
+        (false, TextAnimation::SlideLeft) => "Slide Left",
+        (true, TextAnimation::BlurReveal) => "柔焦浮现",
+        (false, TextAnimation::BlurReveal) => "Blur Reveal",
+        (true, TextAnimation::ZoomIn) => "缓慢推近",
+        (false, TextAnimation::ZoomIn) => "Zoom Drift",
+    }
+}
+
+fn font_display_label(font_name: &str, zh: bool) -> String {
+    let trimmed = font_name.trim();
+    if trimmed.is_empty() {
+        return if zh {
+            "默认字体 (苹方)".to_string()
+        } else {
+            "Default (System CJK)".to_string()
+        };
+    }
+    let catalog = discover_system_fonts();
+    if let Some(entry) = catalog.iter().find(|e| {
+        e.font_value.eq_ignore_ascii_case(trimmed)
+            || e.path.to_string_lossy().eq_ignore_ascii_case(trimmed)
+    }) {
+        return entry.display_name.clone();
+    }
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+/// Reusable searchable font dropdown + local `.ttf/.otf/.ttc` file picker for single or batch text clips.
+fn render_font_selector(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id_salt: &str,
+    current_font: &str,
+    target_clips: &[ClipId],
+    lang: Lang,
+    actions: &mut UiActions,
+) {
+    let zh = lang == Lang::ZhCn;
+    let current_label = font_display_label(current_font, zh);
+    let catalog = discover_system_fonts();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if zh { "字体" } else { "Font" })
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        let combo_w = (ui.available_width() - 60.0).max(105.0);
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(combo_w)
+            .selected_text(RichText::new(&current_label).size(11.0))
+            .show_ui(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.font_search_query)
+                        .desired_width(210.0)
+                        .hint_text(if zh {
+                            "搜索字体 (如 魏碑/行楷/宋体)..."
+                        } else {
+                            "Search fonts..."
+                        }),
+                );
+                ui.separator();
+                let q = state.font_search_query.trim().to_lowercase();
+                let mut picked: Option<String> = None;
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        let default_lbl = if zh {
+                            "默认字体 (系统苹方)"
+                        } else {
+                            "Default (System CJK)"
+                        };
+                        if (q.is_empty() || default_lbl.to_lowercase().contains(&q))
+                            && ui
+                                .selectable_label(current_font.trim().is_empty(), default_lbl)
+                                .clicked()
+                        {
+                            picked = Some(String::new());
+                        }
+                        let mut shown_latin_sep = false;
+                        for entry in catalog {
+                            if !q.is_empty()
+                                && !entry.display_name.to_lowercase().contains(&q)
+                                && !entry.font_value.to_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            if !entry.is_cjk && !shown_latin_sep {
+                                ui.separator();
+                                shown_latin_sep = true;
+                            }
+                            let is_cur = current_font.trim().eq_ignore_ascii_case(&entry.font_value)
+                                || current_font
+                                    .trim()
+                                    .eq_ignore_ascii_case(&entry.path.to_string_lossy());
+                            if ui.selectable_label(is_cur, &entry.display_name).clicked() {
+                                picked = Some(entry.font_value.clone());
+                            }
+                        }
+                    });
+                if let Some(new_font) = picked {
+                    let ids = target_clips.to_vec();
+                    state.commit_edit("Change Text Font", |p| {
+                        for cid in &ids {
+                            if let Some(c) = p.clip_mut(cid)
+                                && c.kind == ClipKind::Text
+                            {
+                                c.text.font_name = new_font.clone();
+                            }
+                        }
+                    });
+                }
+            });
+
+        if ui
+            .small_button(if zh { "文件…" } else { "File…" })
+            .on_hover_text(if zh {
+                "从本地选择 .ttf / .otf / .ttc 字体文件"
+            } else {
+                "Pick a local .ttf / .otf / .ttc font file"
+            })
+            .clicked()
+        {
+            actions.pick_font_for_clips = target_clips.to_vec();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_text_section(
     ui: &mut egui::Ui,
     state: &mut EditorState,
     clip_id: &ClipId,
+    track_id: &TrackId,
+    track_badge: &str,
     text_style: &project_model::TextStyle,
     lang: Lang,
+    actions: &mut UiActions,
 ) {
+    let zh = lang == Lang::ZhCn;
     ui.label(
         RichText::new(tr(lang, TextKey::TextContent))
             .size(11.5)
@@ -2714,6 +2872,18 @@ fn render_text_section(
     if text_resp.lost_focus() {
         state.finish_drag_edit_for("inspector_text_content", "Edit Text");
     }
+
+    ui.add_space(4.0);
+    render_font_selector(
+        ui,
+        state,
+        "inspector_text_font",
+        &text_style.font_name,
+        std::slice::from_ref(clip_id),
+        lang,
+        actions,
+    );
+    ui.add_space(2.0);
 
     let mut font_size = text_style.size;
     let cid = clip_id.clone();
@@ -2801,6 +2971,76 @@ fn render_text_section(
             }
         },
     );
+
+    // Text GPU animation preset (unified inside Inspector — no need to switch to Effects tab)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if zh { "动效" } else { "Anim" })
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        let cur_anim = text_style.animation;
+        egui::ComboBox::from_id_salt("inspector_text_anim")
+            .width((ui.available_width() - 4.0).max(110.0))
+            .selected_text(text_animation_label(cur_anim, zh))
+            .show_ui(ui, |ui| {
+                for &anim in &TextAnimation::ALL {
+                    if ui
+                        .selectable_label(cur_anim == anim, text_animation_label(anim, zh))
+                        .clicked()
+                    {
+                        let cid = clip_id.clone();
+                        state.commit_edit("Change Text Animation", |p| {
+                            if let Some(c) = p.clip_mut(&cid) {
+                                c.text.animation = anim;
+                            }
+                        });
+                    }
+                }
+            });
+    });
+
+    // Track-scoped style sync: applies font, size, bold, color, position, animation & fades
+    // ONLY to other text clips on the SAME track (never corrupting separate prologue/title tracks!).
+    let same_track_others = state
+        .active_project()
+        .clips
+        .iter()
+        .filter(|c| c.kind == ClipKind::Text && &c.track_id == track_id && &c.id != clip_id)
+        .count();
+    if same_track_others > 0 {
+        ui.add_space(6.0);
+        let total_on_track = same_track_others + 1;
+        let sync_lbl = if zh {
+            format!("应用样式到 {track_badge} 本轨全部 ({total_on_track} 条)")
+        } else {
+            format!("Apply Style to All on {track_badge} ({total_on_track})")
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(sync_lbl).size(11.0).color(theme::TEXT_PRIMARY))
+                    .min_size(Vec2::new(ui.available_width(), 24.0))
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(CornerRadius::same(5)),
+            )
+            .on_hover_text(if zh {
+                "仅将当前片段的字体、字号、颜色、位置、动效与淡入淡出同步到同一轨道的其他字幕（不会影响其他文字轨）"
+            } else {
+                "Sync font, size, color, position, animation & fades only to other text clips on this track"
+            })
+            .clicked()
+        {
+            let n = state.sync_text_style_to_track(clip_id);
+            if n > 0 {
+                state.status_message = Some(if zh {
+                    format!("已将样式同步到 {track_badge} 轨道其余 {n} 条字幕")
+                } else {
+                    format!("Synced style to {n} other clips on {track_badge}")
+                });
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2927,10 +3167,15 @@ fn fade_curve_label(lang: Lang, curve: FadeCurve) -> &'static str {
 }
 
 /// Renders the multi-clip segment inspector when 2 or more clips are selected,
-/// allowing one-click Group Speed scaling across Video, Audio, Image, Solid, and Text clips.
-fn render_multi_selection_inspector(ui: &mut egui::Ui, state: &mut EditorState) {
-    let zh = state.lang == Lang::ZhCn;
-    let (count, start_us, end_us, fps) = {
+/// allowing batch text styling (for selected Text clips) and Group Speed scaling.
+fn render_multi_selection_inspector(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    actions: &mut UiActions,
+) {
+    let lang = state.lang;
+    let zh = lang == Lang::ZhCn;
+    let (count, start_us, end_us, fps, text_clip_ids, first_text_style) = {
         let p = state.active_project();
         let selected: Vec<&project_model::Clip> = state
             .selected_clips
@@ -2939,7 +3184,14 @@ fn render_multi_selection_inspector(ui: &mut egui::Ui, state: &mut EditorState) 
             .collect();
         let lo = selected.iter().map(|c| c.start_us).min().unwrap_or(0);
         let hi = selected.iter().map(|c| c.end_us()).max().unwrap_or(lo);
-        (selected.len(), lo, hi, p.fps)
+        let text_clips: Vec<&project_model::Clip> = selected
+            .iter()
+            .copied()
+            .filter(|c| c.kind == ClipKind::Text)
+            .collect();
+        let text_ids: Vec<ClipId> = text_clips.iter().map(|c| c.id.clone()).collect();
+        let first_style = text_clips.first().map(|c| c.text.clone());
+        (selected.len(), lo, hi, p.fps, text_ids, first_style)
     };
     let span_s = (end_us - start_us).max(0) as f64 / MICROS_PER_SEC as f64;
 
@@ -2968,6 +3220,161 @@ fn render_multi_selection_inspector(ui: &mut egui::Ui, state: &mut EditorState) 
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(6.0);
+
+    // Batch Text / Subtitle Style section whenever 1+ selected clips are ClipKind::Text
+    if let Some(ref sample) = first_text_style
+        && !text_clip_ids.is_empty()
+    {
+        let text_n = text_clip_ids.len();
+        let batch_title = if zh {
+            format!("批量文字样式 ({text_n} 条)")
+        } else {
+            format!("Batch Text Style ({text_n})")
+        };
+        section_header(ui, &batch_title, None);
+        render_font_selector(
+            ui,
+            state,
+            "inspector_batch_text_font",
+            &sample.font_name,
+            &text_clip_ids,
+            lang,
+            actions,
+        );
+        ui.add_space(2.0);
+
+        let mut batch_size = sample.size;
+        let ids_sz = text_clip_ids.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::FontSize),
+            &mut batch_size,
+            24.0..=240.0,
+            " px",
+            "Batch Font Size",
+            move |p, v| {
+                for cid in &ids_sz {
+                    if let Some(c) = p.clip_mut(cid)
+                        && c.kind == ClipKind::Text
+                    {
+                        c.text.size = v;
+                    }
+                }
+            },
+        );
+
+        let mut batch_bold = sample.bold;
+        if ui.checkbox(&mut batch_bold, tr(lang, TextKey::Bold)).changed() {
+            let ids = text_clip_ids.clone();
+            state.commit_edit("Batch Toggle Bold", |p| {
+                for cid in &ids {
+                    if let Some(c) = p.clip_mut(cid)
+                        && c.kind == ClipKind::Text
+                    {
+                        c.text.bold = batch_bold;
+                    }
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, TextKey::TextColor))
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            let mut rgba = sample.color.to_array();
+            let color_resp = ui.color_edit_button_rgba_unmultiplied(&mut rgba);
+            let ids_col = text_clip_ids.clone();
+            coalesce_color_picker(
+                ui,
+                state,
+                "batch_text_color_picker",
+                &color_resp,
+                "Batch Text Color",
+                move |p| {
+                    for cid in &ids_col {
+                        if let Some(c) = p.clip_mut(cid)
+                            && c.kind == ClipKind::Text
+                        {
+                            c.text.color = Rgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
+                        }
+                    }
+                },
+            );
+            for &(name, preset) in &TEXT_COLOR_PRESETS {
+                if color_swatch_button(ui, preset, name).clicked() {
+                    let ids = text_clip_ids.clone();
+                    state.commit_edit("Batch Text Color", |p| {
+                        for cid in &ids {
+                            if let Some(c) = p.clip_mut(cid)
+                                && c.kind == ClipKind::Text
+                            {
+                                c.text.color = preset;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let mut batch_y = sample.y;
+        let ids_y = text_clip_ids.clone();
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::PositionY),
+            &mut batch_y,
+            0.0..=1.0,
+            "",
+            "Batch Text Y",
+            move |p, v| {
+                for cid in &ids_y {
+                    if let Some(c) = p.clip_mut(cid)
+                        && c.kind == ClipKind::Text
+                    {
+                        c.text.y = v;
+                    }
+                }
+            },
+        );
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if zh { "动效" } else { "Anim" })
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            let cur_anim = sample.animation;
+            egui::ComboBox::from_id_salt("inspector_batch_text_anim")
+                .width((ui.available_width() - 4.0).max(110.0))
+                .selected_text(text_animation_label(cur_anim, zh))
+                .show_ui(ui, |ui| {
+                    for &anim in &TextAnimation::ALL {
+                        if ui
+                            .selectable_label(cur_anim == anim, text_animation_label(anim, zh))
+                            .clicked()
+                        {
+                            let ids = text_clip_ids.clone();
+                            state.commit_edit("Batch Text Animation", |p| {
+                                for cid in &ids {
+                                    if let Some(c) = p.clip_mut(cid)
+                                        && c.kind == ClipKind::Text
+                                    {
+                                        c.text.animation = anim;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+    }
 
     section_header(
         ui,

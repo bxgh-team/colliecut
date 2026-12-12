@@ -297,6 +297,14 @@
         "bold": { "type": "boolean" },
         "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
         "subtitle_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "animation": {
+          "type": "string",
+          "enum": ["none", "fade_up", "pop_bounce", "slide_left", "blur_reveal", "zoom_in"]
+        },
+        "track": {
+          "type": "string",
+          "description": "Optional track group label (e.g. 'title' or 'prologue') placing cards on separate dedicated T1..Tn text tracks."
+        },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.45 },
         "fade_out": { "type": "number", "minimum": 0.0, "default": 0.45 }
       }

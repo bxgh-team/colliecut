@@ -100,6 +100,7 @@ impl Project {
     pub fn track(&self, id: &TrackId) -> Option<&Track> {
         self.video_tracks
             .iter()
+            .chain(self.text_tracks.iter())
             .chain(self.audio_tracks.iter())
             .find(|t| &t.id == id)
     }
@@ -107,6 +108,7 @@ impl Project {
     pub fn track_mut(&mut self, id: &TrackId) -> Option<&mut Track> {
         self.video_tracks
             .iter_mut()
+            .chain(self.text_tracks.iter_mut())
             .chain(self.audio_tracks.iter_mut())
             .find(|t| &t.id == id)
     }
@@ -115,7 +117,22 @@ impl Project {
         match kind {
             TrackKind::Video => &self.video_tracks,
             TrackKind::Audio => &self.audio_tracks,
+            TrackKind::Text => &self.text_tracks,
         }
+    }
+
+    /// Human-readable short track label such as `V1`, `T1`, or `A1`.
+    pub fn track_label(&self, id: &TrackId) -> Option<String> {
+        if let Some(i) = self.text_tracks.iter().position(|t| &t.id == id) {
+            return Some(format!("T{}", i + 1));
+        }
+        if let Some(i) = self.video_tracks.iter().position(|t| &t.id == id) {
+            return Some(format!("V{}", i + 1));
+        }
+        if let Some(i) = self.audio_tracks.iter().position(|t| &t.id == id) {
+            return Some(format!("A{}", i + 1));
+        }
+        None
     }
 
     pub fn is_track_locked(&self, track_id: &TrackId) -> bool {
@@ -182,6 +199,7 @@ impl Project {
         let locked_tracks: HashSet<&TrackId> = self
             .video_tracks
             .iter()
+            .chain(self.text_tracks.iter())
             .chain(self.audio_tracks.iter())
             .filter(|t| t.locked)
             .map(|t| &t.id)
@@ -329,12 +347,19 @@ impl Project {
         match kind {
             TrackKind::Video => self.video_tracks.push(track),
             TrackKind::Audio => self.audio_tracks.push(track),
+            TrackKind::Text => self.text_tracks.push(track),
         }
         id
     }
 
-    /// Removes a track and all clips on it. Refuses to remove the last track of its kind.
+    /// Removes a track and all clips on it. Refuses to remove the last Video or Audio track,
+    /// while dedicated Text/Subtitle tracks may be removed down to zero.
     pub fn remove_track(&mut self, track_id: &TrackId) -> bool {
+        if let Some(idx) = self.text_tracks.iter().position(|t| &t.id == track_id) {
+            self.text_tracks.remove(idx);
+            self.clips.retain(|c| &c.track_id != track_id);
+            return true;
+        }
         if let Some(idx) = self.video_tracks.iter().position(|t| &t.id == track_id) {
             if self.video_tracks.len() <= 1 {
                 return false;
@@ -584,7 +609,8 @@ impl Project {
             })
     }
 
-    /// Inserts a text title clip onto a video track and resolves overlaps.
+    /// Inserts a text/subtitle clip onto a dedicated `Text` track (or an explicitly requested
+    /// unlocked `Text` or legacy `Video` track) and resolves overlaps.
     pub fn insert_text_clip(
         &mut self,
         text: impl Into<String>,
@@ -594,7 +620,25 @@ impl Project {
     ) -> Option<ClipId> {
         let start_us = start_us.max(0);
         let duration_us = duration_us.max(self.min_clip_duration_us());
-        let tid = self.pick_overlay_video_track(track_id, start_us, duration_us)?;
+        let tid = if let Some(req) = track_id {
+            let track = self.track(req)?;
+            if track.locked || !ClipKind::Text.is_compatible_with(track.kind) {
+                return None;
+            }
+            track.id.clone()
+        } else if let Some(free) = self.free_track(TrackKind::Text, start_us, duration_us) {
+            free
+        } else if let Some(unlocked_text) = self
+            .text_tracks
+            .iter()
+            .rev()
+            .find(|t| !t.locked)
+            .map(|t| t.id.clone())
+        {
+            unlocked_text
+        } else {
+            self.add_track(TrackKind::Text)
+        };
         let mut clip = Clip::new(tid, ClipKind::Text, None, start_us, duration_us);
         clip.text.text = text.into();
         let cid = clip.id.clone();
@@ -658,7 +702,7 @@ impl Project {
             let Some(dest_track) = self.track(dest_tid) else {
                 continue;
             };
-            if !dest_track.locked && dest_track.kind == clip.kind.track_kind() {
+            if !dest_track.locked && clip.kind.is_compatible_with(dest_track.kind) {
                 validated_tracks.insert(cid.clone(), dest_tid.clone());
             }
         }
@@ -1062,6 +1106,7 @@ impl Project {
         let all_track_ids: Vec<TrackId> = self
             .video_tracks
             .iter()
+            .chain(self.text_tracks.iter())
             .chain(self.audio_tracks.iter())
             .map(|t| t.id.clone())
             .collect();
@@ -1407,12 +1452,18 @@ impl Project {
         }
     }
 
-    /// Evaluates active visual layers at `t_us` in bottom-to-top (`V1..Vn`) draw order, skipping
-    /// hidden tracks, applying `FadeCurve` envelopes, and expanding Cross-Dissolve overlaps so the
-    /// outgoing clip remains visible underneath while the incoming clip fades `0 -> 1` on top.
+    /// Evaluates active visual layers at `t_us` in bottom-to-top (`V1..Vn`, then `T1..Tn`) draw
+    /// order, skipping hidden tracks, applying `FadeCurve` envelopes, and expanding Cross-Dissolve
+    /// overlaps so the outgoing clip remains visible underneath while the incoming clip fades
+    /// `0 -> 1` on top.
     pub fn active_video_layers_at(&self, t_us: Micros) -> Vec<ActiveVideoLayer> {
         let mut layers = Vec::new();
-        for (track_index, track) in self.video_tracks.iter().enumerate() {
+        for (track_index, track) in self
+            .video_tracks
+            .iter()
+            .chain(self.text_tracks.iter())
+            .enumerate()
+        {
             if track.hidden {
                 continue;
             }
@@ -1722,6 +1773,7 @@ impl Project {
         let locked_tracks: HashSet<TrackId> = self
             .video_tracks
             .iter()
+            .chain(self.text_tracks.iter())
             .chain(self.audio_tracks.iter())
             .filter(|t| t.locked)
             .map(|t| t.id.clone())

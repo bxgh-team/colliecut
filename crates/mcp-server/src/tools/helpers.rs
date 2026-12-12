@@ -152,6 +152,9 @@ fn parse_string_array(arr: &[Value], name: &'static str) -> Result<Vec<String>, 
 }
 
 pub(super) fn track_label(project: &Project, track_id: &TrackId) -> String {
+    if let Some(i) = project.text_tracks.iter().position(|t| &t.id == track_id) {
+        return format!("T{}", i + 1);
+    }
     if let Some(i) = project.video_tracks.iter().position(|t| &t.id == track_id) {
         return format!("V{}", i + 1);
     }
@@ -162,13 +165,16 @@ pub(super) fn track_label(project: &Project, track_id: &TrackId) -> String {
 }
 
 pub(super) fn track_sort_key(project: &Project, track_id: &TrackId) -> (u8, usize) {
-    if let Some(i) = project.video_tracks.iter().position(|t| &t.id == track_id) {
+    if let Some(i) = project.text_tracks.iter().position(|t| &t.id == track_id) {
         return (0, i);
     }
-    if let Some(i) = project.audio_tracks.iter().position(|t| &t.id == track_id) {
+    if let Some(i) = project.video_tracks.iter().position(|t| &t.id == track_id) {
         return (1, i);
     }
-    (2, usize::MAX)
+    if let Some(i) = project.audio_tracks.iter().position(|t| &t.id == track_id) {
+        return (2, i);
+    }
+    (3, usize::MAX)
 }
 
 pub(super) fn resolve_track(
@@ -208,10 +214,11 @@ pub(super) fn resolve_track(
     let kind = match prefix {
         'V' | 'v' => TrackKind::Video,
         'A' | 'a' => TrackKind::Audio,
+        'T' | 't' => TrackKind::Text,
         _ => {
             return Err(McpToolError::InvalidArg {
                 name: "track",
-                message: format!("invalid track label '{trimmed}' (use V1..Vn or A1..An)"),
+                message: format!("invalid track label '{trimmed}' (use V1..Vn, T1..Tn, or A1..An)"),
             });
         }
     };

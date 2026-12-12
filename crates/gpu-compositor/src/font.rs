@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, point};
 use project_model::{ActiveCaption, CaptionStyle, TextStyle, needs_space_between};
@@ -212,15 +212,35 @@ fn system_font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(target_os = "macos")]
     {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(&home);
+            dirs.push(h.join("Library/Application Support/CollieCut/fonts"));
+            dirs.push(h.join("Library/Fonts"));
+        }
+        dirs.push(PathBuf::from("/Library/Fonts"));
         dirs.push(PathBuf::from("/System/Library/Fonts"));
         dirs.push(PathBuf::from("/System/Library/Fonts/Supplemental"));
-        dirs.push(PathBuf::from("/Library/Fonts"));
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        let assets_root = Path::new("/System/Library/AssetsV2");
+        if let Ok(entries) = std::fs::read_dir(assets_root) {
+            let mut mobile_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("com_apple_MobileAsset_Font"))
+                })
+                .collect();
+            mobile_dirs.sort();
+            mobile_dirs.reverse();
+            dirs.extend(mobile_dirs);
         }
     }
     #[cfg(target_os = "windows")]
     {
+        if let Ok(app_data) = std::env::var("APPDATA") {
+            dirs.push(PathBuf::from(app_data).join("CollieCut").join("fonts"));
+        }
         dirs.extend(windows_font_dirs_from(std::env::var_os("WINDIR")));
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             dirs.push(PathBuf::from(local_app).join(r"Microsoft\Windows\Fonts"));
@@ -228,13 +248,204 @@ fn system_font_dirs() -> Vec<PathBuf> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        dirs.push(PathBuf::from("/usr/share/fonts"));
-        dirs.push(PathBuf::from("/usr/local/share/fonts"));
         if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(home).join(".local/share/fonts"));
+            let h = PathBuf::from(&home);
+            dirs.push(h.join(".config/CollieCut/fonts"));
+            dirs.push(h.join(".local/share/fonts"));
         }
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        dirs.push(PathBuf::from("/usr/share/fonts"));
     }
     dirs
+}
+
+/// Metadata for a discovered OS or user-installed font shown in CollieCut's font picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemFontEntry {
+    /// Human-friendly display label (e.g. `"华文魏碑粗体 · WeibeiSC-Bold"`).
+    pub display_name: String,
+    /// Value stored into `TextStyle::font_name` (family stem or full file path for user fonts).
+    pub font_value: String,
+    /// Absolute font file path on disk.
+    pub path: PathBuf,
+    /// True for CJK / Chinese calligraphy fonts prioritized at the top of the selector.
+    pub is_cjk: bool,
+    /// True for user-installed fonts under `~/Library/Fonts` or `CollieCut/fonts`.
+    pub is_user: bool,
+}
+
+fn curated_cjk_label(compact: &str) -> Option<(&'static str, u8)> {
+    match compact {
+        "pingfang" | "pingfangsc" => Some(("苹方简体 · PingFang SC", 1)),
+        "songti" | "songtisc" => Some(("华文宋体 · Songti SC", 2)),
+        "weibeiscbold" => Some(("华文魏碑粗体 · WeibeiSC-Bold", 3)),
+        "xingkai" | "stxingkai" => Some(("华文行楷 · Xingkai", 4)),
+        "kaiti" | "stkaiti" => Some(("华文楷体 · Kaiti", 5)),
+        "baoli" | "stbaoli" => Some(("华文报隶 · Baoli", 6)),
+        "libian" | "stlibian" => Some(("华文隶变 · Libian", 7)),
+        "yuanti" | "styuanti" => Some(("华文圆体 · Yuanti", 8)),
+        "lantinghei" => Some(("兰亭黑 · Lantinghei", 9)),
+        "stheitimedium" | "stheitilight" | "sthei" => Some(("华文黑体 · STHeiti", 10)),
+        "stfangso" => Some(("华文仿宋 · STFangsong", 11)),
+        "hiraginosansgb" => Some(("冬青黑体 · Hiragino Sans GB", 12)),
+        "hanzipen" => Some(("翩翩体 · Hanzipen", 13)),
+        "hannotate" => Some(("手札体 · Hannotate", 14)),
+        "lingwaiscmedium" => Some(("凌慧体 · LingWaiSC", 15)),
+        "wawascregular" => Some(("娃娃体 · WawaSC", 16)),
+        "yuppyscregular" => Some(("雅痞体 · YuppySC", 17)),
+        "simsong" => Some(("新宋体 · SimSong", 18)),
+        "lisongpro" => Some(("丽宋 · LiSong Pro", 19)),
+        "liheipro" => Some(("丽黑 · LiHei Pro", 20)),
+        "msyh" | "msyhbd" => Some(("微软雅黑 · Microsoft YaHei", 21)),
+        "simhei" => Some(("黑体 · SimHei", 22)),
+        "simsun" => Some(("宋体 · SimSun", 23)),
+        "notosanscjkregular" => Some(("思源黑体 · Noto Sans CJK", 24)),
+        _ => None,
+    }
+}
+
+fn is_curated_latin_font(compact: &str) -> bool {
+    matches!(
+        compact,
+        "helveticaneue"
+            | "helvetica"
+            | "avenirnext"
+            | "avenir"
+            | "futura"
+            | "baskerville"
+            | "didot"
+            | "optima"
+            | "palatino"
+            | "georgia"
+            | "times"
+            | "cochin"
+            | "copperplate"
+            | "bodoni72"
+            | "rockwell"
+            | "americanTypewriter"
+            | "americantypewriter"
+            | "brushscript"
+            | "chalkduster"
+            | "markerfelt"
+            | "snellroundhand"
+            | "signpainter"
+            | "menlo"
+            | "courier"
+            | "ptserif"
+            | "ptsans"
+            | "segoeui"
+            | "arial"
+    )
+}
+
+fn collect_font_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_font_files(&path, depth - 1, out);
+        } else if is_font_file(&path) {
+            out.push(path);
+        }
+    }
+}
+
+/// Discovers curated system CJK/Latin fonts plus all user-installed fonts (cached once per process).
+pub fn discover_system_fonts() -> &'static [SystemFontEntry] {
+    static CATALOG: OnceLock<Vec<SystemFontEntry>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut items: Vec<(u8, u8, SystemFontEntry)> = Vec::new();
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+
+        for dir in system_font_dirs() {
+            let is_user_dir = home.as_ref().is_some_and(|h| dir.starts_with(h))
+                || dir == Path::new("/Library/Fonts");
+            let mut files = Vec::new();
+            collect_font_files(&dir, 4, &mut files);
+            files.sort();
+            for path in files {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .trim();
+                if stem.is_empty() || stem.starts_with('.') {
+                    continue;
+                }
+                let compact: String = stem
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if compact.is_empty() || seen.contains_key(&compact) {
+                    continue;
+                }
+                let entry = if is_user_dir {
+                    let (label, sub_rank) = curated_cjk_label(&compact)
+                        .map(|(l, r)| (format!("{l} [自定义]"), r))
+                        .unwrap_or_else(|| (format!("{stem} [自定义]"), 50));
+                    (
+                        0_u8,
+                        sub_rank,
+                        SystemFontEntry {
+                            display_name: label,
+                            font_value: path.to_string_lossy().to_string(),
+                            path,
+                            is_cjk: true,
+                            is_user: true,
+                        },
+                    )
+                } else if let Some((label, sub_rank)) = curated_cjk_label(&compact) {
+                    let font_value = if compact == "pingfang" || compact == "pingfangsc" {
+                        "PingFang SC".to_string()
+                    } else if compact == "songti" || compact == "songtisc" {
+                        "Songti SC".to_string()
+                    } else {
+                        stem.to_string()
+                    };
+                    (
+                        1_u8,
+                        sub_rank,
+                        SystemFontEntry {
+                            display_name: label.to_string(),
+                            font_value,
+                            path,
+                            is_cjk: true,
+                            is_user: false,
+                        },
+                    )
+                } else if is_curated_latin_font(&compact) {
+                    (
+                        2_u8,
+                        0_u8,
+                        SystemFontEntry {
+                            display_name: stem.to_string(),
+                            font_value: stem.to_string(),
+                            path,
+                            is_cjk: false,
+                            is_user: false,
+                        },
+                    )
+                } else {
+                    continue;
+                };
+                seen.insert(compact, items.len());
+                items.push(entry);
+            }
+        }
+        items.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.display_name.cmp(&b.2.display_name))
+        });
+        items.into_iter().map(|(_, _, e)| e).collect()
+    })
 }
 
 fn is_font_file(path: &Path) -> bool {
@@ -304,9 +515,15 @@ pub fn find_system_font_bytes(family_hint: &str) -> Option<(Vec<u8>, u32)> {
             .filter(|c| c.is_ascii_alphanumeric())
             .map(|c| c.to_ascii_lowercase())
             .collect();
+        #[cfg(target_os = "macos")]
+        if matches!(needle_compact.as_str(), "pingfang" | "pingfangsc")
+            && let Some(found) = find_macos_pingfang_sc()
+        {
+            return Some(found);
+        }
         if !needle_compact.is_empty() {
             for dir in system_font_dirs() {
-                if let Some(found) = search_dir_for_family(&dir, &needle_compact, 3) {
+                if let Some(found) = search_dir_for_family(&dir, &needle_compact, 4) {
                     return Some(found);
                 }
             }

@@ -138,6 +138,9 @@ pub fn segment_content_hash(
     if let Ok(s) = serde_json::to_string(&cropped.video_tracks) {
         feed(s.as_bytes());
     }
+    if let Ok(s) = serde_json::to_string(&cropped.text_tracks) {
+        feed(s.as_bytes());
+    }
     if let Ok(s) = serde_json::to_string(&cropped.audio_tracks) {
         feed(s.as_bytes());
     }

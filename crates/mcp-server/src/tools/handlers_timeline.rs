@@ -252,7 +252,14 @@ pub(super) fn tool_add_title(
     let out = mutate_active(host, draft_token, "Add title", |project, _| {
         let track_id = track_spec
             .as_deref()
-            .map(|spec| resolve_track(project, spec, TrackKind::Video, true))
+            .map(|spec| {
+                let kind = if spec.trim_start().starts_with(['V', 'v']) {
+                    TrackKind::Video
+                } else {
+                    TrackKind::Text
+                };
+                resolve_track(project, spec, kind, true)
+            })
             .transpose()?;
         let cid = project
             .insert_text_clip(text.clone(), track_id.as_ref(), start_us, dur_us)
@@ -1247,10 +1254,11 @@ pub(super) fn tool_add_track(
     let kind = match req_str(args, "kind")?.trim().to_ascii_lowercase().as_str() {
         "video" => TrackKind::Video,
         "audio" => TrackKind::Audio,
+        "text" | "subtitle" => TrackKind::Text,
         other => {
             return Err(McpToolError::InvalidArg {
                 name: "kind",
-                message: format!("expected 'video' or 'audio', got '{other}'"),
+                message: format!("expected 'video', 'audio', or 'text', got '{other}'"),
             });
         }
     };
@@ -1266,6 +1274,7 @@ pub(super) fn tool_add_track(
                 "kind": match kind {
                     TrackKind::Video => "video",
                     TrackKind::Audio => "audio",
+                    TrackKind::Text => "text",
                 },
             }),
         ))

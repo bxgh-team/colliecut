@@ -8,7 +8,20 @@ pub(super) fn tool_get_project(
     let ctx = snapshot_active(host, draft_token)?;
     let p = &ctx.project;
 
-    let mut tracks = Vec::with_capacity(p.video_tracks.len() + p.audio_tracks.len());
+    let mut tracks =
+        Vec::with_capacity(p.text_tracks.len() + p.video_tracks.len() + p.audio_tracks.len());
+    for (i, t) in p.text_tracks.iter().enumerate() {
+        tracks.push(json!({
+            "label": format!("T{}", i + 1),
+            "id": t.id.as_str(),
+            "kind": "text",
+            "hidden": t.hidden,
+            "muted": t.muted,
+            "solo": t.solo,
+            "locked": t.locked,
+            "gain_db": t.gain_db,
+        }));
+    }
     for (i, t) in p.video_tracks.iter().enumerate() {
         tracks.push(json!({
             "label": format!("V{}", i + 1),

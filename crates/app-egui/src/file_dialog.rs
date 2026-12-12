@@ -537,6 +537,51 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
     }
 }
 
+/// Opens a native open-file dialog for selecting a local `.ttf` / `.otf` / `.ttc` / `.otc` font file.
+pub fn pick_font_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set p to choose file with prompt "Select Font File (.ttf / .otf / .ttc)" of type {"ttf", "otf", "ttc", "otc", "public.font"}
+return POSIX path of p
+"#;
+        run_dialog_command("osascript", &["-e", script]).map(PathBuf::from)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = wrap_windows_ps_utf8(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Select Font File'
+$d.Filter = 'Font Files (*.ttf;*.otf;*.ttc;*.otc)|*.ttf;*.otf;*.ttc;*.otc|All Files|*.*'
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#,
+        );
+        run_dialog_command("powershell", &["-NoProfile", "-STA", "-Command", &ps]).map(PathBuf::from)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(stdout) = run_dialog_command(
+            "zenity",
+            &[
+                "--file-selection",
+                "--title=Select Font File",
+                "--file-filter=Font Files | *.ttf *.otf *.ttc *.otc",
+            ],
+        ) {
+            return Some(PathBuf::from(stdout));
+        }
+        run_dialog_command(
+            "kdialog",
+            &["--getopenfilename", ".", "*.ttf *.otf *.ttc *.otc"],
+        )
+        .map(PathBuf::from)
+    }
+}
+
 /// Opens a native save-file dialog for exporting timeline subtitles as `.srt`.
 pub fn pick_save_srt(default_name: &str) -> Option<PathBuf> {
     let suggested = default_file_name_with_ext(default_name, "srt");

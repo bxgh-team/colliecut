@@ -57,6 +57,7 @@ pub struct UiActions {
     pub import_srt_for_selected: bool,
     pub import_timeline_srt: bool,
     pub export_timeline_srt: bool,
+    pub pick_font_for_clips: Vec<ClipId>,
     pub download_whisper_model: bool,
     pub generate_proxies: bool,
     pub download_media_url: Option<String>,

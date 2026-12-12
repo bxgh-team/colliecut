@@ -342,9 +342,11 @@ pub(crate) fn resolve_target_clip_id(project: &Project, patch: &ClipPatchSpec) -
             (TrackKind::Video, rest)
         } else if let Some(rest) = up.strip_prefix('A') {
             (TrackKind::Audio, rest)
+        } else if let Some(rest) = up.strip_prefix('T') {
+            (TrackKind::Text, rest)
         } else {
             return Err(format!(
-                "invalid track selector '{raw_tr}' (use V1, V2, A1, A2, ...)"
+                "invalid track selector '{raw_tr}' (use V1, T1, A1, ...)"
             ));
         };
         let idx1: usize = idx_str

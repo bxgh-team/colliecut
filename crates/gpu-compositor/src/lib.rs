@@ -24,8 +24,8 @@ pub use cube_lut::{
     parse_cube_lut_str,
 };
 pub use font::{
-    MAX_TEXT_CACHE_ENTRIES, RasterizedText, TextRasterizer, find_system_cjk_font_bytes,
-    find_system_font_bytes,
+    MAX_TEXT_CACHE_ENTRIES, RasterizedText, SystemFontEntry, TextRasterizer,
+    discover_system_fonts, find_system_cjk_font_bytes, find_system_font_bytes,
 };
 pub use lut::{DEFAULT_LUT_SIZE, LookId, bake_lut3d};
 

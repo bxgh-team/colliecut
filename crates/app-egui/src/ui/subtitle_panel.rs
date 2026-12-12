@@ -23,8 +23,8 @@ fn fmt_mm_ss_t(us: Micros) -> String {
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions) {
     let zh = state.lang == Lang::ZhCn;
 
-    // 1. Primary actions row: + Add | Import SRT | Export SRT
-    ui.horizontal_wrapped(|ui| {
+    // 1. Primary action (+ Add Subtitle) on left; compact SRT import/export utility tools on right
+    ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         let add_lbl = if zh { "+ 添加字幕" } else { "+ Add" };
         if ui
@@ -34,53 +34,121 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                     .corner_radius(CornerRadius::same(5)),
             )
             .on_hover_text(if zh {
-                "在当前播放头位置添加一条字幕（继承现有样式）"
+                "在当前播放头位置添加一条字幕到所选字幕轨（自动继承该轨字体与样式）"
             } else {
-                "Insert a new subtitle at the playhead (inherits existing style)"
+                "Insert a new subtitle at the playhead on the active text track (inherits track style)"
             })
             .clicked()
         {
             state.add_subtitle_at_playhead();
         }
 
-        let imp_lbl = if zh { "导入 SRT" } else { "Import SRT" };
-        if ui
-            .add(
-                egui::Button::new(RichText::new(imp_lbl).size(11.0).color(theme::TEXT_PRIMARY))
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(5)),
-            )
-            .on_hover_text(if zh {
-                "从外部 .srt 文件导入字幕到时间线"
-            } else {
-                "Import cues from an external .srt file onto the timeline"
-            })
-            .clicked()
-        {
-            actions.import_timeline_srt = true;
-        }
-
-        let exp_lbl = if zh { "导出 SRT" } else { "Export SRT" };
-        if ui
-            .add(
-                egui::Button::new(RichText::new(exp_lbl).size(11.0).color(theme::TEXT_PRIMARY))
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(5)),
-            )
-            .on_hover_text(if zh {
-                "将时间线全部字幕导出为标准 .srt 文件"
-            } else {
-                "Export all timeline subtitles to a standard .srt file"
-            })
-            .clicked()
-        {
-            actions.export_timeline_srt = true;
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let exp_lbl = if zh { "导出" } else { "Export" };
+            if ui
+                .small_button(exp_lbl)
+                .on_hover_text(if zh {
+                    "将时间线字幕导出为 .srt 文件"
+                } else {
+                    "Export timeline subtitles to a .srt file"
+                })
+                .clicked()
+            {
+                actions.export_timeline_srt = true;
+            }
+            let imp_lbl = if zh { "导入 SRT" } else { "Import SRT" };
+            if ui
+                .small_button(imp_lbl)
+                .on_hover_text(if zh {
+                    "从 .srt 歌词/字幕文件导入到独立字幕轨"
+                } else {
+                    "Import cues from a .srt file onto a dedicated subtitle track"
+                })
+                .clicked()
+            {
+                actions.import_timeline_srt = true;
+            }
+        });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(5.0);
+
+    // 1b. Track filter pills (shown when 2+ tracks hold text/subtitle clips so lyrics & prologue never mix)
+    let all_items = state.subtitle_clips_sorted();
+    let mut track_order: Vec<(project_model::TrackId, String, usize)> = Vec::new();
+    {
+        let p = state.active_project();
+        for (_, _, _, _, tid) in &all_items {
+            if let Some(entry) = track_order.iter_mut().find(|(id, _, _)| id == tid) {
+                entry.2 += 1;
+            } else {
+                let lbl = p.track_label(tid).unwrap_or_else(|| "T?".to_string());
+                track_order.push((tid.clone(), lbl, 1));
+            }
+        }
+    }
+    if let Some(ref active_f) = state.subtitle_track_filter
+        && !track_order.iter().any(|(id, _, _)| id == active_f)
+    {
+        state.subtitle_track_filter = None;
+    }
+    if track_order.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            let all_active = state.subtitle_track_filter.is_none();
+            let all_lbl = if zh {
+                format!("全部({})", all_items.len())
+            } else {
+                format!("All({})", all_items.len())
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(all_lbl).size(10.0).color(if all_active {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_MUTED
+                    }))
+                    .fill(if all_active {
+                        theme::ACCENT
+                    } else {
+                        theme::BG_SURFACE
+                    })
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .clicked()
+            {
+                state.subtitle_track_filter = None;
+            }
+            for (tid, lbl, cnt) in &track_order {
+                let active = state.subtitle_track_filter.as_ref() == Some(tid);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{lbl}({cnt})"))
+                                .size(10.0)
+                                .monospace()
+                                .color(if active {
+                                    Color32::WHITE
+                                } else {
+                                    theme::TEXT_MUTED
+                                }),
+                        )
+                        .fill(if active {
+                            theme::ACCENT
+                        } else {
+                            theme::BG_SURFACE
+                        })
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .clicked()
+                {
+                    state.subtitle_track_filter = Some(tid.clone());
+                }
+            }
+        });
+        ui.add_space(5.0);
+    }
 
     // 2. Search filter
     ui.horizontal(|ui| {
@@ -102,8 +170,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
 
     ui.add_space(6.0);
 
-    // 3. Batch tools: Shift All ±ms + Sync Style to All
-    let items = state.subtitle_clips_sorted();
+    // 3. Timing batch tool (Shift ±ms for the active track filter); style & font editing live exclusively in Right Inspector
+    let active_filter = state.subtitle_track_filter.clone();
+    let items: Vec<_> = all_items
+        .into_iter()
+        .filter(|(_, _, _, _, tid)| active_filter.as_ref().is_none_or(|f| f == tid))
+        .collect();
     let total_count = items.len();
     if total_count > 0 {
         egui::Frame::new()
@@ -122,24 +194,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                     if ui
                         .small_button("-0.1s")
                         .on_hover_text(if zh {
-                            "全部字幕提前 100 毫秒"
+                            "当前列表字幕提前 100 毫秒"
                         } else {
-                            "Shift all subtitles earlier by 100ms"
+                            "Shift visible subtitles earlier by 100ms"
                         })
                         .clicked()
                     {
-                        state.shift_all_subtitles_ms(-100);
+                        state.shift_subtitles_on_track_ms(active_filter.as_ref(), -100);
                     }
                     if ui
                         .small_button("+0.1s")
                         .on_hover_text(if zh {
-                            "全部字幕延后 100 毫秒"
+                            "当前列表字幕延后 100 毫秒"
                         } else {
-                            "Shift all subtitles later by 100ms"
+                            "Shift visible subtitles later by 100ms"
                         })
                         .clicked()
                     {
-                        state.shift_all_subtitles_ms(100);
+                        state.shift_subtitles_on_track_ms(active_filter.as_ref(), 100);
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut state.subtitle_shift_ms_input)
@@ -149,14 +221,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                     if ui
                         .small_button(if zh { "应用" } else { "Go" })
                         .on_hover_text(if zh {
-                            "按输入的毫秒数整体移动全部字幕（负数提前，正数延后）"
+                            "按输入的毫秒数整体移动当前列表字幕（负数提前，正数延后）"
                         } else {
-                            "Shift all subtitles by custom milliseconds (negative = earlier)"
+                            "Shift visible subtitles by custom milliseconds (negative = earlier)"
                         })
                         .clicked()
                         && let Ok(ms) = state.subtitle_shift_ms_input.trim().parse::<i64>()
                     {
-                        let n = state.shift_all_subtitles_ms(ms);
+                        let n = state.shift_subtitles_on_track_ms(active_filter.as_ref(), ms);
                         if n > 0 {
                             state.status_message = Some(if zh {
                                 format!("已将 {n} 条字幕整体偏移 {ms}ms")
@@ -166,53 +238,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                         }
                     }
                 });
-
-                // Sync selected subtitle's style to all other subtitle clips
-                let selected_text_id = state.selected_clips.iter().find_map(|id| {
-                    state
-                        .active_project()
-                        .clip(id)
-                        .filter(|c| c.kind == project_model::ClipKind::Text)
-                        .map(|c| c.id.clone())
-                });
-                if let Some(src_id) = selected_text_id
-                    && total_count > 1
-                {
-                    ui.add_space(3.0);
-                    let sync_lbl = if zh {
-                        format!("同步选中样式到全部 ({total_count} 条)")
-                    } else {
-                        format!("Sync Selected Style to All ({total_count})")
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(sync_lbl).size(10.5).color(theme::TEXT_PRIMARY),
-                            )
-                            .min_size(Vec2::new(ui.available_width(), 20.0))
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(CornerRadius::same(4)),
-                        )
-                        .on_hover_text(if zh {
-                            "将当前选中字幕的字体、字号、颜色、位置与淡入淡出同步到所有字幕"
-                        } else {
-                            "Copy font, size, color, position & fades from selected subtitle to all"
-                        })
-                        .clicked()
-                    {
-                        let n = state.sync_subtitle_style_to_all(&src_id);
-                        if n > 0 {
-                            state.status_message = Some(if zh {
-                                format!("已将样式同步到其余 {n} 条字幕")
-                            } else {
-                                format!("Synced style to {n} other subtitles")
-                            });
-                        }
-                    }
-                }
             });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(if zh {
+                "提示：选中任意字幕后，在右侧属性栏统一调整字体、字号、颜色与动效"
+            } else {
+                "Tip: Select any cue to adjust font, size, color & animation in the right Inspector"
+            })
+            .size(9.5)
+            .color(theme::TEXT_MUTED),
+        );
+        ui.add_space(4.0);
     }
 
     // 4. Empty state

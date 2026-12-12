@@ -116,12 +116,13 @@ impl Default for Rgba {
     }
 }
 
-/// Whether a track holds visual clips or audio clips.
+/// Whether a track holds visual clips, dedicated text/subtitle clips, or audio clips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackKind {
     Video,
     Audio,
+    Text,
 }
 
 /// A single video or audio lane on the timeline.
@@ -192,12 +193,24 @@ pub enum ClipKind {
 }
 
 impl ClipKind {
-    /// Compatible track kind for this clip.
+    /// Primary track kind for this clip.
     pub const fn track_kind(self) -> TrackKind {
         match self {
             ClipKind::Audio => TrackKind::Audio,
-            ClipKind::Video | ClipKind::Image | ClipKind::Solid | ClipKind::Text => {
-                TrackKind::Video
+            ClipKind::Text => TrackKind::Text,
+            ClipKind::Video | ClipKind::Image | ClipKind::Solid => TrackKind::Video,
+        }
+    }
+
+    /// Whether this clip may live on a track of `track_kind`.
+    /// `ClipKind::Text` prefers `TrackKind::Text` (`T1..Tn`) but remains compatible with
+    /// legacy `TrackKind::Video` tracks for seamless backward compatibility.
+    pub const fn is_compatible_with(self, track_kind: TrackKind) -> bool {
+        match self {
+            ClipKind::Audio => matches!(track_kind, TrackKind::Audio),
+            ClipKind::Text => matches!(track_kind, TrackKind::Text | TrackKind::Video),
+            ClipKind::Video | ClipKind::Image | ClipKind::Solid => {
+                matches!(track_kind, TrackKind::Video)
             }
         }
     }
@@ -1213,6 +1226,9 @@ pub struct Project {
     pub height: u32,
     #[serde(default = "default_fps")]
     pub fps: FrameRate,
+    /// Bottom-to-top dedicated text/subtitle tracks composited above all video tracks (`T1..Tn`).
+    #[serde(default)]
+    pub text_tracks: Vec<Track>,
     /// Bottom-to-top video tracks: index 0 is `V1`.
     #[serde(default = "default_video_tracks")]
     pub video_tracks: Vec<Track>,
@@ -1258,6 +1274,7 @@ impl Project {
             width: default_width(),
             height: default_height(),
             fps: default_fps(),
+            text_tracks: Vec::new(),
             video_tracks: default_video_tracks(),
             audio_tracks: default_audio_tracks(),
             clips: Vec::new(),

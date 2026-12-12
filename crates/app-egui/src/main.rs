@@ -74,6 +74,7 @@ enum PendingDialogResult {
     ImportSrt(AssetId, Option<PathBuf>),
     ImportTimelineSrt(Option<PathBuf>),
     ExportTimelineSrt(Option<PathBuf>),
+    PickFontFile(Vec<project_model::ClipId>, Option<PathBuf>),
     ImportPlugin(Option<PathBuf>),
     PickTtsRefAudio(Option<PathBuf>),
     PickLibraryDefaultDir(Option<PathBuf>),
@@ -1135,6 +1136,30 @@ impl CollieCutApp {
                 }
             }
             PendingDialogResult::ExportTimelineSrt(None) => {}
+            PendingDialogResult::PickFontFile(clip_ids, Some(font_path)) => {
+                let path_str = font_path.to_string_lossy().to_string();
+                let label = font_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&path_str)
+                    .to_string();
+                self.state.commit_edit("Change Text Font", |p| {
+                    for cid in &clip_ids {
+                        if let Some(c) = p.clip_mut(cid)
+                            && c.kind == project_model::ClipKind::Text
+                        {
+                            c.text.font_name = path_str.clone();
+                        }
+                    }
+                });
+                self.renderer.invalidate_preview();
+                self.mark_preview_pending();
+                self.state.status_message = Some(match self.state.lang {
+                    Lang::ZhCn => format!("已应用字体：{label}"),
+                    Lang::En => format!("Applied font: {label}"),
+                });
+            }
+            PendingDialogResult::PickFontFile(_, None) => {}
             PendingDialogResult::ImportPlugin(Some(path)) => match install_plugin_manifest(&path) {
                 Ok(manifest) => {
                     self.state.refresh_plugins();
@@ -1493,6 +1518,12 @@ impl CollieCutApp {
             let default_name = self.state.active_project().name.clone();
             self.pending_dialog = PendingFileDialog::spawn(move || {
                 PendingDialogResult::ExportTimelineSrt(file_dialog::pick_save_srt(&default_name))
+            });
+        }
+        if !actions.pick_font_for_clips.is_empty() && self.pending_dialog.is_none() {
+            let targets = actions.pick_font_for_clips.clone();
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::PickFontFile(targets, file_dialog::pick_font_file())
             });
         }
         if actions.download_whisper_model {

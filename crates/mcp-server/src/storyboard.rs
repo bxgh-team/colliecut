@@ -577,6 +577,10 @@ pub struct StoryboardTitleCard {
     pub subtitle_color: Option<String>,
     #[serde(default)]
     pub animation: Option<String>,
+    /// Optional track group label (e.g. `"title"` or `"prologue"`) so distinct title card roles
+    /// are placed on separate dedicated `T1..Tn` text tracks.
+    #[serde(default)]
+    pub track: Option<String>,
     #[serde(default = "default_title_card_fade")]
     pub fade_in: f64,
     #[serde(default = "default_title_card_fade")]
@@ -2558,7 +2562,7 @@ fn compile_storyboard_into_project_inner(
                 sub_path.display()
             ));
         } else {
-            let sub_track_id = project.add_track(TrackKind::Video);
+            let sub_track_id = project.add_track(TrackKind::Text);
             let sub_color = sub_cfg
                 .color
                 .as_deref()
@@ -2606,9 +2610,24 @@ fn compile_storyboard_into_project_inner(
 
     // 4e. Optional timeline-level title cards (independent of beat boundaries)
     if !spec.title_cards.is_empty() {
-        let title_main_track = project.add_track(TrackKind::Video);
+        let mut named_tracks: std::collections::HashMap<String, project_model::TrackId> =
+            std::collections::HashMap::new();
+        let mut default_title_track: Option<project_model::TrackId> = None;
         let mut title_sub_track = None;
         for card in &spec.title_cards {
+            let title_main_track = if let Some(ref group) = card.track
+                && !group.trim().is_empty()
+            {
+                let key = group.trim().to_ascii_lowercase();
+                named_tracks
+                    .entry(key)
+                    .or_insert_with(|| project.add_track(TrackKind::Text))
+                    .clone()
+            } else {
+                default_title_track
+                    .get_or_insert_with(|| project.add_track(TrackKind::Text))
+                    .clone()
+            };
             let start_us = secs_to_us(card.start.max(0.0));
             let end_us = secs_to_us(card.end.max(card.start + 0.2));
             let dur_us = end_us.saturating_sub(start_us).max(200_000);
@@ -2661,7 +2680,7 @@ fn compile_storyboard_into_project_inner(
                 && !sub_text.trim().is_empty()
             {
                 let sub_tid_track = title_sub_track
-                    .get_or_insert_with(|| project.add_track(TrackKind::Video))
+                    .get_or_insert_with(|| project.add_track(TrackKind::Text))
                     .clone();
                 if let Some(sid) = project.insert_text_clip(
                     sub_text.trim().to_string(),
@@ -3831,8 +3850,12 @@ mod tests {
         compile_storyboard_into_project(&mut proj, &spec, Some(&dir), Some(&dir)).unwrap();
 
         assert!(
-            proj.video_tracks.len() >= 5,
-            "expected V1..V4 plus subtitles track on V5+"
+            proj.video_tracks.len() >= 4,
+            "expected V1..V4 for video + brand_frame"
+        );
+        assert!(
+            !proj.text_tracks.is_empty(),
+            "expected dedicated T1+ text/subtitle track above all video tracks"
         );
         let v4_id = proj.video_tracks[3].id.clone();
         let bf_clip = proj
@@ -3853,16 +3876,24 @@ mod tests {
             .collect();
         assert_eq!(sub_clips.len(), 2);
         for sc in &sub_clips {
-            let sub_idx = proj
-                .video_tracks
-                .iter()
-                .position(|t| t.id == sc.track_id)
-                .expect("subtitle video track");
             assert!(
-                sub_idx > 3,
-                "subtitles must sit strictly above brand_frame on V4 (got track index {sub_idx})"
+                proj.text_tracks.iter().any(|t| t.id == sc.track_id),
+                "subtitles must live on a dedicated Text track composited strictly above V4"
             );
         }
+        let layers = proj.active_video_layers_at(500_000);
+        let bf_pos = layers
+            .iter()
+            .position(|l| l.clip_id == bf_clip.id)
+            .expect("brand_frame active");
+        let sub_pos = layers
+            .iter()
+            .position(|l| sub_clips.iter().any(|sc| sc.id == l.clip_id))
+            .expect("subtitle active");
+        assert!(
+            sub_pos > bf_pos,
+            "subtitle layer ({sub_pos}) must composite strictly above brand_frame ({bf_pos})"
+        );
 
         // Verify zero same-track overlap across all video tracks.
         for track in &proj.video_tracks {
