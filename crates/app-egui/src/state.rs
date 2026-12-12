@@ -2337,39 +2337,68 @@ impl EditorState {
         let t_us = self.playhead_us;
         let targets: HashSet<ClipId> = {
             let project = self.active_project();
-            let selected_spanning: HashSet<ClipId> = if self.selected_clips.is_empty() {
-                HashSet::new()
-            } else {
-                let expanded = project.linked_clip_ids(&self.selected_clips);
-                project
-                    .clips
-                    .iter()
-                    .filter(|c| expanded.contains(&c.id) && c.start_us < t_us && c.end_us() > t_us)
-                    .map(|c| c.id.clone())
-                    .collect()
-            };
-
-            if !selected_spanning.is_empty() {
-                selected_spanning
-            } else {
+            if self.selected_clips.is_empty() {
+                // No clip selected -> standard NLE "Split All" across unlocked tracks spanning playhead.
                 project
                     .clips
                     .iter()
                     .filter(|c| c.start_us < t_us && c.end_us() > t_us)
                     .map(|c| c.id.clone())
                     .collect()
+            } else {
+                let expanded = project.linked_clip_ids(&self.selected_clips);
+                let selected_spanning: HashSet<ClipId> = project
+                    .clips
+                    .iter()
+                    .filter(|c| expanded.contains(&c.id) && c.start_us < t_us && c.end_us() > t_us)
+                    .map(|c| c.id.clone())
+                    .collect();
+
+                if !selected_spanning.is_empty() {
+                    selected_spanning
+                } else {
+                    // Selection is non-empty (e.g. right half after a prior split) but playhead
+                    // moved onto another clip on the SAME track(s): only split clips spanning t_us
+                    // on the selected track(s), NEVER silently slicing unrelated tracks!
+                    let selected_tracks: HashSet<&TrackId> = self
+                        .selected_clips
+                        .iter()
+                        .filter_map(|cid| project.clip(cid).map(|c| &c.track_id))
+                        .collect();
+                    let same_track_seeds: HashSet<ClipId> = project
+                        .clips
+                        .iter()
+                        .filter(|c| {
+                            selected_tracks.contains(&c.track_id)
+                                && c.start_us < t_us
+                                && c.end_us() > t_us
+                        })
+                        .map(|c| c.id.clone())
+                        .collect();
+                    project.linked_clip_ids(&same_track_seeds)
+                }
             }
         };
 
         if targets.is_empty() {
+            if !self.selected_clips.is_empty() {
+                self.status_message = Some(match self.lang {
+                    Lang::ZhCn => "播放头未落在当前所选轨道的片段上".to_string(),
+                    Lang::En => "Playhead is not over a clip on the selected track".to_string(),
+                });
+            }
             return Vec::new();
         }
 
         let created = self.commit_project_edit("Split", |p| p.split_clips_at(&targets, t_us));
         if !created.is_empty() {
+            let count = created.len();
             self.selected_clips = created.iter().cloned().collect();
             self.show_inspector = true;
-            self.status_message = Some(tr(self.lang, TextKey::StatusSplitDone).to_string());
+            self.status_message = Some(match self.lang {
+                Lang::ZhCn => format!("{} ({count} 处)", tr(self.lang, TextKey::StatusSplitDone)),
+                Lang::En => format!("{} ({count})", tr(self.lang, TextKey::StatusSplitDone)),
+            });
         }
         created
     }
@@ -2404,6 +2433,7 @@ impl EditorState {
                 project
                     .video_tracks
                     .iter()
+                    .chain(project.text_tracks.iter())
                     .chain(project.audio_tracks.iter())
                     .map(|t| t.id.clone())
                     .collect()
@@ -2421,7 +2451,7 @@ impl EditorState {
             }
         };
 
-        self.commit_project_edit("Close Gaps", |p| {
+        let closed = self.commit_project_edit("Close Gaps", |p| {
             let mut changed = false;
             for tid in &track_ids {
                 if p.close_gaps(tid) {
@@ -2429,7 +2459,19 @@ impl EditorState {
                 }
             }
             changed
-        })
+        });
+        self.status_message = Some(if closed {
+            match self.lang {
+                Lang::ZhCn => "已消除所选轨道间隙（相邻片段已无缝衔接）".to_string(),
+                Lang::En => "Closed gaps (adjacent clips snapped flush)".to_string(),
+            }
+        } else {
+            match self.lang {
+                Lang::ZhCn => "当前轨道没有可消除的间隙".to_string(),
+                Lang::En => "No gaps to close on selected track(s)".to_string(),
+            }
+        });
+        closed
     }
 
     pub fn detach_audio_for_selected(&mut self) -> Vec<ClipId> {
@@ -3134,6 +3176,75 @@ mod tests {
         state.cancel_drag_edit();
         assert!((state.active_project().clip(&solid_id).unwrap().color.a - 0.25).abs() < 1e-6);
         assert_eq!(state.history.undo_len(), 2);
+    }
+
+    #[test]
+    fn split_at_playhead_with_selection_never_slices_unrelated_tracks() {
+        let mut state = EditorState::new();
+        let (v1, a1, a2) = {
+            let p = state.active_project();
+            (
+                p.video_tracks[0].id.clone(),
+                p.audio_tracks[0].id.clone(),
+                p.audio_tracks[1].id.clone(),
+            )
+        };
+        let mut v_cid = None;
+        let mut a1_cid = None;
+        let mut a2_cid = None;
+        state.commit_edit("Seed Multi-Track Clips", |p| {
+            v_cid = p.insert_solid_clip(Rgba::BLACK, Some(&v1), 0, 10_000_000);
+            let c1 = project_model::Clip::new(a1.clone(), ClipKind::Audio, None, 0, 10_000_000);
+            a1_cid = Some(c1.id.clone());
+            p.clips.push(c1);
+            let c2 = project_model::Clip::new(a2.clone(), ClipKind::Audio, None, 0, 10_000_000);
+            a2_cid = Some(c2.id.clone());
+            p.clips.push(c2);
+        });
+        let v_cid = v_cid.unwrap();
+        let a1_cid = a1_cid.unwrap();
+        let a2_cid = a2_cid.unwrap();
+
+        // Select only A2 clip and split at 6s -> only A2 splits (right half [6..10s] auto-selected).
+        state.select_clip(&a2_cid, false, true);
+        state.playhead_us = 6_000_000;
+        let cut1 = state.split_at_playhead();
+        assert_eq!(cut1.len(), 1);
+        assert_eq!(
+            state.active_project().clips.iter().filter(|c| c.track_id == v1).count(),
+            1,
+            "V1 must not be split"
+        );
+        assert_eq!(
+            state.active_project().clips.iter().filter(|c| c.track_id == a1).count(),
+            1,
+            "A1 must not be split"
+        );
+        assert_eq!(
+            state.active_project().clips.iter().filter(|c| c.track_id == a2).count(),
+            2
+        );
+
+        // Now move playhead to 2s (on the LEFT half of A2 while right half [6..10s] is still selected!)
+        // Previously this silently fell back to splitting V1, A1, and A2 simultaneously!
+        state.playhead_us = 2_000_000;
+        let cut2 = state.split_at_playhead();
+        assert_eq!(cut2.len(), 1, "must only split A2 left half");
+        assert_eq!(
+            state.active_project().clips.iter().filter(|c| c.track_id == v1).count(),
+            1,
+            "V1 must remain intact"
+        );
+        assert_eq!(
+            state.active_project().clips.iter().filter(|c| c.track_id == a1).count(),
+            1,
+            "A1 must remain intact"
+        );
+        assert_eq!(
+            state.active_project().clips.iter().filter(|c| c.track_id == a2).count(),
+            3
+        );
+        let _ = (v_cid, a1_cid);
     }
 
     #[test]

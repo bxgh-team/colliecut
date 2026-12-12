@@ -1,6 +1,28 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Computes `(touching_left, touching_right)` flags per clip on each track so back-to-back
+/// flush clips (e.g. after Close Gaps) render with sharp flush seams instead of rounded gap notches.
+pub(super) fn compute_touching_clip_edges(project: &Project) -> HashMap<ClipId, (bool, bool)> {
+    const FLUSH_TOLERANCE_US: Micros = 1_500; // 1.5ms tolerance for sub-frame rounding
+    let mut by_track: HashMap<&TrackId, Vec<&Clip>> = HashMap::new();
+    for c in &project.clips {
+        by_track.entry(&c.track_id).or_default().push(c);
+    }
+    let mut out = HashMap::with_capacity(project.clips.len());
+    for mut list in by_track.into_values() {
+        list.sort_by_key(|c| (c.start_us, c.end_us()));
+        for i in 0..list.len() {
+            let touch_l = i > 0
+                && (list[i].start_us - list[i - 1].end_us()).abs() <= FLUSH_TOLERANCE_US;
+            let touch_r = i + 1 < list.len()
+                && (list[i + 1].start_us - list[i].end_us()).abs() <= FLUSH_TOLERANCE_US;
+            out.insert(list[i].id.clone(), (touch_l, touch_r));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_clip(
     ctx: &egui::Context,
@@ -17,8 +39,15 @@ pub(super) fn paint_clip(
     is_selected: bool,
     is_linked_highlight: bool,
     is_locked: bool,
+    touching_left: bool,
+    touching_right: bool,
 ) {
-    let rounding = CornerRadius::same(4);
+    let rounding = CornerRadius {
+        nw: if touching_left { 0 } else { 4 },
+        sw: if touching_left { 0 } else { 4 },
+        ne: if touching_right { 0 } else { 4 },
+        se: if touching_right { 0 } else { 4 },
+    };
     let base_fill = match clip.kind {
         ClipKind::Video | ClipKind::Image => theme::CLIP_VIDEO,
         ClipKind::Audio => theme::CLIP_AUDIO,
@@ -452,16 +481,14 @@ pub(super) fn paint_clip(
         );
     }
 
-    // 5. Crisp selection / linked border
-    let border_stroke = if is_selected {
-        Stroke::new(1.5, Color32::WHITE)
-    } else if is_linked_highlight {
-        Stroke::new(1.2, LINKED_BORDER_COLOR)
-    } else {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28))
-    };
-    painter.rect_stroke(clip_rect, rounding, border_stroke, egui::StrokeKind::Inside);
+    // 5. Crisp selection / linked border (flush seams use subtle 1px cut hairline instead of double capsule borders)
     if is_selected {
+        painter.rect_stroke(
+            clip_rect,
+            rounding,
+            Stroke::new(1.5, Color32::WHITE),
+            egui::StrokeKind::Inside,
+        );
         // Subtle vermilion inner accent edge on top of clip
         painter.line_segment(
             [
@@ -470,6 +497,33 @@ pub(super) fn paint_clip(
             ],
             Stroke::new(1.5, theme::ACCENT),
         );
+    } else if is_linked_highlight {
+        painter.rect_stroke(
+            clip_rect,
+            rounding,
+            Stroke::new(1.2, LINKED_BORDER_COLOR),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        let subtle = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+        if !touching_left && !touching_right {
+            painter.rect_stroke(clip_rect, rounding, subtle, egui::StrokeKind::Inside);
+        } else {
+            // Paint top/bottom & non-touching outer edges; touching seam gets a single subtle hairline
+            painter.line_segment([clip_rect.left_top(), clip_rect.right_top()], subtle);
+            painter.line_segment([clip_rect.left_bottom(), clip_rect.right_bottom()], subtle);
+            if !touching_left {
+                painter.line_segment([clip_rect.left_top(), clip_rect.left_bottom()], subtle);
+            } else {
+                painter.line_segment(
+                    [clip_rect.left_top(), clip_rect.left_bottom()],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+                );
+            }
+            if !touching_right {
+                painter.line_segment([clip_rect.right_top(), clip_rect.right_bottom()], subtle);
+            }
+        }
     }
 }
 

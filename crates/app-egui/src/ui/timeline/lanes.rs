@@ -39,6 +39,7 @@ pub(super) fn render_and_interact_lanes(
     // registers every clip Rect for incoming cursors, and temporarily disables direct editing.
     if let Some((preview_project, visual_mask)) = magic_preview {
         let painter = ui.painter().with_clip_rect(lanes_rect);
+        let touching_edges = compute_touching_clip_edges(preview_project);
         for clip in &preview_project.clips {
             let Some(&row_rect) = track_rects.get(&clip.track_id) else {
                 continue;
@@ -71,6 +72,8 @@ pub(super) fn render_and_interact_lanes(
             } else {
                 (clip_rect, None)
             };
+            let (touching_left, touching_right) =
+                touching_edges.get(&clip.id).copied().unwrap_or((false, false));
 
             paint_clip(
                 ui.ctx(),
@@ -87,6 +90,8 @@ pub(super) fn render_and_interact_lanes(
                 false,
                 false,
                 is_locked,
+                touching_left,
+                touching_right,
             );
 
             if let Some(pop_t) = pop_glow {
@@ -136,6 +141,7 @@ pub(super) fn render_and_interact_lanes(
     }
 
     // Build visible clip rects for painting & hit testing
+    let touching_edges = compute_touching_clip_edges(&project_snapshot);
     let mut visible_clips: Vec<(ClipId, Rect, TrackId)> = Vec::new();
     {
         let painter = ui.painter().with_clip_rect(lanes_rect);
@@ -162,6 +168,8 @@ pub(super) fn render_and_interact_lanes(
             let is_locked = track_meta_by_id
                 .get(&clip.track_id)
                 .is_some_and(|m| m.track.locked);
+            let (touching_left, touching_right) =
+                touching_edges.get(&clip.id).copied().unwrap_or((false, false));
 
             paint_clip(
                 ui.ctx(),
@@ -178,6 +186,8 @@ pub(super) fn render_and_interact_lanes(
                 is_selected,
                 is_linked_highlight,
                 is_locked,
+                touching_left,
+                touching_right,
             );
             visible_clips.push((clip.id.clone(), clip_rect, clip.track_id.clone()));
         }
