@@ -639,6 +639,55 @@ pub(super) fn render_and_interact_lanes(
             ui.close_menu();
         }
 
+        // Vocal / accompaniment stem separation for any selected audio clip or video clip with audio
+        let sep_target_clip = if state.selected_clips.len() <= 2 {
+            let p = state.active_project();
+            state.selected_clips.iter().find_map(|cid| {
+                let c = p.clip(cid)?;
+                if c.kind == ClipKind::Audio && c.asset_id.is_some() {
+                    return Some(c.id.clone());
+                }
+                if c.kind == ClipKind::Video {
+                    if let Some(link) = c.link_id.as_ref()
+                        && let Some(ac) = p.clips.iter().find(|x| {
+                            x.kind == ClipKind::Audio
+                                && x.link_id.as_ref() == Some(link)
+                                && x.asset_id.is_some()
+                        })
+                    {
+                        return Some(ac.id.clone());
+                    }
+                    if c.asset_id
+                        .as_ref()
+                        .and_then(|aid| p.asset(aid))
+                        .is_some_and(|a| a.has_audio)
+                    {
+                        return Some(c.id.clone());
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+        if let Some(sep_cid) = sep_target_clip {
+            let busy = state.bg_task_running.is_some();
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(if zh {
+                        "分离人声 / 伴奏 (AI)"
+                    } else {
+                        "Separate Vocals / BGM (AI)"
+                    }),
+                )
+                .clicked()
+            {
+                actions.separate_vocals_for_clip = Some(sep_cid);
+                ui.close_menu();
+            }
+        }
+
         let playhead_us = state.playhead_us;
         let can_add_kf = has_sel
             && state.selected_clips.iter().any(|cid| {

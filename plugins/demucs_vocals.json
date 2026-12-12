@@ -1,0 +1,24 @@
+{
+  "id": "demucs_vocals",
+  "name": "Demucs Vocal & Accompaniment Separator",
+  "name_zh": "Demucs 人声 / 伴奏分离",
+  "category": "audio_separate",
+  "version": "1.1.0",
+  "runtime": "local_cli",
+  "description": "Isolates clean speech/vocals and accompaniment stems from screen recordings, songs, or noisy videos using local Demucs (htdemucs on Apple Silicon MPS / GPU / CPU).",
+  "description_zh": "基于本地 Demucs (htdemucs) 一键将录屏、歌曲或嘈杂视频分离为干净人声与伴奏两轨 WAV，适合声音采样、配音与精混。",
+  "requires_api_key": false,
+  "transport": {
+    "kind": "cli",
+    "command": "python3",
+    "args": [
+      "{{plugin_dir}}/scripts/demucs_separate.py",
+      "{{input}}",
+      "{{out}}"
+    ],
+    "env": {
+      "COLLIECUT_DEMUCS_MODEL": "htdemucs",
+      "COLLIECUT_DEMUCS_DEVICE": "mps"
+    }
+  }
+}

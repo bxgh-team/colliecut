@@ -313,6 +313,7 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                     audio_clip_id.as_ref(),
                     audio_gain_db,
                     lang,
+                    actions,
                 );
                 ui.separator();
             }
@@ -1299,6 +1300,7 @@ fn section_header(ui: &mut egui::Ui, title: &str, reset_label: Option<&str>) -> 
     reset_clicked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_playback_section(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -1307,6 +1309,7 @@ fn render_playback_section(
     audio_clip_id: Option<&ClipId>,
     current_gain_db: f32,
     lang: Lang,
+    actions: &mut UiActions,
 ) {
     let mut speed_f32 = current_speed as f32;
     let cid = clip_id.clone();
@@ -1499,6 +1502,33 @@ fn render_playback_section(
                 });
             }
         });
+
+        ui.add_space(4.0);
+        let zh = lang == Lang::ZhCn;
+        let busy = state.bg_task_running.is_some();
+        let sep_lbl = if zh {
+            "分离人声 / 伴奏 (Demucs)"
+        } else {
+            "Separate Vocals / BGM"
+        };
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(RichText::new(sep_lbl).size(11.0).color(theme::TEXT_PRIMARY))
+                    .min_size(Vec2::new(ui.available_width(), 24.0))
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(CornerRadius::same(5)),
+            )
+            .on_hover_text(if zh {
+                "将当前片段音频精准分离为干净人声 WAV 与伴奏 WAV，自动对齐放入独立音轨并加入素材库（可用于声音采样/克隆）"
+            } else {
+                "Isolate clean vocals & accompaniment WAV stems for this clip onto aligned audio tracks and Media Bin"
+            })
+            .clicked()
+        {
+            actions.separate_vocals_for_clip = Some(aid.clone());
+        }
     }
 }
 

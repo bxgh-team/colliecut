@@ -54,6 +54,7 @@ pub struct UiActions {
     pub open_publish_extension_folder: bool,
     pub quick_delogo: bool,
     pub transcribe_selected_clip: bool,
+    pub separate_vocals_for_clip: Option<ClipId>,
     pub import_srt_for_selected: bool,
     pub import_timeline_srt: bool,
     pub export_timeline_srt: bool,

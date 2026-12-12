@@ -736,6 +736,14 @@ pub fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> String 
     out
 }
 
+/// Result of running a [`PluginCategory::AudioSeparate`] plugin (vocals + optional accompaniment stem).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeparatedAudioStems {
+    pub plugin_id: String,
+    pub vocals_wav: PathBuf,
+    pub accompaniment_wav: Option<PathBuf>,
+}
+
 /// Runs a registered [`PluginCategory::AudioSeparate`] CLI plugin (e.g. Demucs vocal/speech
 /// isolation or custom denoiser) to produce a clean isolated speech/vocal WAV at `out_wav`.
 ///
@@ -745,6 +753,23 @@ pub fn run_audio_separate_plugin(
     input_audio: &Path,
     out_wav: &Path,
 ) -> Result<(String, PathBuf), SpeechError> {
+    let stems = run_audio_separate_stems_plugin(plugin_id, input_audio, out_wav, None)?;
+    Ok((stems.plugin_id, stems.vocals_wav))
+}
+
+/// Runs a registered [`PluginCategory::AudioSeparate`] CLI plugin to separate `input_audio`
+/// into an isolated vocals WAV (`out_vocals_wav`) and, when requested and supported by the
+/// plugin, a companion accompaniment/BGM WAV (`out_accompaniment_wav`).
+///
+/// Template variables exposed to plugin args: `{{input}}`, `{{out}}`, `{{out_accompaniment}}`,
+/// `{{plugin_dir}}`. Also sets `COLLIECUT_ACCOMPANIMENT_OUT` in the plugin environment so
+/// existing 2-arg plugin manifests can opt-in to writing both stems without manifest edits.
+pub fn run_audio_separate_stems_plugin(
+    plugin_id: Option<&str>,
+    input_audio: &Path,
+    out_vocals_wav: &Path,
+    out_accompaniment_wav: Option<&Path>,
+) -> Result<SeparatedAudioStems, SpeechError> {
     if !input_audio.is_file() {
         return Err(SpeechError::MissingFile(input_audio.display().to_string()));
     }
@@ -777,13 +802,24 @@ pub fn run_audio_separate_plugin(
             plugin.id
         )));
     };
-    if let Some(parent) = out_wav.parent() {
+    if let Some(parent) = out_vocals_wav.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(acc) = out_accompaniment_wav
+        && let Some(parent) = acc.parent()
+    {
         fs::create_dir_all(parent)?;
     }
 
     let mut vars = BTreeMap::new();
     vars.insert("input", input_audio.display().to_string());
-    vars.insert("out", out_wav.display().to_string());
+    vars.insert("out", out_vocals_wav.display().to_string());
+    vars.insert(
+        "out_accompaniment",
+        out_accompaniment_wav
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+    );
     vars.insert("plugin_dir", plugin_base_dir(&plugin).display().to_string());
 
     let resolved_cmd =
@@ -794,6 +830,9 @@ pub fn run_audio_separate_plugin(
     }
     for (k, v) in env {
         cmd.env(k, render_template(v, &vars));
+    }
+    if let Some(acc) = out_accompaniment_wav {
+        cmd.env("COLLIECUT_ACCOMPANIMENT_OUT", acc);
     }
     let output = cmd.output().map_err(|e| {
         SpeechError::Audio(format!(
@@ -811,14 +850,21 @@ pub fn run_audio_separate_plugin(
             stderr.trim()
         )));
     }
-    if !out_wav.is_file() {
+    if !out_vocals_wav.is_file() {
         return Err(SpeechError::Audio(format!(
             "audio_separate plugin '{}' succeeded but did not write '{}'",
             plugin.id,
-            out_wav.display()
+            out_vocals_wav.display()
         )));
     }
-    Ok((plugin.id, out_wav.to_path_buf()))
+    let accompaniment_wav = out_accompaniment_wav
+        .filter(|p| p.is_file())
+        .map(Path::to_path_buf);
+    Ok(SeparatedAudioStems {
+        plugin_id: plugin.id,
+        vocals_wav: out_vocals_wav.to_path_buf(),
+        accompaniment_wav,
+    })
 }
 
 /// Runs a registered [`PluginCategory::MotionRender`] CLI plugin (e.g. Remotion, Manim, or

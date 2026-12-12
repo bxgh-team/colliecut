@@ -92,6 +92,11 @@ enum BgUtilityOutcome {
         asset_id: AssetId,
         result: Result<Transcript, String>,
     },
+    VocalsSeparated {
+        source_clip_id: project_model::ClipId,
+        start_us: project_model::time::Micros,
+        result: Result<speech_engine::SeparatedAudioStems, String>,
+    },
     WhisperDownloaded(Result<PathBuf, String>),
     ProxiesGenerated {
         ready_ids: Vec<AssetId>,
@@ -1499,6 +1504,9 @@ impl CollieCutApp {
         if actions.transcribe_selected_clip {
             self.start_transcribe_selected();
         }
+        if let Some(cid) = actions.separate_vocals_for_clip {
+            self.start_separate_vocals_for_clip(&cid);
+        }
         if actions.import_srt_for_selected
             && self.pending_dialog.is_none()
             && let Some(aid) = ui::inspector::inspected_clip_id(&self.state)
@@ -1992,6 +2000,128 @@ impl CollieCutApp {
         });
     }
 
+    fn start_separate_vocals_for_clip(&mut self, clip_id: &project_model::ClipId) {
+        if self.bg_util_job.is_some() {
+            return;
+        }
+        let Some((src_path, asset_name, start_us, source_start_us, source_span_us)) = ({
+            let p = self.state.active_project();
+            let c = p.clip(clip_id);
+            c.and_then(|clip| {
+                let aid = clip.asset_id.as_ref()?;
+                let asset = p.asset(aid)?;
+                let span_us = ((clip.duration_us as f64) * clip.clamped_speed())
+                    .round()
+                    .max(100_000.0) as i64;
+                Some((
+                    PathBuf::from(&asset.path),
+                    asset.name.clone(),
+                    clip.start_us,
+                    clip.source_start_us.max(0),
+                    span_us,
+                ))
+            })
+        }) else {
+            self.state.status_message = Some(match self.state.lang {
+                Lang::ZhCn => "所选片段没有可分离的音频源文件".to_string(),
+                Lang::En => "Selected clip has no audio source to separate".to_string(),
+            });
+            return;
+        };
+
+        let stems_dir = self
+            .state
+            .project_dir()
+            .map(|d| d.join("stems"))
+            .unwrap_or_else(|| {
+                let base = std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join("Movies").join("CollieCut").join("stems"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("colliecut_stems"));
+                base
+            });
+        let raw_stem = PathBuf::from(&asset_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio")
+            .chars()
+            .map(|ch| {
+                if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let stem_clean = raw_stem.trim_matches('_');
+        let stem_prefix = if stem_clean.is_empty() {
+            "clip"
+        } else {
+            stem_clean
+        };
+        let unix_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let out_vocals = stems_dir.join(format!("{stem_prefix}_{unix_ts}_vocals.wav"));
+        let out_bgm = stems_dir.join(format!("{stem_prefix}_{unix_ts}_accompaniment.wav"));
+        let src_clip_id = clip_id.clone();
+
+        self.state.bg_task_running = Some(match self.state.lang {
+            Lang::ZhCn => format!("正在 AI 分离人声与伴奏：{asset_name}..."),
+            Lang::En => format!("Separating vocals & BGM for {asset_name}..."),
+        });
+
+        self.bg_util_job = Some(BgUtilityJob::spawn(move || {
+            let _ = std::fs::create_dir_all(&stems_dir);
+            // Slice exact trimmed clip range into a clean 48kHz stereo WAV so screen recordings
+            // (.mov/.mp4) and trimmed voice samples separate rapidly & reliably.
+            let slice_wav =
+                std::env::temp_dir().join(format!("colliecut_sep_in_{unix_ts}.wav"));
+            let mut input_for_plugin = src_path.clone();
+            let mut cleanup_slice = false;
+            if let Some(ffmpeg) = speech_engine::resolve_tool_binary(&["ffmpeg"]) {
+                let ss = format!("{:.3}", source_start_us as f64 / 1_000_000.0);
+                let dur = format!("{:.3}", source_span_us as f64 / 1_000_000.0);
+                let ok = std::process::Command::new(&ffmpeg)
+                    .args([
+                        "-y",
+                        "-v",
+                        "error",
+                        "-ss",
+                        &ss,
+                        "-t",
+                        &dur,
+                        "-i",
+                    ])
+                    .arg(&src_path)
+                    .args(["-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"])
+                    .arg(&slice_wav)
+                    .status()
+                    .is_ok_and(|s| s.success())
+                    && slice_wav.is_file();
+                if ok {
+                    input_for_plugin = slice_wav.clone();
+                    cleanup_slice = true;
+                }
+            }
+            let result = speech_engine::run_audio_separate_stems_plugin(
+                None,
+                &input_for_plugin,
+                &out_vocals,
+                Some(&out_bgm),
+            )
+            .map_err(|e| e.to_string());
+            if cleanup_slice {
+                let _ = std::fs::remove_file(&slice_wav);
+            }
+            BgUtilityOutcome::VocalsSeparated {
+                source_clip_id: src_clip_id,
+                start_us,
+                result,
+            }
+        }));
+    }
+
     fn start_transcribe_selected(&mut self) {
         if self.bg_util_job.is_some() {
             return;
@@ -2236,6 +2366,100 @@ impl CollieCutApp {
         self.state.bg_task_running = None;
 
         match outcome {
+            BgUtilityOutcome::VocalsSeparated {
+                source_clip_id,
+                start_us,
+                result,
+            } => match result {
+                Ok(stems) => {
+                    let mut paths = vec![stems.vocals_wav.clone()];
+                    if let Some(ref bgm) = stems.accompaniment_wav {
+                        paths.push(bgm.clone());
+                    }
+                    self.state.import_media_paths(&paths);
+                    let vocals_norm = stems.vocals_wav.to_string_lossy().to_string();
+                    let bgm_norm = stems
+                        .accompaniment_wav
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string());
+                    let vocals_asset_id = self
+                        .state
+                        .active_project()
+                        .assets
+                        .iter()
+                        .find(|a| {
+                            a.path == vocals_norm
+                                || std::path::Path::new(&a.path) == stems.vocals_wav
+                        })
+                        .map(|a| a.id.clone());
+                    let bgm_asset_id = bgm_norm.as_deref().and_then(|bp| {
+                        self.state
+                            .active_project()
+                            .assets
+                            .iter()
+                            .find(|a| {
+                                a.path == bp
+                                    || stems
+                                        .accompaniment_wav
+                                        .as_deref()
+                                        .is_some_and(|p| std::path::Path::new(&a.path) == p)
+                            })
+                            .map(|a| a.id.clone())
+                    });
+
+                    let mut created_vocals_clip: Option<project_model::ClipId> = None;
+                    if let Some(v_aid) = vocals_asset_id {
+                        self.state.commit_edit("Separate Vocals & Accompaniment", |p| {
+                            // Silence original clip cleanly (digital zero at -60 dB) so stems don't double-play.
+                            if let Some(orig) = p.clip_mut(&source_clip_id) {
+                                orig.gain_db = -60.0;
+                            }
+                            let v_dur = p
+                                .asset(&v_aid)
+                                .map(|a| a.duration_us)
+                                .unwrap_or(1_000_000);
+                            let v_track = p
+                                .free_track(project_model::TrackKind::Audio, start_us, v_dur)
+                                .unwrap_or_else(|| p.add_track(project_model::TrackKind::Audio));
+                            let v_ids = p.insert_asset_at(&v_aid, Some(&v_track), start_us);
+                            created_vocals_clip = v_ids.into_iter().next();
+
+                            if let Some(b_aid) = bgm_asset_id {
+                                let b_dur = p
+                                    .asset(&b_aid)
+                                    .map(|a| a.duration_us)
+                                    .unwrap_or(v_dur);
+                                let b_track = p
+                                    .free_track(project_model::TrackKind::Audio, start_us, b_dur)
+                                    .unwrap_or_else(|| p.add_track(project_model::TrackKind::Audio));
+                                let _ = p.insert_asset_at(&b_aid, Some(&b_track), start_us);
+                            }
+                        });
+                    }
+                    if let Some(ref cid) = created_vocals_clip {
+                        self.state.select_clip(cid, false, true);
+                    }
+                    self.mark_thumbs_pending();
+                    self.mark_preview_pending();
+                    let vocals_disp = stems.vocals_wav.display().to_string();
+                    self.state.status_message = Some(match self.state.lang {
+                        Lang::ZhCn => {
+                            if stems.accompaniment_wav.is_some() {
+                                format!("人声与伴奏分离完成（已静默原音轨）：{vocals_disp}")
+                            } else {
+                                format!("人声分离完成（已静默原音轨）：{vocals_disp}")
+                            }
+                        }
+                        Lang::En => format!("Vocals separated (original muted): {vocals_disp}"),
+                    });
+                }
+                Err(err) => {
+                    self.state.status_message = Some(match self.state.lang {
+                        Lang::ZhCn => format!("人声分离失败：{err}"),
+                        Lang::En => format!("Vocal separation failed: {err}"),
+                    });
+                }
+            },
             BgUtilityOutcome::Transcribed { asset_id, result } => match result {
                 Ok(tr) => {
                     let word_count = tr.words.len();
