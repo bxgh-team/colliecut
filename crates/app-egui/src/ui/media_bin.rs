@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use egui::{Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, Vec2, pos2};
 use project_model::time::{MICROS_PER_SEC, Micros};
@@ -6,7 +7,7 @@ use project_model::{AssetId, FolderId, MediaAsset, MediaFolder, MediaKind, Trans
 
 use crate::file_dialog::parse_user_path;
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::EditorState;
+use crate::state::{EditorState, MediaBinMode};
 use crate::theme;
 use crate::ui::UiActions;
 use crate::ui::magic_show::UiLayoutAnchors;
@@ -138,6 +139,418 @@ pub fn card_body_interact_rect(card_rect: Rect, append_btn_rect: Rect) -> Rect {
     Rect::from_min_max(card_rect.min, pos2(right, card_rect.max.y))
 }
 
+/// Renders the `Project | Library` segmented switcher at the top of the Media Bin panel.
+pub fn show_mode_switch(ui: &mut egui::Ui, state: &mut EditorState) {
+    let lang = state.lang;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let seg_w = ((ui.available_width() - 4.0) / 2.0).max(70.0);
+        for (mode, key) in [
+            (MediaBinMode::Project, TextKey::MediaBinTabProject),
+            (MediaBinMode::Library, TextKey::MediaBinTabLibrary),
+        ] {
+            let active = state.media_bin_mode == mode;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(tr(lang, key))
+                            .size(11.0)
+                            .strong()
+                            .color(if active {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
+                    )
+                    .fill(if active {
+                        theme::ACCENT
+                    } else {
+                        theme::BG_SURFACE
+                    })
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(Vec2::new(seg_w, 22.0)),
+                )
+                .clicked()
+            {
+                state.media_bin_mode = mode;
+                if mode == MediaBinMode::Library && (!active || !state.library_loaded_once) {
+                    state.library_needs_reload = true;
+                }
+            }
+        }
+    });
+}
+
+/// Renders the Global Asset Library tab inside the Media Bin panel.
+///
+/// Queries SQLite only when `state.library_needs_reload` or `!state.library_loaded_once` is set
+/// (never on every 60fps egui frame).
+pub fn show_library_tab(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions) {
+    let lang = state.lang;
+    let busy = state.bg_task_running.is_some();
+
+    if state.library_needs_reload || !state.library_loaded_once {
+        state.reload_library_cache();
+    }
+
+    // Default library directory bar (truncated with hover tooltip showing full path)
+    egui::Frame::new()
+        .fill(theme::BG_SURFACE)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    RichText::new(format!("{}:", tr(lang, TextKey::LibraryDefaultDirLabel)))
+                        .size(10.0)
+                        .strong()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&state.library_default_dir)
+                            .monospace()
+                            .size(10.0)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&state.library_default_dir);
+            });
+        });
+
+    ui.add_space(4.0);
+
+    // Compact action buttons: Change Default Folder, + Add Folder, Refresh Scan
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(
+                    RichText::new(tr(lang, TextKey::LibraryChangeDefaultDirBtn))
+                        .size(10.5)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .min_size(Vec2::new(0.0, 22.0)),
+            )
+            .clicked()
+        {
+            actions.library_change_default_dir = true;
+        }
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(
+                    RichText::new(tr(lang, TextKey::LibraryAddFolderBtn))
+                        .size(10.5)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .min_size(Vec2::new(0.0, 22.0)),
+            )
+            .clicked()
+        {
+            actions.library_add_folder = true;
+        }
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(
+                    RichText::new(tr(lang, TextKey::LibraryRefreshScanBtn))
+                        .size(10.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, theme::ACCENT))
+                .min_size(Vec2::new(0.0, 22.0)),
+            )
+            .clicked()
+        {
+            actions.library_refresh_scan = true;
+        }
+    });
+
+    ui.add_space(5.0);
+
+    // Live search input + orientation pills (All / 16:9 / 9:16) + Has Delogo checkbox
+    let mut filter_changed = false;
+    if ui
+        .add(
+            egui::TextEdit::singleline(&mut state.library_search)
+                .desired_width(f32::INFINITY)
+                .hint_text(tr(lang, TextKey::LibrarySearchPlaceholder)),
+        )
+        .changed()
+    {
+        filter_changed = true;
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for (val, key) in [
+            (None, TextKey::LibraryFilterAll),
+            (Some("landscape"), TextKey::LibraryFilterLandscape),
+            (Some("portrait"), TextKey::LibraryFilterPortrait),
+        ] {
+            let active = state.library_orientation_filter.as_deref() == val;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(tr(lang, key))
+                            .size(10.5)
+                            .color(if active {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
+                    )
+                    .fill(if active {
+                        theme::ACCENT
+                    } else {
+                        theme::BG_SURFACE
+                    })
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(CornerRadius::same(10)),
+                )
+                .clicked()
+                && !active
+            {
+                state.library_orientation_filter = val.map(str::to_string);
+                filter_changed = true;
+            }
+        }
+        if ui
+            .checkbox(
+                &mut state.library_has_delogo_only,
+                RichText::new(tr(lang, TextKey::LibraryFilterHasDelogo)).size(10.5),
+            )
+            .changed()
+        {
+            filter_changed = true;
+        }
+    });
+
+    if filter_changed {
+        state.library_needs_reload = true;
+        state.reload_library_cache();
+    }
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    let has_active_filter = !state.library_search.trim().is_empty()
+        || state.library_orientation_filter.is_some()
+        || state.library_has_delogo_only;
+
+    if state.library_items.is_empty() {
+        ui.add_space(20.0);
+        ui.vertical_centered(|ui| {
+            let hint_key = if has_active_filter {
+                TextKey::LibraryNoMatchingHint
+            } else {
+                TextKey::LibraryEmptyHint
+            };
+            ui.label(
+                RichText::new(tr(lang, hint_key))
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("media_bin_library_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for item in &state.library_items {
+                let card_frame = egui::Frame::new()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6));
+
+                card_frame.show(ui, |ui| {
+                    ui.set_width((ui.available_width()).max(160.0));
+
+                    // Row 1: filename + zero-copy "+ Import" button
+                    ui.horizontal(|ui| {
+                        let name_w = (ui.available_width() - 74.0).max(60.0);
+                        let hover_info = if item.notes.trim().is_empty() {
+                            item.path.clone()
+                        } else {
+                            format!("{}\n{}", item.path, item.notes)
+                        };
+                        ui.add_sized(
+                            Vec2::new(name_w, 18.0),
+                            egui::Label::new(
+                                RichText::new(&item.name)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(hover_info);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr(lang, TextKey::LibraryImportToProjectBtn))
+                                            .size(10.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(Vec2::new(0.0, 20.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.import_paths.push(PathBuf::from(&item.path));
+                            }
+                        });
+                    });
+
+                    ui.add_space(2.0);
+
+                    // Row 2: root label badge + resolution + duration
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+                        if !item.root_label.trim().is_empty() {
+                            egui::Frame::new()
+                                .fill(theme::BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(4, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&item.root_label)
+                                            .size(9.5)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                });
+                        }
+                        let meta = if item.width > 0 && item.height > 0 {
+                            format!("{}×{}", item.width, item.height)
+                        } else {
+                            item.media_kind.clone()
+                        };
+                        ui.label(
+                            RichText::new(meta)
+                                .size(10.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        if item.duration_sec > 0.0 {
+                            let dur_us =
+                                (item.duration_sec * (MICROS_PER_SEC as f64)).round() as Micros;
+                            ui.label(
+                                RichText::new(format_asset_duration(dur_us))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
+
+                    // Row 3: Delogo / Ranges badges + mood/auto tags
+                    let has_badges_or_tags = !item.delogos.is_empty()
+                        || !item.ranges.is_empty()
+                        || !item.mood_tags.is_empty()
+                        || !item.auto_tags.is_empty();
+                    if has_badges_or_tags {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                            if !item.delogos.is_empty() {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 42))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                                    ))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(4, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Delogo ({})",
+                                                item.delogos.len()
+                                            ))
+                                            .size(9.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(0xFB, 0xBF, 0x24)),
+                                        );
+                                    });
+                            }
+                            if !item.ranges.is_empty() {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 36))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgb(0x34, 0xD3, 0x99),
+                                    ))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(4, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Ranges ({})",
+                                                item.ranges.len()
+                                            ))
+                                            .size(9.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(0x6E, 0xE7, 0xB7)),
+                                        );
+                                    });
+                            }
+                            for tag in item.mood_tags.iter().take(4) {
+                                egui::Frame::new()
+                                    .fill(theme::BG_ELEVATED)
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(4, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(tag)
+                                                .size(9.5)
+                                                .color(theme::ACCENT),
+                                        );
+                                    });
+                            }
+                            let remaining = 4usize.saturating_sub(item.mood_tags.len());
+                            for tag in item.auto_tags.iter().take(remaining) {
+                                egui::Frame::new()
+                                    .fill(theme::BG_PANEL)
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(4, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(tag)
+                                                .size(9.5)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    });
+                            }
+                        });
+                    }
+                });
+            }
+        });
+}
+
 /// Renders the left Media Library panel.
 pub fn show(
     ui: &mut egui::Ui,
@@ -147,6 +560,15 @@ pub fn show(
     anchors: &mut UiLayoutAnchors,
 ) {
     let lang = state.lang;
+
+    // Top segmented switcher: Project | Library
+    show_mode_switch(ui, state);
+    ui.add_space(6.0);
+
+    if state.media_bin_mode == MediaBinMode::Library {
+        show_library_tab(ui, state, actions);
+        return;
+    }
 
     // Header row: MEDIA + Import action
     ui.horizontal(|ui| {
@@ -877,4 +1299,167 @@ fn paint_asset_thumb(
         Stroke::new(1.0, theme::BORDER),
         egui::StrokeKind::Inside,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::MediaBinMode;
+    use mcp_server::{LibraryClipRange, LibraryItem};
+    use project_model::{DelogoMode, DelogoRegion};
+
+    #[test]
+    fn media_bin_library_tab_renders_cleanly_in_both_languages() {
+        let mut state = EditorState::new();
+        state.media_bin_mode = MediaBinMode::Library;
+        state.library_default_dir = "/Users/demo/Movies/CollieCut/Library".to_string();
+        state.library_loaded_once = true;
+        state.library_needs_reload = false;
+        state.library_items = vec![LibraryItem {
+            id: 1,
+            path: "/Users/demo/Movies/CollieCut/Library/05_竹叶水滴微距慢镜.mp4".to_string(),
+            root_label: "禅意素材库".to_string(),
+            content_hash: "0123456789abcdef0123456789abcdef".to_string(),
+            name: "05_竹叶水滴微距慢镜.mp4".to_string(),
+            media_kind: "video".to_string(),
+            width: 1920,
+            height: 1080,
+            duration_sec: 12.5,
+            fps: 30.0,
+            orientation: "landscape".to_string(),
+            auto_tags: vec!["竹叶".to_string(), "微距".to_string()],
+            mood_tags: vec!["禅意".to_string(), "安静".to_string()],
+            notes: "竹叶水滴特写".to_string(),
+            delogos: vec![DelogoRegion {
+                x: 0.78,
+                y: 0.04,
+                w: 0.18,
+                h: 0.08,
+                mode: DelogoMode::EdgeInpaint,
+                feather: 0.01,
+            }],
+            ranges: vec![LibraryClipRange {
+                start: 2.0,
+                end: 7.5,
+                label: "水滴落下".to_string(),
+                mood: Some("克制".to_string()),
+            }],
+            missing: false,
+        }];
+
+        for lang in [Lang::ZhCn, Lang::En] {
+            state.lang = lang;
+            let ctx = egui::Context::default();
+            let mut actions = UiActions::default();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::SidePanel::left(egui::Id::new(("test_media_bin_lib", lang)))
+                    .default_width(260.0)
+                    .show(ctx, |ui| {
+                        show_mode_switch(ui, &mut state);
+                        ui.add_space(6.0);
+                        show_library_tab(ui, &mut state, &mut actions);
+                    });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "expected non-empty egui shapes for Library tab in {lang:?}"
+            );
+            assert!(actions.import_paths.is_empty());
+        }
+    }
+
+    #[test]
+    fn switching_project_to_library_tab_marks_library_for_reload() {
+        let mut state = EditorState::new();
+        state.media_bin_mode = MediaBinMode::Project;
+        state.library_loaded_once = true;
+        state.library_needs_reload = false;
+
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(300.0, 200.0)));
+        let mut switch_rect = Rect::NOTHING;
+
+        // Pass 1: lay out mode switcher inside a bounded panel to get its exact rect.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_mode_switch(ui, &mut state);
+                    switch_rect = ui.min_rect();
+                });
+            },
+        );
+
+        let click_pos = pos2(
+            switch_rect.left() + switch_rect.width() * 0.75,
+            switch_rect.top() + 11.0,
+        );
+
+        // Pass 2: hover over the Library segment.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![egui::Event::PointerMoved(click_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_mode_switch(ui, &mut state);
+                });
+            },
+        );
+
+        // Pass 3: press primary button.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_mode_switch(ui, &mut state);
+                });
+            },
+        );
+
+        // Pass 4: release primary button -> triggers `.clicked()`.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_mode_switch(ui, &mut state);
+                });
+            },
+        );
+
+        assert_eq!(state.media_bin_mode, MediaBinMode::Library);
+        assert!(
+            state.library_needs_reload,
+            "transitioning from Project -> Library must mark library_needs_reload even when already loaded once"
+        );
+    }
 }

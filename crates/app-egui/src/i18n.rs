@@ -480,6 +480,23 @@ pub enum TextKey {
     TemplateCustomPresetNone,
     TemplateStatusUpdated,
     TemplateStatusUpdateFailed,
+    // Global Asset Library & Delogo Memory
+    MediaBinTabProject,
+    MediaBinTabLibrary,
+    LibraryDefaultDirLabel,
+    LibraryChangeDefaultDirBtn,
+    LibraryAddFolderBtn,
+    LibraryRefreshScanBtn,
+    LibrarySearchPlaceholder,
+    LibraryFilterAll,
+    LibraryFilterLandscape,
+    LibraryFilterPortrait,
+    LibraryFilterHasDelogo,
+    LibraryImportToProjectBtn,
+    LibraryEmptyHint,
+    LibraryNoMatchingHint,
+    DelogoSaveToLibraryBtn,
+    DelogoSavedToLibraryStatus,
 }
 
 impl TextKey {
@@ -872,6 +889,22 @@ impl TextKey {
         TextKey::TemplateCustomPresetNone,
         TextKey::TemplateStatusUpdated,
         TextKey::TemplateStatusUpdateFailed,
+        TextKey::MediaBinTabProject,
+        TextKey::MediaBinTabLibrary,
+        TextKey::LibraryDefaultDirLabel,
+        TextKey::LibraryChangeDefaultDirBtn,
+        TextKey::LibraryAddFolderBtn,
+        TextKey::LibraryRefreshScanBtn,
+        TextKey::LibrarySearchPlaceholder,
+        TextKey::LibraryFilterAll,
+        TextKey::LibraryFilterLandscape,
+        TextKey::LibraryFilterPortrait,
+        TextKey::LibraryFilterHasDelogo,
+        TextKey::LibraryImportToProjectBtn,
+        TextKey::LibraryEmptyHint,
+        TextKey::LibraryNoMatchingHint,
+        TextKey::DelogoSaveToLibraryBtn,
+        TextKey::DelogoSavedToLibraryStatus,
     ];
 }
 
@@ -1705,6 +1738,45 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::TemplateStatusUpdated) => "SVG template updated",
         (Lang::ZhCn, TextKey::TemplateStatusUpdateFailed) => "SVG 模板更新失败",
         (Lang::En, TextKey::TemplateStatusUpdateFailed) => "SVG template update failed",
+        // Global Asset Library & Delogo Memory
+        (Lang::ZhCn, TextKey::MediaBinTabProject) => "当前工程",
+        (Lang::En, TextKey::MediaBinTabProject) => "Project",
+        (Lang::ZhCn, TextKey::MediaBinTabLibrary) => "素材库",
+        (Lang::En, TextKey::MediaBinTabLibrary) => "Library",
+        (Lang::ZhCn, TextKey::LibraryDefaultDirLabel) => "默认目录",
+        (Lang::En, TextKey::LibraryDefaultDirLabel) => "Default Dir",
+        (Lang::ZhCn, TextKey::LibraryChangeDefaultDirBtn) => "更改默认路径",
+        (Lang::En, TextKey::LibraryChangeDefaultDirBtn) => "Change Default Folder",
+        (Lang::ZhCn, TextKey::LibraryAddFolderBtn) => "+ 添加目录",
+        (Lang::En, TextKey::LibraryAddFolderBtn) => "+ Add Folder",
+        (Lang::ZhCn, TextKey::LibraryRefreshScanBtn) => "刷新扫描",
+        (Lang::En, TextKey::LibraryRefreshScanBtn) => "Refresh Scan",
+        (Lang::ZhCn, TextKey::LibrarySearchPlaceholder) => "搜素材库（情绪/文件名/标签）...",
+        (Lang::En, TextKey::LibrarySearchPlaceholder) => "Search library (mood, name, tag)...",
+        (Lang::ZhCn, TextKey::LibraryFilterAll) => "全部",
+        (Lang::En, TextKey::LibraryFilterAll) => "All",
+        (Lang::ZhCn, TextKey::LibraryFilterLandscape) => "16:9",
+        (Lang::En, TextKey::LibraryFilterLandscape) => "16:9",
+        (Lang::ZhCn, TextKey::LibraryFilterPortrait) => "9:16",
+        (Lang::En, TextKey::LibraryFilterPortrait) => "9:16",
+        (Lang::ZhCn, TextKey::LibraryFilterHasDelogo) => "仅有水印记忆",
+        (Lang::En, TextKey::LibraryFilterHasDelogo) => "Has Delogo",
+        (Lang::ZhCn, TextKey::LibraryImportToProjectBtn) => "+ 引入工程",
+        (Lang::En, TextKey::LibraryImportToProjectBtn) => "+ Import",
+        (Lang::ZhCn, TextKey::LibraryEmptyHint) => {
+            "素材库暂无已索引素材。点击「刷新扫描」或「+ 添加目录」开始零拷贝索引。"
+        }
+        (Lang::En, TextKey::LibraryEmptyHint) => {
+            "No indexed library items yet. Click 'Refresh Scan' or '+ Add Folder' to index zero-copy."
+        }
+        (Lang::ZhCn, TextKey::LibraryNoMatchingHint) => "没有匹配的素材库条目",
+        (Lang::En, TextKey::LibraryNoMatchingHint) => "No matching library items",
+        (Lang::ZhCn, TextKey::DelogoSaveToLibraryBtn) => "记住水印到素材库",
+        (Lang::En, TextKey::DelogoSaveToLibraryBtn) => "Save Delogo to Library",
+        (Lang::ZhCn, TextKey::DelogoSavedToLibraryStatus) => "已将去水印记忆保存到全局素材库",
+        (Lang::En, TextKey::DelogoSavedToLibraryStatus) => {
+            "Saved Delogo memory to global asset library"
+        }
     }
 }
 

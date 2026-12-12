@@ -86,4 +86,8 @@ pub struct UiActions {
     pub save_settings: bool,
     pub test_magic_connection: bool,
     pub apply_clip_template: Option<ApplyClipTemplateAction>,
+    pub library_change_default_dir: bool,
+    pub library_add_folder: bool,
+    pub library_refresh_scan: bool,
+    pub save_clip_delogo_to_library: Option<ClipId>,
 }

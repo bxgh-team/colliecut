@@ -15,12 +15,16 @@ use mcp_server::publish_kit::{
     CoverCropAnchor, ExecutePublishOptions, PreparePublishKitOptions, execute_publish,
     prepare_publish_kit,
 };
-use mcp_server::{StoryboardSpec, compile_storyboard_into_project};
+use mcp_server::{
+    AssetLibraryStore, AssetMemoryUpdate, LibraryClipRange, LibrarySearchQuery, StoryboardSpec,
+    compile_storyboard_into_project, default_library_db_path, effective_library_dir_readonly,
+    normalize_library_path,
+};
 use media_analyzer::{auto_reframe_project, make_contact_sheet_with_grid};
 use media_engine::{DecodeBackend, ExportCodec, ExportQuality, probe_media};
 use project_model::{
-    AspectPreset, MediaKind, Project, derive_caption_blocks, export_ass, export_edl,
-    export_fcpxml, export_srt, load_project, save_project,
+    AspectPreset, DelogoMode, DelogoRegion, MediaKind, Project, derive_caption_blocks, export_ass,
+    export_edl, export_fcpxml, export_srt, load_project, save_project,
 };
 use serde_json::{Value, json};
 use speech_engine::{
@@ -200,8 +204,107 @@ pub enum CliCommand {
         #[arg(long, default_value_t = false)]
         skip_check: bool,
     },
+    /// Manage the zero-copy global emotional asset library & path-independent asset memory.
+    Library {
+        #[command(subcommand)]
+        action: LibraryCommand,
+    },
     /// Print structured JSON diagnostics (GPU, ASR, plugins, skills).
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LibraryCommand {
+    /// Show, set, or reset the effective default library directory.
+    Config {
+        /// Persist a custom default library directory and register it as a root.
+        #[arg(long, value_name = "DIR", conflicts_with = "reset_default")]
+        default_dir: Option<PathBuf>,
+        /// Reset the custom default library directory back to the OS default.
+        #[arg(long, default_value_t = false)]
+        reset_default: bool,
+    },
+    /// Register a zero-copy library root directory (defaults to effective default library dir).
+    Add {
+        /// Directory path to register (falls back to effective default library dir when omitted).
+        dir: Option<PathBuf>,
+        /// Optional display label for this library root.
+        #[arg(long, value_name = "NAME")]
+        label: Option<String>,
+    },
+    /// Remove a registered library root from the index (preserves path-independent asset memory).
+    Remove {
+        /// Registered root directory path to remove.
+        dir: PathBuf,
+    },
+    /// List all registered library roots and the effective default directory.
+    Roots,
+    /// Incrementally scan registered roots (or a specific directory) into the asset library index.
+    Scan {
+        /// Optional directory to scan (scans all registered roots when omitted).
+        dir: Option<PathBuf>,
+        /// Skip offline visual scene tagging for ultra-fast metadata/path-tag indexing.
+        #[arg(long, default_value_t = false)]
+        fast: bool,
+    },
+    /// Search indexed assets by Chinese/English keywords, tags, orientation, duration, or Delogo memory.
+    Search {
+        /// Optional search text (matches filenames, root labels, auto tags, mood tags, notes, and range labels).
+        query: Option<String>,
+        /// Orientation filter (`landscape`, `portrait`, or `square`).
+        #[arg(long, value_name = "ORIENT")]
+        orientation: Option<String>,
+        /// Media kind filter (`video`, `image`, or `audio`).
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Exact case-insensitive tag filter.
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Minimum duration in seconds.
+        #[arg(long, value_name = "SEC")]
+        min_dur: Option<f64>,
+        /// Maximum duration in seconds.
+        #[arg(long, value_name = "SEC")]
+        max_dur: Option<f64>,
+        /// Return only assets that have remembered Delogo regions.
+        #[arg(long, default_value_t = false)]
+        has_delogo: bool,
+        /// Maximum number of results to return (default 50).
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        limit: usize,
+    },
+    /// Persist path-independent tags, notes, Delogo regions, and favorite clip ranges for a media file.
+    Remember {
+        /// Path to the media file whose `fast_content_hash` memory will be updated.
+        file: PathBuf,
+        /// Comma-separated mood/scene tags to merge (or replace with `--replace-tags`).
+        #[arg(long, value_name = "CSV")]
+        tags: Option<String>,
+        /// Replace existing mood tags instead of merging.
+        #[arg(long, default_value_t = false)]
+        replace_tags: bool,
+        /// Clear all remembered mood tags.
+        #[arg(long, default_value_t = false)]
+        clear_tags: bool,
+        /// Detailed visual/camera/mood notes (replaces existing notes).
+        #[arg(long, value_name = "TEXT")]
+        notes: Option<String>,
+        /// JSON array of Delogo region objects (`[{"x":0.8,"y":0.05,"w":0.15,"h":0.08,"mode":"edge_inpaint"}]`).
+        #[arg(long, value_name = "JSON")]
+        delogos: Option<String>,
+        /// Clear all remembered Delogo regions.
+        #[arg(long, default_value_t = false)]
+        clear_delogos: bool,
+        /// Favorite clip range in `START:END[:LABEL]` seconds format (repeatable).
+        #[arg(long = "range", value_name = "START:END[:LABEL]")]
+        ranges: Vec<String>,
+        /// Replace existing clip ranges instead of upserting.
+        #[arg(long, default_value_t = false)]
+        replace_ranges: bool,
+        /// Clear all remembered clip ranges.
+        #[arg(long, default_value_t = false)]
+        clear_ranges: bool,
+    },
 }
 
 #[derive(Debug, Parser)]
@@ -2095,19 +2198,365 @@ fn download_url_bytes(url: &str, bearer: Option<&str>) -> Result<Vec<u8>, String
     Ok(buf)
 }
 
+/// Resolves the default `downloads` directory inside `<effective_default_library_dir>/downloads`
+/// without creating an empty `asset_library.sqlite` database if none exists yet.
+pub fn resolve_default_search_download_dir() -> PathBuf {
+    effective_library_dir_readonly().join("downloads")
+}
+
+/// Best-effort fast indexing of files downloaded into the default library downloads directory.
+pub fn auto_index_downloaded_files(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Ok(store) = AssetLibraryStore::open_default() {
+        for path in paths {
+            let _ = store.index_single_file(path, true);
+        }
+    }
+}
+
+/// Parses a `START:END[:LABEL]` clip range argument for `colliecut library remember --range`.
+pub fn parse_cli_library_range(raw: &str) -> Result<LibraryClipRange, String> {
+    let mut parts = raw.trim().splitn(3, ':');
+    let start_str = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("invalid --range '{raw}': expected START:END[:LABEL]"))?;
+    let end_str = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("invalid --range '{raw}': expected START:END[:LABEL]"))?;
+    let label = parts.next().map(str::trim).unwrap_or("").to_string();
+
+    let start: f64 = start_str
+        .parse()
+        .map_err(|_| format!("invalid --range start timestamp '{start_str}' in '{raw}'"))?;
+    let end: f64 = end_str
+        .parse()
+        .map_err(|_| format!("invalid --range end timestamp '{end_str}' in '{raw}'"))?;
+
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+        return Err(format!(
+            "invalid --range '{raw}': expected finite 0 <= start < end"
+        ));
+    }
+
+    Ok(LibraryClipRange {
+        start,
+        end,
+        label,
+        mood: None,
+    })
+}
+
+/// Parses a `--delogos <JSON>` array of normalized Delogo region objects.
+pub fn parse_cli_library_delogos(raw: &str) -> Result<Vec<DelogoRegion>, String> {
+    let val: Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("invalid --delogos JSON: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "--delogos must be a JSON array of delogo region objects".to_string())?;
+
+    let mut regions = Vec::with_capacity(arr.len().min(4));
+    for (idx, item) in arr.iter().take(4).enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            format!("--delogos[{idx}] must be a JSON object")
+        })?;
+        let mut reg = DelogoRegion::default();
+        if let Some(v) = obj.get("x") {
+            let x = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("--delogos[{idx}].x must be a finite number"))?;
+            if !(0.0..1.0).contains(&x) {
+                return Err(format!(
+                    "--delogos[{idx}].x must be in [0.0, 1.0), got {x}"
+                ));
+            }
+            reg.x = (x as f32).clamp(0.0, 0.995);
+        }
+        if let Some(v) = obj.get("y") {
+            let y = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("--delogos[{idx}].y must be a finite number"))?;
+            if !(0.0..1.0).contains(&y) {
+                return Err(format!(
+                    "--delogos[{idx}].y must be in [0.0, 1.0), got {y}"
+                ));
+            }
+            reg.y = (y as f32).clamp(0.0, 0.995);
+        }
+        if let Some(v) = obj.get("w") {
+            let w = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("--delogos[{idx}].w must be a finite number"))?;
+            if !(w > 0.0 && w <= 1.0) {
+                return Err(format!(
+                    "--delogos[{idx}].w must be in (0.0, 1.0], got {w}"
+                ));
+            }
+            reg.w = (w as f32).clamp(0.004, 1.0);
+        }
+        if let Some(v) = obj.get("h") {
+            let h = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("--delogos[{idx}].h must be a finite number"))?;
+            if !(h > 0.0 && h <= 1.0) {
+                return Err(format!(
+                    "--delogos[{idx}].h must be in (0.0, 1.0], got {h}"
+                ));
+            }
+            reg.h = (h as f32).clamp(0.004, 1.0);
+        }
+        if let Some(v) = obj.get("feather") {
+            let feather = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("--delogos[{idx}].feather must be a finite number"))?;
+            if feather < 0.0 {
+                return Err(format!(
+                    "--delogos[{idx}].feather must be non-negative, got {feather}"
+                ));
+            }
+            reg.feather = (feather as f32).clamp(0.001, 0.08);
+        }
+        if let Some(v) = obj.get("mode") {
+            let m = v
+                .as_str()
+                .ok_or_else(|| format!("--delogos[{idx}].mode must be a string"))?;
+            reg.mode = DelogoMode::from_name(m);
+        }
+        regions.push(reg);
+    }
+    Ok(regions)
+}
+
+fn parse_csv_tags(raw: &str) -> Vec<String> {
+    raw.split([',', '，'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Executes a `colliecut library ...` CLI subcommand and returns a structured JSON report.
+pub fn run_library_command(action: &LibraryCommand) -> Result<Value, String> {
+    match action {
+        LibraryCommand::Config {
+            default_dir,
+            reset_default,
+        } => {
+            if *reset_default && default_dir.is_some() {
+                return Err("cannot pass both --default-dir and --reset-default".to_string());
+            }
+            let store = AssetLibraryStore::open_default()
+                .map_err(|e| format!("failed to open asset library: {e}"))?;
+            let report = if *reset_default {
+                store.reset_default_dir()
+            } else if let Some(dir) = default_dir {
+                store.set_default_dir(dir)
+            } else {
+                store.config_report()
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(json!(report))
+        }
+        LibraryCommand::Add { dir, label } => {
+            let store = AssetLibraryStore::open_default()
+                .map_err(|e| format!("failed to open asset library: {e}"))?;
+            let root = store
+                .add_root(dir.as_deref(), label.as_deref())
+                .map_err(|e| e.to_string())?;
+            Ok(json!(root))
+        }
+        LibraryCommand::Remove { dir } => {
+            let store = AssetLibraryStore::open_default()
+                .map_err(|e| format!("failed to open asset library: {e}"))?;
+            let removed = store.remove_root(dir).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "removed": removed,
+                "path": normalize_library_path(dir).to_string_lossy(),
+            }))
+        }
+        LibraryCommand::Roots => {
+            let store = AssetLibraryStore::open_default()
+                .map_err(|e| format!("failed to open asset library: {e}"))?;
+            let report = store.config_report().map_err(|e| e.to_string())?;
+            Ok(json!(report))
+        }
+        LibraryCommand::Scan { dir, fast } => {
+            let store = AssetLibraryStore::open_default()
+                .map_err(|e| format!("failed to open asset library: {e}"))?;
+            let report = store
+                .scan(dir.as_deref(), *fast)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(report))
+        }
+        LibraryCommand::Search {
+            query,
+            orientation,
+            kind,
+            tag,
+            min_dur,
+            max_dur,
+            has_delogo,
+            limit,
+        } => {
+            let norm_orientation = match orientation.as_deref() {
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "landscape" | "horizontal" | "16:9" => Some("landscape".to_string()),
+                    "portrait" | "vertical" | "9:16" => Some("portrait".to_string()),
+                    "square" | "1:1" => Some("square".to_string()),
+                    other => {
+                        return Err(format!(
+                            "unknown --orientation '{other}' (expected landscape, portrait, or square)"
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let norm_kind = match kind.as_deref() {
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "video" => Some("video".to_string()),
+                    "image" => Some("image".to_string()),
+                    "audio" => Some("audio".to_string()),
+                    other => {
+                        return Err(format!(
+                            "unknown --kind '{other}' (expected video, image, or audio)"
+                        ));
+                    }
+                },
+                None => None,
+            };
+            if let Some(d) = min_dur
+                && (!d.is_finite() || *d < 0.0)
+            {
+                return Err("--min-dur must be a finite non-negative number".to_string());
+            }
+            if let Some(d) = max_dur
+                && (!d.is_finite() || *d < 0.0)
+            {
+                return Err("--max-dur must be a finite non-negative number".to_string());
+            }
+            if let (Some(min_d), Some(max_d)) = (min_dur, max_dur)
+                && min_d > max_d
+            {
+                return Err("--max-dur must be >= --min-dur".to_string());
+            }
+
+            if !default_library_db_path().is_file() {
+                return Ok(json!({
+                    "count": 0,
+                    "items": [],
+                }));
+            }
+
+            let store = AssetLibraryStore::open_default()
+                .map_err(|e| format!("failed to open asset library: {e}"))?;
+            let items = store
+                .search(&LibrarySearchQuery {
+                    query: query.clone(),
+                    orientation: norm_orientation,
+                    kind: norm_kind,
+                    tag: tag.clone(),
+                    min_duration: *min_dur,
+                    max_duration: *max_dur,
+                    has_delogo: *has_delogo,
+                    include_missing: false,
+                    limit: *limit,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "count": items.len(),
+                "items": items,
+            }))
+        }
+        LibraryCommand::Remember {
+            file,
+            tags,
+            replace_tags,
+            clear_tags,
+            notes,
+            delogos,
+            clear_delogos,
+            ranges,
+            replace_ranges,
+            clear_ranges,
+        } => {
+            let parsed_tags = tags.as_deref().map(parse_csv_tags);
+            let parsed_delogos = delogos
+                .as_deref()
+                .map(parse_cli_library_delogos)
+                .transpose()?;
+            let parsed_ranges = if ranges.is_empty() {
+                None
+            } else {
+                Some(
+                    ranges
+                        .iter()
+                        .map(|r| parse_cli_library_range(r))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
+
+            let update = AssetMemoryUpdate {
+                tags: parsed_tags,
+                replace_tags: *replace_tags,
+                clear_tags: *clear_tags,
+                notes: notes.clone(),
+                delogos: parsed_delogos,
+                clear_delogos: *clear_delogos,
+                ranges: parsed_ranges,
+                replace_ranges: *replace_ranges,
+                clear_ranges: *clear_ranges,
+            };
+
+            let store = AssetLibraryStore::open_default()
+                .map_err(|e| format!("failed to open asset library: {e}"))?;
+            let mem = store
+                .remember_asset(file, &update)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "path": normalize_library_path(file).to_string_lossy(),
+                "content_hash": mem.content_hash,
+                "mood_tags": mem.mood_tags,
+                "notes": mem.notes,
+                "delogos": mem.delogos,
+                "ranges": mem.ranges,
+                "updated_at": mem.updated_at,
+            }))
+        }
+    }
+}
+
 /// Runs `colliecut --search-media <QUERY>` to retrieve free stock video clips, filter by
 /// orientation, and optionally emit a visual candidate contact sheet.
+///
+/// When `download_dir` is `None`, downloads fall back to `<effective_default_library_dir>/downloads`
+/// and newly downloaded clips are best-effort indexed into the global asset library.
 pub fn run_search_media(
     query: &str,
     provider: &str,
     orientation: &str,
     limit: usize,
-    download_dir: &Path,
+    download_dir: Option<&Path>,
     contact_sheet_out: Option<&Path>,
 ) -> Result<Value, String> {
     let limit = limit.clamp(1, 24);
-    std::fs::create_dir_all(download_dir)
-        .map_err(|e| format!("failed to create '{}': {e}", download_dir.display()))?;
+    let (effective_download_dir, using_default_library_dir) = match download_dir {
+        Some(dir) => (dir.to_path_buf(), false),
+        None => (resolve_default_search_download_dir(), true),
+    };
+    let ensure_dl_dir = || -> Result<(), String> {
+        std::fs::create_dir_all(&effective_download_dir)
+            .map_err(|e| format!("failed to create '{}': {e}", effective_download_dir.display()))
+    };
 
     let orient = orientation.trim().to_ascii_lowercase();
     let matches_orient = |w: u32, h: u32| -> bool {
@@ -2174,7 +2623,8 @@ pub fn run_search_media(
                     })
                     .max_by_key(|(w, _, _)| *w);
                 if let Some((_, _, dl_url)) = best {
-                    let dest = download_dir.join(format!("{prefix}_{vid}.mp4"));
+                    ensure_dl_dir()?;
+                    let dest = effective_download_dir.join(format!("{prefix}_{vid}.mp4"));
                     if let Ok(bytes) = download_url_bytes(dl_url, None)
                         && bytes.len() > 60_000
                         && std::fs::write(&dest, &bytes).is_ok()
@@ -2210,12 +2660,13 @@ pub fn run_search_media(
             if picked.len() >= limit {
                 break;
             }
-            let dest = download_dir.join(format!("{prefix}_{vid}.mp4"));
+            let dest = effective_download_dir.join(format!("{prefix}_{vid}.mp4"));
             let mut saved_url = None;
             for suffix in ["-720.mp4", "-1080.mp4", "-360.mp4"] {
                 let dl_url = format!("https://assets.mixkit.co/videos/{vid}/{vid}{suffix}");
                 if let Ok(bytes) = download_url_bytes(&dl_url, None)
                     && bytes.len() > 60_000
+                    && ensure_dl_dir().is_ok()
                     && std::fs::write(&dest, &bytes).is_ok()
                 {
                     saved_url = Some(dl_url);
@@ -2276,11 +2727,15 @@ pub fn run_search_media(
             .as_deref()
             .and_then(|k| std::env::var(k).ok())
             .unwrap_or_default();
+        ensure_dl_dir()?;
         let subst = |s: &str| -> String {
             s.replace("{{query}}", query)
                 .replace("{{orientation}}", &orient)
                 .replace("{{limit}}", &limit.to_string())
-                .replace("{{download_dir}}", &download_dir.display().to_string())
+                .replace(
+                    "{{download_dir}}",
+                    &effective_download_dir.display().to_string(),
+                )
                 .replace("{{plugin_dir}}", &plugin_dir)
                 .replace("{{api_key}}", &api_key)
         };
@@ -2353,6 +2808,12 @@ pub fn run_search_media(
         }
     }
 
+    if using_default_library_dir && !picked.is_empty() {
+        let downloaded_paths: Vec<PathBuf> =
+            picked.iter().map(|(_, path, ..)| path.clone()).collect();
+        auto_index_downloaded_files(&downloaded_paths);
+    }
+
     // Optional candidate contact sheet combining mid-frame of every downloaded clip
     let mut sheet_path_str: Option<String> = None;
     if let Some(sheet_out) = contact_sheet_out
@@ -2403,6 +2864,7 @@ pub fn run_search_media(
         "query": query,
         "provider": prov,
         "orientation": orient,
+        "download_dir": effective_download_dir.display().to_string(),
         "count": picked.len(),
         "contact_sheet": sheet_path_str,
         "clips": picked.iter().enumerate().map(|(i, (id, path, w, h, dur, url))| json!({
@@ -3201,6 +3663,493 @@ mod tests {
             std::fs::read_to_string(&asset_path)
                 .unwrap()
                 .contains("AFTER_CROSS_DIR")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct LibraryEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_db: Option<std::ffi::OsString>,
+        prev_dir: Option<std::ffi::OsString>,
+    }
+
+    impl LibraryEnvGuard {
+        fn set(db_path: Option<&Path>, lib_dir: Option<&Path>) -> Self {
+            let lock = crate::LIB_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_db = std::env::var_os(mcp_server::ENV_LIBRARY_DB);
+            let prev_dir = std::env::var_os(mcp_server::ENV_LIBRARY_DIR);
+            unsafe {
+                match db_path {
+                    Some(p) => std::env::set_var(mcp_server::ENV_LIBRARY_DB, p),
+                    None => std::env::remove_var(mcp_server::ENV_LIBRARY_DB),
+                }
+                match lib_dir {
+                    Some(p) => std::env::set_var(mcp_server::ENV_LIBRARY_DIR, p),
+                    None => std::env::remove_var(mcp_server::ENV_LIBRARY_DIR),
+                }
+            }
+            Self {
+                _lock: lock,
+                prev_db,
+                prev_dir,
+            }
+        }
+    }
+
+    impl Drop for LibraryEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev_db {
+                    Some(v) => std::env::set_var(mcp_server::ENV_LIBRARY_DB, v),
+                    None => std::env::remove_var(mcp_server::ENV_LIBRARY_DB),
+                }
+                match &self.prev_dir {
+                    Some(v) => std::env::set_var(mcp_server::ENV_LIBRARY_DIR, v),
+                    None => std::env::remove_var(mcp_server::ENV_LIBRARY_DIR),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cli_parses_all_library_subcommands() {
+        let cfg = Cli::try_parse_from([
+            "colliecut",
+            "library",
+            "config",
+            "--default-dir",
+            "/tmp/my_zen_lib",
+        ])
+        .expect("parse library config --default-dir");
+        match cfg.command {
+            Some(CliCommand::Library {
+                action:
+                    LibraryCommand::Config {
+                        default_dir,
+                        reset_default,
+                    },
+            }) => {
+                assert_eq!(default_dir, Some(PathBuf::from("/tmp/my_zen_lib")));
+                assert!(!reset_default);
+            }
+            other => panic!("expected Library Config, got {other:?}"),
+        }
+
+        let cfg_reset = Cli::try_parse_from(["colliecut", "library", "config", "--reset-default"])
+            .expect("parse library config --reset-default");
+        match cfg_reset.command {
+            Some(CliCommand::Library {
+                action:
+                    LibraryCommand::Config {
+                        default_dir,
+                        reset_default,
+                    },
+            }) => {
+                assert!(default_dir.is_none());
+                assert!(reset_default);
+            }
+            other => panic!("expected Library Config reset, got {other:?}"),
+        }
+
+        let add = Cli::try_parse_from([
+            "colliecut",
+            "library",
+            "add",
+            "/tmp/zen_clips",
+            "--label",
+            "禅意素材",
+        ])
+        .expect("parse library add");
+        match add.command {
+            Some(CliCommand::Library {
+                action: LibraryCommand::Add { dir, label },
+            }) => {
+                assert_eq!(dir, Some(PathBuf::from("/tmp/zen_clips")));
+                assert_eq!(label.as_deref(), Some("禅意素材"));
+            }
+            other => panic!("expected Library Add, got {other:?}"),
+        }
+
+        let remove = Cli::try_parse_from(["colliecut", "library", "remove", "/tmp/zen_clips"])
+            .expect("parse library remove");
+        match remove.command {
+            Some(CliCommand::Library {
+                action: LibraryCommand::Remove { dir },
+            }) => {
+                assert_eq!(dir, PathBuf::from("/tmp/zen_clips"));
+            }
+            other => panic!("expected Library Remove, got {other:?}"),
+        }
+
+        let roots = Cli::try_parse_from(["colliecut", "library", "roots"])
+            .expect("parse library roots");
+        assert!(matches!(
+            roots.command,
+            Some(CliCommand::Library {
+                action: LibraryCommand::Roots
+            })
+        ));
+
+        let scan = Cli::try_parse_from(["colliecut", "library", "scan", "--fast"])
+            .expect("parse library scan --fast");
+        match scan.command {
+            Some(CliCommand::Library {
+                action: LibraryCommand::Scan { dir, fast },
+            }) => {
+                assert!(dir.is_none());
+                assert!(fast);
+            }
+            other => panic!("expected Library Scan, got {other:?}"),
+        }
+
+        let search = Cli::try_parse_from([
+            "colliecut",
+            "library",
+            "search",
+            "禅意",
+            "--orientation",
+            "landscape",
+            "--has-delogo",
+            "--limit",
+            "12",
+        ])
+        .expect("parse library search");
+        match search.command {
+            Some(CliCommand::Library {
+                action:
+                    LibraryCommand::Search {
+                        query,
+                        orientation,
+                        kind,
+                        tag,
+                        min_dur,
+                        max_dur,
+                        has_delogo,
+                        limit,
+                    },
+            }) => {
+                assert_eq!(query.as_deref(), Some("禅意"));
+                assert_eq!(orientation.as_deref(), Some("landscape"));
+                assert!(kind.is_none());
+                assert!(tag.is_none());
+                assert!(min_dur.is_none());
+                assert!(max_dur.is_none());
+                assert!(has_delogo);
+                assert_eq!(limit, 12);
+            }
+            other => panic!("expected Library Search, got {other:?}"),
+        }
+
+        let remember = Cli::try_parse_from([
+            "colliecut",
+            "library",
+            "remember",
+            "clip.mp4",
+            "--tags",
+            "禅意,竹林",
+            "--range",
+            "16.0:24.0:高潮",
+            "--delogos",
+            r#"[{"x":0.8,"y":0.05,"w":0.15,"h":0.08}]"#,
+        ])
+        .expect("parse library remember");
+        match remember.command {
+            Some(CliCommand::Library {
+                action:
+                    LibraryCommand::Remember {
+                        file,
+                        tags,
+                        replace_tags,
+                        clear_tags,
+                        notes,
+                        delogos,
+                        clear_delogos,
+                        ranges,
+                        replace_ranges,
+                        clear_ranges,
+                    },
+            }) => {
+                assert_eq!(file, PathBuf::from("clip.mp4"));
+                assert_eq!(tags.as_deref(), Some("禅意,竹林"));
+                assert!(!replace_tags);
+                assert!(!clear_tags);
+                assert!(notes.is_none());
+                assert!(delogos.is_some());
+                assert!(!clear_delogos);
+                assert_eq!(ranges, vec!["16.0:24.0:高潮".to_string()]);
+                assert!(!replace_ranges);
+                assert!(!clear_ranges);
+            }
+            other => panic!("expected Library Remember, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_cli_library_range_and_delogos_validates_inputs() {
+        let r1 = parse_cli_library_range("16.0:24.0:高潮").expect("valid range with label");
+        assert!((r1.start - 16.0).abs() < 1e-9);
+        assert!((r1.end - 24.0).abs() < 1e-9);
+        assert_eq!(r1.label, "高潮");
+
+        let r2 = parse_cli_library_range("16.0:24.0").expect("valid range without label");
+        assert!((r2.start - 16.0).abs() < 1e-9);
+        assert!((r2.end - 24.0).abs() < 1e-9);
+        assert_eq!(r2.label, "");
+
+        assert!(parse_cli_library_range("24.0:16.0:bad").is_err());
+        assert!(parse_cli_library_range("16.0:16.0").is_err());
+        assert!(parse_cli_library_range("-1.0:5.0").is_err());
+        assert!(parse_cli_library_range("16.0").is_err());
+
+        let delogos = parse_cli_library_delogos(
+            r#"[{"x":0.78,"y":0.04,"w":0.18,"h":0.08,"mode":"soft_blur"}]"#,
+        )
+        .expect("valid delogos JSON");
+        assert_eq!(delogos.len(), 1);
+        assert_eq!(delogos[0].mode, project_model::DelogoMode::SoftBlur);
+
+        assert!(parse_cli_library_delogos("not json").is_err());
+        assert!(parse_cli_library_delogos(r#"{"x":0.1}"#).is_err());
+        assert!(parse_cli_library_delogos(r#"[{"x":0.1,"y":0.1,"w":0.0,"h":0.1}]"#).is_err());
+        assert!(parse_cli_library_delogos(r#"[{"x":-0.1,"y":0.1,"w":0.1,"h":0.1}]"#).is_err());
+    }
+
+    #[test]
+    fn run_library_cli_end_to_end_with_temp_db() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "colliecut_library_cli_e2e_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let db_path = base.join("asset_library.sqlite");
+        let default_dir = base.join("lib_default");
+        let custom_dir = base.join("lib_custom");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+
+        let _env = LibraryEnvGuard::set(Some(&db_path), Some(&default_dir));
+
+        let clip_path = custom_dir.join("01_zen_bamboo.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#224433:s=320x180:r=15:d=1.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip_path)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(status.success(), "ffmpeg failed");
+
+        // 1. config --default-dir (with env unset so custom dir becomes effective)
+        drop(_env);
+        let _env_no_dir = LibraryEnvGuard::set(Some(&db_path), None);
+        let cfg_rep = run_library_command(&LibraryCommand::Config {
+            default_dir: Some(custom_dir.clone()),
+            reset_default: false,
+        })
+        .expect("library config --default-dir");
+        assert_eq!(cfg_rep["source"], "custom");
+        assert_eq!(
+            PathBuf::from(cfg_rep["default_dir"].as_str().unwrap()),
+            mcp_server::normalize_library_path(&custom_dir)
+        );
+
+        // 2. scan --fast (scans registered custom_dir root)
+        let scan_rep = run_library_command(&LibraryCommand::Scan {
+            dir: None,
+            fast: true,
+        })
+        .expect("library scan --fast");
+        assert_eq!(scan_rep["roots_scanned"], 1);
+        assert_eq!(scan_rep["scanned_files"], 1);
+        assert_eq!(scan_rep["indexed_new_or_updated"], 1);
+
+        // 3. remember tags + delogos + range + notes
+        let rem_rep = run_library_command(&LibraryCommand::Remember {
+            file: clip_path.clone(),
+            tags: Some("禅意,竹林".to_string()),
+            replace_tags: false,
+            clear_tags: false,
+            notes: Some("幽静竹林慢镜".to_string()),
+            delogos: Some(r#"[{"x":0.8,"y":0.05,"w":0.15,"h":0.08}]"#.to_string()),
+            clear_delogos: false,
+            ranges: vec!["0.2:0.8:高潮".to_string()],
+            replace_ranges: false,
+            clear_ranges: false,
+        })
+        .expect("library remember");
+        assert_eq!(rem_rep["mood_tags"], json!(["禅意", "竹林"]));
+        assert_eq!(rem_rep["delogos"].as_array().unwrap().len(), 1);
+        assert_eq!(rem_rep["ranges"].as_array().unwrap().len(), 1);
+
+        // 4. search by CJK tag + orientation + has_delogo
+        let search_rep = run_library_command(&LibraryCommand::Search {
+            query: Some("禅意".to_string()),
+            orientation: Some("landscape".to_string()),
+            kind: Some("video".to_string()),
+            tag: None,
+            min_dur: None,
+            max_dur: None,
+            has_delogo: true,
+            limit: 10,
+        })
+        .expect("library search");
+        assert_eq!(search_rep["count"], 1);
+        let item = &search_rep["items"][0];
+        assert_eq!(item["name"], "01_zen_bamboo.mp4");
+        assert_eq!(item["orientation"], "landscape");
+        assert_eq!(item["delogos"].as_array().unwrap().len(), 1);
+
+        // 5. search-media download dir resolution (without creating empty DB) & auto-index helper
+        let dl_dir = resolve_default_search_download_dir();
+        assert_eq!(dl_dir, mcp_server::normalize_library_path(&custom_dir).join("downloads"));
+
+        let dl_clip = dl_dir.join("downloaded_rain.mp4");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::copy(&clip_path, &dl_clip).unwrap();
+        auto_index_downloaded_files(std::slice::from_ref(&dl_clip));
+        let dl_search = run_library_command(&LibraryCommand::Search {
+            query: Some("downloaded_rain".to_string()),
+            orientation: None,
+            kind: None,
+            tag: None,
+            min_dur: None,
+            max_dur: None,
+            has_delogo: false,
+            limit: 10,
+        })
+        .expect("library search after download auto-index");
+        assert_eq!(dl_search["count"], 1);
+
+        // 6. add, roots, remove, and config --reset-default
+        let extra_dir = base.join("extra_root");
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        let added = run_library_command(&LibraryCommand::Add {
+            dir: Some(extra_dir.clone()),
+            label: Some("怪诞素材".to_string()),
+        })
+        .expect("library add");
+        assert_eq!(added["label"], "怪诞素材");
+
+        let roots_rep = run_library_command(&LibraryCommand::Roots).expect("library roots");
+        assert_eq!(roots_rep["roots"].as_array().unwrap().len(), 2);
+
+        let rem_root = run_library_command(&LibraryCommand::Remove {
+            dir: extra_dir.clone(),
+        })
+        .expect("library remove");
+        assert_eq!(rem_root["removed"], true);
+
+        let reset_rep = run_library_command(&LibraryCommand::Config {
+            default_dir: None,
+            reset_default: true,
+        })
+        .expect("library config --reset-default");
+        assert_eq!(reset_rep["source"], "os_default");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_media_download_dir_resolution_avoids_creating_empty_db_and_validates_search_args() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "colliecut_library_cli_nodb_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let db_path = base.join("missing_db").join("asset_library.sqlite");
+        let env_dir = base.join("env_library");
+
+        let _env = LibraryEnvGuard::set(Some(&db_path), Some(&env_dir));
+
+        let dl_dir = resolve_default_search_download_dir();
+        assert_eq!(
+            dl_dir,
+            mcp_server::normalize_library_path(&env_dir).join("downloads")
+        );
+        assert!(
+            !db_path.exists(),
+            "resolving default download dir must not create an empty SQLite DB"
+        );
+
+        let empty_search = run_library_command(&LibraryCommand::Search {
+            query: Some("禅意".to_string()),
+            orientation: None,
+            kind: None,
+            tag: None,
+            min_dur: None,
+            max_dur: None,
+            has_delogo: false,
+            limit: 10,
+        })
+        .expect("search without DB should return 0 items");
+        assert_eq!(empty_search["count"], 0);
+        assert!(!db_path.exists(), "search on missing DB must not create DB");
+
+        // Validation errors
+        assert!(
+            run_library_command(&LibraryCommand::Config {
+                default_dir: Some(env_dir.clone()),
+                reset_default: true,
+            })
+            .is_err()
+        );
+        assert!(
+            run_library_command(&LibraryCommand::Search {
+                query: None,
+                orientation: Some("diagonal".to_string()),
+                kind: None,
+                tag: None,
+                min_dur: None,
+                max_dur: None,
+                has_delogo: false,
+                limit: 10,
+            })
+            .is_err()
+        );
+        assert!(
+            run_library_command(&LibraryCommand::Search {
+                query: None,
+                orientation: None,
+                kind: Some("pdf".to_string()),
+                tag: None,
+                min_dur: None,
+                max_dur: None,
+                has_delogo: false,
+                limit: 10,
+            })
+            .is_err()
+        );
+        assert!(
+            run_library_command(&LibraryCommand::Search {
+                query: None,
+                orientation: None,
+                kind: None,
+                tag: None,
+                min_dur: Some(10.0),
+                max_dur: Some(5.0),
+                has_delogo: false,
+                limit: 10,
+            })
+            .is_err()
         );
 
         let _ = std::fs::remove_dir_all(&base);

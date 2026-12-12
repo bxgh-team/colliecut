@@ -1,6 +1,6 @@
 ---
 name: colliecut-video-editor
-description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, or producing promo/story/social videos using CollieCut (declarative storyboard.json, native SVG brand_frame/story_card templates, CLI surgical patch & smart-render, or 68 MCP tools), from raw footage and creative brief to verified final render.
+description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, searching/remembering footage in the Global Asset Library, or producing promo/story/social videos using CollieCut (declarative storyboard.json, native SVG brand_frame/story_card templates, CLI surgical patch & smart-render, or 73 MCP tools), from raw footage and creative brief to verified final render.
 ---
 
 # CollieCut AI-Native Video Editing Workflow
@@ -16,7 +16,7 @@ Think and work like a senior commercial film editor wielding a programmable Rust
 
 - Turning raw clips, photos, or screen recordings into a promo, documentary, tutorial, vlog, or social reel in CollieCut.
 - Re-cutting, dubbing (TTS voiceover), removing watermarks (GPU Delogo), or reframing (16:9 / 9:16 / 1:1 / 4:5) an existing `.ccut.json` project.
-- Driving CollieCut headlessly via CLI (`colliecut --build`, `--smart-render`, `--inspect-at`, `--patch`, `--preview-range`, `--gui-mode review|live`, `--contact-sheet`, `templates`, `render-template`, `--doctor`) or live via its 68 MCP tools (`colliecut --mcp`).
+- Driving CollieCut headlessly via CLI (`colliecut --build`, `--smart-render`, `--inspect-at`, `--patch`, `--preview-range`, `--gui-mode review|live`, `--contact-sheet`, `library`, `templates`, `render-template`, `--doctor`) or live via its 73 MCP tools (`colliecut --mcp`).
 
 For specialized formats, also check sibling skills:
 - `colliecut-product-promo` — SaaS/app launch trailers & feature showcases.
@@ -41,7 +41,24 @@ Never pick timestamps or Delogo boxes from filenames alone.
    - Best hero timestamp windows (`source_start` / duration) and camera motion.
    - **Exact normalized `[x, y, w, h]` Delogo coordinates** directly off the `.2/.4/.6/.8` amber grid & `.5` cyan centerlines (e.g., top-right corner logo = `x: 0.80, y: 0.02, w: 0.19, h: 0.10`).
    - Burned-in bottom subtitles (note whether to overscan crop with `scale: 1.18..1.35, y: 0.04`).
-   - Record notes via `note_media` when working in an MCP session.
+   - Record notes via `note_media` when working in an MCP session, or persist cross-project mood tags, Delogo coordinates, and favorite clip ranges via `colliecut library remember` / MCP `library_remember`.
+4. **Global Asset Library & Path-Independent Memory (Zero-Copy Cross-Project Reuse):**
+   - CollieCut maintains a zero-copy local SQLite FTS5 asset library (`asset_library.sqlite`) with a customizable cross-platform default directory (macOS `~/Movies/CollieCut/Library`, Windows `%USERPROFILE%\Videos\CollieCut\Library`, Linux `$XDG_VIDEOS_DIR/CollieCut/Library` or `~/Videos/CollieCut/Library`, overridable via `COLLIECUT_LIBRARY_DIR`, `colliecut library config --default-dir <DIR>`, MCP `library_config`, or the GUI Media Bin `Library` tab).
+   - **CLI workflow:**
+     ```bash
+     colliecut library config [--default-dir <DIR>] [--reset-default]
+     colliecut library add [<DIR>] [--label "禅意素材库"]
+     colliecut library scan [<DIR>] [--fast]
+     colliecut library search "竹林" --orientation landscape --has-delogo --limit 20
+     colliecut library remember <FILE> --tags "禅意,微距" --notes "竹叶水滴" \
+       --delogos '[{"x":0.80,"y":0.02,"w":0.19,"h":0.10,"mode":"edge_inpaint"}]' \
+       --range 2.0:7.5:水滴落下
+     ```
+   - **MCP workflow (5 dedicated tools):** `library_config`, `library_add_root`, `library_scan`, `library_search`, and `library_remember`. Unspecified download directories (`colliecut --search-media`, MCP `download_media`, GUI URL download) default to `<effective_default_library_dir>/downloads` and auto-index on save.
+   - **Automatic Delogo Inheritance & `library://` Shot Paths:**
+     - `storyboard.json` `shots[].path` accepts `"library://<filename-or-query>"` for zero-copy direct referencing without duplicating files into each project's `media/`.
+     - Memory is keyed by `fast_content_hash` (file length + first/last 64 KiB), so moving, renaming, or copying a clip still hits its saved `delogos[]`, `ranges[]`, and `mood_tags`.
+     - Whenever a shot omits explicit `delogo`/`delogos`, `storyboard.json` (`inherit_delogo: true` by default — set `"inherit_delogo": false` per shot to opt out), MCP `add_clip` (`inherit_delogo: true` by default), and GUI timeline insertion (`append` / drag-and-drop) all automatically inherit remembered `delogos[]` in 1 atomic Undo step.
 
 ## Phase 2: Interactive Decision Gates (Ask Before Deciding)
 
@@ -63,7 +80,8 @@ Instead of issuing 40+ error-prone imperative timeline tool calls, author a sing
 
 - **`cover` & `--cover` (Automatic Video Homepage Poster, `v0.5.1`)** — every `--build --render output.mp4` automatically emits `<output>.cover.jpg` (inheriting the exact GPU 3D LUT, grain, vignette, letterbox, and clean title/subtitle without competing lyrics). Customize via `"cover": { "at": 74.0, "title": "...", "subtitle": "...", "font": "Songti SC" }` or render standalone via `--cover cover.jpg`.
 - **`subtitles` & `title_cards` (MV / Documentary Native Typography)** — load independent timed `.srt` or `.lrc` lyrics/subtitles (`"subtitles": { "path": "./lyrics.srt", "font": "Songti SC", "color": "#EFE0B8", "y": 0.91 }`) and cross-beat `"title_cards": [{ "start": 1.0, "end": 7.2, "text": "...", "subtitle": "...", "font": "Songti SC" }]` directly above optional global `"letterbox": "2.35:1"`, `"fade_in"`, `"fade_out"`, `"vignette"`, and `"film_grain"` — zero external Swift/Pillow scripts needed.
-- **`--align-lyrics` & `--search-media`** — use `colliecut --align-lyrics song.m4a --lyrics lyrics.txt --lang zh --out lyrics.srt` (powered by local WhisperKit/whisper.cpp + global character DP) to auto-time unaligned lyrics, and `colliecut --search-media "beijing night" --orientation landscape --limit 6 --download-dir ./clips --out candidates.jpg` to retrieve stock clips + a visual candidate contact sheet in one command.
+- **`--align-lyrics` & `--search-media`** — use `colliecut --align-lyrics song.m4a --lyrics lyrics.txt --lang zh --out lyrics.srt` (powered by local WhisperKit/whisper.cpp + global character DP) to auto-time unaligned lyrics, and `colliecut --search-media "beijing night" --orientation landscape --limit 6 --out candidates.jpg` (downloads default to `<effective_default_library_dir>/downloads` and auto-index into the Global Asset Library unless `--download-dir` is passed) to retrieve stock clips + a visual candidate contact sheet in one command.
+- **`library://` & `inherit_delogo` (Global Asset Library Integration)** — reference indexed footage directly via `"path": "library://05_竹叶水滴微距慢镜.mp4"` (zero-copy) and automatically inherit remembered `delogos[]` from `asset_memory` by content hash (set `"inherit_delogo": false` on a shot to disable).
 - **`fit_mode` & `blur_radius` (GPU-Native Vertical Framing, `v0.4.0`)** — when placing 16:9 or 4:3 footage with important lyrics/subtitles/full-frame composition onto a `9:16` vertical canvas, set `"fit_mode": "contain_blurred_bg"` on the shot instead of cropping or writing external Python/FFmpeg letterboxing scripts. The WGSL shader renders a 17-tap radial Gaussian bokeh background + 100% uncropped foreground in one GPU pass.
 - **Content-Addressed TTS Cache (`v0.4.0`)** — `--build` automatically caches synthesized voiceover WAV + transcript JSON by 128-bit FNV-1a hash (`tts_cache_hits` / `tts_cache_misses`), so tweaking one beat never re-synthesizes unchanged lines.
 - **`delogos: [...]`** — erase up to **4 simultaneous watermarks/logos per shot** in one WGSL GPU pass (e.g. top-left AI tag + top-right platform watermark).

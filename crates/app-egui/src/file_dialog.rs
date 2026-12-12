@@ -699,6 +699,99 @@ pub fn open_folder_in_os(dir: &Path) {
     }
 }
 
+/// Opens a native folder picker starting in `initial_dir` (when provided and existing).
+pub fn pick_folder_in(initial_dir: Option<&Path>, title: &str) -> Option<PathBuf> {
+    let dialog_title = if title.trim().is_empty() {
+        "Select Folder"
+    } else {
+        title.trim()
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+            let dir_str = dir.to_string_lossy().into_owned();
+            let script = r#"
+set promptText to system attribute "COLLIECUT_DIALOG_TITLE"
+set defLoc to POSIX file (system attribute "COLLIECUT_DEFAULT_DIR")
+return POSIX path of (choose folder with prompt promptText default location defLoc)
+"#;
+            run_dialog_command_with_env(
+                "osascript",
+                &["-e", script],
+                &[
+                    ("COLLIECUT_DIALOG_TITLE", dialog_title),
+                    ("COLLIECUT_DEFAULT_DIR", dir_str.as_str()),
+                ],
+            )
+            .map(PathBuf::from)
+        } else {
+            let script = r#"
+set promptText to system attribute "COLLIECUT_DIALOG_TITLE"
+return POSIX path of (choose folder with prompt promptText)
+"#;
+            run_dialog_command_with_env(
+                "osascript",
+                &["-e", script],
+                &[("COLLIECUT_DIALOG_TITLE", dialog_title)],
+            )
+            .map(PathBuf::from)
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let init_dir = initial_dir
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ps = wrap_windows_ps_utf8(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = $env:COLLIECUT_DIALOG_TITLE
+if ($env:COLLIECUT_DEFAULT_DIR) { $d.SelectedPath = $env:COLLIECUT_DEFAULT_DIR }
+$d.ShowNewFolderButton = $true
+if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
+"#,
+        );
+        run_dialog_command_with_env(
+            "powershell",
+            &["-NoProfile", "-STA", "-Command", &ps],
+            &[
+                ("COLLIECUT_DIALOG_TITLE", dialog_title),
+                ("COLLIECUT_DEFAULT_DIR", init_dir.as_str()),
+            ],
+        )
+        .map(PathBuf::from)
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let mut zenity_args = vec![
+            "--file-selection".to_string(),
+            "--directory".to_string(),
+            format!("--title={dialog_title}"),
+        ];
+        if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+            zenity_args.push(format!("--filename={}/", dir.to_string_lossy()));
+        }
+        let zenity_refs: Vec<&str> = zenity_args.iter().map(String::as_str).collect();
+        if let Some(stdout) = run_dialog_command("zenity", &zenity_refs) {
+            return Some(PathBuf::from(stdout));
+        }
+        let kdir = initial_dir
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".to_string());
+        run_dialog_command(
+            "kdialog",
+            &["--getexistingdirectory", &kdir, "--title", dialog_title],
+        )
+        .map(PathBuf::from)
+    }
+}
+
 /// Opens a native save-file dialog for choosing an export destination with extension `ext`.
 pub fn pick_export_path(default_name: &str, ext: &str) -> Option<PathBuf> {
     pick_export_path_in(default_name, ext, None)

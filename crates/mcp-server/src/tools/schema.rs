@@ -148,7 +148,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "track": { "type": "string", "description": "Track label such as V1, V2, A1, A2 (defaults to first unlocked compatible track)." },
                     "start": { "type": "number", "description": "Timeline start in seconds (defaults to end of target track)." },
                     "source_start": { "type": "number", "description": "Source start offset in seconds (default 0)." },
-                    "duration": { "type": "number", "description": "Clip duration in seconds (defaults to remaining asset duration, or 5s for images)." }
+                    "duration": { "type": "number", "description": "Clip duration in seconds (defaults to remaining asset duration, or 5s for images)." },
+                    "inherit_delogo": { "type": "boolean", "description": "Automatically inherit remembered GPU delogo regions from the global asset library for video/image clips (default true)." }
                 }),
                 &["asset_id"],
             ),
@@ -575,12 +576,13 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "download_media",
             title: "Download media from URL",
-            description: "Downloads a remote media file (HTTP/HTTPS or file://) into the local cache and imports it into the project library with automatic local SceneTags.",
+            description: "Downloads a remote media file (HTTP/HTTPS or file://) into output_dir (or <effective_default_library_dir>/downloads by default), best-effort indexes it into the global asset library, and imports it into the active project.",
             input_schema: schema_obj(
                 json!({
                     "url": { "type": "string", "description": "HTTP/HTTPS URL or file:// URI to download." },
                     "filename": { "type": "string", "description": "Optional filename override (e.g. \"bgm.mp3\")." },
-                    "folder": { "type": "string", "description": "Optional Media Library folder name to assign the asset into." }
+                    "folder": { "type": "string", "description": "Optional Media Library folder name to assign the asset into." },
+                    "output_dir": { "type": "string", "description": "Optional destination directory for HTTP/HTTPS downloads (defaults to <effective_default_library_dir>/downloads)." }
                 }),
                 &["url"],
             ),
@@ -1093,6 +1095,119 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "params": { "type": "object", "description": "Optional partial parameter map merged into existing clip.svg_template.params (pass null for a key to clear it)." }
                 }),
                 &["clip_id"],
+            ),
+            read_only: false,
+        },
+        // ---- Global Asset Library & Asset Memory Tools ----
+        ToolDefinition {
+            name: "library_config",
+            title: "Configure global asset library default directory",
+            description: "Inspects or updates the cross-platform default global asset library directory (persisted custom path, COLLIECUT_LIBRARY_DIR env override, or OS default) and returns registered library roots.",
+            input_schema: schema_obj(
+                json!({
+                    "default_dir": { "type": "string", "description": "Optional custom default library directory path to persist and auto-register as a root." },
+                    "reset_default": { "type": "boolean", "description": "Clear any persisted custom default directory so resolution falls back to OS default (or COLLIECUT_LIBRARY_DIR env)." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "library_add_root",
+            title: "Register global asset library root directory",
+            description: "Registers a local directory as a zero-copy global asset library root (defaults to the current effective default library directory when path is omitted).",
+            input_schema: schema_obj(
+                json!({
+                    "path": { "type": "string", "description": "Optional local directory path to register (defaults to effective default library dir)." },
+                    "label": { "type": "string", "description": "Optional human-readable library label (defaults to directory name)." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "library_scan",
+            title: "Scan global asset library directories",
+            description: "Incrementally scans registered global asset library roots (or a specific directory, auto-registering it if needed) to index media metadata, path/scene tags, and fast content hashes without copying files.",
+            input_schema: schema_obj(
+                json!({
+                    "path": { "type": "string", "description": "Optional directory path to scan (scans all registered roots when omitted; auto-registers effective default dir if none exist)." },
+                    "fast": { "type": "boolean", "description": "Skip offline visual scene tagging for ultra-fast metadata-only indexing (default false)." }
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDefinition {
+            name: "library_search",
+            title: "Search global mood & asset library",
+            description: "Searches the global SQLite asset library by CJK/English text query, mood/auto tag, orientation, media kind, duration bounds, or remembered delogo presence, returning local paths, metadata, tags, notes, delogos, and favorite subclip ranges.",
+            input_schema: schema_obj(
+                json!({
+                    "query": { "type": "string", "description": "Free-text or CJK query matching filename, library label, tags, notes, and range labels." },
+                    "orientation": { "type": "string", "enum": ["landscape", "portrait", "square"], "description": "Filter by frame orientation." },
+                    "kind": { "type": "string", "enum": ["video", "image", "audio"], "description": "Filter by media kind." },
+                    "tag": { "type": "string", "description": "Filter by exact auto or mood tag (case-insensitive)." },
+                    "min_duration": { "type": "number", "description": "Minimum duration in seconds." },
+                    "max_duration": { "type": "number", "description": "Maximum duration in seconds." },
+                    "has_delogo": { "type": "boolean", "description": "Only return assets with at least one remembered GPU delogo region (default false)." },
+                    "limit": { "type": "integer", "description": "Maximum number of results to return (default 50, max 500)." }
+                }),
+                &[],
+            ),
+            read_only: true,
+        },
+        ToolDefinition {
+            name: "library_remember",
+            title: "Remember asset mood tags, delogos, notes & ranges",
+            description: "Persists path-independent memory (mood tags, notes, up to 4 GPU delogo regions, and favorite subclip ranges) keyed by fast content hash so it travels with the media file across projects and renames.",
+            input_schema: schema_obj(
+                json!({
+                    "path": { "type": "string", "description": "Local path to the media file." },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Mood/imagery tags to merge (case-insensitive dedup) or replace when replace_tags=true."
+                    },
+                    "replace_tags": { "type": "boolean", "description": "Replace existing mood tags instead of merging (default false)." },
+                    "clear_tags": { "type": "boolean", "description": "Clear all remembered mood tags (default false)." },
+                    "notes": { "type": "string", "description": "Visual/camera/mood notes for this asset (pass empty string to clear)." },
+                    "delogos": {
+                        "type": "array",
+                        "maxItems": 4,
+                        "description": "Up to 4 normalized UV [0..1] GPU delogo regions replacing stored delogos.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "number", "description": "Left edge in [0..1]." },
+                                "y": { "type": "number", "description": "Top edge in [0..1]." },
+                                "w": { "type": "number", "description": "Width in (0..1]." },
+                                "h": { "type": "number", "description": "Height in (0..1]." },
+                                "feather": { "type": "number", "description": "Edge feather in [0.001..0.08] (default 0.012)." },
+                                "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." }
+                            },
+                            "required": ["x", "y", "w", "h"]
+                        }
+                    },
+                    "clear_delogos": { "type": "boolean", "description": "Clear all remembered delogo regions (default false)." },
+                    "ranges": {
+                        "type": "array",
+                        "description": "Favorite subclip ranges to upsert (or replace when replace_ranges=true).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "start": { "type": "number", "description": "Range start in seconds (>= 0)." },
+                                "end": { "type": "number", "description": "Range end in seconds (> start)." },
+                                "label": { "type": "string", "description": "Short description of this subclip moment." },
+                                "mood": { "type": "string", "description": "Optional mood label for this range." }
+                            },
+                            "required": ["start", "end", "label"]
+                        }
+                    },
+                    "replace_ranges": { "type": "boolean", "description": "Replace existing favorite ranges instead of upserting (default false)." },
+                    "clear_ranges": { "type": "boolean", "description": "Clear all remembered favorite ranges (default false)." }
+                }),
+                &["path"],
             ),
             read_only: false,
         },

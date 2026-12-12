@@ -17,6 +17,7 @@ pub(super) fn tool_add_clip(
     let req_duration_us = opt_f64(args, "duration")?
         .map(|s| secs_to_us("duration", s))
         .transpose()?;
+    let inherit_delogo = opt_bool(args, "inherit_delogo")?.unwrap_or(true);
 
     if let Some(d) = req_duration_us
         && d <= 0
@@ -100,6 +101,24 @@ pub(super) fn tool_add_clip(
             }
         };
 
+        let inherited_delogos: Vec<DelogoRegion> = if inherit_delogo
+            && matches!(asset.kind, MediaKind::Video | MediaKind::Image)
+            && default_library_db_path().is_file()
+        {
+            AssetLibraryStore::open_default()
+                .ok()
+                .and_then(|store| {
+                    store
+                        .lookup_memory_by_path(Path::new(&asset.path))
+                        .ok()
+                        .flatten()
+                })
+                .map(|mem| mem.delogos)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let mut inserted: Vec<ClipId> = Vec::with_capacity(2);
         match asset.kind {
             MediaKind::Video => {
@@ -111,6 +130,12 @@ pub(super) fn tool_add_clip(
                     duration_us,
                 );
                 vclip.source_start_us = source_start_us;
+                if !inherited_delogos.is_empty() {
+                    vclip
+                        .effects
+                        .get_or_insert_with(ClipEffects::default)
+                        .set_delogos(&inherited_delogos);
+                }
                 let vid = vclip.id.clone();
 
                 if asset.has_audio {
@@ -142,13 +167,18 @@ pub(super) fn tool_add_clip(
                 project.resolve_overlaps(&keeping);
             }
             MediaKind::Image => {
-                let clip = Clip::new(
+                let mut clip = Clip::new(
                     target_track.clone(),
                     ClipKind::Image,
                     Some(asset.id.clone()),
                     start_us,
                     duration_us,
                 );
+                if !inherited_delogos.is_empty() {
+                    clip.effects
+                        .get_or_insert_with(ClipEffects::default)
+                        .set_delogos(&inherited_delogos);
+                }
                 let cid = clip.id.clone();
                 project.clips.push(clip);
                 project.resolve_overlaps(&HashSet::from([cid.clone()]));
@@ -182,6 +212,7 @@ pub(super) fn tool_add_clip(
                 "end": us_to_secs(start_us.saturating_add(duration_us)),
                 "duration": us_to_secs(duration_us),
                 "source_start": us_to_secs(source_start_us),
+                "inherited_delogos": inherited_delogos.len(),
             }),
         ))
     })?;
