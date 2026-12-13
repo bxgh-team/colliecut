@@ -2,6 +2,31 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.8.0] - 2026-12-13
+
+### Added
+- **Non-Destructive 4-Edge GPU Crop & 8-Handle Canvas Gizmo (`project-model`, `gpu-compositor`, `timeline-engine`, `mcp-server`, `app-egui`)**:
+  - Added `crop_left`, `crop_right`, `crop_top`, and `crop_bottom` (`[0.0..0.95]`) to `ClipEffects`, WGSL `composite.wgsl` (`crop_rect` 16-byte aligned uniform with cropped rounded-corner SDF parity), and `storyboard.json` + schema.
+  - Added an interactive **8-Handle Monitor Canvas Gizmo** for selected Video & Image clips: drag the 4 white edge bars to crop directly on the live 60fps canvas, drag the 4 corner squares for proportional scaling, and drag the body to reposition with **magnetic center alignment snap guides**.
+  - Added Inspector **Crop** sliders and one-click symmetric aspect crop presets (`16:9`, `3:4`, `1:1`, `9:16`, `Reset`).
+- **AI Production Workflow Upgrades (`mcp-server`, `timeline-engine`, `app-egui`)**:
+  - Added per-shot `duration: "auto" | <seconds>` and top-level `speed_guard: [min, max]` in `storyboard.json` & schema, eliminating manual `fraction` arithmetic and preventing accidental slow-motion/speed-up drift.
+  - Added `title_cards[].locked` (`TextStyle.locked`) so `--critique-fix` never shrinks intentional oversized hero titles or impact stamps.
+  - Added `colliecut ingest <DIR> --strip-audio --qc-grid <JPG> --out-manifest <JSON>` CLI command to natural-sort, probe, losslessly strip hallucinated AI video audio, and generate labeled `N×3` visual QC contact sheets + `assets_manifest.json` in one shot.
+  - Upgraded **Review Pins ("Copy for Agent")** to include readable track/filename labels and auto-saved JPEG frame snapshots in `<project_dir>/review_pins/`.
+
+### Changed
+- **UI Declutter & Tabbed Right Inspector (`app-egui`)**:
+  - Streamlined the overcrowded Top Bar by removing redundant/low-frequency controls (`去水印`, `配音`, `HUD`, `中/EN`) — moving Language and Telemetry HUD cleanly into **Settings** while keeping Voiceover in the Left Media dock and Delogo in Inspector FX / Plugin Center.
+  - Replaced the single-column Inspector waterfall for visual clips with a clean 4-tab bar (**Basic / Crop**, **Color**, **Audio**, **FX**).
+
+### Performance
+- **Smart Render 10× Incremental Speedup (`timeline-engine`)**:
+  - Replaced raw UUID serialization in `segment_content_hash` (`colliecut_smart_seg_v2`) with deterministic UUID-free semantic track/asset/clip projections so untouched segments achieve **100% cache hits** across `--build` rebuilds instead of full cache invalidation.
+  - Shared a single lazily initialized `GpuCompositor`, `TimelineDecoderPool`, and decoded `audio_pcm_by_path` session across all cache-miss segments in `smart_export_project`, eliminating redundant per-segment Metal pipeline initialization and full-song PCM decoding.
+
+---
+
 ## [0.7.3] - 2026-12-13
 
 ### Added

@@ -204,6 +204,27 @@ pub enum CliCommand {
         #[arg(long, default_value_t = false)]
         skip_check: bool,
     },
+    /// Batch-ingest AI video/image clips: probe metadata, strip hallucinated audio losslessly,
+    /// generate a labeled N×3 QC contact sheet, and write `assets_manifest.json`.
+    Ingest {
+        /// Input directory containing raw clips or images.
+        input_dir: PathBuf,
+        /// Optional output directory for muted/normalized clips.
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<PathBuf>,
+        /// Strip audio tracks losslessly via `ffmpeg -c:v copy -an`.
+        #[arg(long, default_value_t = false)]
+        strip_audio: bool,
+        /// Optional output path for the labeled N×3 visual QC contact sheet (`.jpg`).
+        #[arg(long, value_name = "JPG")]
+        qc_grid: Option<PathBuf>,
+        /// Optional output path for `assets_manifest.json`.
+        #[arg(long, value_name = "JSON")]
+        out_manifest: Option<PathBuf>,
+        /// Optional maximum number of clips to include.
+        #[arg(long, value_name = "N")]
+        max_clips: Option<usize>,
+    },
     /// Manage the zero-copy global emotional asset library & path-independent asset memory.
     Library {
         #[command(subcommand)]

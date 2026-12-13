@@ -419,6 +419,9 @@ pub struct TextStyle {
     /// Optional real-time GPU entrance/motion animation.
     #[serde(default, skip_serializing_if = "TextAnimation::is_default")]
     pub animation: TextAnimation,
+    /// When `true`, automated critique/auto-fix preserves explicit font sizing and placement.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
 }
 
 impl Default for TextStyle {
@@ -432,8 +435,13 @@ impl Default for TextStyle {
             x: 0.5,
             y: 0.5,
             animation: TextAnimation::None,
+            locked: false,
         }
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Supported transition types between adjacent visual clips on the same track.
@@ -812,6 +820,15 @@ pub struct ClipEffects {
     /// Retro CRT / VHS scanlines + subtle chroma bleed in `[0.0, 1.0]`.
     #[serde(default)]
     pub vhs: f32,
+    /// Non-destructive normalized source-UV crop margins in `[0.0, 0.95]` (`0.0` = uncropped).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub crop_left: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub crop_right: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub crop_top: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub crop_bottom: f32,
 }
 
 impl Default for ClipEffects {
@@ -835,6 +852,10 @@ impl Default for ClipEffects {
             light_leak: 0.0,
             camera_shake: 0.0,
             vhs: 0.0,
+            crop_left: 0.0,
+            crop_right: 0.0,
+            crop_top: 0.0,
+            crop_bottom: 0.0,
         }
     }
 }
@@ -865,6 +886,42 @@ impl ClipEffects {
         }
     }
 
+    /// Returns sanitized source-UV visible crop bounds `[left, top, right, bottom]` guaranteed
+    /// to preserve at least a `0.02` visible span on both axes.
+    pub fn sanitized_crop_rect(&self) -> [f32; 4] {
+        let mut l = if self.crop_left.is_finite() {
+            self.crop_left.clamp(0.0, 0.96)
+        } else {
+            0.0
+        };
+        let mut r = if self.crop_right.is_finite() {
+            self.crop_right.clamp(0.0, 0.96)
+        } else {
+            0.0
+        };
+        if l + r > 0.98 {
+            let excess = (l + r - 0.98) * 0.5;
+            l = (l - excess).max(0.0);
+            r = (r - excess).max(0.0);
+        }
+        let mut t = if self.crop_top.is_finite() {
+            self.crop_top.clamp(0.0, 0.96)
+        } else {
+            0.0
+        };
+        let mut b = if self.crop_bottom.is_finite() {
+            self.crop_bottom.clamp(0.0, 0.96)
+        } else {
+            0.0
+        };
+        if t + b > 0.98 {
+            let excess = (t + b - 0.98) * 0.5;
+            t = (t - excess).max(0.0);
+            b = (b - excess).max(0.0);
+        }
+        [l, t, (1.0 - r).max(l + 0.02), (1.0 - b).max(t + 0.02)]
+    }
+
     pub fn is_identity(&self) -> bool {
         self.rotation_deg.abs() < 1e-4
             && self.vignette <= 1e-4
@@ -877,11 +934,19 @@ impl ClipEffects {
             && self.light_leak <= 1e-4
             && self.camera_shake <= 1e-4
             && self.vhs <= 1e-4
+            && self.crop_left <= 1e-4
+            && self.crop_right <= 1e-4
+            && self.crop_top <= 1e-4
+            && self.crop_bottom <= 1e-4
             && self.fit_mode == FitMode::Fit
             && !self.chroma_key_enabled
             && self.delogo.is_none()
             && self.extra_delogos.iter().all(Option::is_none)
     }
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    v.abs() <= 1e-6
 }
 
 fn default_chroma_green() -> Rgba {

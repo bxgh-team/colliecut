@@ -100,6 +100,10 @@ pub struct StoryboardSpec {
     /// BGM ducking attenuation under speech in dB (default `-10.0`).
     #[serde(default = "default_duck_db")]
     pub duck_bgm_db: f64,
+    /// Optional `[min_speed, max_speed]` playback speed guardrail enforced on every video shot
+    /// (e.g. `[0.85, 1.20]` to prevent unintended slow-mo or fast-forward artifacts).
+    #[serde(default)]
+    pub speed_guard: Option<[f64; 2]>,
     /// Ordered narrative beats compiled sequentially with zero overlap.
     pub beats: Vec<StoryboardBeat>,
 }
@@ -315,6 +319,11 @@ pub struct StoryboardShot {
     /// the shot strictly inside `[source_start, source_end]` and records a warning.
     #[serde(default)]
     pub source_end: Option<f64>,
+    /// Explicit shot duration in seconds or `"auto"` (uses `source_end - source_start` / media
+    /// duration). Eliminates manual `fraction` arithmetic; when parent `beat.duration` is omitted,
+    /// beat duration automatically equals the sum of its shots' durations.
+    #[serde(default)]
+    pub duration: Option<ShotDuration>,
     /// Relative share of parent beat duration (defaults to equal split across sibling shots).
     #[serde(default)]
     pub fraction: Option<f64>,
@@ -357,6 +366,15 @@ pub struct StoryboardShot {
     pub corner_radius: Option<f32>,
     #[serde(default)]
     pub blur_radius: Option<f32>,
+    /// Optional non-destructive source-UV crop margins (`0.0..=0.95`).
+    #[serde(default)]
+    pub crop_left: Option<f32>,
+    #[serde(default)]
+    pub crop_right: Option<f32>,
+    #[serde(default)]
+    pub crop_top: Option<f32>,
+    #[serde(default)]
+    pub crop_bottom: Option<f32>,
     /// Canvas framing mode: `"fit"`, `"fill"`, or `"contain_blurred_bg"`.
     #[serde(default)]
     pub fit_mode: Option<String>,
@@ -432,6 +450,15 @@ pub struct StoryboardOverlay {
     pub corner_radius: Option<f32>,
     #[serde(default)]
     pub blur_radius: Option<f32>,
+    /// Optional non-destructive source-UV crop margins (`0.0..=0.95`).
+    #[serde(default)]
+    pub crop_left: Option<f32>,
+    #[serde(default)]
+    pub crop_right: Option<f32>,
+    #[serde(default)]
+    pub crop_top: Option<f32>,
+    #[serde(default)]
+    pub crop_bottom: Option<f32>,
     /// Canvas framing mode: `"fit"`, `"fill"`, or `"contain_blurred_bg"`.
     #[serde(default)]
     pub fit_mode: Option<String>,
@@ -585,6 +612,10 @@ pub struct StoryboardTitleCard {
     pub fade_in: f64,
     #[serde(default = "default_title_card_fade")]
     pub fade_out: f64,
+    /// When `true`, `--critique-fix` preserves explicit `size` and layout (ideal for intentional
+    /// oversized hero titles or impact stamps).
+    #[serde(default)]
+    pub locked: bool,
 }
 
 fn default_title_card_fade() -> f64 {
@@ -630,6 +661,67 @@ pub struct StoryboardCover {
 
 fn default_cover_darken() -> f32 {
     0.28
+}
+
+/// Per-shot duration mode: `"auto"` (derived from `source_end - source_start` or media duration)
+/// or explicit positive seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShotDuration {
+    Auto,
+    Seconds(f64),
+}
+
+impl Serialize for ShotDuration {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Seconds(s) => serializer.serialize_f64(*s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ShotDuration {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ShotDurationVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ShotDurationVisitor {
+            type Value = ShotDuration;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(r#""auto" or a positive duration in seconds"#)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.trim().eq_ignore_ascii_case("auto") {
+                    Ok(ShotDuration::Auto)
+                } else {
+                    Err(E::custom(format!(
+                        "invalid shot duration string '{v}'; expected \"auto\" or a positive number"
+                    )))
+                }
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() && v > 0.0 {
+                    Ok(ShotDuration::Seconds(v))
+                } else {
+                    Err(E::custom(format!(
+                        "shot duration must be a finite positive number, got {v}"
+                    )))
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                self.visit_f64(v as f64)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                self.visit_f64(v as f64)
+            }
+        }
+
+        deserializer.deserialize_any(ShotDurationVisitor)
+    }
 }
 
 /// Duration mode for a top-level [`StoryboardBrandFrame`]: either `"auto"` (extend to timeline end)
@@ -1798,15 +1890,92 @@ fn compile_storyboard_into_project_inner(
                 natural_us.max(min_dur_us).max(200_000),
             )
         } else {
-            let dur_s = beat.duration.unwrap_or(3.0).max(0.25);
+            let explicit_shot_durs: Vec<Option<f64>> = beat
+                .shots
+                .iter()
+                .map(|s| match s.duration {
+                    Some(ShotDuration::Seconds(sec)) => Some(sec.max(0.1)),
+                    Some(ShotDuration::Auto) => {
+                        let spd = f64::from(s.speed.unwrap_or(1.0).clamp(0.1, 8.0));
+                        if let Some(se) = s.source_end {
+                            Some(((se - s.source_start) / spd).max(0.1))
+                        } else if !s.path.trim().is_empty() {
+                            resolve_storyboard_media_path(
+                                &s.path,
+                                base_dir,
+                                &mut library,
+                                &format!("beat #{}", idx + 1),
+                            )
+                            .ok()
+                            .and_then(|p| probe_media(&p).ok())
+                            .map(|info| {
+                                let total = (info.duration_us.max(0) as f64) / 1_000_000.0;
+                                if total > s.source_start + 0.1 {
+                                    ((total - s.source_start) / spd).max(0.1)
+                                } else {
+                                    3.0
+                                }
+                            })
+                            .or(Some(3.0))
+                        } else {
+                            Some(3.0)
+                        }
+                    }
+                    None => None,
+                })
+                .collect();
+            let dur_s = if let Some(bd) = beat.duration {
+                bd.max(0.25)
+            } else if explicit_shot_durs.iter().any(Option::is_some) {
+                explicit_shot_durs
+                    .iter()
+                    .map(|d| d.unwrap_or(3.0))
+                    .sum::<f64>()
+                    .max(0.25)
+            } else {
+                3.0
+            };
             (None, None, secs_to_us(dur_s))
         };
 
         // 2. Place visual shot(s) spanning [beat_start_us, beat_start_us + beat_dur_us]
+        let has_shot_duration = beat.shots.iter().any(|s| s.duration.is_some());
         let weights: Vec<f64> = beat
             .shots
             .iter()
-            .map(|s| s.fraction.unwrap_or(1.0).max(0.01))
+            .map(|s| {
+                if let Some(frac) = s.fraction {
+                    return frac.max(0.01);
+                }
+                if has_shot_duration {
+                    match s.duration {
+                        Some(ShotDuration::Seconds(sec)) => return sec.max(0.1),
+                        Some(ShotDuration::Auto) => {
+                            let spd = f64::from(s.speed.unwrap_or(1.0).clamp(0.1, 8.0));
+                            if let Some(se) = s.source_end {
+                                return ((se - s.source_start) / spd).max(0.1);
+                            }
+                            if !s.path.trim().is_empty()
+                                && let Ok(p) = resolve_storyboard_media_path(
+                                    &s.path,
+                                    base_dir,
+                                    &mut library,
+                                    &format!("beat #{}", idx + 1),
+                                )
+                                && let Ok(info) = probe_media(&p)
+                            {
+                                let total = (info.duration_us.max(0) as f64) / 1_000_000.0;
+                                if total > s.source_start + 0.1 {
+                                    return ((total - s.source_start) / spd).max(0.1);
+                                }
+                            }
+                            return 3.0;
+                        }
+                        None => return 3.0,
+                    }
+                }
+                1.0
+            })
             .collect();
         let weight_sum: f64 = weights.iter().sum::<f64>().max(0.01);
 
@@ -1922,6 +2091,28 @@ fn compile_storyboard_into_project_inner(
                 }
             }
 
+            if let Some([min_spd, max_spd]) = spec.speed_guard {
+                let lo = min_spd.min(max_spd);
+                let hi = min_spd.max(max_spd);
+                let is_video = project
+                    .asset(&asset_id)
+                    .is_some_and(|a| a.kind == MediaKind::Video);
+                if is_video && (speed < lo - 1e-3 || speed > hi + 1e-3) {
+                    return Err(format!(
+                        "beat #{} shot #{} ('{}'): effective playback speed {:.2}x violates speed_guard [{:.2}x, {:.2}x] (shot {:.2}s, source [{:.2}s..{:?}s])",
+                        idx + 1,
+                        s_idx + 1,
+                        shot.path,
+                        speed,
+                        lo,
+                        hi,
+                        shot_dur_s,
+                        shot.source_start,
+                        shot.source_end
+                    ));
+                }
+            }
+
             let linked_audio_id = project.clip(&cid).and_then(|c| c.link_id.clone());
 
             if let Some(c) = project.clip_mut(&cid) {
@@ -1999,6 +2190,18 @@ fn compile_storyboard_into_project_inner(
                 }
                 if let Some(v) = shot.blur_radius {
                     fx.blur_radius = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = shot.crop_left {
+                    fx.crop_left = v.clamp(0.0, 0.95);
+                }
+                if let Some(v) = shot.crop_right {
+                    fx.crop_right = v.clamp(0.0, 0.95);
+                }
+                if let Some(v) = shot.crop_top {
+                    fx.crop_top = v.clamp(0.0, 0.95);
+                }
+                if let Some(v) = shot.crop_bottom {
+                    fx.crop_bottom = v.clamp(0.0, 0.95);
                 }
                 if let Some(ref fm) = shot.fit_mode {
                     if let Some(parsed) = project_model::FitMode::from_str_loose(fm) {
@@ -2669,6 +2872,7 @@ fn compile_storyboard_into_project_inner(
                 tc.text.y = cy;
                 tc.text.bold = card.bold.unwrap_or(false);
                 tc.text.color = main_color;
+                tc.text.locked = card.locked;
                 if let Some(ref anim_raw) = card.animation
                     && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
                 {
@@ -2995,6 +3199,7 @@ mod tests {
             brand_frame: None,
             normalize_lufs: Some(-14.0),
             duck_bgm_db: -10.0,
+            speed_guard: None,
             beats: vec![
                 StoryboardBeat {
                     voiceover: Some(StoryboardVoiceover::Text("First beat ready.".to_string())),
@@ -3025,6 +3230,7 @@ mod tests {
                         params: BTreeMap::new(),
                         source_start: 0.0,
                         source_end: None,
+                        duration: None,
                         fraction: None,
                         speed: None,
                         scale: Some(1.15),
@@ -3045,6 +3251,10 @@ mod tests {
                         vhs: None,
                         corner_radius: None,
                         blur_radius: None,
+                        crop_left: None,
+                        crop_right: None,
+                        crop_top: None,
+                        crop_bottom: None,
                         fit_mode: None,
                         rotation_deg: None,
                         delogo: Some(StoryboardDelogo {
@@ -3083,6 +3293,7 @@ mod tests {
                         params: BTreeMap::new(),
                         source_start: 0.0,
                         source_end: None,
+                        duration: None,
                         fraction: None,
                         speed: None,
                         scale: None,
@@ -3103,6 +3314,10 @@ mod tests {
                         vhs: None,
                         corner_radius: None,
                         blur_radius: None,
+                        crop_left: None,
+                        crop_right: None,
+                        crop_top: None,
+                        crop_bottom: None,
                         fit_mode: None,
                         rotation_deg: None,
                         delogo: None,
@@ -4355,5 +4570,60 @@ mod tests {
             overlay_path_desc.contains("library://"),
             "overlay.path description must document library:// URIs, got: {overlay_path_desc}"
         );
+    }
+
+    #[test]
+    fn storyboard_shot_duration_auto_and_seconds_and_locked_title_card() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_shot_dur_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(320, 180, image::Rgba([40, 80, 120, 255]));
+        let img_path = dir.join("still.png");
+        img.save(&img_path).unwrap();
+
+        let raw = serde_json::json!({
+            "name": "auto-dur-demo",
+            "aspect": "9:16",
+            "fps": 24,
+            "normalize_lufs": null,
+            "speed_guard": [0.85, 1.20],
+            "title_cards": [
+                {
+                    "start": 0.0,
+                    "end": 2.5,
+                    "text": "再吃俺老孙一棒",
+                    "size": 132.0,
+                    "locked": true
+                }
+            ],
+            "beats": [
+                {
+                    "shots": [
+                        { "path": "still.png", "duration": 2.4 },
+                        { "path": "still.png", "source_start": 0.5, "source_end": 3.5, "duration": "auto" }
+                    ]
+                }
+            ]
+        });
+        let spec: StoryboardSpec = serde_json::from_value(raw).unwrap();
+        let mut proj = Project::new("auto-dur-demo");
+        let rep = compile_storyboard_into_project(&mut proj, &spec, Some(&dir), None).unwrap();
+        assert_eq!(rep.beat_count, 1);
+        assert!(
+            (rep.beats[0].duration_s - 5.4).abs() < 0.02,
+            "expected 5.4s beat duration, got {}",
+            rep.beats[0].duration_s
+        );
+        let locked_card = proj
+            .clips
+            .iter()
+            .find(|c| c.kind == ClipKind::Text && c.text.text == "再吃俺老孙一棒")
+            .expect("locked title card must exist");
+        assert!(locked_card.text.locked);
+        assert_eq!(locked_card.text.size, 132.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

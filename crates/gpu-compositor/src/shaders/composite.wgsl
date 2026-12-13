@@ -69,6 +69,8 @@ struct LayerUniforms {
     blur_params: vec4<f32>,
     // [bloom, chromatic_aberration, glitch, light_leak]
     creative_fx: vec4<f32>,
+    // [crop_left, crop_top, crop_right_max, crop_bottom_max] in source UV space
+    crop_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -485,8 +487,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let in_bounds = sample_uv.x >= 0.0 && sample_uv.x <= 1.0
-        && sample_uv.y >= 0.0 && sample_uv.y <= 1.0;
+    let crop_min = params.crop_rect.xy;
+    let crop_max = params.crop_rect.zw;
+    let in_bounds = sample_uv.x >= crop_min.x && sample_uv.x <= crop_max.x
+        && sample_uv.y >= crop_min.y && sample_uv.y <= crop_max.y;
 
     // Sample primary source (plus directional/radial blur or RGB split when transitions/FX active).
     var sampled = sample_source_sdr(sample_uv);
@@ -571,10 +575,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Rounded-corner PiP SDF mask in layer UV space [0, 1]^2.
+    // Rounded-corner PiP SDF mask evaluated inside the visible cropped UV rectangle.
     if (params.corner_radius > 0.001 && in_bounds) {
         let r = clamp(params.corner_radius, 0.0, 0.5);
-        let p = abs(sample_uv - vec2<f32>(0.5)) - (vec2<f32>(0.5) - vec2<f32>(r));
+        let crop_uv = (sample_uv - crop_min) / max(crop_max - crop_min, vec2<f32>(0.001));
+        let p = abs(crop_uv - vec2<f32>(0.5)) - (vec2<f32>(0.5) - vec2<f32>(r));
         let dist = length(max(p, vec2<f32>(0.0))) - r;
         let corner_mask = 1.0 - smoothstep(-0.004, 0.004, dist);
         src_alpha = src_alpha * corner_mask;

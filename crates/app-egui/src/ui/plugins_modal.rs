@@ -728,6 +728,7 @@ pub fn enable_delogo_on_best_visual_clip(state: &mut EditorState, mode: DelogoMo
 
     state.select_clip(&cid, false, false);
     state.show_inspector = true;
+    state.inspector_tab = crate::state::InspectorTab::Effects;
     state.commit_edit("Enable GPU Delogo", |p| {
         if let Some(c) = p.clip_mut(&cid) {
             let mut e = c.effects.unwrap_or_default();

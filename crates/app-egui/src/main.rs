@@ -3293,6 +3293,36 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            CliCommand::Ingest {
+                input_dir,
+                out_dir,
+                strip_audio,
+                qc_grid,
+                out_manifest,
+                max_clips,
+            } => {
+                match mcp_server::run_ingest_clips(&mcp_server::IngestOptions {
+                    input_dir,
+                    out_dir,
+                    strip_audio,
+                    qc_grid,
+                    out_manifest,
+                    max_clips,
+                }) {
+                    Ok(report) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(err) => {
+                        eprintln!("CollieCut ingest error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             CliCommand::Library { action } => match run_library_command(&action) {
                 Ok(report) => {
                     println!(

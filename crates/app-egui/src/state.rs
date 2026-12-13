@@ -50,6 +50,16 @@ pub enum LeftPanelTab {
     Subtitles,
 }
 
+/// Active category tab inside the right Inspector panel for visual clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Basic,
+    Color,
+    Audio,
+    Effects,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaBinMode {
     #[default]
@@ -658,6 +668,7 @@ pub struct EditorState {
 
     // Left-panel tab & Manual Subtitle Editor state
     pub left_panel_tab: LeftPanelTab,
+    pub inspector_tab: InspectorTab,
     pub effects_filter_tab: EffectsFilterTab,
     pub subtitle_search_query: String,
     pub subtitle_track_filter: Option<TrackId>,
@@ -798,6 +809,7 @@ impl EditorState {
             bg_task_running: None,
             proxy_ready_assets: HashSet::new(),
             left_panel_tab: LeftPanelTab::Media,
+            inspector_tab: InspectorTab::Basic,
             effects_filter_tab: EffectsFilterTab::All,
             subtitle_search_query: String::new(),
             subtitle_track_filter: None,
@@ -2770,8 +2782,24 @@ impl EditorState {
     }
 
     /// Formats all timeline markers as an AI-Agent-ready Markdown review checklist with exact
-    /// SMPTE timecodes, seconds (`t_s`), active clip IDs under each pin, and reviewer comments.
+    /// SMPTE timecodes, seconds (`t_s`), active clip filenames & IDs under each pin, and reviewer comments.
     pub fn export_review_pins_markdown(project: &Project) -> String {
+        Self::export_review_pins_markdown_inner(project, None)
+    }
+
+    /// Formats all timeline markers as Markdown and saves a crisp JPEG frame snapshot for each
+    /// pin into `<project_dir>/review_pins/` so AI Agents can visually inspect exact flagged frames.
+    pub fn export_review_pins_markdown_with_snapshots(
+        project: &Project,
+        project_dir: Option<&Path>,
+    ) -> String {
+        Self::export_review_pins_markdown_inner(project, project_dir)
+    }
+
+    fn export_review_pins_markdown_inner(
+        project: &Project,
+        snapshot_project_dir: Option<&Path>,
+    ) -> String {
         let mut markers = project.markers.clone();
         markers.sort_by_key(|m| m.time_us);
         let mut out = format!(
@@ -2787,24 +2815,60 @@ impl EditorState {
             out.push_str("_No review pins recorded._\n");
             return out;
         }
+        let snap_dir = snapshot_project_dir.map(|d| d.join("review_pins"));
+        if let Some(ref sd) = snap_dir {
+            let _ = std::fs::create_dir_all(sd);
+        }
+
         for (idx, m) in markers.iter().enumerate() {
             let tc = Self::format_timecode(m.time_us, project.fps);
             let t_s = (m.time_us as f64) / (MICROS_PER_SEC as f64);
-            let active_ids: Vec<String> = project
+            let active_desc: Vec<String> = project
                 .clips
                 .iter()
                 .filter(|c| m.time_us >= c.start_us && m.time_us < c.end_us())
-                .map(|c| c.id.as_str().to_string())
+                .map(|c| {
+                    let trk = project
+                        .track_label(&c.track_id)
+                        .unwrap_or_else(|| "?".to_string());
+                    let label = c
+                        .asset_id
+                        .as_ref()
+                        .and_then(|aid| project.asset(aid))
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| match c.kind {
+                            ClipKind::Text => format!("\"{}\"", c.text.text.trim()),
+                            ClipKind::Solid => "Solid".to_string(),
+                            _ => c.id.as_str().to_string(),
+                        });
+                    format!("{trk}:{label} ({})", c.id.as_str())
+                })
                 .collect();
-            let clips_str = if active_ids.is_empty() {
+            let clips_str = if active_desc.is_empty() {
                 "none".to_string()
             } else {
-                active_ids.join(", ")
+                active_desc.join(", ")
             };
+
+            let mut snap_suffix = String::new();
+            if let (Some(proj_dir), Some(sd)) = (snapshot_project_dir, snap_dir.as_ref())
+                && let Some(frame) =
+                    mcp_server::publish_kit::sample_v1_landscape_hero(project, proj_dir, t_s)
+            {
+                let snap_path = sd.join(format!("pin_{:02}_{:.2}s.jpg", idx + 1, t_s));
+                if image::DynamicImage::ImageRgba8(frame)
+                    .to_rgb8()
+                    .save(&snap_path)
+                    .is_ok()
+                {
+                    snap_suffix = format!(" — frame: `{}`", snap_path.display());
+                }
+            }
+
             out.push_str(&format!(
-                "{}. **[{tc} / {t_s:.2}s]** — {} _(clips: `{clips_str}`)_\n",
+                "{}. **[{tc} / {t_s:.2}s]** — {} _(clips: `{clips_str}`)_{snap_suffix}\n",
                 idx + 1,
-                m.name.trim()
+                m.name.trim(),
             ));
         }
         out

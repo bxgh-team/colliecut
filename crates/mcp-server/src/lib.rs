@@ -4,6 +4,7 @@
 pub mod base64;
 pub mod draft;
 pub mod http;
+pub mod ingest;
 pub mod library;
 pub mod notes;
 pub mod protocol;
@@ -17,6 +18,7 @@ pub mod tools;
 pub use base64::encode_base64;
 pub use draft::{DraftEntry, DraftStore};
 pub use http::{MAX_REQUEST_BODY_BYTES, McpHttpServer};
+pub use ingest::{IngestAssetEntry, IngestOptions, IngestReport, run_ingest_clips};
 pub use library::{
     AssetLibraryStore, AssetMemory, AssetMemoryUpdate, DefaultDirSource, ENV_LIBRARY_DB,
     ENV_LIBRARY_DIR, LibraryClipRange, LibraryConfigReport, LibraryError, LibraryItem,

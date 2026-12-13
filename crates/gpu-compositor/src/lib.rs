@@ -208,6 +208,8 @@ pub struct LayerEffects {
     pub vhs: f32,
     /// Timeline / clip elapsed seconds for deterministic animated FX.
     pub time_sec: f32,
+    /// Non-destructive source-UV visible crop bounds `[left, top, right, bottom]` (`[0, 0, 1, 1]` = uncropped).
+    pub crop_rect: [f32; 4],
 }
 
 impl Default for LayerEffects {
@@ -238,6 +240,7 @@ impl Default for LayerEffects {
             camera_shake: 0.0,
             vhs: 0.0,
             time_sec: 0.0,
+            crop_rect: [0.0, 0.0, 1.0, 1.0],
         }
     }
 }
@@ -391,6 +394,8 @@ struct LayerUniforms {
     blur_params: [f32; 4],
     /// `[bloom, chromatic_aberration, glitch, light_leak]` — 16-byte aligned creative FX controls.
     creative_fx: [f32; 4],
+    /// `[crop_left, crop_top, crop_right_max, crop_bottom_max]` — 16-byte aligned source UV crop window.
+    crop_rect: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1355,6 +1360,13 @@ impl GpuCompositor {
                     fx.glitch.clamp(0.0, 1.0),
                     fx.light_leak.clamp(0.0, 1.0),
                 ],
+                crop_rect: {
+                    let l = fx.crop_rect[0].clamp(0.0, 0.98);
+                    let t = fx.crop_rect[1].clamp(0.0, 0.98);
+                    let r = fx.crop_rect[2].clamp((l + 0.01).min(1.0), 1.0);
+                    let b = fx.crop_rect[3].clamp((t + 0.01).min(1.0), 1.0);
+                    [l, t, r, b]
+                },
             };
 
             let slot = &self.layer_slots[slot_idx];
@@ -1489,7 +1501,7 @@ mod tests {
 
     #[test]
     fn layer_uniforms_matches_wgsl_16_byte_alignment() {
-        assert_eq!(std::mem::size_of::<LayerUniforms>(), 272);
+        assert_eq!(std::mem::size_of::<LayerUniforms>(), 288);
         assert_eq!(std::mem::size_of::<LayerUniforms>() % 16, 0);
     }
 }

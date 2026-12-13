@@ -910,12 +910,16 @@ fn render_transport_bar(
             .on_hover_text(tr(lang, TextKey::ReviewPinCopyBtn))
             .clicked()
     {
-        let md = EditorState::export_review_pins_markdown(state.active_project());
+        let proj_dir = state.project_path.as_deref().and_then(|p| p.parent());
+        let md = EditorState::export_review_pins_markdown_with_snapshots(
+            state.active_project(),
+            proj_dir,
+        );
         right_ui.ctx().copy_text(md);
         state.set_status(if lang == Lang::ZhCn {
-            format!("已复制 {pin_count} 条审片批注（Markdown），可直接粘贴给 AI 返工")
+            format!("已复制 {pin_count} 条审片批注（含截图路径与镜头文件名），可直接粘贴给 AI 返工")
         } else {
-            format!("Copied {pin_count} review pins (Markdown) for AI Agent")
+            format!("Copied {pin_count} review pins (with frame snapshots) for AI Agent")
         });
     }
 
@@ -1447,7 +1451,22 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
 
     enum GizmoTarget {
         Delogos(Vec<(usize, f32, f32, f32, f32)>),
-        Title { x: f32, y: f32 },
+        Title {
+            x: f32,
+            y: f32,
+        },
+        VisualFrame {
+            scale: f32,
+            fill_mul: f32,
+            fit_w: f32,
+            fit_h: f32,
+            x: f32,
+            y: f32,
+            crop_l: f32,
+            crop_r: f32,
+            crop_t: f32,
+            crop_b: f32,
+        },
     }
 
     let target = {
@@ -1464,7 +1483,7 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
                 y: clip.text.y,
             })
         } else {
-            clip.effects.as_ref().and_then(|fx| {
+            let delogo_slots = clip.effects.as_ref().and_then(|fx| {
                 let mut slots = Vec::with_capacity(4);
                 if let Some(d) = fx.delogo {
                     slots.push((0usize, d.x, d.y, d.w, d.h));
@@ -1475,7 +1494,53 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
                     }
                 }
                 (!slots.is_empty()).then_some(GizmoTarget::Delogos(slots))
-            })
+            });
+            if delogo_slots.is_some() {
+                delogo_slots
+            } else if matches!(clip.kind, ClipKind::Video | ClipKind::Image)
+                && clip
+                    .svg_template
+                    .as_ref()
+                    .is_none_or(|tpl| tpl.template != "cinema_frame")
+            {
+                let (src_w, src_h) = clip
+                    .asset_id
+                    .as_ref()
+                    .and_then(|aid| proj.asset(aid))
+                    .map(|a| (a.width.max(1) as f32, a.height.max(1) as f32))
+                    .unwrap_or((proj.width.max(1) as f32, proj.height.max(1) as f32));
+                let src_aspect = src_w / src_h;
+                let dst_aspect = (proj.width.max(1) as f32) / (proj.height.max(1) as f32);
+                let (fit_w, fit_h) = if src_aspect > dst_aspect {
+                    (1.0_f32, dst_aspect / src_aspect)
+                } else if src_aspect < dst_aspect {
+                    (src_aspect / dst_aspect, 1.0_f32)
+                } else {
+                    (1.0_f32, 1.0_f32)
+                };
+                let fx = clip.effects.unwrap_or_default();
+                let fill_mul = if fx.fit_mode == project_model::FitMode::Fill {
+                    (1.0 / fit_w).max(1.0 / fit_h)
+                } else {
+                    1.0
+                };
+                let tr = clip.transform.unwrap_or_default();
+                let cr = fx.sanitized_crop_rect();
+                Some(GizmoTarget::VisualFrame {
+                    scale: tr.scale.clamp(0.1, 8.0),
+                    fill_mul,
+                    fit_w,
+                    fit_h,
+                    x: tr.x,
+                    y: tr.y,
+                    crop_l: cr[0],
+                    crop_r: (1.0 - cr[2]).clamp(0.0, 0.96),
+                    crop_t: cr[1],
+                    crop_b: (1.0 - cr[3]).clamp(0.0, 0.96),
+                })
+            } else {
+                None
+            }
         }
     };
 
@@ -1693,6 +1758,320 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
                 FontId::monospace(10.0),
                 cyan,
             );
+        }
+        GizmoTarget::VisualFrame {
+            scale,
+            fill_mul,
+            fit_w,
+            fit_h,
+            x,
+            y,
+            crop_l,
+            crop_r,
+            crop_t,
+            crop_b,
+        } => {
+            let eff_scale = (scale * fill_mul).max(0.05);
+            let full_w_px = (fit_w * eff_scale * fitted.width()).max(16.0);
+            let full_h_px = (fit_h * eff_scale * fitted.height()).max(16.0);
+            let cx_px = fitted.min.x + (0.5 + x) * fitted.width();
+            let cy_px = fitted.min.y + (0.5 + y) * fitted.height();
+            let full_rect = Rect::from_center_size(pos2(cx_px, cy_px), vec2(full_w_px, full_h_px));
+            let vis_rect = Rect::from_min_max(
+                pos2(
+                    full_rect.min.x + crop_l * full_w_px,
+                    full_rect.min.y + crop_t * full_h_px,
+                ),
+                pos2(
+                    full_rect.max.x - crop_r * full_w_px,
+                    full_rect.max.y - crop_b * full_h_px,
+                ),
+            );
+            // Clamp visible handle box gently near the viewport so zoomed clips stay controllable.
+            let handle_rect = Rect::from_min_max(
+                pos2(
+                    vis_rect.min.x.clamp(fitted.min.x - 10.0, fitted.max.x - 16.0),
+                    vis_rect.min.y.clamp(fitted.min.y - 10.0, fitted.max.y - 16.0),
+                ),
+                pos2(
+                    vis_rect.max.x.clamp(fitted.min.x + 16.0, fitted.max.x + 10.0),
+                    vis_rect.max.y.clamp(fitted.min.y + 16.0, fitted.max.y + 10.0),
+                ),
+            );
+
+            let mut any_handle_active = false;
+            let mut snap_x_active = false;
+            let mut snap_y_active = false;
+
+            // 1. Four Corner Handles -> Proportional Scale
+            let corners = [
+                ("tl", handle_rect.left_top(), -1.0_f32, -1.0_f32, CursorIcon::ResizeNwSe),
+                ("tr", handle_rect.right_top(), 1.0_f32, -1.0_f32, CursorIcon::ResizeNeSw),
+                ("bl", handle_rect.left_bottom(), -1.0_f32, 1.0_f32, CursorIcon::ResizeNeSw),
+                ("br", handle_rect.right_bottom(), 1.0_f32, 1.0_f32, CursorIcon::ResizeNwSe),
+            ];
+            let base_half_diag =
+                ((fit_w * fill_mul * fitted.width()).hypot(fit_h * fill_mul * fitted.height()) * 0.5)
+                    .max(24.0);
+            for (tag, pt, sx, sy, cursor) in corners {
+                let hr = Rect::from_center_size(pt, vec2(16.0, 16.0));
+                let resp = ui.interact(
+                    hr,
+                    ui.id().with(("monitor_clip_scale", &clip_id, tag)),
+                    Sense::drag(),
+                );
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(cursor);
+                    any_handle_active = true;
+                }
+                if resp.drag_started() {
+                    state.begin_drag_edit_for("monitor_clip_scale");
+                }
+                if resp.dragged() {
+                    let d = resp.drag_delta();
+                    let radial = (d.x * sx + d.y * sy) * std::f32::consts::FRAC_1_SQRT_2;
+                    let d_scale = radial / base_half_diag;
+                    let cid = clip_id.clone();
+                    state.update_drag_edit(|proj| {
+                        if let Some(c) = proj.clip_mut(&cid) {
+                            let mut tr = c.transform.unwrap_or_default();
+                            tr.scale = (tr.scale + d_scale).clamp(0.1, 8.0);
+                            c.transform = Some(tr);
+                        }
+                    });
+                }
+                if resp.drag_stopped() {
+                    state.finish_drag_edit("Scale Clip");
+                }
+            }
+
+            // 2. Four Edge Midpoint Handles -> Non-Destructive 4-Edge Crop
+            let edges = [
+                (
+                    "left",
+                    pos2(handle_rect.min.x, handle_rect.center().y),
+                    vec2(14.0, 28.0),
+                    CursorIcon::ResizeHorizontal,
+                ),
+                (
+                    "right",
+                    pos2(handle_rect.max.x, handle_rect.center().y),
+                    vec2(14.0, 28.0),
+                    CursorIcon::ResizeHorizontal,
+                ),
+                (
+                    "top",
+                    pos2(handle_rect.center().x, handle_rect.min.y),
+                    vec2(28.0, 14.0),
+                    CursorIcon::ResizeVertical,
+                ),
+                (
+                    "bottom",
+                    pos2(handle_rect.center().x, handle_rect.max.y),
+                    vec2(28.0, 14.0),
+                    CursorIcon::ResizeVertical,
+                ),
+            ];
+            for (tag, pt, hit_sz, cursor) in edges {
+                let hr = Rect::from_center_size(pt, hit_sz);
+                let resp = ui.interact(
+                    hr,
+                    ui.id().with(("monitor_clip_crop", &clip_id, tag)),
+                    Sense::drag(),
+                );
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(cursor);
+                    any_handle_active = true;
+                }
+                if resp.drag_started() {
+                    state.begin_drag_edit_for("monitor_clip_crop");
+                }
+                if resp.dragged() {
+                    let d = resp.drag_delta();
+                    let cid = clip_id.clone();
+                    state.update_drag_edit(|proj| {
+                        if let Some(c) = proj.clip_mut(&cid) {
+                            let mut fx = c.effects.unwrap_or_default();
+                            match tag {
+                                "left" => {
+                                    let max_l = (0.96 - fx.crop_right).max(0.0);
+                                    fx.crop_left = (fx.crop_left + d.x / full_w_px).clamp(0.0, max_l);
+                                }
+                                "right" => {
+                                    let max_r = (0.96 - fx.crop_left).max(0.0);
+                                    fx.crop_right =
+                                        (fx.crop_right - d.x / full_w_px).clamp(0.0, max_r);
+                                }
+                                "top" => {
+                                    let max_t = (0.96 - fx.crop_bottom).max(0.0);
+                                    fx.crop_top = (fx.crop_top + d.y / full_h_px).clamp(0.0, max_t);
+                                }
+                                _ => {
+                                    let max_b = (0.96 - fx.crop_top).max(0.0);
+                                    fx.crop_bottom =
+                                        (fx.crop_bottom - d.y / full_h_px).clamp(0.0, max_b);
+                                }
+                            }
+                            c.effects = if fx.is_identity() { None } else { Some(fx) };
+                        }
+                    });
+                }
+                if resp.drag_stopped() {
+                    state.finish_drag_edit("Crop Clip");
+                }
+            }
+
+            // 3. Body Drag -> Pan (X, Y) with Magnetic Center Snap Guides
+            let body_rect = handle_rect.shrink(9.0);
+            if body_rect.width() > 8.0 && body_rect.height() > 8.0 {
+                let move_resp = ui.interact(
+                    body_rect,
+                    ui.id().with(("monitor_clip_move", &clip_id)),
+                    Sense::drag(),
+                );
+                if !any_handle_active && (move_resp.hovered() || move_resp.dragged()) {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                }
+                if move_resp.drag_started() {
+                    state.begin_drag_edit_for("monitor_clip_move");
+                }
+                if move_resp.dragged() {
+                    let d = move_resp.drag_delta();
+                    let dx = d.x / fitted.width();
+                    let dy = d.y / fitted.height();
+                    let cid = clip_id.clone();
+                    let snap_enabled = state.snap_enabled;
+                    state.update_drag_edit(|proj| {
+                        if let Some(c) = proj.clip_mut(&cid) {
+                            let mut tr = c.transform.unwrap_or_default();
+                            let mut nx = (tr.x + dx).clamp(-2.0, 2.0);
+                            let mut ny = (tr.y + dy).clamp(-2.0, 2.0);
+                            if snap_enabled && nx.abs() < 0.012 {
+                                nx = 0.0;
+                            }
+                            if snap_enabled && ny.abs() < 0.012 {
+                                ny = 0.0;
+                            }
+                            tr.x = nx;
+                            tr.y = ny;
+                            c.transform = Some(tr);
+                        }
+                    });
+                    let updated = state
+                        .active_project()
+                        .clip(&clip_id)
+                        .and_then(|c| c.transform)
+                        .unwrap_or_default();
+                    snap_x_active = updated.x.abs() < 1e-4;
+                    snap_y_active = updated.y.abs() < 1e-4;
+                    any_handle_active = true;
+                }
+                if move_resp.drag_stopped() {
+                    state.finish_drag_edit("Move Clip");
+                }
+            }
+
+            // 4. Visual Gizmo Painting (Cropped Frame + Faint Uncropped Outline + 8 Handles + Center Guides)
+            let painter = ui.painter().with_clip_rect(fitted.expand(14.0));
+            let has_crop = crop_l > 0.002 || crop_r > 0.002 || crop_t > 0.002 || crop_b > 0.002;
+            if has_crop {
+                paint_dashed_rounded_rect(
+                    &painter,
+                    full_rect.intersect(fitted),
+                    0.0,
+                    5.0,
+                    4.0,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 226, 238, 110)),
+                );
+            }
+
+            let frame_col = Color32::from_rgba_unmultiplied(96, 220, 255, 220);
+            painter.rect_stroke(
+                handle_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.5, frame_col),
+                egui::StrokeKind::Inside,
+            );
+
+            // Magnetic center snap hairlines
+            let guide_col = Color32::from_rgba_unmultiplied(255, 206, 72, 220);
+            if snap_x_active {
+                painter.line_segment(
+                    [
+                        pos2(fitted.center().x, fitted.min.y),
+                        pos2(fitted.center().x, fitted.max.y),
+                    ],
+                    Stroke::new(1.2, guide_col),
+                );
+            }
+            if snap_y_active {
+                painter.line_segment(
+                    [
+                        pos2(fitted.min.x, fitted.center().y),
+                        pos2(fitted.max.x, fitted.center().y),
+                    ],
+                    Stroke::new(1.2, guide_col),
+                );
+            }
+
+            // Draw 4 corner scale squares
+            let dark_stroke = Stroke::new(1.2, Color32::from_rgb(16, 18, 22));
+            for pt in [
+                handle_rect.left_top(),
+                handle_rect.right_top(),
+                handle_rect.left_bottom(),
+                handle_rect.right_bottom(),
+            ] {
+                let sq = Rect::from_center_size(pt, vec2(9.0, 9.0));
+                painter.rect_filled(sq, CornerRadius::same(2), Color32::WHITE);
+                painter.rect_stroke(sq, CornerRadius::same(2), dark_stroke, egui::StrokeKind::Outside);
+            }
+
+            // Draw 4 edge midpoint crop pill bars
+            for (pt, sz) in [
+                (pos2(handle_rect.min.x, handle_rect.center().y), vec2(5.0, 20.0)),
+                (pos2(handle_rect.max.x, handle_rect.center().y), vec2(5.0, 20.0)),
+                (pos2(handle_rect.center().x, handle_rect.min.y), vec2(20.0, 5.0)),
+                (pos2(handle_rect.center().x, handle_rect.max.y), vec2(20.0, 5.0)),
+            ] {
+                let pill = Rect::from_center_size(pt, sz);
+                painter.rect_filled(pill, CornerRadius::same(2), Color32::WHITE);
+                painter.rect_stroke(pill, CornerRadius::same(2), dark_stroke, egui::StrokeKind::Outside);
+            }
+
+            // Compact live HUD pill when cropped or actively interacting
+            if has_crop || any_handle_active || (scale - 1.0).abs() > 0.01 || x.abs() > 0.005 || y.abs() > 0.005 {
+                let label = if has_crop {
+                    format!(
+                        "{:.0}%  Crop L{:.0} R{:.0} T{:.0} B{:.0}%",
+                        scale * 100.0,
+                        crop_l * 100.0,
+                        crop_r * 100.0,
+                        crop_t * 100.0,
+                        crop_b * 100.0
+                    )
+                } else {
+                    format!("{:.0}%  ({x:+.2}, {y:+.2})", scale * 100.0)
+                };
+                let pill_w = if has_crop { 208.0 } else { 132.0 };
+                let pill_pos = pos2(
+                    handle_rect.min.x.clamp(fitted.min.x + 4.0, (fitted.max.x - pill_w).max(fitted.min.x + 4.0)),
+                    (handle_rect.min.y - 20.0).max(fitted.min.y + 4.0),
+                );
+                let pill_rect = Rect::from_min_size(pill_pos, vec2(pill_w, 16.0));
+                painter.rect_filled(
+                    pill_rect,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(15, 16, 20, 215),
+                );
+                painter.text(
+                    pill_rect.left_center() + vec2(5.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::monospace(10.0),
+                    frame_col,
+                );
+            }
         }
     }
 }

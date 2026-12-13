@@ -664,6 +664,7 @@ fn resolve_clip_effects_and_pipeline(
         fx.light_leak = e.light_leak;
         fx.camera_shake = e.camera_shake;
         fx.vhs = e.vhs;
+        fx.crop_rect = e.sanitized_crop_rect();
         fx.chroma_key_enabled = e.chroma_key_enabled;
         fx.chroma_key_rgb = [
             e.chroma_key_color.r,

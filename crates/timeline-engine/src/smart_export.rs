@@ -5,15 +5,16 @@
 //! segments in 0 ms, renders ONLY modified segments, and losslessly remux-concatenates all segments
 //! into the final MP4 with zero re-encoding.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
 use media_engine::{ExportCodec, ExportError, concat_mp4_segments};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
-use project_model::{AssetId, Project};
+use project_model::{AssetId, Project, TrackId};
 use serde::{Deserialize, Serialize};
 
+use crate::export::{ExportSession, export_project_with_session};
 use crate::{ProjectExportConfig, export_project};
 
 /// Summary returned by [`smart_export_project`].
@@ -125,8 +126,8 @@ pub fn segment_content_hash(
         h2 = fnv_mix(h2.rotate_left(13), bytes);
     };
 
-    // Schema version salt for cache format evolution.
-    feed(b"colliecut_smart_seg_v1");
+    // Schema version salt for semantic (UUID-free) cache keys.
+    feed(b"colliecut_smart_seg_v2");
     feed(&cropped.width.to_le_bytes());
     feed(&cropped.height.to_le_bytes());
     feed(&cropped.fps.num.to_le_bytes());
@@ -134,63 +135,113 @@ pub fn segment_content_hash(
     feed(&seg_dur_us.to_le_bytes());
     feed(format!("{:?}:{:?}", config.codec, config.quality).as_bytes());
 
-    // Tracks, captions, caption fixes, clips (sorted deterministically by track + start + id).
-    if let Ok(s) = serde_json::to_string(&cropped.video_tracks) {
-        feed(s.as_bytes());
+    // Build deterministic semantic track keys (kind + index) so fresh UUIDs on storyboard
+    // rebuild never invalidate untouched segments!
+    let mut track_key_map: HashMap<TrackId, String> = HashMap::new();
+    for (i, t) in cropped.video_tracks.iter().enumerate() {
+        let key = format!("V{i}");
+        feed(format!("{key}:{}:{}:{}", t.hidden, t.muted, t.solo).as_bytes());
+        track_key_map.insert(t.id.clone(), key);
     }
-    if let Ok(s) = serde_json::to_string(&cropped.text_tracks) {
-        feed(s.as_bytes());
+    for (i, t) in cropped.text_tracks.iter().enumerate() {
+        let key = format!("T{i}");
+        feed(format!("{key}:{}:{}:{}", t.hidden, t.muted, t.solo).as_bytes());
+        track_key_map.insert(t.id.clone(), key);
     }
-    if let Ok(s) = serde_json::to_string(&cropped.audio_tracks) {
-        feed(s.as_bytes());
-    }
-    if let Ok(s) = serde_json::to_string(&cropped.captions) {
-        feed(s.as_bytes());
-    }
-
-    let mut clips_sorted = cropped.clips.clone();
-    clips_sorted.sort_by(|a, b| {
-        a.track_id
-            .as_str()
-            .cmp(b.track_id.as_str())
-            .then_with(|| a.start_us.cmp(&b.start_us))
-            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-    });
-    if let Ok(s) = serde_json::to_string(&clips_sorted) {
-        feed(s.as_bytes());
+    for (i, t) in cropped.audio_tracks.iter().enumerate() {
+        let key = format!("A{i}");
+        feed(
+            format!("{key}:{}:{}:{}:{:.4}", t.hidden, t.muted, t.solo, t.gain_db).as_bytes(),
+        );
+        track_key_map.insert(t.id.clone(), key);
     }
 
-    // Referenced media asset files: include path + file size + mtime so asset updates invalidate cache!
-    let mut ref_asset_ids: Vec<AssetId> = clips_sorted
+    if let Some(ref cap) = cropped.captions
+        && let Ok(mut v) = serde_json::to_value(cap)
+    {
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("id");
+        }
+        if let Ok(s) = serde_json::to_string(&v) {
+            feed(s.as_bytes());
+        }
+    }
+
+    // Build deterministic asset signatures (path + file size + mtime) keyed by AssetId.
+    let mut asset_sig_map: HashMap<AssetId, String> = HashMap::new();
+    let mut ref_asset_ids: Vec<AssetId> = cropped
+        .clips
         .iter()
         .filter_map(|c| c.asset_id.clone())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    ref_asset_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    ref_asset_ids.sort_by(|a, b| {
+        let ap = cropped.asset(a).map(|x| x.path.as_str()).unwrap_or("");
+        let bp = cropped.asset(b).map(|x| x.path.as_str()).unwrap_or("");
+        ap.cmp(bp)
+    });
 
     for aid in &ref_asset_ids {
+        let mut sig = String::new();
         if let Some(asset) = cropped.asset(aid) {
-            feed(asset.path.as_bytes());
+            sig.push_str(&asset.path);
             if let Ok(meta) = std::fs::metadata(&asset.path) {
-                feed(&meta.len().to_le_bytes());
+                sig.push_str(&format!("|{}", meta.len()));
                 if let Ok(mt) = meta.modified()
                     && let Ok(dur) = mt.duration_since(UNIX_EPOCH)
                 {
-                    feed(&dur.as_nanos().to_le_bytes());
+                    sig.push_str(&format!("|{}", dur.as_nanos()));
                 }
             }
         }
         if let Some(tr) = cropped.asset_transcripts.get(aid)
             && let Ok(s) = serde_json::to_string(tr)
         {
-            feed(s.as_bytes());
+            sig.push_str("|tr:");
+            sig.push_str(&s);
         }
         if let Some(fixes) = cropped.caption_fixes.get(aid)
             && let Ok(s) = serde_json::to_string(fixes)
         {
-            feed(s.as_bytes());
+            sig.push_str("|fx:");
+            sig.push_str(&s);
         }
+        asset_sig_map.insert(aid.clone(), sig);
+    }
+
+    // Project every clip to a UUID-free semantic record so identical shots produce identical hashes.
+    let mut clip_records: Vec<(String, i64, i64, String, String)> =
+        Vec::with_capacity(cropped.clips.len());
+    for clip in &cropped.clips {
+        let t_key = track_key_map
+            .get(&clip.track_id)
+            .cloned()
+            .unwrap_or_else(|| "?".to_string());
+        let a_sig = clip
+            .asset_id
+            .as_ref()
+            .and_then(|aid| asset_sig_map.get(aid))
+            .cloned()
+            .unwrap_or_default();
+        let body = if let Ok(mut v) = serde_json::to_value(clip) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("id");
+                obj.remove("track_id");
+                obj.remove("asset_id");
+                obj.remove("link_id");
+            }
+            serde_json::to_string(&v).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        clip_records.push((t_key, clip.start_us, clip.duration_us, a_sig, body));
+    }
+    clip_records.sort();
+    for (t_key, _st, _dur, a_sig, body) in &clip_records {
+        feed(t_key.as_bytes());
+        feed(a_sig.as_bytes());
+        feed(body.as_bytes());
     }
 
     format!("{h1:016x}{h2:016x}")
@@ -252,6 +303,7 @@ where
     let mut cache_hits = 0usize;
     let mut cache_misses = 0usize;
     let mut seg_paths: Vec<PathBuf> = Vec::with_capacity(total_segments);
+    let mut session: Option<ExportSession> = None;
     let t_render = Instant::now();
 
     for (idx, &(seg_start, seg_end)) in segments.iter().enumerate() {
@@ -276,7 +328,8 @@ where
 
             let base_p = idx as f32 / total_segments as f32;
             let span_p = 1.0 / total_segments as f32;
-            export_project(&cropped, &seg_cfg, |p| {
+            let shared_session = session.get_or_insert_with(|| ExportSession::new(config.backend));
+            export_project_with_session(&cropped, &seg_cfg, shared_session, |p| {
                 progress_cb(((base_p + p * span_p) * 0.95).clamp(0.0, 0.95));
             })?;
 
@@ -369,5 +422,31 @@ mod tests {
 
         assert_eq!(h1_before, h1_after, "untouched Beat 1 must retain exact cache hash");
         assert_ne!(h2_before, h2_after, "modified Beat 2 must invalidate cache hash");
+    }
+
+    #[test]
+    fn segment_content_hash_survives_fresh_uuids_on_storyboard_rebuild() {
+        let build_project = |color: Rgba| {
+            let mut p = Project::new("RebuildTest");
+            let v1 = p.video_tracks[0].id.clone();
+            let mut c = Clip::new(v1, ClipKind::Solid, None, 0, 4 * MICROS_PER_SEC);
+            c.color = color;
+            p.clips.push(c);
+            p
+        };
+        let cfg = ProjectExportConfig {
+            output_path: PathBuf::from("/tmp/out.mp4"),
+            codec: ExportCodec::H264,
+            quality: ExportQuality::Web,
+            use_in_out: false,
+            backend: DecodeBackend::Auto,
+        };
+        let p1 = build_project(Rgba::new(0.2, 0.4, 0.6, 1.0));
+        let p2 = build_project(Rgba::new(0.2, 0.4, 0.6, 1.0));
+        // Distinct random UUIDs for tracks & clips, identical semantic content:
+        assert_ne!(p1.clips[0].id, p2.clips[0].id);
+        let h1 = segment_content_hash(&p1, &cfg, 4 * MICROS_PER_SEC);
+        let h2 = segment_content_hash(&p2, &cfg, 4 * MICROS_PER_SEC);
+        assert_eq!(h1, h2, "fresh UUIDs on rebuild must still hit smart-render cache");
     }
 }

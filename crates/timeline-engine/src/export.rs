@@ -25,6 +25,53 @@ pub struct ProjectExportConfig {
     pub backend: DecodeBackend,
 }
 
+/// Reusable GPU compositor, video/image decoder pool, and decoded audio PCM cache shared across
+/// multiple segment exports (e.g. `smart_export_project`) to avoid repeating Metal shader init
+/// and full-song audio decoding on every segment.
+pub(crate) struct ExportSession {
+    backend: DecodeBackend,
+    compositor: Option<GpuCompositor>,
+    pool: TimelineDecoderPool,
+    audio_pcm_by_path: HashMap<PathBuf, Arc<Vec<f32>>>,
+}
+
+impl ExportSession {
+    pub(crate) fn new(backend: DecodeBackend) -> Self {
+        Self {
+            backend,
+            compositor: None,
+            pool: TimelineDecoderPool::new(backend),
+            audio_pcm_by_path: HashMap::new(),
+        }
+    }
+
+    fn compositor_mut(&mut self) -> Result<&mut GpuCompositor, ExportError> {
+        if self.compositor.is_none() {
+            let comp = GpuCompositor::new_headless().map_err(|err| {
+                ExportError::EncodeFailed(format!("GPU compositor init failed: {err}"))
+            })?;
+            self.compositor = Some(comp);
+        }
+        Ok(self.compositor.as_mut().expect("compositor initialized"))
+    }
+
+    fn load_audio_pcm(&mut self, path: &Path) -> Result<Arc<Vec<f32>>, ExportError> {
+        if let Some(cached) = self.audio_pcm_by_path.get(path) {
+            return Ok(Arc::clone(cached));
+        }
+        let pcm = decode_audio_48k_stereo(path).map_err(|err| {
+            ExportError::EncodeFailed(format!(
+                "failed to decode audio asset '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let arc = Arc::new(pcm);
+        self.audio_pcm_by_path
+            .insert(path.to_path_buf(), Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+
 /// Exports `project` using the shared GPU compositor and strict-LGPL [`media_engine::export_clip`].
 ///
 /// When `config.use_in_out` is `true` and the project has a valid In/Out range (`play_range_us`),
@@ -32,11 +79,29 @@ pub struct ProjectExportConfig {
 pub fn export_project<F>(
     project: &Project,
     config: &ProjectExportConfig,
+    progress_cb: F,
+) -> Result<ExportReport, ExportError>
+where
+    F: FnMut(f32),
+{
+    let mut session = ExportSession::new(config.backend);
+    export_project_with_session(project, config, &mut session, progress_cb)
+}
+
+pub(crate) fn export_project_with_session<F>(
+    project: &Project,
+    config: &ProjectExportConfig,
+    session: &mut ExportSession,
     mut progress_cb: F,
 ) -> Result<ExportReport, ExportError>
 where
     F: FnMut(f32),
 {
+    if session.backend != config.backend {
+        session.pool.set_backend(config.backend);
+        session.backend = config.backend;
+    }
+
     let (effective, duration_us) = if config.use_in_out
         && let Some((in_us, out_us)) = project.play_range_us()
     {
@@ -74,7 +139,7 @@ where
         }
     }
 
-    // Decode each unique referenced audio asset once into 48 kHz stereo PCM.
+    // Decode each unique referenced audio asset once per session into 48 kHz stereo PCM.
     let audible_clips = effective.audible_audio_clips();
     let unique_audio_ids: HashSet<AssetId> = audible_clips
         .iter()
@@ -87,13 +152,8 @@ where
         let Some(asset) = effective.asset(&asset_id) else {
             continue;
         };
-        let pcm = decode_audio_48k_stereo(Path::new(&asset.path)).map_err(|err| {
-            ExportError::EncodeFailed(format!(
-                "failed to decode audio asset '{}': {err}",
-                asset.path
-            ))
-        })?;
-        audio_pcm_map.insert(asset_id, Arc::new(pcm));
+        let pcm = session.load_audio_pcm(Path::new(&asset.path))?;
+        audio_pcm_map.insert(asset_id, pcm);
     }
 
     let audio_tracks = build_audio_tracks_from_project(&effective, &audio_pcm_map);
@@ -117,9 +177,8 @@ where
         return Ok(report);
     }
 
-    let mut compositor = GpuCompositor::new_headless()
-        .map_err(|err| ExportError::EncodeFailed(format!("GPU compositor init failed: {err}")))?;
-    let mut pool = TimelineDecoderPool::new(config.backend);
+    // Ensure Metal/GPU compositor is initialized once for the whole session before frame loop.
+    let _ = session.compositor_mut()?;
 
     let fps_num = effective.fps.num.max(1) as i128;
     let fps_den = effective.fps.den.max(1) as i128;
@@ -130,11 +189,13 @@ where
     let mut frames_done: u64 = 0;
 
     let report = export_clip(&export_cfg, &audio_tracks, |t_us: Micros| {
-        let resolved = pool
+        let resolved = session
+            .pool
             .resolve_frame_at(&effective, t_us, effective.width, effective.height, true)
             .map_err(|err| ExportError::EncodeFailed(format!("frame resolve failed: {err}")))?;
+        let compositor = session.compositor_mut()?;
         let rgba = render_resolved_offscreen_rgba(
-            &mut compositor,
+            compositor,
             effective.width,
             effective.height,
             &resolved,

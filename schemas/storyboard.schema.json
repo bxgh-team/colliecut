@@ -130,6 +130,13 @@
       "maximum": 0.0,
       "description": "Automatic BGM attenuation under speech in dB."
     },
+    "speed_guard": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "number", "exclusiveMinimum": 0.0 },
+      "description": "Optional [min_speed, max_speed] playback speed guardrail enforced on video shots during compilation (e.g. [0.85, 1.20])."
+    },
     "beats": {
       "type": "array",
       "minItems": 1,
@@ -306,7 +313,12 @@
           "description": "Optional track group label (e.g. 'title' or 'prologue') placing cards on separate dedicated T1..Tn text tracks."
         },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.45 },
-        "fade_out": { "type": "number", "minimum": 0.0, "default": 0.45 }
+        "fade_out": { "type": "number", "minimum": 0.0, "default": 0.45 },
+        "locked": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, --critique-fix preserves explicit font size and placement (ideal for oversized hero titles)."
+        }
       }
     },
     "cover": {
@@ -421,6 +433,10 @@
         "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
         "corner_radius": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
         "blur_radius": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Normalized 17-tap radial Gaussian blur strength." },
+        "crop_left": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive left crop fraction in source UV space." },
+        "crop_right": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive right crop fraction in source UV space." },
+        "crop_top": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive top crop fraction in source UV space." },
+        "crop_bottom": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive bottom crop fraction in source UV space." },
         "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"], "default": "fit", "description": "Canvas framing mode; use contain_blurred_bg for uncropped horizontal footage on 9:16 vertical canvases." },
         "rotation_deg": { "type": "number" },
         "chroma_key": { "$ref": "#/definitions/chromaKey" },
@@ -467,6 +483,13 @@
           "minimum": 0.0,
           "description": "Optional hard source-out guard in seconds. Automatically slows playback (0.25x..1.0x) and logs a warning if shot duration would spill past source_end."
         },
+        "duration": {
+          "oneOf": [
+            { "type": "string", "enum": ["auto"] },
+            { "type": "number", "exclusiveMinimum": 0.0 }
+          ],
+          "description": "Explicit shot duration in seconds or 'auto' (derived from source_end - source_start or probed media duration). Eliminates manual fraction math."
+        },
         "fraction": { "type": "number", "exclusiveMinimum": 0.0 },
         "speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
         "scale": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
@@ -500,6 +523,10 @@
         "vhs": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Retro CRT / VHS scanlines strength." },
         "corner_radius": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
         "blur_radius": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Normalized 17-tap radial Gaussian blur strength." },
+        "crop_left": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive left crop fraction in source UV space." },
+        "crop_right": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive right crop fraction in source UV space." },
+        "crop_top": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive top crop fraction in source UV space." },
+        "crop_bottom": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive bottom crop fraction in source UV space." },
         "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"], "default": "fit", "description": "Canvas framing mode; use contain_blurred_bg for uncropped horizontal footage on 9:16 vertical canvases." },
         "rotation_deg": { "type": "number" },
         "delogo": { "$ref": "#/definitions/delogo" },

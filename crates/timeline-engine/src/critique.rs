@@ -126,7 +126,7 @@ pub fn audit_project_visual_and_audio(
     // 2. Typography & caption safe-zone checks (especially critical on 9:16 vertical / 1:1 square).
     let is_narrow = project.width <= project.height;
     for clip in &project.clips {
-        if clip.kind == ClipKind::Text {
+        if clip.kind == ClipKind::Text && !clip.text.locked {
             let char_count = clip.text.text.chars().count();
             let max_safe_size = if is_narrow { 96.0 } else { 160.0 };
             if clip.text.size > max_safe_size && char_count >= 6 {
@@ -436,6 +436,7 @@ pub fn apply_self_critique_fixes(
                 if let Some(ref cid) = issue.clip_id
                     && let Some(clip) = project.clip_mut(cid)
                     && clip.kind == ClipKind::Text
+                    && !clip.text.locked
                 {
                     clip.text.size = clip.text.size.min(safe);
                     actions.push(format!("Scaled title \"{}\" to safe {safe:.0}px", clip.text.text));
@@ -485,4 +486,49 @@ fn compute_rgba_mean_luma(rgba: &[u8]) -> f32 {
         count += 1;
     }
     (sum / count.max(1) as f64) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_model::{Project, TrackKind};
+
+    #[test]
+    fn critique_fix_preserves_locked_oversized_hero_titles() {
+        let mut proj = Project::new("locked-title-test");
+        proj.width = 1080;
+        proj.height = 1920;
+        let t1 = proj.add_track(TrackKind::Text);
+        let locked_id = proj
+            .insert_text_clip("再吃俺老孙一棒".to_string(), Some(&t1), 0, 3_000_000)
+            .unwrap();
+        proj.clip_mut(&locked_id).unwrap().text.size = 132.0;
+        proj.clip_mut(&locked_id).unwrap().text.locked = true;
+
+        let unlocked_id = proj
+            .insert_text_clip("未锁定超宽标题测试".to_string(), Some(&t1), 3_500_000, 3_000_000)
+            .unwrap();
+        proj.clip_mut(&unlocked_id).unwrap().text.size = 132.0;
+
+        let report =
+            audit_project_visual_and_audio(&proj, None, DecodeBackend::Auto, 0).unwrap();
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|i| i.clip_id.as_ref() == Some(&locked_id)),
+            "locked title should not trigger TitleOverflowRisk"
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.clip_id.as_ref() == Some(&unlocked_id)),
+            "unlocked oversized title should still trigger TitleOverflowRisk"
+        );
+
+        let _ = apply_self_critique_fixes(&mut proj, &report, None);
+        assert_eq!(proj.clip(&locked_id).unwrap().text.size, 132.0);
+        assert!(proj.clip(&unlocked_id).unwrap().text.size <= 84.0);
+    }
 }

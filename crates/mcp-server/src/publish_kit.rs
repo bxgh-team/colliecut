@@ -1120,7 +1120,7 @@ fn sample_clip_landscape_frame(
     sampled.filter(|img| img.width() >= img.height())
 }
 
-fn sample_v1_landscape_hero(
+pub fn sample_v1_landscape_hero(
     project: &Project,
     project_dir: &Path,
     hero_sec: f64,
@@ -1170,7 +1170,7 @@ fn sample_v1_landscape_hero(
     None
 }
 
-fn decode_video_frame_rgba(video_path: &Path, time_sec: f64) -> Result<RgbaImage, String> {
+pub(crate) fn decode_video_frame_rgba(video_path: &Path, time_sec: f64) -> Result<RgbaImage, String> {
     let mut decoder = VideoDecoder::open(video_path, DecodeBackend::Auto).map_err(|e| {
         format!(
             "failed to open video decoder for '{}': {e}",
@@ -1441,7 +1441,7 @@ fn region_is_non_uniform(img: &RgbaImage, y_start: u32, y_end: u32, tol: f32) ->
     false
 }
 
-fn resize_cover_crop(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
+pub(crate) fn resize_cover_crop(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
     let scale_x = f64::from(target_w) / f64::from(src.width());
     let scale_y = f64::from(target_h) / f64::from(src.height());
     let scale = scale_x.max(scale_y);
@@ -1482,7 +1482,7 @@ fn compose_blurred_bg(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImag
     canvas
 }
 
-fn save_rgba_as_jpeg(img: &RgbaImage, path: &Path) -> Result<(), String> {
+pub(crate) fn save_rgba_as_jpeg(img: &RgbaImage, path: &Path) -> Result<(), String> {
     let rgb: RgbImage = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
     let file = File::create(path)
         .map_err(|e| format!("failed to create cover JPEG '{}': {e}", path.display()))?;

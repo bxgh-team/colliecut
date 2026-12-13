@@ -15,7 +15,7 @@ use project_model::{
 use speech_engine::{AsrBackendKind, detect_asr_backend};
 
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::{EditorState, TemplateEditorDraft};
+use crate::state::{EditorState, InspectorTab, TemplateEditorDraft};
 use crate::theme;
 use crate::ui::{ApplyClipTemplateAction, UiActions};
 
@@ -273,7 +273,54 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
             .color(theme::TEXT_MUTED),
     );
     ui.add_space(4.0);
+
+    let is_visual_tabbed = matches!(clip.kind, ClipKind::Video | ClipKind::Image);
+    if is_visual_tabbed {
+        let zh = lang == Lang::ZhCn;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let tabs = [
+                (InspectorTab::Basic, if zh { "基础/裁剪" } else { "Basic" }),
+                (InspectorTab::Color, if zh { "调色" } else { "Color" }),
+                (InspectorTab::Audio, if zh { "音频" } else { "Audio" }),
+                (InspectorTab::Effects, if zh { "特效" } else { "FX" }),
+            ];
+            let tab_w = ((ui.available_width() - 9.0) / 4.0).max(46.0);
+            for (tab, lbl) in tabs {
+                let active = state.inspector_tab == tab;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(lbl).size(10.5).color(if active {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT_MUTED
+                        }))
+                        .min_size(Vec2::new(tab_w, 22.0))
+                        .fill(if active {
+                            theme::ACCENT
+                        } else {
+                            theme::BG_SURFACE
+                        })
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .clicked()
+                {
+                    state.inspector_tab = tab;
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
     ui.separator();
+
+    let active_tab = state.inspector_tab;
+    let clip_asset_aspect = clip
+        .asset_id
+        .as_ref()
+        .and_then(|aid| state.active_project().asset(aid))
+        .map(|a| (a.width.max(1) as f32) / (a.height.max(1) as f32))
+        .unwrap_or(16.0 / 9.0);
 
     egui::ScrollArea::vertical()
         .id_salt("inspector_scroll")
@@ -281,45 +328,33 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 
-            // 0. Parametric SVG Template in-place editor (when clip carries `svg_template`)
+            // 0. Parametric SVG Template in-place editor (Basic tab for visual clips)
             if let Some(ref binding) = clip.svg_template {
-                let reset_draft = section_header(
-                    ui,
-                    tr(lang, TextKey::SectionSvgTemplate),
-                    Some(tr(lang, TextKey::TemplateResetDraftBtn)),
-                );
-                render_svg_template_section(
-                    ui,
-                    state,
-                    &clip_id,
-                    binding,
-                    reset_draft,
-                    lang,
-                    actions,
-                );
-                ui.separator();
+                if !is_visual_tabbed || active_tab == InspectorTab::Basic {
+                    let reset_draft = section_header(
+                        ui,
+                        tr(lang, TextKey::SectionSvgTemplate),
+                        Some(tr(lang, TextKey::TemplateResetDraftBtn)),
+                    );
+                    render_svg_template_section(
+                        ui,
+                        state,
+                        &clip_id,
+                        binding,
+                        reset_draft,
+                        lang,
+                        actions,
+                    );
+                    ui.separator();
+                }
             } else {
                 state.template_editor_draft = None;
             }
 
-            // 1. Playback / Speed (Video / Audio / Image)
-            if matches!(clip.kind, ClipKind::Video | ClipKind::Audio | ClipKind::Image) {
-                section_header(ui, tr(lang, TextKey::SectionPlayback), None);
-                render_playback_section(
-                    ui,
-                    state,
-                    &clip_id,
-                    clip.clamped_speed(),
-                    audio_clip_id.as_ref(),
-                    audio_gain_db,
-                    lang,
-                    actions,
-                );
-                ui.separator();
-            }
-
-            // 2. Transform (Video / Image / Solid)
-            if clip.kind.is_transformable() {
+            // 1. Transform & Non-Destructive 4-Edge Crop (Basic tab for Video/Image; always for Solid)
+            if clip.kind.is_transformable()
+                && (!is_visual_tabbed || active_tab == InspectorTab::Basic)
+            {
                 let reset_transform = section_header(
                     ui,
                     tr(lang, TextKey::SectionTransform),
@@ -341,10 +376,41 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                     lang,
                 );
                 ui.separator();
+
+                if is_visual_tabbed {
+                    let zh = lang == Lang::ZhCn;
+                    let reset_crop = section_header(
+                        ui,
+                        if zh { "画面裁剪 (Crop)" } else { "Crop" },
+                        Some(tr(lang, TextKey::Reset)),
+                    );
+                    if reset_crop {
+                        let cid = clip_id.clone();
+                        state.commit_edit("Reset Crop", |p| {
+                            if let Some(c) = p.clip_mut(&cid) {
+                                let mut fx = c.effects.unwrap_or_default();
+                                fx.crop_left = 0.0;
+                                fx.crop_right = 0.0;
+                                fx.crop_top = 0.0;
+                                fx.crop_bottom = 0.0;
+                                c.effects = if fx.is_identity() { None } else { Some(fx) };
+                            }
+                        });
+                    }
+                    render_crop_section(
+                        ui,
+                        state,
+                        &clip_id,
+                        clip.effects.unwrap_or_default(),
+                        clip_asset_aspect,
+                        lang,
+                    );
+                    ui.separator();
+                }
             }
 
-            // 3. Color (Video / Image)
-            if matches!(clip.kind, ClipKind::Video | ClipKind::Image) {
+            // 2. Color Grading & LUTs (Color tab for Video/Image)
+            if is_visual_tabbed && active_tab == InspectorTab::Color {
                 let reset_color = section_header(
                     ui,
                     tr(lang, TextKey::SectionColor),
@@ -368,8 +434,33 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                     lang,
                 );
                 ui.separator();
+            }
 
-                // 3b. Phase 7: WGSL GPU Effects & Chroma Key
+            // 3. Playback Speed, Gain, Vocal Separation & Captions (Audio tab for Video/Image; always for Audio)
+            if (is_visual_tabbed && active_tab == InspectorTab::Audio)
+                || clip.kind == ClipKind::Audio
+            {
+                section_header(ui, tr(lang, TextKey::SectionPlayback), None);
+                render_playback_section(
+                    ui,
+                    state,
+                    &clip_id,
+                    clip.clamped_speed(),
+                    audio_clip_id.as_ref(),
+                    audio_gain_db,
+                    lang,
+                    actions,
+                );
+                if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+                    ui.separator();
+                    section_header(ui, tr(lang, TextKey::SectionCaptions), None);
+                    render_captions_section(ui, state, &clip_id, clip.captioned, lang, actions);
+                }
+                ui.separator();
+            }
+
+            // 4. GPU Effects, Chroma Key & Delogo (FX tab for Video/Image)
+            if is_visual_tabbed && active_tab == InspectorTab::Effects {
                 let reset_fx = section_header(
                     ui,
                     tr(lang, TextKey::SectionEffects),
@@ -378,8 +469,19 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                 if reset_fx {
                     let cid = clip_id.clone();
                     state.commit_edit("Reset GPU Effects", |p| {
-                        if let Some(c) = p.clip_mut(&cid) {
-                            c.effects = None;
+                        if let Some(c) = p.clip_mut(&cid)
+                            && let Some(mut fx) = c.effects
+                        {
+                            let (cl, cr, ct, cb) =
+                                (fx.crop_left, fx.crop_right, fx.crop_top, fx.crop_bottom);
+                            fx = ClipEffects {
+                                crop_left: cl,
+                                crop_right: cr,
+                                crop_top: ct,
+                                crop_bottom: cb,
+                                ..ClipEffects::default()
+                            };
+                            c.effects = if fx.is_identity() { None } else { Some(fx) };
                         }
                     });
                 }
@@ -401,7 +503,7 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                 ui.separator();
             }
 
-            // 4. Text (Text clips) — Single Source of Truth for Text & Subtitle styling
+            // Text (Text clips) — Single Source of Truth for Text & Subtitle styling
             if clip.kind == ClipKind::Text {
                 section_header(ui, tr(lang, TextKey::SectionText), None);
                 render_text_section(
@@ -417,22 +519,120 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                 ui.separator();
             }
 
-            // 5. Fades & Transitions (all clips)
-            section_header(ui, tr(lang, TextKey::SectionFadeTransition), None);
-            render_fade_transition_section(ui, state, &clip_id, &clip, lang);
-
-            // 6. Dynamic Captions (Video / Audio clips)
-            if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
-                ui.separator();
-                section_header(ui, tr(lang, TextKey::SectionCaptions), None);
-                render_captions_section(ui, state, &clip_id, clip.captioned, lang, actions);
+            // Fades & Transitions (Basic tab for Video/Image; always for Text/Audio/Solid)
+            if !is_visual_tabbed || active_tab == InspectorTab::Basic {
+                section_header(ui, tr(lang, TextKey::SectionFadeTransition), None);
+                render_fade_transition_section(ui, state, &clip_id, &clip, lang);
             }
 
-            // 7. Review Pins (Human-in-the-loop Agent Feedback)
-            ui.separator();
-            section_header(ui, tr(lang, TextKey::SectionReviewPins), None);
-            render_review_pins_section(ui, state, lang);
+            // Review Pins (FX tab or non-tabbed clips; also always reachable from Monitor toolbar)
+            if !is_visual_tabbed || active_tab == InspectorTab::Effects {
+                ui.separator();
+                section_header(ui, tr(lang, TextKey::SectionReviewPins), None);
+                render_review_pins_section(ui, state, lang);
+            }
         });
+}
+
+fn render_crop_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    fx: ClipEffects,
+    src_aspect: f32,
+    lang: Lang,
+) {
+    let zh = lang == Lang::ZhCn;
+    ui.label(
+        RichText::new(if zh {
+            "提示：也可直接在预览画布上拖拽四条白边实时裁剪，四角等比缩放"
+        } else {
+            "Tip: Drag the 4 white edge bars on the canvas to crop directly"
+        })
+        .size(10.0)
+        .color(theme::TEXT_MUTED),
+    );
+
+    // Quick aspect-ratio symmetric crop buttons
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for (lbl, target_aspect) in [
+            ("16:9", 16.0_f32 / 9.0),
+            ("3:4", 3.0_f32 / 4.0),
+            ("1:1", 1.0_f32),
+            ("9:16", 9.0_f32 / 16.0),
+        ] {
+            if ui.small_button(lbl).clicked() {
+                let (cl, cr, ct, cb) = if src_aspect > target_aspect {
+                    let keep_w = (target_aspect / src_aspect).clamp(0.05, 1.0);
+                    let m = ((1.0 - keep_w) * 0.5).clamp(0.0, 0.47);
+                    (m, m, 0.0, 0.0)
+                } else {
+                    let keep_h = (src_aspect / target_aspect).clamp(0.05, 1.0);
+                    let m = ((1.0 - keep_h) * 0.5).clamp(0.0, 0.47);
+                    (0.0, 0.0, m, m)
+                };
+                let cid = clip_id.clone();
+                state.commit_edit(format!("Crop {lbl}"), |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        let mut next = c.effects.unwrap_or_default();
+                        next.crop_left = cl;
+                        next.crop_right = cr;
+                        next.crop_top = ct;
+                        next.crop_bottom = cb;
+                        c.effects = if next.is_identity() { None } else { Some(next) };
+                    }
+                });
+            }
+        }
+    });
+
+    let rows: [(&str, &str, f32, f32); 4] = [
+        ("crop_left", if zh { "左裁剪" } else { "Left" }, fx.crop_left, (0.96 - fx.crop_right).max(0.0)),
+        ("crop_right", if zh { "右裁剪" } else { "Right" }, fx.crop_right, (0.96 - fx.crop_left).max(0.0)),
+        ("crop_top", if zh { "上裁剪" } else { "Top" }, fx.crop_top, (0.96 - fx.crop_bottom).max(0.0)),
+        ("crop_bottom", if zh { "下裁剪" } else { "Bottom" }, fx.crop_bottom, (0.96 - fx.crop_top).max(0.0)),
+    ];
+    for (key, lbl, cur, max_v) in rows {
+        let mut pct = (cur * 100.0).clamp(0.0, max_v * 100.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(lbl).size(11.0).color(theme::TEXT_MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let resp = ui.add(
+                    egui::Slider::new(&mut pct, 0.0..=(max_v * 100.0).max(1.0))
+                        .suffix("%")
+                        .max_decimals(1),
+                );
+                if resp.drag_started() {
+                    state.begin_drag_edit_for(key);
+                }
+                if resp.changed() {
+                    let norm = (pct / 100.0).clamp(0.0, max_v);
+                    let cid = clip_id.clone();
+                    let apply = move |p: &mut Project| {
+                        if let Some(c) = p.clip_mut(&cid) {
+                            let mut next = c.effects.unwrap_or_default();
+                            match key {
+                                "crop_left" => next.crop_left = norm,
+                                "crop_right" => next.crop_right = norm,
+                                "crop_top" => next.crop_top = norm,
+                                _ => next.crop_bottom = norm,
+                            }
+                            c.effects = if next.is_identity() { None } else { Some(next) };
+                        }
+                    };
+                    if resp.dragged() {
+                        state.update_drag_edit(apply);
+                    } else {
+                        state.commit_edit("Crop Clip", apply);
+                    }
+                }
+                if resp.drag_stopped() {
+                    state.finish_drag_edit("Crop Clip");
+                }
+            });
+        });
+    }
 }
 
 fn render_svg_template_section(
@@ -881,13 +1081,17 @@ fn render_review_pins_section(ui: &mut egui::Ui, state: &mut EditorState, lang: 
             .small_button(tr(lang, TextKey::ReviewPinCopyBtn))
             .clicked()
         {
-            let md = EditorState::export_review_pins_markdown(state.active_project());
+            let proj_dir = state.project_path.as_deref().and_then(|p| p.parent());
+            let md = EditorState::export_review_pins_markdown_with_snapshots(
+                state.active_project(),
+                proj_dir,
+            );
             ui.ctx().copy_text(md);
             let n = markers.len();
             state.set_status(if lang == Lang::ZhCn {
-                format!("已复制 {n} 条审片批注（Markdown），可直接粘贴给 AI 返工")
+                format!("已复制 {n} 条审片批注（含截图路径与镜头文件名），可直接粘贴给 AI 返工")
             } else {
-                format!("Copied {n} review pins (Markdown) for AI Agent")
+                format!("Copied {n} review pins (with frame snapshots) for AI Agent")
             });
         }
         if ui
@@ -3914,19 +4118,27 @@ mod tests {
         state.history = project_model::ProjectHistory::new(project);
         state.select_clip(&cid, false, false);
 
-        for lang in [Lang::ZhCn, Lang::En] {
-            state.lang = lang;
-            let ctx = egui::Context::default();
-            let mut actions = UiActions::default();
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::SidePanel::right(egui::Id::new(("test_delogo_save", lang)))
-                    .default_width(280.0)
-                    .show(ctx, |ui| {
-                        show_with_actions(ui, &mut state, &mut actions);
-                    });
-            });
-            assert!(!out.shapes.is_empty());
-            assert!(actions.save_clip_delogo_to_library.is_none());
+        for tab in [
+            InspectorTab::Basic,
+            InspectorTab::Color,
+            InspectorTab::Audio,
+            InspectorTab::Effects,
+        ] {
+            state.inspector_tab = tab;
+            for lang in [Lang::ZhCn, Lang::En] {
+                state.lang = lang;
+                let ctx = egui::Context::default();
+                let mut actions = UiActions::default();
+                let out = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::SidePanel::right(egui::Id::new(("test_delogo_save", tab as u8, lang)))
+                        .default_width(280.0)
+                        .show(ctx, |ui| {
+                            show_with_actions(ui, &mut state, &mut actions);
+                        });
+                });
+                assert!(!out.shapes.is_empty());
+                assert!(actions.save_clip_delogo_to_library.is_none());
+            }
         }
     }
 }
