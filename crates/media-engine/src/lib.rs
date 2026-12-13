@@ -30,8 +30,8 @@ pub use svg_loader::{
 };
 pub use svg_templates::{
     BUILTIN_TEMPLATE_IDS, RenderedTemplate, SvgTemplateDescriptor, TemplateParamSpec,
-    TemplateParamType, default_templates_dir, list_templates, materialize_template_svg,
-    render_template_svg, render_template_to_file,
+    TemplateParamType, cinema_frame_horizontal_cream_window, default_templates_dir, list_templates,
+    materialize_template_svg, render_template_svg, render_template_to_file,
 };
 pub use waveform::extract_waveform_peaks;
 

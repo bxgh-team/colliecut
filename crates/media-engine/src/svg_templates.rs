@@ -20,10 +20,16 @@ use crate::probe::MediaError;
 use crate::svg_loader::{MAX_SVG_DIMENSION, measure_svg_text_width, render_svg_to_png};
 
 /// Reserved built-in template identifiers that cannot be shadowed by external template files.
-pub const BUILTIN_TEMPLATE_IDS: &[&str] = &["cinema_frame", "story_card"];
+pub const BUILTIN_TEMPLATE_IDS: &[&str] = &[
+    "cinema_frame",
+    "cinema_frame_horizontal",
+    "story_card",
+];
 
 const DEFAULT_WIDTH: u32 = 1080;
 const DEFAULT_HEIGHT: u32 = 1920;
+const DEFAULT_HORIZONTAL_WIDTH: u32 = 1920;
+const DEFAULT_HORIZONTAL_HEIGHT: u32 = 1080;
 const DEFAULT_FONT: &str = "Songti SC";
 const DEFAULT_SCRIM_OPACITY: f32 = 0.58;
 
@@ -458,6 +464,116 @@ fn builtin_cinema_frame_descriptor() -> SvgTemplateDescriptor {
     }
 }
 
+fn builtin_cinema_frame_horizontal_descriptor() -> SvgTemplateDescriptor {
+    let mut presets = BTreeMap::new();
+    presets.insert(
+        "dark".to_string(),
+        BTreeMap::from([
+            ("theme".to_string(), json!("dark")),
+            ("sparkles".to_string(), json!(false)),
+        ]),
+    );
+    presets.insert(
+        "cream".to_string(),
+        BTreeMap::from([
+            ("theme".to_string(), json!("cream")),
+            ("sparkles".to_string(), json!(true)),
+        ]),
+    );
+    presets.insert(
+        "minimal".to_string(),
+        BTreeMap::from([
+            ("theme".to_string(), json!("dark")),
+            ("sparkles".to_string(), json!(false)),
+        ]),
+    );
+
+    SvgTemplateDescriptor {
+        id: "cinema_frame_horizontal".to_string(),
+        name: "Cinema Frame Horizontal".to_string(),
+        name_zh: Some("横屏电影封面框".to_string()),
+        description: "Landscape 16:9 cover overlay matching cinema_frame typography: full-bleed dark obsidian gradient poster or warm cream picture-book matte frame with adaptive title, optional 2x2 stamp seal, and subtitle.".to_string(),
+        kind: "cover_frame".to_string(),
+        builtin: true,
+        default_width: DEFAULT_HORIZONTAL_WIDTH,
+        default_height: DEFAULT_HORIZONTAL_HEIGHT,
+        presets,
+        params: vec![
+            TemplateParamSpec {
+                name: "theme".to_string(),
+                kind: TemplateParamType::String,
+                label: "Theme / 主题 (dark | cream)".to_string(),
+                default: Some(json!("dark")),
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "title".to_string(),
+                kind: TemplateParamType::String,
+                label: "Title / 主标题".to_string(),
+                default: Some(json!("")),
+                required: true,
+            },
+            TemplateParamSpec {
+                name: "subtitle".to_string(),
+                kind: TemplateParamType::String,
+                label: "Subtitle / 副标题".to_string(),
+                default: Some(json!("")),
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "seal_text".to_string(),
+                kind: TemplateParamType::String,
+                label: "Seal Text (optional, up to 4 chars) / 印章文字".to_string(),
+                default: Some(json!("")),
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "font".to_string(),
+                kind: TemplateParamType::String,
+                label: "Font / 字体".to_string(),
+                default: Some(json!(DEFAULT_FONT)),
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "sparkles".to_string(),
+                kind: TemplateParamType::Bool,
+                label: "Sparkles / 装饰星芒".to_string(),
+                default: Some(json!(false)),
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "bg_color".to_string(),
+                kind: TemplateParamType::Color,
+                label: "Background Color / 底色".to_string(),
+                default: None,
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "title_color".to_string(),
+                kind: TemplateParamType::Color,
+                label: "Title Color / 标题色".to_string(),
+                default: None,
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "subtitle_color".to_string(),
+                kind: TemplateParamType::Color,
+                label: "Subtitle Color / 副标题色".to_string(),
+                default: None,
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "seal_color".to_string(),
+                kind: TemplateParamType::Color,
+                label: "Seal Color / 印章色".to_string(),
+                default: None,
+                required: false,
+            },
+        ],
+        source_path: None,
+    }
+}
+
 fn builtin_story_card_descriptor() -> SvgTemplateDescriptor {
     let mut presets = BTreeMap::new();
     presets.insert(
@@ -682,6 +798,7 @@ fn discover_external_templates(project_dir: Option<&Path>) -> Vec<LoadedExternal
 pub fn list_templates(project_dir: Option<&Path>) -> Vec<SvgTemplateDescriptor> {
     let mut out = vec![
         builtin_cinema_frame_descriptor(),
+        builtin_cinema_frame_horizontal_descriptor(),
         builtin_story_card_descriptor(),
     ];
     for ext in discover_external_templates(project_dir) {
@@ -714,6 +831,12 @@ pub fn render_template_svg(
             let h = height.unwrap_or(DEFAULT_HEIGHT);
             validate_dimensions(template_id, w, h)?;
             render_cinema_frame(preset, params, w, h)
+        }
+        "cinema_frame_horizontal" => {
+            let w = width.unwrap_or(DEFAULT_HORIZONTAL_WIDTH);
+            let h = height.unwrap_or(DEFAULT_HORIZONTAL_HEIGHT);
+            validate_dimensions(template_id, w, h)?;
+            render_cinema_frame_horizontal(preset, params, w, h)
         }
         "story_card" => {
             let w = width.unwrap_or(DEFAULT_WIDTH);
@@ -1308,6 +1431,421 @@ fn render_cinema_frame(
             palette.motto,
             escape_xml(&formatted_motto)
         );
+    }
+
+    svg.push_str("</svg>\n");
+    Ok(RenderedTemplate {
+        svg,
+        width,
+        height,
+        warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Template 1b: cinema_frame_horizontal (16:9 widescreen dual-theme cover)
+// ---------------------------------------------------------------------------
+
+/// Returns the inner transparent artwork cutout `(x, y, w, h)` for the `cream` preset of
+/// `cinema_frame_horizontal` so cover compositors can frame the hero image inside the matte border.
+pub fn cinema_frame_horizontal_cream_window(width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let sx = (width as f64) / 1920.0;
+    let sy = (height as f64) / 1080.0;
+    let margin_x = (56.0 * sx).round().max(1.0) as u32;
+    let top_pad = (44.0 * sy).round().max(1.0) as u32;
+    let bottom_band = (214.0 * sy).round().max(1.0) as u32;
+    let win_w = width.saturating_sub(margin_x.saturating_mul(2)).max(1);
+    let win_h = height
+        .saturating_sub(top_pad.saturating_add(bottom_band))
+        .max(1);
+    (margin_x, top_pad, win_w, win_h)
+}
+
+fn render_cinema_frame_horizontal(
+    preset: Option<&str>,
+    params: &BTreeMap<String, serde_json::Value>,
+    width: u32,
+    height: u32,
+) -> Result<RenderedTemplate, MediaError> {
+    if width <= height {
+        return Err(template_error(
+            "cinema_frame_horizontal",
+            format!(
+                "'cinema_frame_horizontal' requires a landscape canvas (width > height, got {width}x{height}); use 'cinema_frame' for portrait layouts"
+            ),
+        ));
+    }
+
+    let preset_name = preset.unwrap_or("dark").trim();
+    let (default_theme, default_sparkles, is_minimal) = match preset_name {
+        "" | "dark" => (ThemeKind::Dark, false, false),
+        "cream" => (ThemeKind::Cream, true, false),
+        "minimal" => (ThemeKind::Dark, false, true),
+        other => {
+            return Err(template_error(
+                "cinema_frame_horizontal",
+                format!(
+                    "unknown cinema_frame_horizontal preset '{other}'; expected 'dark', 'cream', or 'minimal'"
+                ),
+            ));
+        }
+    };
+
+    let theme = parse_theme("cinema_frame_horizontal", params, default_theme)?;
+    let mut palette = ThemePalette::for_theme(theme);
+
+    if let Some(c) = validate_optional_color("cinema_frame_horizontal", params, "bg_color")? {
+        palette.matte = c;
+    }
+    if let Some(c) = validate_optional_color("cinema_frame_horizontal", params, "title_color")? {
+        palette.title = c;
+    }
+    if let Some(c) = validate_optional_color("cinema_frame_horizontal", params, "subtitle_color")? {
+        palette.subtitle = c;
+    }
+    if let Some(c) = validate_optional_color("cinema_frame_horizontal", params, "seal_color")? {
+        palette.seal = c;
+    }
+
+    let title = param_str(params, "title")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let subtitle = param_str(params, "subtitle")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let seal_text = param_str(params, "seal_text")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let font = param_str(params, "font")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_FONT.to_string());
+    let font_escaped = escape_xml(font.trim());
+    let sparkles = param_bool(params, "sparkles").unwrap_or(default_sparkles);
+
+    let wf = width as f32;
+    let hf = height as f32;
+    let sx = wf / 1920.0;
+    let sy = hf / 1080.0;
+    let ui_scale = sx.min(sy);
+    let cx = wf * 0.5;
+    let has_seal = !seal_text.is_empty();
+
+    let mut warnings = Vec::new();
+    let mut svg = String::with_capacity(2560);
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
+    );
+
+    if theme == ThemeKind::Cream {
+        let (wx, wy, ww, wh) = cinema_frame_horizontal_cream_window(width, height);
+        let right_x = wx + ww;
+        let right_w = width.saturating_sub(right_x);
+        let bottom_y = wy + wh;
+        let bottom_h = height.saturating_sub(bottom_y);
+
+        // Four outer matte rects keep the artwork cutout (wx, wy, ww, wh) strictly transparent.
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="matte-top" x="0" y="0" width="{width}" height="{wy}" fill="{}"/>"#,
+            palette.matte
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="matte-bottom" x="0" y="{bottom_y}" width="{width}" height="{bottom_h}" fill="{}"/>"#,
+            palette.matte
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="matte-left" x="0" y="{wy}" width="{wx}" height="{wh}" fill="{}"/>"#,
+            palette.matte
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="matte-right" x="{right_x}" y="{wy}" width="{right_w}" height="{wh}" fill="{}"/>"#,
+            palette.matte
+        );
+        let stroke_w = (2.0 * ui_scale).max(1.0);
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="window-border" x="{wx}" y="{wy}" width="{ww}" height="{wh}" fill="none" stroke="{}" stroke-width="{stroke_w:.2}"/>"#,
+            palette.hairline
+        );
+
+        let seal_size = 68.0 * ui_scale;
+        let seal_rx = 11.0 * ui_scale;
+        let seal_stroke = 2.8 * ui_scale;
+        let seal_gap = 24.0 * ui_scale;
+        let safe_margin = 72.0 * sx;
+        let max_safe_width = (wf - 2.0 * safe_margin).max(160.0);
+        let title_center_y = (bottom_y as f32) + (bottom_h as f32) * 0.37;
+
+        if !title.is_empty() {
+            let char_count = title.chars().count();
+            let (mut font_size, mut letter_spacing) = if char_count <= 8 {
+                (74.0 * ui_scale, 5.5 * ui_scale)
+            } else if char_count <= 12 {
+                (64.0 * ui_scale, 3.5 * ui_scale)
+            } else {
+                (54.0 * ui_scale, 2.0 * ui_scale)
+            };
+            let min_font_size = 36.0 * ui_scale;
+            let seal_extra = if has_seal { seal_gap + seal_size } else { 0.0 };
+
+            let mut title_w =
+                measure_svg_text_width(&title, font.trim(), font_size, true, letter_spacing);
+            let mut group_w = title_w + seal_extra;
+            for _ in 0..4 {
+                if group_w <= max_safe_width || font_size <= min_font_size + 0.05 {
+                    break;
+                }
+                let avail_title_w = (max_safe_width - seal_extra).max(1.0);
+                let ratio = (avail_title_w / title_w.max(1.0)).clamp(0.25, 0.99);
+                font_size = (font_size * ratio * 0.985).max(min_font_size);
+                letter_spacing = (letter_spacing * ratio).max(0.0);
+                title_w =
+                    measure_svg_text_width(&title, font.trim(), font_size, true, letter_spacing);
+                group_w = title_w + seal_extra;
+            }
+            if group_w > max_safe_width {
+                warnings.push(format!(
+                    "title '{title}' remains wider than safe margin ({group_w:.1}px > {max_safe_width:.1}px) at minimum font size {min_font_size:.1}px"
+                ));
+            }
+
+            let title_x = ((wf - group_w) * 0.5).max(safe_margin);
+            let title_baseline_y = title_center_y + font_size * 0.35;
+            let _ = writeln!(
+                svg,
+                r#"  <text id="title" x="{title_x:.2}" y="{title_baseline_y:.2}" text-anchor="start" font-family="{font_escaped}" font-size="{font_size:.2}" font-weight="700" letter-spacing="{letter_spacing:.2}" fill="{}">{}</text>"#,
+                palette.title,
+                escape_xml(&title)
+            );
+            if has_seal {
+                let max_seal_x = (wf - safe_margin - seal_size).max(title_x + 4.0);
+                let seal_x = (title_x + title_w + seal_gap).min(max_seal_x);
+                let seal_y = title_center_y - seal_size * 0.5;
+                push_seal(
+                    &mut svg,
+                    &seal_text,
+                    seal_x,
+                    seal_y,
+                    seal_size,
+                    seal_rx,
+                    seal_stroke,
+                    &palette.seal,
+                    &font_escaped,
+                    &mut warnings,
+                );
+            }
+        } else if has_seal {
+            let seal_x = cx - seal_size * 0.5;
+            let seal_y = title_center_y - seal_size * 0.5;
+            push_seal(
+                &mut svg,
+                &seal_text,
+                seal_x,
+                seal_y,
+                seal_size,
+                seal_rx,
+                seal_stroke,
+                &palette.seal,
+                &font_escaped,
+                &mut warnings,
+            );
+        }
+
+        if !subtitle.is_empty() {
+            let sub_fs = 29.0 * ui_scale;
+            let sub_ls = 4.5 * ui_scale;
+            let sub_y = (bottom_y as f32) + (bottom_h as f32) * 0.78;
+            let _ = writeln!(
+                svg,
+                r#"  <text id="subtitle" x="{cx:.2}" y="{sub_y:.2}" text-anchor="middle" font-family="{font_escaped}" font-size="{sub_fs:.2}" font-weight="400" letter-spacing="{sub_ls:.2}" fill="{}">{}</text>"#,
+                palette.subtitle,
+                escape_xml(&subtitle)
+            );
+        }
+
+        if sparkles {
+            let sp_y = (bottom_y as f32) + (bottom_h as f32) * 0.50;
+            push_sparkle(
+                &mut svg,
+                112.0 * sx,
+                sp_y,
+                13.0 * ui_scale,
+                &palette.sparkle,
+                0.78,
+            );
+            push_sparkle(
+                &mut svg,
+                wf - 112.0 * sx,
+                sp_y,
+                11.0 * ui_scale,
+                &palette.sparkle,
+                0.68,
+            );
+        }
+    } else {
+        // Dark theatrical full-bleed poster: upper hero zone stays transparent,
+        // smooth bottom obsidian gradient grounds title + seal + subtitle.
+        let grad_top = hf * 0.57;
+        let grad_h = hf - grad_top;
+        let _ = writeln!(
+            svg,
+            r##"  <defs>
+    <linearGradient id="bottom-scrim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="{matte}" stop-opacity="0.00"/>
+      <stop offset="32%" stop-color="{matte}" stop-opacity="0.36"/>
+      <stop offset="64%" stop-color="{matte}" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="{matte}" stop-opacity="0.95"/>
+    </linearGradient>
+  </defs>
+  <rect id="scrim-bottom" x="0" y="{grad_top:.2}" width="{width}" height="{grad_h:.2}" fill="url(#bottom-scrim)"/>"##,
+            matte = palette.matte
+        );
+
+        if !is_minimal {
+            let inset = 24.0 * ui_scale;
+            let bw = (wf - 2.0 * inset).max(1.0);
+            let bh = (hf - 2.0 * inset).max(1.0);
+            let sw = (2.0 * ui_scale).max(1.0);
+            let _ = writeln!(
+                svg,
+                r#"  <rect id="cinema-border" x="{inset:.2}" y="{inset:.2}" width="{bw:.2}" height="{bh:.2}" fill="none" stroke="{}" stroke-opacity="0.55" stroke-width="{sw:.2}"/>"#,
+                palette.hairline
+            );
+        }
+
+        let seal_size = 82.0 * ui_scale;
+        let seal_rx = 13.0 * ui_scale;
+        let seal_stroke = 3.4 * ui_scale;
+        let seal_gap = 28.0 * ui_scale;
+        let safe_margin = 84.0 * sx;
+        let max_safe_width = (wf - 2.0 * safe_margin).max(180.0);
+        let title_center_y = hf * 0.822;
+
+        if !title.is_empty() {
+            let char_count = title.chars().count();
+            let (mut font_size, mut letter_spacing) = if char_count <= 7 {
+                (94.0 * ui_scale, 7.0 * ui_scale)
+            } else if char_count <= 10 {
+                (84.0 * ui_scale, 5.0 * ui_scale)
+            } else {
+                (70.0 * ui_scale, 3.0 * ui_scale)
+            };
+            let min_font_size = 44.0 * ui_scale;
+            let seal_extra = if has_seal { seal_gap + seal_size } else { 0.0 };
+
+            let mut title_w =
+                measure_svg_text_width(&title, font.trim(), font_size, true, letter_spacing);
+            let mut group_w = title_w + seal_extra;
+            for _ in 0..4 {
+                if group_w <= max_safe_width || font_size <= min_font_size + 0.05 {
+                    break;
+                }
+                let avail_title_w = (max_safe_width - seal_extra).max(1.0);
+                let ratio = (avail_title_w / title_w.max(1.0)).clamp(0.25, 0.99);
+                font_size = (font_size * ratio * 0.985).max(min_font_size);
+                letter_spacing = (letter_spacing * ratio).max(0.0);
+                title_w =
+                    measure_svg_text_width(&title, font.trim(), font_size, true, letter_spacing);
+                group_w = title_w + seal_extra;
+            }
+            if group_w > max_safe_width {
+                warnings.push(format!(
+                    "title '{title}' remains wider than safe margin ({group_w:.1}px > {max_safe_width:.1}px) at minimum font size {min_font_size:.1}px"
+                ));
+            }
+
+            let title_x = ((wf - group_w) * 0.5).max(safe_margin);
+            let title_baseline_y = title_center_y + font_size * 0.35;
+            let shadow_dy = 3.0 * ui_scale;
+            let title_xml = escape_xml(&title);
+            let _ = writeln!(
+                svg,
+                r##"  <text x="{title_x:.2}" y="{:.2}" text-anchor="start" font-family="{font_escaped}" font-size="{font_size:.2}" font-weight="700" letter-spacing="{letter_spacing:.2}" fill="#000000" fill-opacity="0.72">{title_xml}</text>"##,
+                title_baseline_y + shadow_dy
+            );
+            let _ = writeln!(
+                svg,
+                r#"  <text id="title" x="{title_x:.2}" y="{title_baseline_y:.2}" text-anchor="start" font-family="{font_escaped}" font-size="{font_size:.2}" font-weight="700" letter-spacing="{letter_spacing:.2}" fill="{}">{title_xml}</text>"#,
+                palette.title
+            );
+
+            if has_seal {
+                let max_seal_x = (wf - safe_margin - seal_size).max(title_x + 4.0);
+                let seal_x = (title_x + title_w + seal_gap).min(max_seal_x);
+                let seal_y = title_center_y - seal_size * 0.5;
+                let _ = writeln!(
+                    svg,
+                    r##"  <rect x="{seal_x:.2}" y="{seal_y:.2}" width="{seal_size:.2}" height="{seal_size:.2}" rx="{seal_rx:.2}" fill="#0A0909" fill-opacity="0.62"/>"##
+                );
+                push_seal(
+                    &mut svg,
+                    &seal_text,
+                    seal_x,
+                    seal_y,
+                    seal_size,
+                    seal_rx,
+                    seal_stroke,
+                    &palette.seal,
+                    &font_escaped,
+                    &mut warnings,
+                );
+            }
+        } else if has_seal {
+            let seal_x = cx - seal_size * 0.5;
+            let seal_y = title_center_y - seal_size * 0.5;
+            let _ = writeln!(
+                svg,
+                r##"  <rect x="{seal_x:.2}" y="{seal_y:.2}" width="{seal_size:.2}" height="{seal_size:.2}" rx="{seal_rx:.2}" fill="#0A0909" fill-opacity="0.62"/>"##
+            );
+            push_seal(
+                &mut svg,
+                &seal_text,
+                seal_x,
+                seal_y,
+                seal_size,
+                seal_rx,
+                seal_stroke,
+                &palette.seal,
+                &font_escaped,
+                &mut warnings,
+            );
+        }
+
+        if !is_minimal && (!title.is_empty() || !subtitle.is_empty()) {
+            let div_w = 340.0 * ui_scale;
+            let div_x = cx - div_w * 0.5;
+            let div_y = hf * 0.888;
+            let div_h = (1.5 * ui_scale).max(1.0);
+            let _ = writeln!(
+                svg,
+                r#"  <rect id="divider" x="{div_x:.2}" y="{div_y:.2}" width="{div_w:.2}" height="{div_h:.2}" fill="{}" fill-opacity="0.55"/>"#,
+                palette.subtitle
+            );
+        }
+
+        if !subtitle.is_empty() {
+            let sub_fs = 34.0 * ui_scale;
+            let sub_ls = 5.5 * ui_scale;
+            let sub_y = hf * 0.942;
+            let sub_xml = escape_xml(&subtitle);
+            let _ = writeln!(
+                svg,
+                r##"  <text x="{cx:.2}" y="{:.2}" text-anchor="middle" font-family="{font_escaped}" font-size="{sub_fs:.2}" font-weight="400" letter-spacing="{sub_ls:.2}" fill="#000000" fill-opacity="0.72">{sub_xml}</text>"##,
+                sub_y + 2.0 * ui_scale
+            );
+            let _ = writeln!(
+                svg,
+                r#"  <text id="subtitle" x="{cx:.2}" y="{sub_y:.2}" text-anchor="middle" font-family="{font_escaped}" font-size="{sub_fs:.2}" font-weight="400" letter-spacing="{sub_ls:.2}" fill="{}">{sub_xml}</text>"#,
+                palette.subtitle
+            );
+        }
     }
 
     svg.push_str("</svg>\n");
@@ -3020,5 +3558,76 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
+    fn cinema_frame_horizontal_renders_dark_and_cream_and_rejects_portrait() {
+        let mut params = BTreeMap::new();
+        params.insert("title".to_string(), json!("再吃俺老孙一棒"));
+        params.insert(
+            "subtitle".to_string(),
+            json!("写给正处黑暗中的兄弟，你是大圣，定会归来"),
+        );
+        params.insert("seal_text".to_string(), json!("低速滑行"));
+
+        let dark = render_template_svg(
+            "cinema_frame_horizontal",
+            Some("dark"),
+            &params,
+            None,
+            None,
+            None,
+        )
+        .expect("dark horizontal cover should render");
+        assert_eq!((dark.width, dark.height), (1920, 1080));
+        assert!(dark.svg.contains(r#"id="scrim-bottom""#));
+        assert!(dark.svg.contains(r#"id="seal-box""#));
+        let dark_rgba = crate::svg_loader::render_svg_str_rgba(&dark.svg, Some(960), Some(540))
+            .expect("dark horizontal cover should rasterize");
+        let top_mid = ((100 * 960 + 480) * 4) as usize;
+        assert_eq!(dark_rgba.rgba[top_mid + 3], 0);
+        let bot_mid = ((530 * 960 + 480) * 4) as usize;
+        assert!(dark_rgba.rgba[bot_mid + 3] > 200);
+
+        let cream = render_template_svg(
+            "cinema_frame_horizontal",
+            Some("cream"),
+            &params,
+            None,
+            None,
+            None,
+        )
+        .expect("cream horizontal cover should render");
+        assert_eq!((cream.width, cream.height), (1920, 1080));
+        assert!(cream.svg.contains(r#"id="window-border""#));
+        let cream_rgba = crate::svg_loader::render_svg_str_rgba(&cream.svg, Some(960), Some(540))
+            .expect("cream horizontal cover should rasterize");
+        let win_mid = ((220 * 960 + 480) * 4) as usize;
+        assert_eq!(cream_rgba.rgba[win_mid + 3], 0);
+        let cream_bot = ((520 * 960 + 480) * 4) as usize;
+        assert_eq!(cream_rgba.rgba[cream_bot + 3], 255);
+
+        assert!(
+            render_template_svg(
+                "cinema_frame_horizontal",
+                Some("dark"),
+                &params,
+                Some(1080),
+                Some(1920),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            render_template_svg(
+                "cinema_frame_horizontal",
+                Some("dark"),
+                &params,
+                Some(1080),
+                Some(1080),
+                None,
+            )
+            .is_err()
+        );
     }
 }

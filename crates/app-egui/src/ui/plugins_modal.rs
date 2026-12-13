@@ -5,9 +5,78 @@ use speech_engine::{
 };
 
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::EditorState;
+use crate::state::{EditorState, ExportUiState};
 use crate::theme;
 use crate::ui::UiActions;
+
+/// Finds an already-rendered `.mp4` for the active project so users can trigger browser draft
+/// publishing directly from Plugin Center or Export Modal without re-exporting.
+pub fn find_existing_project_mp4(state: &EditorState) -> Option<std::path::PathBuf> {
+    if let ExportUiState::Done {
+        last_export_path: Some(p),
+        ..
+    } = &state.export_state
+        && p.is_file()
+        && p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+    {
+        return Some(p.clone());
+    }
+
+    let proj_dir = state.project_path.as_ref().and_then(|p| p.parent())?;
+    let stem = state
+        .project_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|name| {
+            name.strip_suffix(".ccut.json")
+                .or_else(|| name.strip_suffix(".json"))
+                .unwrap_or(name)
+        })
+        .unwrap_or_default();
+
+    for preferred in [format!("{stem}_MV.mp4"), format!("{stem}.mp4")] {
+        if !stem.is_empty() {
+            let candidate = proj_dir.join(&preferred);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let entries = std::fs::read_dir(proj_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+        {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
 
 /// Category filter tab inside the Plugin Center modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,7 +192,10 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
 
     let mut activate_tts: Option<ColliePluginManifest> = None;
     let mut activate_delogo: Option<ColliePluginManifest> = None;
+    let mut open_export_for_publish = false;
     let mut do_refresh = false;
+    let existing_project_mp4 = find_existing_project_mp4(state);
+    let publish_busy = state.bg_task_running.is_some();
 
     egui::Window::new(tr(lang, TextKey::PluginsCenterTitle))
         .open(&mut open)
@@ -297,6 +369,60 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                     paint_pill(ui, badge_txt, badge_bg, badge_fg);
 
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if p.category == PluginCategory::Publish {
+                                            let launch_btn = egui::Button::new(
+                                                RichText::new(tr(
+                                                    lang,
+                                                    TextKey::PluginLaunchPublishBtn,
+                                                ))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                            )
+                                            .fill(if ready {
+                                                theme::ACCENT
+                                            } else {
+                                                theme::BG_ELEVATED
+                                            })
+                                            .stroke(Stroke::new(1.0, theme::BORDER));
+                                            let hover_tip = match (&existing_project_mp4, lang) {
+                                                (Some(mp4), Lang::ZhCn) => {
+                                                    format!(
+                                                        "直接对当前成片生成双封面并启动浏览器草稿发布：{}",
+                                                        mp4.file_name()
+                                                            .and_then(|s| s.to_str())
+                                                            .unwrap_or("MP4")
+                                                    )
+                                                }
+                                                (Some(mp4), Lang::En) => {
+                                                    format!(
+                                                        "Generate publish kit & launch browser drafts for {}",
+                                                        mp4.file_name()
+                                                            .and_then(|s| s.to_str())
+                                                            .unwrap_or("MP4")
+                                                    )
+                                                }
+                                                (None, Lang::ZhCn) => {
+                                                    "当前工程尚未检测到已渲染的 MP4，点击将打开导出面板先导出成片"
+                                                        .to_string()
+                                                }
+                                                (None, Lang::En) => {
+                                                    "No rendered MP4 found in project folder yet — click to open Export"
+                                                        .to_string()
+                                                }
+                                            };
+                                            if ui
+                                                .add_enabled(!publish_busy, launch_btn)
+                                                .on_hover_text(hover_tip)
+                                                .clicked()
+                                            {
+                                                if let Some(ref mp4) = existing_project_mp4 {
+                                                    actions.publish_export_video = Some(mp4.clone());
+                                                } else {
+                                                    open_export_for_publish = true;
+                                                }
+                                            }
+                                        }
                                         let btn_label = match p.category {
                                             PluginCategory::Tts => {
                                                 tr(lang, TextKey::PluginUseTtsBtn)
@@ -316,7 +442,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                                 .size(11.5)
                                                 .color(Color32::WHITE),
                                         )
-                                        .fill(if ready {
+                                        .fill(if ready && p.category != PluginCategory::Publish {
                                             theme::ACCENT
                                         } else {
                                             theme::BG_ELEVATED
@@ -433,6 +559,26 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 }
             });
             let dir_str = default_plugins_dir().display().to_string();
+            if let Some(ref task_msg) = state.bg_task_running {
+                ui.label(
+                    RichText::new(task_msg)
+                        .size(11.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+            } else if let Some(ref pub_status) = state.export_publish_status {
+                match pub_status {
+                    Ok(msg) => {
+                        ui.label(
+                            RichText::new(msg)
+                                .size(11.0)
+                                .color(Color32::from_rgb(0x6C, 0xC0, 0x8B)),
+                        );
+                    }
+                    Err(err) => {
+                        ui.label(RichText::new(err).size(11.0).color(theme::ACCENT));
+                    }
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{}: {dir_str}", tr(lang, TextKey::PluginsDirLabel)))
@@ -442,6 +588,15 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
             });
         });
 
+    if open_export_for_publish {
+        state.plugins_modal_open = false;
+        state.export_modal_open = true;
+        state.status_message = Some(match lang {
+            Lang::ZhCn => "当前工程暂无已渲染的 MP4，请先导出成片后再发布草稿".to_string(),
+            Lang::En => "No rendered MP4 found yet — export the project first to publish drafts"
+                .to_string(),
+        });
+    }
     if do_refresh {
         state.refresh_plugins();
     }

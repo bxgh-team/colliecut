@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use gpu_compositor::GpuCompositor;
 use mcp_server::publish_kit::{
     CoverCropAnchor, ExecutePublishOptions, PreparePublishKitOptions, execute_publish,
-    prepare_publish_kit,
+    extract_horizontal_cover_brand, prepare_publish_kit, render_horizontal_cover_from_project,
 };
 use mcp_server::{
     AssetLibraryStore, AssetMemoryUpdate, LibraryClipRange, LibrarySearchQuery, StoryboardSpec,
@@ -921,6 +921,7 @@ pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, Stri
     }
 
     let mut cover_path_out = None;
+    let mut cover_horizontal_path_out = None;
     let cover_enabled = spec.cover.as_ref().map(|c| c.enabled).unwrap_or(true);
     let resolved_cover_out: Option<PathBuf> = if let Some(ref cli_cover) = opts.cover_output {
         Some(cli_cover.clone())
@@ -958,6 +959,58 @@ pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, Stri
                 }
             }
         }
+
+        // Also auto-emit a matched 16:9 horizontal cover when configured or when a portrait
+        // project uses a `cinema_frame` brand template (so platforms requiring both vertical
+        // and horizontal covers get a styled pair out of the box).
+        let explicit_h_out = spec
+            .cover
+            .as_ref()
+            .and_then(|c| c.horizontal_out.as_ref())
+            .map(|cfg_h| {
+                let p = PathBuf::from(cfg_h);
+                if p.is_absolute() {
+                    p
+                } else if let Some(dir) = base_dir {
+                    dir.join(p)
+                } else {
+                    p
+                }
+            });
+        let auto_h_out = if explicit_h_out.is_none()
+            && project.height > project.width
+            && extract_horizontal_cover_brand(Some(&project), Some(&spec)).is_some()
+        {
+            let stem = cover_out
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cover");
+            let ext = cover_out
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("jpg");
+            Some(cover_out.with_file_name(format!("{stem}_horizontal.{ext}")))
+        } else {
+            None
+        };
+        if let Some(h_out) = explicit_h_out.or(auto_h_out) {
+            let total_s = (project.duration_us() as f64) / 1_000_000.0;
+            let default_at = (spec.fade_in.unwrap_or(0.0) + 1.8)
+                .max((total_s * 0.15).min(8.0))
+                .min((total_s - 0.5).max(0.0));
+            let at_s = spec
+                .cover
+                .as_ref()
+                .and_then(|c| c.at)
+                .unwrap_or(default_at)
+                .clamp(0.0, (total_s - 0.05).max(0.0));
+            let proj_dir = base_dir.unwrap_or_else(|| Path::new("."));
+            if render_horizontal_cover_from_project(&project, Some(&spec), proj_dir, at_s, &h_out)
+                .is_ok()
+            {
+                cover_horizontal_path_out = Some(h_out.to_string_lossy().into_owned());
+            }
+        }
     }
 
     Ok(json!({
@@ -970,6 +1023,7 @@ pub fn run_build_storyboard(opts: &BuildStoryboardOptions) -> Result<Value, Stri
         "rendered_bytes": rendered_bytes,
         "rendered_frames": rendered_frames,
         "cover_path": cover_path_out,
+        "cover_horizontal_path": cover_horizontal_path_out,
         "smart_render": smart_report,
         "srt_path": srt_path_out,
         "ass_path": ass_path_out,

@@ -510,7 +510,33 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
             }
 
             // Bottom action buttons
+            let existing_mp4 = if !matches!(state.export_state, ExportUiState::Done { .. }) {
+                crate::ui::plugins_modal::find_existing_project_mp4(state)
+            } else {
+                None
+            };
             ui.horizontal(|ui| {
+                if let Some(ref mp4_path) = existing_mp4 {
+                    let publish_busy = state.bg_task_running.is_some();
+                    if ui
+                        .add_enabled(
+                            !is_running && !publish_busy,
+                            egui::Button::new(
+                                RichText::new(tr(lang, TextKey::ExportPublishBrowserBtn))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme::ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(112.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.publish_export_video = Some(mp4_path.clone());
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let start_btn = egui::Button::new(
                         RichText::new(tr(lang, TextKey::StartExport))

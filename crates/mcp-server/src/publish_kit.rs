@@ -13,7 +13,10 @@ use std::time::SystemTime;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, RgbImage, RgbaImage};
-use media_engine::{ColorSpace, DecodeBackend, DecodedFrame, PixelLayout, VideoDecoder, probe_media};
+use media_engine::{
+    ColorSpace, DecodeBackend, DecodedFrame, PixelLayout, VideoDecoder,
+    cinema_frame_horizontal_cream_window, probe_media, render_svg_str_rgba, render_template_svg,
+};
 use project_model::{ClipKind, MediaKind, Project, load_project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -103,12 +106,174 @@ struct ResolvedKitInputs {
     srt_path: Option<PathBuf>,
 }
 
+/// Brand typography metadata used to style derived 16:9 horizontal covers via
+/// `cinema_frame_horizontal`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HorizontalCoverBrand {
+    pub preset: Option<String>,
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
+/// Extracts `cinema_frame` / `cinema_frame_horizontal` brand parameters from a compiled
+/// [`Project`] or [`StoryboardSpec`] so horizontal covers inherit matching title, red seal,
+/// subtitle, and theme styling.
+pub fn extract_horizontal_cover_brand(
+    project: Option<&Project>,
+    storyboard: Option<&StoryboardSpec>,
+) -> Option<HorizontalCoverBrand> {
+    if let Some(bf) = storyboard.and_then(|s| s.brand_frame.as_ref())
+        && matches!(
+            bf.template.as_str(),
+            "cinema_frame" | "cinema_frame_horizontal"
+        )
+    {
+        return Some(HorizontalCoverBrand {
+            preset: bf.preset.clone(),
+            params: bf.params.clone(),
+        });
+    }
+    if let Some(proj) = project {
+        for clip in &proj.clips {
+            if let Some(tpl) = clip.svg_template.as_ref()
+                && matches!(
+                    tpl.template.as_str(),
+                    "cinema_frame" | "cinema_frame_horizontal"
+                )
+            {
+                return Some(HorizontalCoverBrand {
+                    preset: tpl.preset.clone(),
+                    params: tpl.params.clone(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn horizontal_brand_is_cream(brand: &HorizontalCoverBrand) -> bool {
+    if let Some(theme) = brand.params.get("theme").and_then(|v| v.as_str()) {
+        return theme.trim().eq_ignore_ascii_case("cream");
+    }
+    brand
+        .preset
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("cream"))
+}
+
+/// Alpha-blends straight-RGBA `overlay` onto `base` (both same dimensions).
+fn alpha_blend_rgba(base: &mut RgbaImage, overlay: &[u8]) {
+    let dst = base.as_mut();
+    for (d, s) in dst.chunks_exact_mut(4).zip(overlay.chunks_exact(4)) {
+        let sa = u32::from(s[3]);
+        if sa == 0 {
+            continue;
+        }
+        if sa == 255 {
+            d.copy_from_slice(s);
+            continue;
+        }
+        let inv = 255 - sa;
+        d[0] = ((u32::from(s[0]) * sa + u32::from(d[0]) * inv + 127) / 255) as u8;
+        d[1] = ((u32::from(s[1]) * sa + u32::from(d[1]) * inv + 127) / 255) as u8;
+        d[2] = ((u32::from(s[2]) * sa + u32::from(d[2]) * inv + 127) / 255) as u8;
+        d[3] = 255;
+    }
+}
+
+/// Composites a styled `1920×1080` horizontal cover from `hero` using the built-in
+/// `cinema_frame_horizontal` Rust SVG template (`dark` full-bleed theatrical gradient or `cream`
+/// framed picture-book card).
+pub fn compose_styled_cover_16x9(
+    hero: &RgbaImage,
+    brand: &HorizontalCoverBrand,
+) -> Result<RgbaImage, String> {
+    let rendered = render_template_svg(
+        "cinema_frame_horizontal",
+        brand.preset.as_deref(),
+        &brand.params,
+        Some(COVER_16X9_W),
+        Some(COVER_16X9_H),
+        None,
+    )
+    .map_err(|e| format!("cinema_frame_horizontal render failed: {e}"))?;
+    let overlay = render_svg_str_rgba(&rendered.svg, Some(COVER_16X9_W), Some(COVER_16X9_H))
+        .map_err(|e| format!("cinema_frame_horizontal rasterize failed: {e}"))?;
+
+    let mut canvas = if horizontal_brand_is_cream(brand) {
+        let (wx, wy, ww, wh) = cinema_frame_horizontal_cream_window(COVER_16X9_W, COVER_16X9_H);
+        let framed = if hero.width() >= hero.height() {
+            resize_cover_crop(hero, ww, wh)
+        } else {
+            compose_blurred_bg(hero, ww, wh)
+        };
+        let mut bg = RgbaImage::from_pixel(COVER_16X9_W, COVER_16X9_H, image::Rgba([250, 246, 238, 255]));
+        imageops::replace(&mut bg, &framed, i64::from(wx), i64::from(wy));
+        bg
+    } else if hero.width() >= hero.height() {
+        resize_cover_crop(hero, COVER_16X9_W, COVER_16X9_H)
+    } else {
+        compose_blurred_bg(hero, COVER_16X9_W, COVER_16X9_H)
+    };
+
+    alpha_blend_rgba(&mut canvas, &overlay.rgba);
+    Ok(canvas)
+}
+
+/// Renders a matched `1920×1080` horizontal cover directly from a compiled [`Project`] at
+/// `hero_sec` using the project's clean landscape `V1` hero frame and `cinema_frame_horizontal`
+/// brand overlay, saving JPEG/PNG to `out_path`.
+pub fn render_horizontal_cover_from_project(
+    project: &Project,
+    storyboard: Option<&StoryboardSpec>,
+    project_dir: &Path,
+    hero_sec: f64,
+    out_path: &Path,
+) -> Result<(), String> {
+    let hero = sample_v1_landscape_hero(project, project_dir, hero_sec)
+        .ok_or_else(|| "no landscape V1 hero frame available for horizontal cover".to_string())?;
+    let composed = if let Some(brand) = extract_horizontal_cover_brand(Some(project), storyboard) {
+        compose_styled_cover_16x9(&hero, &brand)?
+    } else {
+        resize_cover_crop(&hero, COVER_16X9_W, COVER_16X9_H)
+    };
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create horizontal cover dir: {e}"))?;
+    }
+    let ext = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    if ext == "png" {
+        composed
+            .save(out_path)
+            .map_err(|e| format!("failed to save horizontal cover PNG '{}': {e}", out_path.display()))
+    } else {
+        save_rgba_as_jpeg(&composed, out_path)
+    }
+}
+
 /// Derives `cover_9x16.jpg` (`1080×1920`), `cover_3x4.jpg` (`1080×1440`), and `cover_16x9.jpg`
 /// (`1920×1080`) into `out_covers_dir` from a primary `source_cover` and optional landscape
 /// `clean_hero_frame`.
 pub fn derive_publish_covers_from_images(
     source_cover: &RgbaImage,
     clean_hero_frame: Option<&RgbaImage>,
+    out_covers_dir: &Path,
+    anchor: CoverCropAnchor,
+) -> Result<BTreeMap<String, String>, String> {
+    derive_publish_covers_with_brand(source_cover, clean_hero_frame, None, out_covers_dir, anchor)
+}
+
+/// Same as [`derive_publish_covers_from_images`], additionally applying an optional
+/// [`HorizontalCoverBrand`] (`cinema_frame_horizontal`) to `cover_16x9.jpg`.
+pub fn derive_publish_covers_with_brand(
+    source_cover: &RgbaImage,
+    clean_hero_frame: Option<&RgbaImage>,
+    horizontal_brand: Option<&HorizontalCoverBrand>,
     out_covers_dir: &Path,
     anchor: CoverCropAnchor,
 ) -> Result<BTreeMap<String, String>, String> {
@@ -125,7 +290,15 @@ pub fn derive_publish_covers_from_images(
     let valid_hero = clean_hero_frame.filter(|h| h.width() > 0 && h.height() > 0);
     let cover_9x16 = derive_cover_9x16(source_cover);
     let cover_3x4 = derive_cover_3x4(source_cover, anchor);
-    let cover_16x9 = derive_cover_16x9(source_cover, valid_hero);
+    let cover_16x9 = match (valid_hero, horizontal_brand) {
+        (Some(hero), Some(brand)) => compose_styled_cover_16x9(hero, brand)
+            .unwrap_or_else(|_| derive_cover_16x9(source_cover, Some(hero))),
+        (None, Some(brand)) if source_cover.width() >= source_cover.height() => {
+            compose_styled_cover_16x9(source_cover, brand)
+                .unwrap_or_else(|_| derive_cover_16x9(source_cover, None))
+        }
+        _ => derive_cover_16x9(source_cover, valid_hero),
+    };
 
     let path_9x16 = out_covers_dir.join("cover_9x16.jpg");
     let path_3x4 = out_covers_dir.join("cover_3x4.jpg");
@@ -221,7 +394,11 @@ pub fn prepare_publish_kit(opts: &PreparePublishKitOptions) -> Result<PublishKit
     };
     let reused_existing_copy = existing_manifest.is_some();
 
-    let default_hero_sec = (duration_sec * 0.2).min(6.0);
+    let default_hero_sec = loaded_storyboard
+        .as_ref()
+        .and_then(|s| s.cover.as_ref())
+        .and_then(|c| c.at)
+        .unwrap_or_else(|| (duration_sec * 0.2).min(6.0));
     let hero_sec = opts
         .cover_at_sec
         .unwrap_or(default_hero_sec)
@@ -236,10 +413,13 @@ pub fn prepare_publish_kit(opts: &PreparePublishKitOptions) -> Result<PublishKit
     let clean_hero_frame = loaded_project
         .as_ref()
         .and_then(|proj| sample_v1_landscape_hero(proj, &inputs.project_dir, hero_sec));
+    let horizontal_brand =
+        extract_horizontal_cover_brand(loaded_project.as_ref(), loaded_storyboard.as_ref());
 
-    let covers = derive_publish_covers_from_images(
+    let covers = derive_publish_covers_with_brand(
         &source_cover,
         clean_hero_frame.as_ref(),
+        horizontal_brand.as_ref(),
         &covers_dir,
         opts.cover_crop_anchor,
     )?;
@@ -779,10 +959,27 @@ fn infer_title(
             return t.to_string();
         }
         if let Some(t) = sb
-            .title_cards
-            .first()
-            .map(|tc| tc.text.trim())
+            .brand_frame
+            .as_ref()
+            .and_then(|bf| bf.params.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+        {
+            return t.to_string();
+        }
+        if let Some(t) = sb
+            .title_cards
+            .iter()
+            .filter(|tc| {
+                !tc.track
+                    .as_deref()
+                    .is_some_and(|tr| tr.trim().eq_ignore_ascii_case("prologue"))
+            })
+            .find_map(|tc| {
+                let s = tc.text.trim();
+                (!s.is_empty() && !s.contains('\n')).then_some(s)
+            })
         {
             return t.to_string();
         }
@@ -824,6 +1021,16 @@ fn infer_subtitle_or_summary(
             .cover
             .as_ref()
             .and_then(|c| c.subtitle.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return sub.to_string();
+        }
+        if let Some(sub) = sb
+            .brand_frame
+            .as_ref()
+            .and_then(|bf| bf.params.get("subtitle"))
+            .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -2265,5 +2472,45 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_styled_cover_16x9_renders_dark_and_cream_horizontal_posters() {
+        let hero: RgbaImage =
+            ImageBuffer::from_fn(1280, 720, |_x, _y| Rgba([40, 120, 200, 255]));
+        let mut params = BTreeMap::new();
+        params.insert("title".to_string(), json!("再吃俺老孙一棒"));
+        params.insert("subtitle".to_string(), json!("你是大圣，定会归来"));
+        params.insert("seal_text".to_string(), json!("低速滑行"));
+
+        let dark_brand = HorizontalCoverBrand {
+            preset: Some("dark".to_string()),
+            params: params.clone(),
+        };
+        let dark_out = compose_styled_cover_16x9(&hero, &dark_brand).expect("dark horizontal cover");
+        assert_eq!(dark_out.dimensions(), (1920, 1080));
+        // Top hero pixel stays close to original blue hero color (unobstructed).
+        let top_px = dark_out.get_pixel(960, 120);
+        assert!(top_px[2] > 170 && top_px[0] < 70, "unexpected top pixel: {top_px:?}");
+        // Bottom edge is darkened by obsidian gradient.
+        let bot_px = dark_out.get_pixel(40, 1070);
+        assert!(bot_px[2] < 40, "bottom edge should be darkened: {bot_px:?}");
+
+        let cream_brand = HorizontalCoverBrand {
+            preset: Some("cream".to_string()),
+            params,
+        };
+        let cream_out =
+            compose_styled_cover_16x9(&hero, &cream_brand).expect("cream horizontal cover");
+        assert_eq!(cream_out.dimensions(), (1920, 1080));
+        // Artwork window center keeps original hero blue.
+        let win_px = cream_out.get_pixel(960, 400);
+        assert!(win_px[2] > 170 && win_px[0] < 70, "unexpected cream window pixel: {win_px:?}");
+        // Bottom cream bar is warm cream (#FAF6EE).
+        let bar_px = cream_out.get_pixel(40, 1040);
+        assert!(
+            bar_px[0] > 235 && bar_px[1] > 230 && bar_px[2] > 220,
+            "expected cream matte bar pixel, got {bar_px:?}"
+        );
     }
 }

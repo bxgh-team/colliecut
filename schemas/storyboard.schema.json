@@ -323,7 +323,8 @@
         "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
         "subtitle_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
         "darken": { "type": "number", "minimum": 0.0, "maximum": 0.8, "default": 0.28 },
-        "out": { "type": "string", "description": "Optional output image path (.jpg or .png)." }
+        "out": { "type": "string", "description": "Optional output image path (.jpg or .png)." },
+        "horizontal_out": { "type": "string", "description": "Optional 16:9 horizontal cover output path (.jpg or .png); auto-emitted alongside portrait covers as <cover_stem>_horizontal.jpg when a cinema_frame brand_frame is present." }
       }
     },
     "brandFrame": {

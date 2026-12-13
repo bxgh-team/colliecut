@@ -622,6 +622,10 @@ pub struct StoryboardCover {
     /// Optional output image path (defaults to `<render_stem>.cover.jpg`).
     #[serde(default)]
     pub out: Option<String>,
+    /// Optional 16:9 horizontal cover output image path (auto-generated alongside portrait covers
+    /// as `<cover_stem>_horizontal.jpg` when a `cinema_frame` brand frame is active).
+    #[serde(default)]
+    pub horizontal_out: Option<String>,
 }
 
 fn default_cover_darken() -> f32 {

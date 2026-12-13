@@ -2,6 +2,18 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.7.3] - 2026-12-13
+
+### Added
+- **Built-in 16:9 Horizontal Dual-Theme Cover Template (`media-engine`, `mcp-server`, `app-egui`)**:
+  - Added built-in Rust parametric SVG template `cinema_frame_horizontal` (`1920×1080`, presets `dark` / `cream` / `minimal`) matching portrait `cinema_frame` typography: full-bleed theatrical obsidian gradient poster (`dark`) and warm cream-paper framed picture-book card (`cream`), complete with OpenType-measured CJK title, optional 2×2 red stamp seal, hairline divider, and subtitle.
+  - Upgraded `publish-kit` (`derive_publish_covers_with_brand`) to style `publish/covers/cover_16x9.jpg` automatically with `cinema_frame_horizontal` whenever a project uses `cinema_frame`, and to honor `storyboard.cover.at` as the default hero timestamp.
+  - Added `cover.horizontal_out` to `storyboard.json` & schema, and auto-emitted matched `<cover_stem>_horizontal.jpg` (`1920×1080`) alongside portrait covers during `--build` when a `cinema_frame` brand frame is active.
+- **Direct Browser Draft Publish Entry in GUI (`app-egui`)**:
+  - Added a direct **Publish Drafts / 立即发布草稿** button on the Publish plugin card in **Plugin Center → Publish** (and in the **Export** modal whenever an already-rendered `.mp4` exists in the project folder), enabling one-click multi-platform draft publishing without re-exporting.
+
+---
+
 ## [0.7.2] - 2026-12-12
 
 ### Fixed
