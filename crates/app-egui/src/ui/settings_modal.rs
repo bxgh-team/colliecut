@@ -9,10 +9,11 @@ use magic_agent::{
 };
 
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::EditorState;
+use crate::state::{EditorState, UpdateCheckUiStatus};
 use crate::theme;
 use crate::ui::agent_presence::AgentClientKind;
 use crate::ui::UiActions;
+use crate::update_check::CURRENT_VERSION;
 
 const STATUS_OK_GREEN: Color32 = Color32::from_rgb(0x6C, 0xC0, 0x8B);
 const STATUS_WARN_AMBER: Color32 = Color32::from_rgb(0xE8, 0xB3, 0x4B);
@@ -548,6 +549,138 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     RichText::new(tr(lang, TextKey::TelemetryHud)).size(11.5),
                 );
             });
+
+            ui.separator();
+
+            // ---- Software Updates Section (GitHub Releases) ----
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if is_zh {
+                        "软件更新"
+                    } else {
+                        "Software Updates"
+                    })
+                    .size(12.0)
+                    .strong()
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("CollieCut v{CURRENT_VERSION}"))
+                            .size(11.0)
+                            .monospace()
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+            });
+
+            let checking_updates = matches!(state.update_status, UpdateCheckUiStatus::Checking);
+            ui.horizontal(|ui| {
+                let mut auto_check = state.update_prefs.auto_check;
+                if ui
+                    .checkbox(
+                        &mut auto_check,
+                        RichText::new(if is_zh {
+                            "启动时自动检查 GitHub Release"
+                        } else {
+                            "Auto-check GitHub Releases on startup"
+                        })
+                        .size(11.5),
+                    )
+                    .changed()
+                {
+                    actions.toggle_auto_update = Some(auto_check);
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if checking_updates {
+                        ui.spinner();
+                    }
+                    let btn_label = if checking_updates {
+                        if is_zh { "检查中…" } else { "Checking…" }
+                    } else if is_zh {
+                        "立即检查更新"
+                    } else {
+                        "Check Now"
+                    };
+                    if ui
+                        .add_enabled(
+                            !checking_updates,
+                            egui::Button::new(
+                                RichText::new(btn_label)
+                                    .size(11.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(theme::BG_ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::BORDER)),
+                        )
+                        .clicked()
+                    {
+                        actions.check_for_updates = true;
+                    }
+                });
+            });
+
+            match &state.update_status {
+                UpdateCheckUiStatus::Idle | UpdateCheckUiStatus::Checking => {}
+                UpdateCheckUiStatus::UpToDate(latest) => {
+                    ui.label(
+                        RichText::new(if is_zh {
+                            format!("✓ 当前已是最新版本（GitHub 最新 Release: v{latest}）")
+                        } else {
+                            format!("✓ You're up to date (latest GitHub Release: v{latest})")
+                        })
+                        .size(11.0)
+                        .color(STATUS_OK_GREEN),
+                    );
+                }
+                UpdateCheckUiStatus::UpdateFound(latest) => {
+                    let latest = latest.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if is_zh {
+                                format!("↑ 发现新版本 v{latest}")
+                            } else {
+                                format!("↑ New version v{latest} available")
+                            })
+                            .size(11.5)
+                            .strong()
+                            .color(STATUS_OK_GREEN),
+                        );
+                        if state.available_update.is_some()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if is_zh {
+                                            "查看更新并下载"
+                                        } else {
+                                            "View & Download"
+                                        })
+                                        .size(11.0)
+                                        .color(theme::BG_APP)
+                                        .strong(),
+                                    )
+                                    .fill(STATUS_OK_GREEN)
+                                    .corner_radius(CornerRadius::same(10)),
+                                )
+                                .clicked()
+                        {
+                            state.update_modal_open = true;
+                        }
+                    });
+                }
+                UpdateCheckUiStatus::Error(err) => {
+                    ui.label(
+                        RichText::new(if is_zh {
+                            format!("检查更新失败：{err}")
+                        } else {
+                            format!("Update check failed: {err}")
+                        })
+                        .size(11.0)
+                        .color(theme::ACCENT),
+                    );
+                }
+            }
 
             ui.separator();
 

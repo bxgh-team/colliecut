@@ -13,6 +13,7 @@ pub mod subtitle_panel;
 pub mod timeline;
 pub mod top_bar;
 pub mod tts_modal;
+pub mod update_modal;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -92,4 +93,8 @@ pub struct UiActions {
     pub library_add_folder: bool,
     pub library_refresh_scan: bool,
     pub save_clip_delogo_to_library: Option<ClipId>,
+    pub check_for_updates: bool,
+    pub toggle_auto_update: Option<bool>,
+    pub open_update_url: Option<String>,
+    pub skip_update_version: Option<String>,
 }

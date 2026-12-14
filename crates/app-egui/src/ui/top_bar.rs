@@ -304,6 +304,39 @@ pub fn show(
                 actions.open_settings_modal = true;
             }
 
+            // Unobtrusive emerald update pill — shown ONLY when a newer non-skipped GitHub Release exists.
+            if let Some(ref update_info) = state.available_update
+                && !crate::update_check::is_version_skipped(
+                    &state.update_prefs,
+                    &update_info.latest_version,
+                )
+            {
+                let emerald = Color32::from_rgb(0x4E, 0xC9, 0x8B);
+                let pill_bg = Color32::from_rgb(0x18, 0x35, 0x28);
+                let label = format!("↑ v{}", update_info.latest_version);
+                let tip = if zh {
+                    format!(
+                        "发现 CollieCut v{}（当前 v{}），点击查看更新内容与下载",
+                        update_info.latest_version, update_info.current_version
+                    )
+                } else {
+                    format!(
+                        "CollieCut v{} available (current v{}). Click to view & download.",
+                        update_info.latest_version, update_info.current_version
+                    )
+                };
+                let update_btn = egui::Button::new(
+                    RichText::new(label).size(11.5).strong().color(emerald),
+                )
+                .fill(pill_bg)
+                .stroke(Stroke::new(1.0, emerald))
+                .corner_radius(CornerRadius::same(13))
+                .min_size(Vec2::new(68.0, 26.0));
+                if ui.add(update_btn).on_hover_text(tip).clicked() {
+                    state.update_modal_open = true;
+                }
+            }
+
             let help_active = state.help_modal_open;
             let help_btn = egui::Button::new(
                 RichText::new("?")

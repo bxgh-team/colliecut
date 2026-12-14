@@ -26,8 +26,10 @@ use app_egui::headless::{
 use app_egui::i18n::{Lang, TextKey, tr};
 use app_egui::shortcuts;
 use app_egui::state::{
-    DroppedAction, EditorState, ExportUiState, LeftPanelTab, classify_dropped_paths,
+    DroppedAction, EditorState, ExportUiState, LeftPanelTab, UpdateCheckUiStatus,
+    classify_dropped_paths,
 };
+use app_egui::update_check::{self, UpdateCheckJob, UpdateCheckOutcome};
 use app_egui::theme;
 use app_egui::ui::export_modal::{
     ExportJob, codec_extension, update_export_path_extension,
@@ -60,7 +62,7 @@ use speech_engine::{
     models_dir, spawn_wav_preview, transcribe_file,
 };
 use timeline_engine::{ProjectExportConfig, ResolvedFrame, TimelinePlaybackController};
-use tracing::warn;
+use tracing::{debug, warn};
 use tracing_subscriber::EnvFilter;
 
 const PREVIEW_SETTLE_TIMEOUT: Duration = Duration::from_millis(350);
@@ -186,6 +188,7 @@ struct CollieCutApp {
     ui_anchors: UiLayoutAnchors,
     playback_showing_magic_preview: bool,
     probe_job: Option<ProbeJob>,
+    update_check_job: Option<UpdateCheckJob>,
     tts_job: Option<TtsJob>,
     tts_preview_child: Option<std::process::Child>,
     tts_preview_temp_file: Option<PathBuf>,
@@ -273,6 +276,7 @@ impl CollieCutApp {
             ui_anchors: UiLayoutAnchors::default(),
             playback_showing_magic_preview: false,
             probe_job: None,
+            update_check_job: None,
             tts_job: None,
             tts_preview_child: None,
             tts_preview_temp_file: None,
@@ -303,6 +307,12 @@ impl CollieCutApp {
             app.playback.seek(target_us);
         }
         app.reconcile_mcp_server();
+        if update_check::should_run_auto_check(
+            &app.state.update_prefs,
+            update_check::now_epoch_secs(),
+        ) {
+            app.start_update_check(false);
+        }
         Ok(app)
     }
 
@@ -1752,6 +1762,31 @@ impl CollieCutApp {
                 }
             }
         }
+        if actions.check_for_updates {
+            self.start_update_check(true);
+        }
+        if let Some(enabled) = actions.toggle_auto_update {
+            self.state.update_prefs.auto_check = enabled;
+            let _ = update_check::save_update_prefs(
+                &update_check::default_update_prefs_path(),
+                &self.state.update_prefs,
+            );
+        }
+        if let Some(ref url) = actions.open_update_url {
+            file_dialog::open_url_in_browser(url);
+        }
+        if let Some(version) = actions.skip_update_version {
+            self.state.update_prefs.skipped_version = Some(version.clone());
+            let _ = update_check::save_update_prefs(
+                &update_check::default_update_prefs_path(),
+                &self.state.update_prefs,
+            );
+            self.state.update_modal_open = false;
+            self.state.status_message = Some(match self.state.lang {
+                Lang::ZhCn => format!("已忽略版本 v{version} 的更新提醒"),
+                Lang::En => format!("Skipped update notifications for v{version}"),
+            });
+        }
     }
 
     fn has_pending_thumbnails(&mut self) -> bool {
@@ -2564,6 +2599,88 @@ impl CollieCutApp {
             }
         }
     }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_check_job.is_some() {
+            if manual && let Some(ref mut job) = self.update_check_job {
+                job.manual = true;
+                self.state.update_status = UpdateCheckUiStatus::Checking;
+            }
+            return;
+        }
+        if manual {
+            self.state.update_status = UpdateCheckUiStatus::Checking;
+        }
+        self.update_check_job = Some(UpdateCheckJob::spawn(manual));
+    }
+
+    fn poll_update_check_job(&mut self) {
+        let finished = self
+            .update_check_job
+            .as_ref()
+            .and_then(|job| job.try_recv().map(|res| (job.manual, res)));
+        let Some((manual, outcome)) = finished else {
+            return;
+        };
+        self.update_check_job = None;
+
+        match outcome {
+            Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                self.state.update_prefs.last_checked_epoch_s = Some(update_check::now_epoch_secs());
+                if manual
+                    && update_check::is_version_skipped(
+                        &self.state.update_prefs,
+                        &info.latest_version,
+                    )
+                {
+                    // Explicit user-triggered check re-enables notifications for a previously skipped release.
+                    self.state.update_prefs.skipped_version = None;
+                }
+                let _ = update_check::save_update_prefs(
+                    &update_check::default_update_prefs_path(),
+                    &self.state.update_prefs,
+                );
+                let skipped = update_check::is_version_skipped(
+                    &self.state.update_prefs,
+                    &info.latest_version,
+                );
+                let latest = info.latest_version.clone();
+                self.state.available_update = Some(info);
+                self.state.update_status = UpdateCheckUiStatus::UpdateFound(latest.clone());
+                if manual {
+                    self.state.update_modal_open = true;
+                } else if !skipped && self.state.status_message.is_none() {
+                    self.state.status_message = Some(match self.state.lang {
+                        Lang::ZhCn => {
+                            format!("发现新版本 v{latest}，点击右上角更新徽章查看下载")
+                        }
+                        Lang::En => {
+                            format!("Update v{latest} available — click the top-right badge")
+                        }
+                    });
+                }
+            }
+            Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                self.state.update_prefs.last_checked_epoch_s = Some(update_check::now_epoch_secs());
+                let _ = update_check::save_update_prefs(
+                    &update_check::default_update_prefs_path(),
+                    &self.state.update_prefs,
+                );
+                self.state.available_update = None;
+                self.state.update_status = UpdateCheckUiStatus::UpToDate(latest);
+            }
+            Err(err) => {
+                if manual {
+                    self.state.update_status = UpdateCheckUiStatus::Error(err);
+                } else {
+                    debug!(error = %err, "silent background GitHub Release update check skipped");
+                    if matches!(self.state.update_status, UpdateCheckUiStatus::Checking) {
+                        self.state.update_status = UpdateCheckUiStatus::Idle;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for CollieCutApp {
@@ -2576,6 +2693,7 @@ impl eframe::App for CollieCutApp {
             job.cancel_and_detach();
         }
         let _ = self.probe_job.take();
+        let _ = self.update_check_job.take();
         if let Some(mut srv) = self.mcp_server.take() {
             srv.stop();
         }
@@ -2593,6 +2711,7 @@ impl eframe::App for CollieCutApp {
         self.poll_export_job();
         self.poll_magic_job(&mut actions);
         self.poll_probe_job();
+        self.poll_update_check_job();
         self.poll_tts_job();
         self.poll_bg_util_job();
         self.poll_watched_project();
@@ -2677,6 +2796,7 @@ impl eframe::App for CollieCutApp {
                 || self.agent_presence.has_active()
                 || self.state.magic_running
                 || self.probe_job.is_some()
+                || self.update_check_job.is_some()
                 || self.tts_job.is_some()
                 || self.tts_preview_child.is_some()
                 || self.bg_util_job.is_some()
@@ -2921,6 +3041,7 @@ impl eframe::App for CollieCutApp {
         ui::export_modal::show(ctx, &mut self.state, &mut actions);
         ui::tts_modal::show(ctx, &mut self.state, &mut actions);
         ui::plugins_modal::show(ctx, &mut self.state, &mut actions);
+        ui::update_modal::show(ctx, &mut self.state, &mut actions);
         self.show_confirm_new_project_modal(ctx);
 
         // 6b. MagicShow 60fps Multi-Cursor Overlay, Live External AgentPresence & Completion Toast
@@ -2976,6 +3097,7 @@ impl eframe::App for CollieCutApp {
             && !self.confirm_new_project_open
             && !self.state.tts_modal_open
             && !self.state.plugins_modal_open
+            && !self.state.update_modal_open
         {
             shortcuts::handle_shortcuts(
                 ctx,
@@ -3005,6 +3127,7 @@ impl eframe::App for CollieCutApp {
                 || self.agent_presence.has_active()
                 || self.state.magic_running
                 || self.probe_job.is_some()
+                || self.update_check_job.is_some()
                 || self.tts_job.is_some()
                 || self.tts_preview_child.is_some()
                 || self.bg_util_job.is_some()

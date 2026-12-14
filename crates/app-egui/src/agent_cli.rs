@@ -329,7 +329,7 @@ pub enum LibraryCommand {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "colliecut", about = "CollieCut Minimalist Video Editor")]
+#[command(name = "colliecut", version, about = "CollieCut Minimalist Video Editor")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<CliCommand>,

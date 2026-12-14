@@ -29,6 +29,17 @@ use tracing::warn;
 
 use crate::i18n::{Lang, TextKey, tr};
 use crate::ui::plugins_modal::PluginFilterTab;
+use crate::update_check::{ReleaseUpdateInfo, UpdatePrefs};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateCheckUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate(String),
+    UpdateFound(String),
+    Error(String),
+}
 
 const DEFAULT_OVERLAY_DURATION_US: Micros = 3_000_000;
 const DEFAULT_SCRUB_THUMBS: usize = 16;
@@ -697,6 +708,12 @@ pub struct EditorState {
     pub library_has_delogo_only: bool,
     pub library_needs_reload: bool,
     pub library_loaded_once: bool,
+
+    // Automatic & manual GitHub Releases update checker
+    pub update_prefs: UpdatePrefs,
+    pub available_update: Option<ReleaseUpdateInfo>,
+    pub update_modal_open: bool,
+    pub update_status: UpdateCheckUiStatus,
 }
 
 impl Default for EditorState {
@@ -830,6 +847,10 @@ impl EditorState {
             library_has_delogo_only: false,
             library_needs_reload: false,
             library_loaded_once: false,
+            update_prefs: UpdatePrefs::default(),
+            available_update: None,
+            update_modal_open: false,
+            update_status: UpdateCheckUiStatus::Idle,
         }
     }
 
@@ -924,6 +945,9 @@ impl EditorState {
         let mut recent = Self::load_recent_projects_from(&Self::default_recent_projects_path());
         recent.retain(|p| p.is_file());
         self.recent_projects = recent;
+        self.update_prefs = crate::update_check::load_update_prefs(
+            &crate::update_check::default_update_prefs_path(),
+        );
     }
 
     /// Opens the Settings modal populated with the current persisted `magic_config`.

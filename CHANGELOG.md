@@ -2,6 +2,17 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.8.1] - 2026-12-14
+
+### Added
+- **Automatic GitHub Release Update Checker & Notification (`app-egui`)**:
+  - Added a dedicated non-blocking background update checker (`update_check.rs`) querying `https://api.github.com/repos/bxgh-team/colliecut/releases/latest` on startup with a 6-hour cooldown, short HTTP timeouts (5s connect / 8s read), numerical SemVer comparison, draft/prerelease filtering, and automatic platform installer asset selection (`.dmg` on macOS, `.exe`/`.msi` on Windows, `.AppImage`/`.deb`/`.tar.gz` on Linux).
+  - Added a non-intrusive emerald **Top Bar update pill** (`↑ vX.Y.Z`) shown only when a newer non-skipped GitHub Release is available, opening a dedicated **Update Available Modal** with version diff, release notes preview, direct platform download link, GitHub Release page link, and **"Skip This Version"** persistence (`update_state.json`).
+  - Added a **Software Updates / 软件更新** section in **Settings** displaying the installed version, startup auto-check toggle, manual **"Check Now / 立即检查更新"** button, and live check status.
+  - Enabled `colliecut --version` on the CLI.
+
+---
+
 ## [0.8.0] - 2026-12-13
 
 ### Added

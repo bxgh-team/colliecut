@@ -744,6 +744,26 @@ pub fn open_folder_in_os(dir: &Path) {
     }
 }
 
+/// Opens an `http://` or `https://` URL in the user's default system browser.
+pub fn open_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(trimmed).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd").args(["/C", "start", "", trimmed]).spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = Command::new("xdg-open").arg(trimmed).spawn();
+    }
+}
+
 /// Opens a native folder picker starting in `initial_dir` (when provided and existing).
 pub fn pick_folder_in(initial_dir: Option<&Path>, title: &str) -> Option<PathBuf> {
     let dialog_title = if title.trim().is_empty() {

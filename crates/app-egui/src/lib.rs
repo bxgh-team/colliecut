@@ -6,6 +6,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod theme;
 pub mod ui;
+pub mod update_check;
 
 #[cfg(test)]
 pub(crate) static LIB_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
