@@ -438,7 +438,9 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(tr(lang, TextKey::SettingsMcpCopyUrl)).size(11.0),
+                            RichText::new(tr(lang, TextKey::SettingsMcpCopyUrl))
+                                .size(11.0)
+                                .color(theme::TEXT_PRIMARY),
                         )
                         .fill(theme::BG_PANEL)
                         .stroke(Stroke::new(1.0, theme::BORDER)),
@@ -451,7 +453,9 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(tr(lang, TextKey::SettingsMcpCopyCli)).size(11.0),
+                            RichText::new(tr(lang, TextKey::SettingsMcpCopyCli))
+                                .size(11.0)
+                                .color(theme::TEXT_PRIMARY),
                         )
                         .fill(theme::BG_PANEL)
                         .stroke(Stroke::new(1.0, theme::BORDER)),
@@ -491,10 +495,14 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     let snippet = client.config_snippet(port);
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(client.label()).size(10.5))
-                                .fill(theme::BG_ELEVATED)
-                                .stroke(Stroke::new(1.0, theme::BORDER))
-                                .corner_radius(CornerRadius::same(10)),
+                            egui::Button::new(
+                                RichText::new(client.label())
+                                    .size(10.5)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(theme::BG_ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(CornerRadius::same(10)),
                         )
                         .on_hover_text(if is_zh {
                             format!("复制 {} MCP 配置：\n{snippet}", client.label())
@@ -534,7 +542,8 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                             } else {
                                 "English (Switch to 中文)"
                             })
-                            .size(11.0),
+                            .size(11.0)
+                            .color(theme::TEXT_PRIMARY),
                         )
                         .fill(theme::BG_PANEL)
                         .stroke(Stroke::new(1.0, theme::BORDER)),

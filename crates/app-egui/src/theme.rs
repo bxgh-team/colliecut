@@ -166,6 +166,11 @@ pub fn paint_top_specular_hairline(painter: &egui::Painter, rect: egui::Rect) {
 }
 
 /// Installs runtime OS CJK fonts and Editroom dark minimalist styling onto `ctx`.
+///
+/// Explicitly locks `egui::Theme::Dark` and registers the same dark `Style` for both
+/// `Theme::Dark` and `Theme::Light` so OS light mode (notably Windows' default Light theme,
+/// delivered via `RawInput::system_theme` on Frame 1) can never flip the UI back to egui's
+/// default white `Visuals::light()` and turn dark-filled buttons into black-on-black blocks.
 pub fn configure_fonts_and_style(ctx: &egui::Context) {
     let fonts = build_font_definitions(find_system_cjk_font_bytes());
     ctx.set_fonts(fonts);
@@ -178,7 +183,12 @@ pub fn configure_fonts_and_style(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(8.0, 4.0);
     style.spacing.window_margin = egui::Margin::same(10);
     style.spacing.interact_size = egui::vec2(36.0, 22.0);
-    ctx.set_style(style);
+    let style = Arc::new(style);
+
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_style_of(egui::Theme::Dark, Arc::clone(&style));
+    ctx.set_style_of(egui::Theme::Light, style);
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
 }
 
 #[cfg(test)]
@@ -232,6 +242,47 @@ mod tests {
         assert!(style.visuals.dark_mode);
         assert_eq!(style.visuals.panel_fill, BG_PANEL);
         assert_eq!(style.visuals.selection.bg_fill, ACCENT);
+    }
+
+    #[test]
+    fn configure_fonts_and_style_stays_dark_under_windows_light_system_theme() {
+        let ctx = egui::Context::default();
+        // Mirrors CollieCutApp::new(), which runs before the first frame delivers OS system_theme.
+        configure_fonts_and_style(&ctx);
+
+        // Frame 1 on Windows (default OS Light mode) delivers system_theme = Some(Theme::Light).
+        let raw_input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let mut observed_dark_mode = false;
+        let mut observed_window_fill = Color32::TRANSPARENT;
+        let mut observed_panel_fill = Color32::TRANSPARENT;
+        let mut observed_text_override = None;
+        let mut observed_theme = egui::Theme::Light;
+        let _ = ctx.run(raw_input, |ctx| {
+            observed_theme = ctx.theme();
+            let visuals = &ctx.style().visuals;
+            observed_dark_mode = visuals.dark_mode;
+            observed_window_fill = visuals.window_fill;
+            observed_panel_fill = visuals.panel_fill;
+            observed_text_override = visuals.override_text_color;
+        });
+
+        assert_eq!(observed_theme, egui::Theme::Dark);
+        assert!(
+            observed_dark_mode,
+            "CollieCut must stay in Editroom dark theme even when OS reports Theme::Light"
+        );
+        assert_eq!(observed_window_fill, BG_SURFACE);
+        assert_eq!(observed_panel_fill, BG_PANEL);
+        assert_eq!(observed_text_override, Some(TEXT_PRIMARY));
+
+        // Defense in depth: even the Light style slot uses Editroom dark visuals.
+        let light_slot = ctx.style_of(egui::Theme::Light);
+        assert!(light_slot.visuals.dark_mode);
+        assert_eq!(light_slot.visuals.window_fill, BG_SURFACE);
+        assert_eq!(light_slot.visuals.override_text_color, Some(TEXT_PRIMARY));
     }
 
     #[test]
