@@ -2,6 +2,15 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.8.2] - 2026-12-15
+
+### Fixed
+- **Windows Light-Mode Black Blocks & Theme Flip (`app-egui`)**:
+  - Locked `egui::Theme::Dark` explicitly in `theme::configure_fonts_and_style`, registered CollieCut's Editroom dark `Style` onto both `Theme::Dark` and `Theme::Light` slots, and sent `ViewportCommand::SetTheme(SystemTheme::Dark)` for matching native window chrome. Prevents Windows' default Light OS theme (`RawInput::system_theme = Some(Theme::Light)` on Frame 1) from overriding the app into `Visuals::light()` and rendering dark-filled buttons as unreadable black-on-black blocks.
+  - Added explicit `theme::TEXT_PRIMARY` foreground color on dark-filled MCP copy, AgentConnect pill, and language toggle buttons in **Settings**, plus regression test `configure_fonts_and_style_stays_dark_under_windows_light_system_theme`.
+
+---
+
 ## [0.8.1] - 2026-12-14
 
 ### Added
