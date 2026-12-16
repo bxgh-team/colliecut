@@ -34,6 +34,8 @@ use crate::audio_decoder::{TARGET_CHANNELS, TARGET_SAMPLE_RATE};
 
 const FALLBACK_TICK_INTERVAL: Duration = Duration::from_millis(2);
 const STREAM_RECOVERY_DELAY: Duration = Duration::from_millis(150);
+const STREAM_HEALTHY_UPTIME: Duration = Duration::from_secs(1);
+const MAX_CONSECUTIVE_RAPID_STREAM_FAILURES: u32 = 3;
 const SCRATCH_48K_FRAMES: usize = 2048;
 
 pub fn crate_ready() -> bool {
@@ -598,6 +600,18 @@ fn try_start_cpal(
     Ok((stream, sample_rate, channels, sample_format))
 }
 
+/// Tracks consecutive rapid stream breaks to prevent indefinite flapping on broken devices.
+/// Returns `true` when recovery should stop and fall back to the monotonic wall-clock driver.
+fn record_stream_break(stream_uptime: Duration, consecutive_rapid_failures: &mut u32) -> bool {
+    if stream_uptime >= STREAM_HEALTHY_UPTIME {
+        *consecutive_rapid_failures = 0;
+        false
+    } else {
+        *consecutive_rapid_failures += 1;
+        *consecutive_rapid_failures > MAX_CONSECUTIVE_RAPID_STREAM_FAILURES
+    }
+}
+
 fn run_audio_host(
     tracks_slot: Arc<TracksSlot>,
     clock: MasterClock,
@@ -609,6 +623,7 @@ fn run_audio_host(
 ) {
     let host_thread = thread::current();
     let mut ready_tx = Some(ready_tx);
+    let mut consecutive_rapid_failures = 0u32;
 
     while !stop_flag.load(Ordering::Acquire) {
         let stream_broken = Arc::new(AtomicBool::new(false));
@@ -622,6 +637,7 @@ fn run_audio_host(
             host_thread.clone(),
         ) {
             Ok((stream, sample_rate, channels, sample_format)) => {
+                let started_at = Instant::now();
                 info!(
                     sample_rate,
                     channels,
@@ -634,8 +650,17 @@ fn run_audio_host(
                 while !stop_flag.load(Ordering::Acquire) && !stream_broken.load(Ordering::Acquire) {
                     thread::park();
                 }
+                let uptime = started_at.elapsed();
                 drop(stream);
                 if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if record_stream_break(uptime, &mut consecutive_rapid_failures) {
+                    warn!(
+                        consecutive_rapid_failures,
+                        "cpal output stream broke repeatedly within 1s; falling back to monotonic wall-clock driver"
+                    );
+                    run_wall_clock_fallback(&clock, &stop_flag);
                     break;
                 }
                 warn!(
@@ -901,5 +926,42 @@ mod tests {
             buf.iter().all(|&s| s == 0.0),
             "paused scrub grain must be silenced when output_muted is true"
         );
+    }
+
+    #[test]
+    fn stream_recovery_flapping_guard_falls_back_after_three_rapid_breaks_and_resets_when_healthy()
+    {
+        let mut rapid_failures = 0u32;
+        assert!(!record_stream_break(
+            Duration::from_millis(20),
+            &mut rapid_failures
+        ));
+        assert_eq!(rapid_failures, 1);
+        assert!(!record_stream_break(
+            Duration::from_millis(50),
+            &mut rapid_failures
+        ));
+        assert_eq!(rapid_failures, 2);
+
+        // Staying healthy >= 1s resets the consecutive rapid-failure counter.
+        assert!(!record_stream_break(
+            Duration::from_secs(1),
+            &mut rapid_failures
+        ));
+        assert_eq!(rapid_failures, 0);
+
+        // Three consecutive rapid failures still attempt recovery; the fourth falls back.
+        for expected in 1..=3 {
+            assert!(!record_stream_break(
+                Duration::from_millis(100),
+                &mut rapid_failures
+            ));
+            assert_eq!(rapid_failures, expected);
+        }
+        assert!(record_stream_break(
+            Duration::from_millis(100),
+            &mut rapid_failures
+        ));
+        assert_eq!(rapid_failures, 4);
     }
 }

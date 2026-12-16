@@ -426,14 +426,14 @@ pub fn apply_windowed_ducking_for_clips(
             if clip_start >= dlg_end || clip_end <= dlg_start {
                 continue;
             }
-            let local_start = (dlg_start - clip_start).clamp(0, clip_dur);
-            let local_end = (dlg_end - clip_start).clamp(0, clip_dur);
+            let local_start = dlg_start.saturating_sub(clip_start).clamp(0, clip_dur);
+            let local_end = dlg_end.saturating_sub(clip_start).clamp(0, clip_dur);
             if local_end <= local_start {
                 continue;
             }
 
-            let ramp_in = (local_start - fade_in_us).max(0);
-            let ramp_out = (local_end + fade_out_us).min(clip_dur);
+            let ramp_in = local_start.saturating_sub(fade_in_us.max(1)).max(0);
+            let ramp_out = local_end.saturating_add(fade_out_us.max(1)).min(clip_dur);
 
             let keyframes = clip.keyframes.get_or_insert_with(ClipKeyframes::default);
             let vol = &mut keyframes.volume_db;
@@ -698,5 +698,62 @@ mod tests {
         assert_eq!(vol.evaluate(20_000_000), Some(0.0));
         assert_eq!(vol.evaluate(27_000_000), Some(-10.0));
         assert_eq!(vol.evaluate(31_000_000), Some(0.0));
+    }
+
+    #[test]
+    fn windowed_ducking_zero_fades_preserves_full_volume_outside_window() {
+        let mut p = Project::new("windowed_duck_zero_fades");
+        while p.audio_tracks.len() < 2 {
+            p.add_track(TrackKind::Audio);
+        }
+        let a1 = p.audio_tracks[0].id.clone();
+        let a2 = p.audio_tracks[1].id.clone();
+
+        let aid = AssetId::new();
+        p.assets.push(MediaAsset {
+            id: aid.clone(),
+            path: "/tmp/bgm.wav".into(),
+            relative_path: None,
+            name: "bgm.wav".into(),
+            kind: MediaKind::Audio,
+            duration_us: 60_000_000,
+            width: 0,
+            height: 0,
+            fps: project_model::time::FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        });
+
+        let mut bgm = Clip::new(a1, ClipKind::Audio, Some(aid.clone()), 0, 60_000_000);
+        bgm.gain_db = 0.0;
+        let bgm_id = bgm.id.clone();
+        p.clips.push(bgm);
+
+        let vo = Clip::new(a2, ClipKind::Audio, Some(aid), 10_000_000, 5_000_000);
+        let vo_id = vo.id.clone();
+        p.clips.push(vo);
+
+        let ducked = apply_windowed_ducking_for_clips(
+            &mut p,
+            &std::collections::HashSet::from([vo_id]),
+            -10.0,
+            0,
+            0,
+        );
+        assert_eq!(ducked, 1);
+
+        let vol = &p
+            .clip(&bgm_id)
+            .unwrap()
+            .keyframes
+            .as_ref()
+            .expect("BGM should have volume_db keyframes")
+            .volume_db;
+        assert_eq!(vol.evaluate(0), Some(0.0));
+        assert_eq!(vol.evaluate(9_999_999), Some(0.0));
+        assert_eq!(vol.evaluate(10_000_000), Some(-10.0));
+        assert_eq!(vol.evaluate(12_500_000), Some(-10.0));
+        assert_eq!(vol.evaluate(15_000_000), Some(-10.0));
+        assert_eq!(vol.evaluate(15_000_001), Some(0.0));
+        assert_eq!(vol.evaluate(60_000_000), Some(0.0));
     }
 }
