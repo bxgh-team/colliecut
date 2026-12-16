@@ -14,6 +14,7 @@ pub mod timeline;
 pub mod top_bar;
 pub mod tts_modal;
 pub mod update_modal;
+pub mod voiceover_bar;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

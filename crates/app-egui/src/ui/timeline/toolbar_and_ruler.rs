@@ -9,7 +9,12 @@ pub(super) enum TrackToggleKind {
     Lock,
 }
 
-pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_viewport_w: f32) {
+pub(super) fn render_toolbar(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    lane_viewport_w: f32,
+    actions: &mut UiActions,
+) {
     let lang = state.lang;
     let has_selection = !state.selected_clips.is_empty();
     let duration_us = state.active_project().duration_us();
@@ -111,6 +116,45 @@ pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_vi
                 }
 
                 ui.separator();
+
+                let vo_open = state.voiceover.open;
+                let vo_recording =
+                    matches!(state.voiceover.phase, VoiceoverBarPhase::Recording { .. });
+                let rec_fill = if vo_recording {
+                    Color32::from_rgb(0xC6, 0x28, 0x28)
+                } else if vo_open {
+                    Color32::from_rgb(0x4A, 0x1A, 0x1D)
+                } else {
+                    theme::BG_SURFACE
+                };
+                let rec_stroke = if vo_open {
+                    Color32::from_rgb(0xE0, 0x3E, 0x3E)
+                } else {
+                    theme::BORDER
+                };
+                let rec_text_color = if vo_recording {
+                    Color32::WHITE
+                } else if vo_open {
+                    Color32::from_rgb(0xFF, 0x80, 0x80)
+                } else {
+                    theme::TEXT_PRIMARY
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("● {}", tr(lang, TextKey::RecordVoiceover)))
+                                .size(11.0)
+                                .color(rec_text_color),
+                        )
+                        .fill(rec_fill)
+                        .stroke(Stroke::new(1.0, rec_stroke))
+                        .min_size(Vec2::new(0.0, 22.0)),
+                    )
+                    .on_hover_text(tr(lang, TextKey::VoiceoverBarTitle))
+                    .clicked()
+                {
+                    actions.toggle_voiceover_bar = true;
+                }
 
                 if toolbar_btn(ui, tr(lang, TextKey::AddAudioTrack), true).clicked() {
                     state.commit_edit("Add Audio Track", |p| {

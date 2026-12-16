@@ -15,7 +15,7 @@ use project_model::{
 use crate::i18n::{Lang, TextKey, tr};
 use crate::state::{
     AssetRuntimeCache, DEFAULT_ZOOM_PX_PER_SEC, EditTool, EditorState, MAX_ZOOM_PX_PER_SEC,
-    MIN_ZOOM_PX_PER_SEC,
+    MIN_ZOOM_PX_PER_SEC, RecordingTimelineOverlay, VoiceoverBarPhase,
 };
 use crate::theme;
 use crate::ui::UiActions;
@@ -327,7 +327,7 @@ pub fn show(
     state.last_timeline_lane_width = lane_viewport_w;
 
     // 1. Compact Toolbar (32px)
-    render_toolbar(ui, state, lane_viewport_w);
+    render_toolbar(ui, state, lane_viewport_w, actions);
 
     ui.separator();
 
@@ -803,6 +803,19 @@ pub fn show(
                 anchors,
                 magic_preview,
             );
+
+            // Live growing crimson recording clip overlay during active voiceover capture
+            if let Some(ref overlay) = state.voiceover.active_overlay {
+                paint_recording_timeline_overlay(
+                    ui,
+                    area_rect.min.y,
+                    lanes_rect,
+                    &rows,
+                    overlay,
+                    state.scroll_x_px,
+                    state.zoom_px_per_sec,
+                );
+            }
         });
 
     // Apply deferred track header actions
@@ -865,5 +878,96 @@ pub fn show(
 
     // 5. Compact Horizontal Scrollbar at bottom
     render_horizontal_scrollbar(ui, lane_left_x, ruler_rect.width(), duration_us, state);
+}
+
+fn paint_recording_timeline_overlay(
+    ui: &egui::Ui,
+    area_top_y: f32,
+    lanes_rect: Rect,
+    rows: &[LaneRowMeta],
+    overlay: &RecordingTimelineOverlay,
+    scroll_x: f32,
+    zoom: f32,
+) {
+    let target_row = overlay
+        .target_track_id
+        .as_ref()
+        .and_then(|tid| rows.iter().find(|r| &r.track.id == tid))
+        .or_else(|| rows.iter().rev().find(|r| r.track.kind == TrackKind::Audio));
+
+    let Some(row) = target_row else {
+        return;
+    };
+
+    let lane_left_x = lanes_rect.min.x;
+    let x0 = us_to_x(overlay.start_us, lane_left_x, scroll_x, zoom);
+    let end_us = overlay.start_us.saturating_add(overlay.duration_us.max(0));
+    let x1 = us_to_x(end_us, lane_left_x, scroll_x, zoom).max(x0 + 6.0);
+    if x1 < lanes_rect.min.x || x0 > lanes_rect.max.x {
+        return;
+    }
+
+    let clip_rect = Rect::from_min_max(
+        pos2(x0, area_top_y + row.y_min + 3.0),
+        pos2(x1, area_top_y + row.y_max - 3.0),
+    );
+    let clip_vis = clip_rect.intersect(lanes_rect);
+    if clip_vis.width() <= 0.5 || clip_vis.height() <= 0.5 {
+        return;
+    }
+
+    let painter = ui.painter().with_clip_rect(lanes_rect);
+    let rounding = CornerRadius::same(4);
+    painter.rect_filled(
+        clip_rect,
+        rounding,
+        Color32::from_rgba_unmultiplied(0x8C, 0x1D, 0x24, 228),
+    );
+
+    let clip_painter = painter.with_clip_rect(clip_vis);
+
+    if !overlay.peaks.is_empty() && clip_rect.width() > 4.0 {
+        let body_top = clip_rect.min.y + 15.0;
+        let body_bot = clip_rect.max.y - 3.0;
+        if body_bot > body_top + 2.0 {
+            let mid_y = (body_top + body_bot) * 0.5;
+            let half_h = ((body_bot - body_top) * 0.46).max(2.0);
+            let total_w = clip_rect.width().max(1.0);
+            let start_px = (clip_vis.min.x - clip_rect.min.x).max(0.0);
+            let end_px = (clip_vis.max.x - clip_rect.min.x).min(total_w);
+            let step = 3.0_f32;
+            let mut px = (start_px / step).floor() * step;
+            let wave_color = Color32::from_rgba_unmultiplied(0xFF, 0xB3, 0xB3, 215);
+            while px <= end_px {
+                let frac = (px / total_w).clamp(0.0, 0.9999);
+                let idx = ((frac * overlay.peaks.len() as f32) as usize)
+                    .min(overlay.peaks.len() - 1);
+                let amp = overlay.peaks[idx].clamp(0.0, 1.0);
+                let h = (amp * half_h).max(1.5);
+                let x = clip_rect.min.x + px + 1.0;
+                clip_painter.line_segment(
+                    [pos2(x, mid_y - h), pos2(x, mid_y + h)],
+                    Stroke::new(1.5, wave_color),
+                );
+                px += step;
+            }
+        }
+    }
+
+    let elapsed = crate::ui::voiceover_bar::format_recording_elapsed(overlay.duration_us);
+    clip_painter.text(
+        pos2(clip_vis.min.x + 6.0, clip_rect.min.y + 3.0),
+        Align2::LEFT_TOP,
+        format!("● REC {elapsed}"),
+        FontId::monospace(10.5),
+        Color32::from_rgb(0xFF, 0xF0, 0xF0),
+    );
+
+    painter.rect_stroke(
+        clip_rect,
+        rounding,
+        Stroke::new(1.5, Color32::from_rgb(0xF0, 0x48, 0x48)),
+        egui::StrokeKind::Inside,
+    );
 }
 

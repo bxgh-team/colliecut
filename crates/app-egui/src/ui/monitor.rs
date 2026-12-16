@@ -14,7 +14,7 @@ use timeline_engine::{PlaybackTelemetry, ResolvedFrame, render_resolved_to_textu
 use tracing::error;
 
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::{AssetRuntimeCache, EditorState, ScaleMode};
+use crate::state::{AssetRuntimeCache, EditorState, ScaleMode, VoiceoverBarPhase};
 use crate::theme;
 use crate::ui::UiActions;
 
@@ -524,6 +524,10 @@ pub fn show(
             egui::StrokeKind::Outside,
         );
         theme::paint_top_specular_hairline(painter, fitted);
+
+        if let VoiceoverBarPhase::Countdown { remaining_secs } = state.voiceover.phase {
+            paint_voiceover_countdown_badge(painter, fitted, remaining_secs);
+        }
     }
 
     // Optional top-left telemetry HUD
@@ -565,6 +569,29 @@ pub fn show(
         has_in,
         has_out,
         actions,
+    );
+}
+
+fn paint_voiceover_countdown_badge(painter: &egui::Painter, fitted: Rect, remaining_secs: u8) {
+    let radius = (fitted.width().min(fitted.height()) * 0.16).clamp(30.0, 64.0);
+    let center = fitted.center();
+    painter.circle_filled(
+        center,
+        radius,
+        Color32::from_rgba_unmultiplied(0x11, 0x11, 0x13, 210),
+    );
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(2.5, Color32::from_rgb(0xF2, 0xB3, 0x3D)),
+    );
+    let font_size = (radius * 1.15).clamp(32.0, 72.0);
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        remaining_secs.to_string(),
+        FontId::proportional(font_size),
+        Color32::WHITE,
     );
 }
 
