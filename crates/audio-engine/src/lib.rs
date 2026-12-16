@@ -22,7 +22,7 @@ pub use mixer::{AudioTrackSource, mix_window, mix_window_unclipped, render_clip_
 pub use project_model;
 pub use recorder::{
     AudioInputDeviceInfo, AudioRecorder, InputChannelMode, InputLevels, RecordedAudio,
-    RecorderError, StreamingWavWriter, downmix_frame, list_input_devices,
+    RecorderError, StreamingWavWriter, downmix_frame, is_recording_silent, list_input_devices,
 };
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
