@@ -512,7 +512,9 @@ pub fn show(
                 FontId::proportional(13.0),
                 theme::TEXT_MUTED,
             );
-        } else if !state.magic_show_active {
+        } else if !state.magic_show_active
+            && matches!(state.voiceover.phase, VoiceoverBarPhase::Idle)
+        {
             paint_and_interact_canvas_gizmo(ui, fitted, state);
         }
 

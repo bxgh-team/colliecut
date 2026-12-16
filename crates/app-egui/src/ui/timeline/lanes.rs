@@ -16,11 +16,20 @@ pub(super) fn render_and_interact_lanes(
     let lane_left_x = lanes_rect.min.x;
     let zoom = state.zoom_px_per_sec;
     let scroll_x = state.scroll_x_px;
+    let voiceover_locked = !matches!(state.voiceover.phase, VoiceoverBarPhase::Idle);
+
+    if voiceover_locked && interaction.active_drag.is_some() {
+        interaction.cancel_drag(state);
+    }
 
     let lanes_resp = ui.interact(
         lanes_rect,
         ui.make_persistent_id("timeline_lanes_viewport"),
-        Sense::click_and_drag(),
+        if voiceover_locked {
+            Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        },
     );
 
     // Map TrackId -> row rect for O(1) clip layout & hit-testing
@@ -191,6 +200,13 @@ pub(super) fn render_and_interact_lanes(
             );
             visible_clips.push((clip.id.clone(), clip_rect, clip.track_id.clone()));
         }
+    }
+
+    // Lock all destructive lane edits (DnD, Blade, Move/Trim/Keyframe/Marquee drags, context menu)
+    // during active voiceover countdown/recording while keeping clips & live crimson overlay undimmed.
+    if voiceover_locked {
+        interaction.active_snap_guide_us = None;
+        return;
     }
 
     // ------------------------------------------------------------------------

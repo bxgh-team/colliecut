@@ -325,6 +325,13 @@ pub fn show(
     let total_rect = ui.available_rect_before_wrap();
     let lane_viewport_w = (total_rect.width() - HEADER_WIDTH).max(120.0);
     state.last_timeline_lane_width = lane_viewport_w;
+    let voiceover_locked = !matches!(state.voiceover.phase, VoiceoverBarPhase::Idle);
+    if voiceover_locked {
+        if interaction.active_drag.is_some() {
+            interaction.cancel_drag(state);
+        }
+        state.is_scrubbing = false;
+    }
 
     // 1. Compact Toolbar (32px)
     render_toolbar(ui, state, lane_viewport_w, actions);
@@ -383,7 +390,7 @@ pub fn show(
         actions,
         &mut remove_marker_id,
     );
-    if let Some(mid) = remove_marker_id {
+    if !voiceover_locked && let Some(mid) = remove_marker_id {
         if state.editing_marker_id.as_ref() == Some(&mid) {
             state.editing_marker_id = None;
         }
@@ -394,7 +401,7 @@ pub fn show(
 
     // Floating Marker Rename & Tint Editor (opened by double-clicking any marker flag)
     let marker_lang = state.lang;
-    if let Some(edit_mid) = state.editing_marker_id.clone() {
+    if !voiceover_locked && let Some(edit_mid) = state.editing_marker_id.clone() {
         let marker_opt = state
             .active_project()
             .markers
@@ -711,6 +718,9 @@ pub fn show(
                         }),
                 );
                 cap_child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if voiceover_locked {
+                        ui.disable();
+                    }
                     let cap_lang = state.lang;
                     ui.spacing_mut().item_spacing.x = 3.0;
                     if header_tiny_btn(ui, "×", false, tr(cap_lang, TextKey::ToggleCaptions))
@@ -742,9 +752,14 @@ pub fn show(
                 let cap_resp = ui.interact(
                     cap_lane_rect,
                     ui.make_persistent_id("timeline_caption_lane"),
-                    Sense::click(),
+                    if voiceover_locked {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    },
                 );
-                if cap_resp.clicked()
+                if !voiceover_locked
+                    && cap_resp.clicked()
                     && let Some(pos) = cap_resp.interact_pointer_pos()
                 {
                     let clicked_us = x_to_us(
@@ -819,7 +834,7 @@ pub fn show(
         });
 
     // Apply deferred track header actions
-    if let Some((tid, kind)) = deferred_track_toggle {
+    if !voiceover_locked && let Some((tid, kind)) = deferred_track_toggle {
         match kind {
             TrackToggleKind::Hide => {
                 state.commit_edit("Toggle Track Visibility", |p| {
@@ -851,7 +866,7 @@ pub fn show(
             }
         }
     }
-    if let Some(tid) = deferred_remove_track {
+    if !voiceover_locked && let Some(tid) = deferred_remove_track {
         state.commit_edit("Remove Track", |p| {
             p.remove_track(&tid);
         });

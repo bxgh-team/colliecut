@@ -6,14 +6,17 @@ use app_egui::shortcuts::{
 };
 use app_egui::state::{
     DEFAULT_ZOOM_PX_PER_SEC, EditTool, EditorState, MAX_ZOOM_PX_PER_SEC, MIN_ZOOM_PX_PER_SEC,
+    RecordingTimelineOverlay, VoiceoverBarPhase,
 };
 use app_egui::ui::UiActions;
+use app_egui::ui::magic_show::UiLayoutAnchors;
 use app_egui::ui::timeline::{
-    ClipHitZone, SNAP_THRESHOLD_PX, TIMELINE_DRAG_OWNER, TimelineInteraction,
-    classify_clip_hit_zone, compute_ruler_scrub_seek, compute_zoom_fit_px_per_sec,
-    fit_zoom_for_duration, format_ruler_label, resolve_media_drop_track,
-    resolve_vertical_move_tracks, scrub_readout_pill_rect, select_ruler_tick_interval,
-    snap_clip_span_us, snap_time_us, us_to_x, waveform_slice_range, x_to_us, zoom_around_x,
+    self, ActiveTimelineDrag, ClipHitZone, HEADER_WIDTH, RULER_HEIGHT, SNAP_THRESHOLD_PX,
+    TIMELINE_DRAG_OWNER, TimelineInteraction, classify_clip_hit_zone, compute_ruler_scrub_seek,
+    compute_zoom_fit_px_per_sec, fit_zoom_for_duration, format_ruler_label,
+    resolve_media_drop_track, resolve_vertical_move_tracks, scrub_readout_pill_rect,
+    select_ruler_tick_interval, snap_clip_span_us, snap_time_us, us_to_x, waveform_slice_range,
+    x_to_us, zoom_around_x,
 };
 use egui::{Key, Rect, pos2, vec2};
 use project_model::time::{FrameRate, MICROS_PER_SEC};
@@ -918,5 +921,349 @@ fn handle_shortcuts_end_to_end_gates_help_modal_and_renders_help_modal_bilingual
         handle_shortcuts(ctx, &mut state, &mut timeline, &mut actions);
     });
     assert!(!state.help_modal_open);
+}
+
+#[test]
+fn voiceover_recording_locks_timeline_edits_and_scrubbing_while_rendering_crimson_overlay() {
+    use egui::{Color32, Event, Modifiers, PointerButton, RawInput, Shape};
+
+    fn inspect_shapes(
+        shape: &Shape,
+        found_crimson_fill: &mut bool,
+        found_crimson_stroke: &mut bool,
+        found_rec_label: &mut bool,
+    ) {
+        match shape {
+            Shape::Rect(rect_shape) => {
+                if rect_shape.fill == Color32::from_rgba_unmultiplied(0x8C, 0x1D, 0x24, 228) {
+                    *found_crimson_fill = true;
+                }
+                if rect_shape.stroke.color == Color32::from_rgb(0xF0, 0x48, 0x48) {
+                    *found_crimson_stroke = true;
+                }
+            }
+            Shape::Text(text_shape) => {
+                if text_shape.galley.text().contains("● REC 00:01.5") {
+                    *found_rec_label = true;
+                }
+            }
+            Shape::Vec(shapes) => {
+                for s in shapes {
+                    inspect_shapes(s, found_crimson_fill, found_crimson_stroke, found_rec_label);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ctx = egui::Context::default();
+    let mut state = EditorState::new();
+    let mut interaction = TimelineInteraction::new();
+    let mut actions = UiActions::default();
+    let mut anchors = UiLayoutAnchors::default();
+
+    let clip_id = state
+        .add_solid_at_playhead()
+        .expect("insert initial solid clip");
+    let a1_id = state.active_project().audio_tracks[0].id.clone();
+    state.select_clip(&clip_id, false, true);
+    state.playhead_us = 2 * MICROS_PER_SEC;
+    state.voiceover.open = true;
+    state.voiceover.phase = VoiceoverBarPhase::Recording {
+        elapsed_us: 1_500_000,
+    };
+    state.voiceover.active_overlay = Some(RecordingTimelineOverlay {
+        start_us: 2 * MICROS_PER_SEC,
+        duration_us: 1_500_000,
+        target_track_id: Some(a1_id),
+        peaks: vec![0.25, 0.75, 0.45, 0.9],
+    });
+
+    let initial_v_tracks = state.active_project().video_tracks.len();
+    let initial_a_tracks = state.active_project().audio_tracks.len();
+    let initial_undo_len = state.history.undo_len();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 360.0));
+
+    let run_timeline_frame = |events: Vec<Event>,
+                              state: &mut EditorState,
+                              interaction: &mut TimelineInteraction,
+                              actions: &mut UiActions,
+                              anchors: &mut UiLayoutAnchors| {
+        anchors.clear();
+        let raw = RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, state, interaction, actions, anchors, None);
+            });
+        })
+    };
+
+    // 1. Initial frame renders the undimmed live crimson recording overlay & populates anchors.
+    let out = run_timeline_frame(
+        Vec::new(),
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    let mut found_crimson_fill = false;
+    let mut found_crimson_stroke = false;
+    let mut found_rec_label = false;
+    for clipped in &out.shapes {
+        inspect_shapes(
+            &clipped.shape,
+            &mut found_crimson_fill,
+            &mut found_crimson_stroke,
+            &mut found_rec_label,
+        );
+    }
+    assert!(
+        found_crimson_fill && found_crimson_stroke && found_rec_label,
+        "live crimson recording overlay must render undimmed during VoiceoverBarPhase::Recording"
+    );
+
+    let clip_rect = *anchors
+        .clip_rects
+        .get(&clip_id)
+        .expect("clip rect registered");
+    let lanes_rect = anchors
+        .timeline_lanes_rect
+        .expect("lanes rect registered");
+
+    // 2. Ruler click + drag scrubbing is locked.
+    let ruler_pt = pos2(lanes_rect.min.x + 120.0, lanes_rect.min.y - RULER_HEIGHT * 0.5);
+    let ruler_drag_end = pos2(ruler_pt.x + 80.0, ruler_pt.y);
+    run_timeline_frame(
+        vec![
+            Event::PointerMoved(ruler_pt),
+            Event::PointerButton {
+                pos: ruler_pt,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    run_timeline_frame(
+        vec![
+            Event::PointerMoved(ruler_drag_end),
+            Event::PointerButton {
+                pos: ruler_drag_end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    assert_eq!(actions.seek_to_us, None, "ruler scrub must not emit seek");
+    assert!(!state.is_scrubbing, "ruler scrub must not set is_scrubbing");
+    assert_eq!(state.playhead_us, 2 * MICROS_PER_SEC);
+
+    // 3. Blade click on clip is locked (must not split).
+    state.tool = EditTool::Blade;
+    let clip_center = clip_rect.center();
+    run_timeline_frame(
+        vec![
+            Event::PointerMoved(clip_center),
+            Event::PointerButton {
+                pos: clip_center,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    run_timeline_frame(
+        vec![
+            Event::PointerMoved(clip_center),
+            Event::PointerButton {
+                pos: clip_center,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    assert_eq!(
+        state.active_project().clips.len(),
+        1,
+        "blade click must not split clip during active voiceover recording"
+    );
+
+    // 4. Select move drag on clip is locked (must not start drag or move clip).
+    state.tool = EditTool::Select;
+    let drag_target = pos2(clip_center.x + 120.0, clip_center.y);
+    run_timeline_frame(
+        vec![
+            Event::PointerMoved(clip_center),
+            Event::PointerButton {
+                pos: clip_center,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    run_timeline_frame(
+        vec![Event::PointerMoved(drag_target)],
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    run_timeline_frame(
+        vec![
+            Event::PointerMoved(drag_target),
+            Event::PointerButton {
+                pos: drag_target,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    assert!(interaction.active_drag.is_none());
+    assert_eq!(
+        state.active_project().clip(&clip_id).unwrap().start_us,
+        0,
+        "clip drag must not move clip during active voiceover recording"
+    );
+
+    // 5. Any pre-existing in-flight drag is automatically cancelled during Recording.
+    state.begin_drag_edit_for(TIMELINE_DRAG_OWNER);
+    interaction.active_drag = Some(ActiveTimelineDrag::Marquee {
+        origin: clip_center,
+        current: drag_target,
+        additive: false,
+        baseline_selection: HashSet::new(),
+    });
+    run_timeline_frame(
+        Vec::new(),
+        &mut state,
+        &mut interaction,
+        &mut actions,
+        &mut anchors,
+    );
+    assert!(interaction.active_drag.is_none());
+    assert!(!state.is_dragging_edit());
+
+    // 6. Toolbar destructive buttons (Split/Delete/Ripple/CloseGaps/Detach/Duplicate/+V/+A)
+    // and Track Header edit/remove controls are disabled during Recording.
+    for x in (16..1260).step_by(24) {
+        let pt = pos2(x as f32, 22.0);
+        run_timeline_frame(
+            vec![
+                Event::PointerMoved(pt),
+                Event::PointerButton {
+                    pos: pt,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut state,
+            &mut interaction,
+            &mut actions,
+            &mut anchors,
+        );
+        run_timeline_frame(
+            vec![
+                Event::PointerMoved(pt),
+                Event::PointerButton {
+                    pos: pt,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut state,
+            &mut interaction,
+            &mut actions,
+            &mut anchors,
+        );
+    }
+    for y in (lanes_rect.min.y as i32 + 12..lanes_rect.max.y as i32).step_by(18) {
+        for x in (HEADER_WIDTH as i32 - 64..HEADER_WIDTH as i32).step_by(18) {
+            let pt = pos2(x as f32, y as f32);
+            run_timeline_frame(
+                vec![
+                    Event::PointerMoved(pt),
+                    Event::PointerButton {
+                        pos: pt,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                &mut state,
+                &mut interaction,
+                &mut actions,
+                &mut anchors,
+            );
+            run_timeline_frame(
+                vec![
+                    Event::PointerMoved(pt),
+                    Event::PointerButton {
+                        pos: pt,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                &mut state,
+                &mut interaction,
+                &mut actions,
+                &mut anchors,
+            );
+        }
+    }
+
+    assert_eq!(state.active_project().clips.len(), 1);
+    assert_eq!(state.active_project().video_tracks.len(), initial_v_tracks);
+    assert_eq!(state.active_project().audio_tracks.len(), initial_a_tracks);
+    assert_eq!(state.history.undo_len(), initial_undo_len);
+    assert!(!actions.toggle_voiceover_bar);
+    assert!(
+        state
+            .active_project()
+            .video_tracks
+            .iter()
+            .all(|t| !t.locked && !t.hidden)
+    );
+    assert!(
+        state
+            .active_project()
+            .audio_tracks
+            .iter()
+            .all(|t| !t.locked && !t.muted && !t.solo)
+    );
 }
 

@@ -2925,6 +2925,8 @@ impl CollieCutApp {
 
         self.cancel_magic_show();
         self.timeline_interaction.cancel_drag(&mut self.state);
+        self.state.is_scrubbing = false;
+        self.state.editing_marker_id = None;
         self.confirm_new_project_open = false;
         self.pause_playback();
 
@@ -2947,6 +2949,10 @@ impl CollieCutApp {
     }
 
     fn begin_active_recording(&mut self, record_start_us: Micros) {
+        self.timeline_interaction.cancel_drag(&mut self.state);
+        self.state.is_scrubbing = false;
+        self.state.editing_marker_id = None;
+
         if self.voiceover_recorder.is_none() {
             self.reopen_voiceover_recorder();
         }
@@ -3043,6 +3049,10 @@ impl CollieCutApp {
                     .as_ref()
                     .and_then(AudioRecorder::take_stream_error)
                 {
+                    self.voiceover_recorder = None;
+                    self.state.voiceover.input_levels = InputLevels::default();
+                    self.voiceover_zero_signal_since = None;
+                    self.state.voiceover.silent_hint = false;
                     self.state.voiceover.error_message = Some(match self.state.lang {
                         Lang::ZhCn => format!("麦克风输入流异常：{err}"),
                         Lang::En => format!("Microphone input stream error: {err}"),
@@ -3064,6 +3074,9 @@ impl CollieCutApp {
                 {
                     self.discard_voiceover();
                     self.voiceover_recorder = None;
+                    self.state.voiceover.input_levels = InputLevels::default();
+                    self.voiceover_zero_signal_since = None;
+                    self.state.voiceover.silent_hint = false;
                     self.state.voiceover.error_message = Some(match self.state.lang {
                         Lang::ZhCn => format!("麦克风断开，已取消倒计时：{err}"),
                         Lang::En => format!("Microphone error during countdown: {err}"),
@@ -3094,6 +3107,9 @@ impl CollieCutApp {
                     warn!(error = %err, "cpal input stream errored mid-recording; salvaging audio");
                     self.stop_and_commit_voiceover();
                     self.voiceover_recorder = None;
+                    self.state.voiceover.input_levels = InputLevels::default();
+                    self.voiceover_zero_signal_since = None;
+                    self.state.voiceover.silent_hint = false;
                     self.state.voiceover.error_message = Some(match self.state.lang {
                         Lang::ZhCn => format!("麦克风输入中断，已自动保存已录片段：{err}"),
                         Lang::En => {
@@ -3247,14 +3263,21 @@ impl eframe::App for CollieCutApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut actions = UiActions::default();
 
+        let voiceover_active_pre = self.is_voiceover_active();
         self.handle_dropped_files(ctx);
-        self.poll_file_dialog(ctx);
+        if !voiceover_active_pre {
+            self.poll_file_dialog(ctx);
+        }
         self.poll_export_job();
-        self.poll_magic_job(&mut actions);
+        if !voiceover_active_pre {
+            self.poll_magic_job(&mut actions);
+        }
         self.poll_probe_job();
         self.poll_update_check_job();
-        self.poll_tts_job();
-        self.poll_bg_util_job();
+        if !voiceover_active_pre {
+            self.poll_tts_job();
+            self.poll_bg_util_job();
+        }
         self.poll_watched_project();
         self.sync_mcp_host();
 
@@ -3355,6 +3378,7 @@ impl eframe::App for CollieCutApp {
         }
 
         self.ui_anchors.clear();
+        let voiceover_active = self.is_voiceover_active();
 
         // 1. Top Bar (~40px)
         let top_resp = egui::TopBottomPanel::top("top_bar")
@@ -3366,6 +3390,9 @@ impl eframe::App for CollieCutApp {
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
+                if voiceover_active {
+                    ui.disable();
+                }
                 ui::top_bar::show(ui, &mut self.state, &mut actions, &mut self.ui_anchors);
             });
         theme::paint_top_specular_hairline(
@@ -3422,6 +3449,9 @@ impl eframe::App for CollieCutApp {
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
+                if voiceover_active {
+                    ui.disable();
+                }
                 let sub_count = self
                     .state
                     .active_project()
@@ -3563,6 +3593,9 @@ impl eframe::App for CollieCutApp {
                         .stroke(Stroke::new(1.0, theme::BORDER)),
                 )
                 .show(ctx, |ui| {
+                    if voiceover_active {
+                        ui.disable();
+                    }
                     ui::inspector::show_with_actions(ui, &mut self.state, &mut actions);
                 });
             self.ui_anchors.inspector_rect = Some(inspector_resp.response.rect);
@@ -3580,15 +3613,17 @@ impl eframe::App for CollieCutApp {
             });
 
         // 6. Floating Magic drawer, Settings modal, Help modal, Export Modal & New Project confirmation modal
-        ui::magic_panel::show(ctx, &mut self.state, &mut actions);
-        ui::settings_modal::show(ctx, &mut self.state, &mut actions);
-        ui::help_modal::show(ctx, &mut self.state);
-        ui::export_modal::show(ctx, &mut self.state, &mut actions);
-        ui::tts_modal::show(ctx, &mut self.state, &mut actions);
-        ui::plugins_modal::show(ctx, &mut self.state, &mut actions);
-        ui::update_modal::show(ctx, &mut self.state, &mut actions);
+        if !voiceover_active {
+            ui::magic_panel::show(ctx, &mut self.state, &mut actions);
+            ui::settings_modal::show(ctx, &mut self.state, &mut actions);
+            ui::help_modal::show(ctx, &mut self.state);
+            ui::export_modal::show(ctx, &mut self.state, &mut actions);
+            ui::tts_modal::show(ctx, &mut self.state, &mut actions);
+            ui::plugins_modal::show(ctx, &mut self.state, &mut actions);
+            ui::update_modal::show(ctx, &mut self.state, &mut actions);
+            self.show_confirm_new_project_modal(ctx);
+        }
         ui::voiceover_bar::show(ctx, &mut self.state, &mut actions);
-        self.show_confirm_new_project_modal(ctx);
 
         // 6b. MagicShow 60fps Multi-Cursor Overlay, Live External AgentPresence & Completion Toast
         if let Some(ref show) = self.magic_show {
