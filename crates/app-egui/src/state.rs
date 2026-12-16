@@ -147,6 +147,30 @@ pub fn resolve_recording_output_path(
     unreachable!("usize collision loop exhausted")
 }
 
+/// Minimum duration (100 ms) required for a voiceover take to be committed onto the timeline.
+pub const MIN_RECORDING_DURATION_US: Micros = 100_000;
+
+/// Computes the live timeline playhead position during active voiceover recording.
+///
+/// - While synchronized playback is actively running (`playback_is_playing == true`), follows
+///   `playback_pos_us.max(record_start_us)` so audio/video stay tightly locked.
+/// - Once playback pauses at the end of the timeline or on an empty project
+///   (`playback_is_playing == false`), advances continuously from `record_start_us + elapsed_us`
+///   without ever clamping back to `project.duration_us()`.
+pub fn compute_recording_playhead_us(
+    record_start_us: Micros,
+    elapsed_us: Micros,
+    playback_pos_us: Micros,
+    playback_is_playing: bool,
+) -> Micros {
+    let start = record_start_us.max(0);
+    if playback_is_playing {
+        playback_pos_us.max(start)
+    } else {
+        start.saturating_add(elapsed_us.max(0))
+    }
+}
+
 const DEFAULT_OVERLAY_DURATION_US: Micros = 3_000_000;
 const DEFAULT_SCRUB_THUMBS: usize = 16;
 const DEFAULT_WAVEFORM_BUCKETS: usize = 256;
@@ -4388,6 +4412,34 @@ mod tests {
         assert!(
             content.contains("<key>NSMicrophoneUsageDescription</key>"),
             "scripts/package-macos.sh Info.plist must declare NSMicrophoneUsageDescription"
+        );
+    }
+
+    #[test]
+    fn compute_recording_playhead_advances_past_timeline_end_and_on_empty_project() {
+        assert_eq!(MIN_RECORDING_DURATION_US, 100_000);
+
+        // While playback is actively playing, follow playback_pos_us (never regressing before record_start_us).
+        assert_eq!(
+            compute_recording_playhead_us(0, 4_180_000, 4_200_000, true),
+            4_200_000
+        );
+        assert_eq!(
+            compute_recording_playhead_us(5_000_000, 150_000, 4_800_000, true),
+            5_000_000
+        );
+
+        // Once playback pauses at the end of the timeline, continue advancing from record_start_us + elapsed_us
+        // without clamping back to project.duration_us().
+        assert_eq!(
+            compute_recording_playhead_us(10_000_000, 3_500_000, 10_000_000, false),
+            13_500_000
+        );
+
+        // On an empty project (duration == 0, playback never starts), advance smoothly from 0 + elapsed_us.
+        assert_eq!(
+            compute_recording_playhead_us(0, 2_750_000, 0, false),
+            2_750_000
         );
     }
 }

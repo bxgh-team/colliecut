@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use app_egui::agent_cli::{
     BuildStoryboardOptions, Cli, CliCommand, DEFAULT_PUBLISH_PLUGIN_ID, publish_exported_video,
@@ -26,8 +26,9 @@ use app_egui::headless::{
 use app_egui::i18n::{Lang, TextKey, tr};
 use app_egui::shortcuts;
 use app_egui::state::{
-    DroppedAction, EditorState, ExportUiState, LeftPanelTab, UpdateCheckUiStatus,
-    classify_dropped_paths,
+    DroppedAction, EditorState, ExportUiState, LeftPanelTab, MIN_RECORDING_DURATION_US,
+    RecordingTimelineOverlay, UpdateCheckUiStatus, VoiceoverBarPhase, classify_dropped_paths,
+    compute_recording_playhead_us, resolve_recording_output_path,
 };
 use app_egui::update_check::{self, UpdateCheckJob, UpdateCheckOutcome};
 use app_egui::theme;
@@ -45,6 +46,9 @@ use app_egui::ui::settings_modal::{ProbeJob, validate_magic_config};
 use app_egui::ui::timeline::TimelineInteraction;
 use app_egui::ui::tts_modal::TtsJob;
 use app_egui::ui::{self, UiActions};
+use audio_engine::{
+    AudioRecorder, InputChannelMode, InputLevels, RecorderError, list_input_devices,
+};
 use clap::Parser;
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use magic_agent::{MagicMode, MagicOutcome, MagicProgressEvent};
@@ -67,6 +71,50 @@ use tracing_subscriber::EnvFilter;
 
 const PREVIEW_SETTLE_TIMEOUT: Duration = Duration::from_millis(350);
 const THUMB_POLL_TIMEOUT: Duration = Duration::from_secs(6);
+const VOICEOVER_COUNTDOWN_SECS: u64 = 3;
+const VOICEOVER_SILENT_MONITOR_SECS: u64 = 2;
+
+enum VoiceoverPhase {
+    Idle,
+    Countdown {
+        start_at: Instant,
+        duration: Duration,
+        record_start_us: Micros,
+    },
+    Recording {
+        started_at: Instant,
+        record_start_us: Micros,
+        target_track_id: Option<project_model::TrackId>,
+    },
+}
+
+fn voiceover_timestamp_string() -> String {
+    let epoch_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_timestamp(epoch_secs)
+}
+
+fn format_utc_timestamp(epoch_secs: u64) -> String {
+    let secs_of_day = (epoch_secs % 86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = (epoch_secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}")
+}
 
 enum PendingDialogResult {
     OpenProject(Option<PathBuf>),
@@ -192,6 +240,9 @@ struct CollieCutApp {
     tts_job: Option<TtsJob>,
     tts_preview_child: Option<std::process::Child>,
     tts_preview_temp_file: Option<PathBuf>,
+    voiceover_recorder: Option<AudioRecorder>,
+    voiceover_phase: VoiceoverPhase,
+    voiceover_zero_signal_since: Option<Instant>,
     bg_util_job: Option<BgUtilityJob>,
     mcp_host: Option<SharedProjectHost>,
     mcp_server: Option<McpHttpServer>,
@@ -280,6 +331,9 @@ impl CollieCutApp {
             tts_job: None,
             tts_preview_child: None,
             tts_preview_temp_file: None,
+            voiceover_recorder: None,
+            voiceover_phase: VoiceoverPhase::Idle,
+            voiceover_zero_signal_since: None,
             bg_util_job: None,
             mcp_host: None,
             mcp_server: None,
@@ -317,7 +371,7 @@ impl CollieCutApp {
     }
 
     fn poll_watched_project(&mut self) {
-        if !self.watch_enabled || self.state.is_dragging_edit() {
+        if !self.watch_enabled || self.state.is_dragging_edit() || self.is_voiceover_active() {
             return;
         }
         let now = Instant::now();
@@ -486,6 +540,9 @@ impl CollieCutApp {
     }
 
     fn sync_mcp_host(&mut self) {
+        if self.is_voiceover_active() {
+            return;
+        }
         let Some(host) = self.mcp_host.clone() else {
             return;
         };
@@ -846,6 +903,9 @@ impl CollieCutApp {
     }
 
     fn open_project_in_gui(&mut self, path: &Path) {
+        if self.is_voiceover_active() {
+            return;
+        }
         self.cancel_magic_show();
         self.pause_playback();
         self.timeline_interaction.cancel_drag(&mut self.state);
@@ -880,6 +940,9 @@ impl CollieCutApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.is_voiceover_active() {
+            return;
+        }
         let paths: Vec<PathBuf> = ctx
             .input(|i| i.raw.dropped_files.clone())
             .into_iter()
@@ -991,7 +1054,7 @@ impl CollieCutApp {
     }
 
     fn start_export(&mut self) {
-        if self.export_job.is_some() {
+        if self.export_job.is_some() || self.is_voiceover_active() {
             return;
         }
         self.pause_playback();
@@ -1220,6 +1283,9 @@ impl CollieCutApp {
     }
 
     fn execute_new_project(&mut self) {
+        if self.is_voiceover_active() {
+            return;
+        }
         self.cancel_magic_show();
         self.pause_playback();
         self.timeline_interaction.cancel_drag(&mut self.state);
@@ -1282,6 +1348,37 @@ impl CollieCutApp {
     }
 
     fn apply_actions(&mut self, mut actions: UiActions) {
+        let voiceover_was_active = self.is_voiceover_active();
+        if actions.voiceover_discard_record {
+            self.discard_voiceover();
+        } else if actions.voiceover_stop_record {
+            self.stop_and_commit_voiceover();
+        }
+        if voiceover_was_active || self.is_voiceover_active() {
+            return;
+        }
+
+        if actions.voiceover_refresh_devices {
+            self.refresh_voiceover_devices();
+        }
+        if let Some(device_id) = actions.voiceover_select_device.take() {
+            self.select_voiceover_device(device_id);
+        }
+        if let Some(mode) = actions.voiceover_set_channel_mode.take() {
+            self.set_voiceover_channel_mode(mode);
+        }
+        if actions.close_voiceover_bar {
+            self.close_voiceover_bar();
+        } else if actions.toggle_voiceover_bar {
+            self.toggle_voiceover_bar();
+        }
+        if actions.voiceover_start_record {
+            self.start_voiceover_recording();
+            if self.is_voiceover_active() {
+                return;
+            }
+        }
+
         if let Some(ref show) = self.magic_show {
             let state_mutated = self.state.live_revision() != show.base_live_rev;
             let conflicting_action = actions.undo
@@ -2681,10 +2778,454 @@ impl CollieCutApp {
             }
         }
     }
+
+    fn is_voiceover_active(&self) -> bool {
+        !matches!(self.voiceover_phase, VoiceoverPhase::Idle)
+    }
+
+    fn format_recorder_error(&self, err: &RecorderError) -> String {
+        match (self.state.lang, err) {
+            (lang, RecorderError::NoInputDevice) => tr(lang, TextKey::VoiceoverNoMic).to_string(),
+            (Lang::ZhCn, RecorderError::DeviceNotFound(id)) => {
+                format!("未找到麦克风设备：{id}")
+            }
+            (Lang::En, RecorderError::DeviceNotFound(id)) => {
+                format!("Microphone device not found: {id}")
+            }
+            (Lang::ZhCn, RecorderError::StreamOpen(detail)) => {
+                format!("无法打开麦克风音频流：{detail}")
+            }
+            (Lang::En, RecorderError::StreamOpen(detail)) => {
+                format!("Failed to open microphone stream: {detail}")
+            }
+            (Lang::ZhCn, RecorderError::Io(detail)) => format!("录音文件写入失败：{detail}"),
+            (Lang::En, RecorderError::Io(detail)) => format!("Recording I/O error: {detail}"),
+            (Lang::ZhCn, other) => format!("录音错误：{other}"),
+            (Lang::En, other) => format!("Recording error: {other}"),
+        }
+    }
+
+    fn reopen_voiceover_recorder(&mut self) {
+        self.voiceover_recorder = None;
+        self.state.voiceover.input_levels = InputLevels::default();
+        self.voiceover_zero_signal_since = None;
+        self.state.voiceover.silent_hint = false;
+
+        if self.state.voiceover.devices.is_empty() {
+            self.state.voiceover.error_message =
+                Some(tr(self.state.lang, TextKey::VoiceoverNoMic).to_string());
+            return;
+        }
+
+        let selected = self.state.voiceover.selected_device_id.as_deref();
+        let mode = self.state.voiceover.channel_mode;
+        match AudioRecorder::open(selected, mode) {
+            Ok(rec) => {
+                self.state.voiceover.selected_device_id = Some(rec.device_info().id.clone());
+                self.state.voiceover.error_message = None;
+                self.voiceover_recorder = Some(rec);
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to open AudioRecorder for voiceover bar");
+                self.state.voiceover.error_message = Some(self.format_recorder_error(&err));
+            }
+        }
+    }
+
+    fn open_voiceover_bar(&mut self) {
+        self.state.voiceover.open = true;
+        self.state.voiceover.error_message = None;
+        self.state.voiceover.silent_hint = false;
+        self.voiceover_zero_signal_since = None;
+
+        let devices = list_input_devices();
+        let keep_selected = self
+            .state
+            .voiceover
+            .selected_device_id
+            .as_deref()
+            .is_some_and(|id| devices.iter().any(|d| d.id == id));
+        if !keep_selected {
+            self.state.voiceover.selected_device_id = devices.first().map(|d| d.id.clone());
+        }
+        self.state.voiceover.devices = devices;
+        self.reopen_voiceover_recorder();
+    }
+
+    fn close_voiceover_bar(&mut self) {
+        if self.is_voiceover_active() {
+            self.discard_voiceover();
+        }
+        self.playback.set_audio_muted(false);
+        self.voiceover_recorder = None;
+        self.voiceover_phase = VoiceoverPhase::Idle;
+        self.voiceover_zero_signal_since = None;
+        self.state.voiceover.open = false;
+        self.state.voiceover.phase = VoiceoverBarPhase::Idle;
+        self.state.voiceover.active_overlay = None;
+        self.state.voiceover.input_levels = InputLevels::default();
+        self.state.voiceover.silent_hint = false;
+        self.state.voiceover.error_message = None;
+    }
+
+    fn toggle_voiceover_bar(&mut self) {
+        if self.state.voiceover.open {
+            if !self.is_voiceover_active() {
+                self.close_voiceover_bar();
+            }
+        } else {
+            self.open_voiceover_bar();
+        }
+    }
+
+    fn refresh_voiceover_devices(&mut self) {
+        if self.is_voiceover_active() {
+            return;
+        }
+        let devices = list_input_devices();
+        let keep_selected = self
+            .state
+            .voiceover
+            .selected_device_id
+            .as_deref()
+            .is_some_and(|id| devices.iter().any(|d| d.id == id));
+        if !keep_selected {
+            self.state.voiceover.selected_device_id = devices.first().map(|d| d.id.clone());
+        }
+        self.state.voiceover.devices = devices;
+        self.reopen_voiceover_recorder();
+    }
+
+    fn select_voiceover_device(&mut self, device_id: String) {
+        if self.is_voiceover_active() {
+            return;
+        }
+        self.state.voiceover.selected_device_id = Some(device_id);
+        self.reopen_voiceover_recorder();
+    }
+
+    fn set_voiceover_channel_mode(&mut self, mode: InputChannelMode) {
+        if self.is_voiceover_active() {
+            return;
+        }
+        self.state.voiceover.channel_mode = mode;
+        self.reopen_voiceover_recorder();
+    }
+
+    fn start_voiceover_recording(&mut self) {
+        if self.is_voiceover_active() {
+            return;
+        }
+        if self.voiceover_recorder.is_none() {
+            self.reopen_voiceover_recorder();
+        }
+        if self.voiceover_recorder.is_none() {
+            return;
+        }
+
+        self.cancel_magic_show();
+        self.timeline_interaction.cancel_drag(&mut self.state);
+        self.confirm_new_project_open = false;
+        self.pause_playback();
+
+        let record_start_us = self.state.playhead_us.max(0);
+        self.state.voiceover.error_message = None;
+
+        if self.state.voiceover.countdown_enabled {
+            let duration = Duration::from_secs(VOICEOVER_COUNTDOWN_SECS);
+            self.voiceover_phase = VoiceoverPhase::Countdown {
+                start_at: Instant::now(),
+                duration,
+                record_start_us,
+            };
+            self.state.voiceover.phase = VoiceoverBarPhase::Countdown {
+                remaining_secs: VOICEOVER_COUNTDOWN_SECS as u8,
+            };
+        } else {
+            self.begin_active_recording(record_start_us);
+        }
+    }
+
+    fn begin_active_recording(&mut self, record_start_us: Micros) {
+        if self.voiceover_recorder.is_none() {
+            self.reopen_voiceover_recorder();
+        }
+
+        let output_path = resolve_recording_output_path(
+            self.state.project_path.as_deref(),
+            &EditorState::effective_library_dir_readonly(),
+            &voiceover_timestamp_string(),
+        );
+
+        let target_track_id = {
+            let proj = self.state.active_project();
+            proj.audio_tracks
+                .iter()
+                .find(|t| {
+                    !t.locked
+                        && !proj.clips.iter().any(|c| {
+                            c.track_id == t.id
+                                && c.start_us <= record_start_us
+                                && c.end_us() > record_start_us
+                        })
+                })
+                .map(|t| t.id.clone())
+        };
+
+        let start_res = match self.voiceover_recorder.as_mut() {
+            Some(recorder) => recorder.start_recording(output_path),
+            None => Err(RecorderError::NoInputDevice),
+        };
+        if let Err(err) = start_res {
+            warn!(error = %err, "failed to start voiceover recording");
+            self.state.voiceover.error_message = Some(self.format_recorder_error(&err));
+            self.voiceover_phase = VoiceoverPhase::Idle;
+            self.state.voiceover.phase = VoiceoverBarPhase::Idle;
+            self.state.voiceover.active_overlay = None;
+            self.playback.set_audio_muted(false);
+            return;
+        }
+
+        self.playback
+            .set_audio_muted(self.state.voiceover.mute_timeline);
+
+        if self.state.active_project().duration_us() > record_start_us {
+            self.sync_project_to_playback();
+            self.playback.seek(record_start_us);
+            self.playback.play();
+            self.state.playing = true;
+        }
+
+        self.state.playhead_us = record_start_us;
+        self.voiceover_phase = VoiceoverPhase::Recording {
+            started_at: Instant::now(),
+            record_start_us,
+            target_track_id: target_track_id.clone(),
+        };
+        self.state.voiceover.phase = VoiceoverBarPhase::Recording { elapsed_us: 0 };
+        self.state.voiceover.active_overlay = Some(RecordingTimelineOverlay {
+            start_us: record_start_us,
+            duration_us: 0,
+            target_track_id,
+            peaks: Vec::new(),
+        });
+    }
+
+    fn poll_voiceover_session(&mut self, ctx: &egui::Context) {
+        if !self.state.voiceover.open
+            && self.voiceover_recorder.is_none()
+            && !self.is_voiceover_active()
+        {
+            return;
+        }
+
+        if let Some(ref recorder) = self.voiceover_recorder {
+            let levels = recorder.levels();
+            self.state.voiceover.input_levels = levels;
+            if levels.peak_linear == 0.0 {
+                let since = *self
+                    .voiceover_zero_signal_since
+                    .get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(VOICEOVER_SILENT_MONITOR_SECS) {
+                    self.state.voiceover.silent_hint = true;
+                }
+            } else {
+                self.voiceover_zero_signal_since = None;
+                self.state.voiceover.silent_hint = false;
+            }
+        }
+
+        match self.voiceover_phase {
+            VoiceoverPhase::Idle => {
+                self.state.voiceover.phase = VoiceoverBarPhase::Idle;
+                if let Some(err) = self
+                    .voiceover_recorder
+                    .as_ref()
+                    .and_then(AudioRecorder::take_stream_error)
+                {
+                    self.state.voiceover.error_message = Some(match self.state.lang {
+                        Lang::ZhCn => format!("麦克风输入流异常：{err}"),
+                        Lang::En => format!("Microphone input stream error: {err}"),
+                    });
+                }
+                if self.voiceover_recorder.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
+            }
+            VoiceoverPhase::Countdown {
+                start_at,
+                duration,
+                record_start_us,
+            } => {
+                if let Some(err) = self
+                    .voiceover_recorder
+                    .as_ref()
+                    .and_then(AudioRecorder::take_stream_error)
+                {
+                    self.discard_voiceover();
+                    self.voiceover_recorder = None;
+                    self.state.voiceover.error_message = Some(match self.state.lang {
+                        Lang::ZhCn => format!("麦克风断开，已取消倒计时：{err}"),
+                        Lang::En => format!("Microphone error during countdown: {err}"),
+                    });
+                    return;
+                }
+                let elapsed = start_at.elapsed();
+                if elapsed >= duration {
+                    self.begin_active_recording(record_start_us);
+                } else {
+                    let rem = duration.saturating_sub(elapsed);
+                    let remaining_secs = rem.as_secs_f64().ceil().clamp(1.0, 9.0) as u8;
+                    self.state.voiceover.phase = VoiceoverBarPhase::Countdown { remaining_secs };
+                }
+                ctx.request_repaint();
+            }
+            VoiceoverPhase::Recording {
+                started_at,
+                record_start_us,
+                ref target_track_id,
+            } => {
+                let target_track_id = target_track_id.clone();
+                if let Some(err) = self
+                    .voiceover_recorder
+                    .as_ref()
+                    .and_then(AudioRecorder::take_stream_error)
+                {
+                    warn!(error = %err, "cpal input stream errored mid-recording; salvaging audio");
+                    self.stop_and_commit_voiceover();
+                    self.voiceover_recorder = None;
+                    self.state.voiceover.error_message = Some(match self.state.lang {
+                        Lang::ZhCn => format!("麦克风输入中断，已自动保存已录片段：{err}"),
+                        Lang::En => {
+                            format!("Microphone interrupted; salvaged recorded audio: {err}")
+                        }
+                    });
+                    return;
+                }
+
+                let wall_elapsed_us =
+                    started_at.elapsed().as_micros().min(i64::MAX as u128) as Micros;
+                let audio_elapsed_us = self
+                    .voiceover_recorder
+                    .as_ref()
+                    .map_or(0, AudioRecorder::recorded_duration_us);
+                let elapsed_us = wall_elapsed_us.max(audio_elapsed_us);
+
+                let playhead_us = compute_recording_playhead_us(
+                    record_start_us,
+                    elapsed_us,
+                    self.playback.position_us(),
+                    self.playback.is_playing(),
+                );
+                self.state.playhead_us = playhead_us;
+                self.state.voiceover.phase = VoiceoverBarPhase::Recording { elapsed_us };
+
+                let peaks = self
+                    .voiceover_recorder
+                    .as_ref()
+                    .map(AudioRecorder::live_peaks_snapshot)
+                    .unwrap_or_default();
+                let overlay_duration_us = (playhead_us - record_start_us).max(elapsed_us);
+                self.state.voiceover.active_overlay = Some(RecordingTimelineOverlay {
+                    start_us: record_start_us,
+                    duration_us: overlay_duration_us,
+                    target_track_id,
+                    peaks,
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn stop_and_commit_voiceover(&mut self) {
+        let VoiceoverPhase::Recording {
+            record_start_us, ..
+        } = self.voiceover_phase
+        else {
+            return;
+        };
+
+        self.playback.set_audio_muted(false);
+        self.playback.pause();
+        self.state.playing = false;
+        self.state.voiceover.active_overlay = None;
+        self.voiceover_phase = VoiceoverPhase::Idle;
+        self.state.voiceover.phase = VoiceoverBarPhase::Idle;
+
+        let Some(ref mut recorder) = self.voiceover_recorder else {
+            self.seek_to(record_start_us);
+            return;
+        };
+
+        match recorder.stop_recording() {
+            Ok(recorded) => {
+                if recorded.duration_us < MIN_RECORDING_DURATION_US {
+                    let _ = std::fs::remove_file(&recorded.path);
+                    self.seek_to(record_start_us);
+                    self.state.status_message = Some(match self.state.lang {
+                        Lang::ZhCn => "录制时长过短（不足 0.1 秒），已自动取消。".to_string(),
+                        Lang::En => {
+                            "Recording was too short (< 0.1s) and was discarded.".to_string()
+                        }
+                    });
+                    return;
+                }
+
+                match self.state.insert_recorded_voiceover(
+                    &recorded.path,
+                    record_start_us,
+                    recorded.duration_us,
+                    self.state.voiceover.auto_duck_bgm,
+                    recorded.all_silent,
+                ) {
+                    Ok((_clip_id, _ducked)) => {
+                        self.sync_project_to_playback();
+                        self.playback.seek(record_start_us);
+                        self.mark_preview_pending();
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to insert recorded voiceover");
+                        self.state.voiceover.error_message = Some(err.clone());
+                        self.state.status_message = Some(err);
+                        self.seek_to(record_start_us);
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to stop voiceover recording");
+                self.state.voiceover.error_message = Some(self.format_recorder_error(&err));
+                self.seek_to(record_start_us);
+            }
+        }
+    }
+
+    fn discard_voiceover(&mut self) {
+        let record_start_us = match self.voiceover_phase {
+            VoiceoverPhase::Idle => return,
+            VoiceoverPhase::Countdown {
+                record_start_us, ..
+            }
+            | VoiceoverPhase::Recording {
+                record_start_us, ..
+            } => record_start_us,
+        };
+
+        self.playback.set_audio_muted(false);
+        self.playback.pause();
+        self.state.playing = false;
+        if let Some(ref mut recorder) = self.voiceover_recorder {
+            recorder.cancel_recording();
+        }
+        self.state.voiceover.active_overlay = None;
+        self.voiceover_phase = VoiceoverPhase::Idle;
+        self.state.voiceover.phase = VoiceoverBarPhase::Idle;
+        self.seek_to(record_start_us);
+    }
 }
 
 impl eframe::App for CollieCutApp {
     fn on_exit(&mut self) {
+        self.close_voiceover_bar();
         self.cancel_magic_show();
         self.pause_playback();
         self.stop_tts_preview();
@@ -2745,16 +3286,20 @@ impl eframe::App for CollieCutApp {
         self.state.magic_completion_toast_visible = self.magic_completion_toast.is_some();
 
         if self.state.playing {
+            let is_recording = matches!(self.voiceover_phase, VoiceoverPhase::Recording { .. });
             if !self.playback.is_playing() {
                 self.state.playing = false;
-                let dur = self.state.active_project().duration_us().max(0);
-                self.state.playhead_us = self.playback.position_us().clamp(0, dur);
-            } else {
+                if !is_recording {
+                    let dur = self.state.active_project().duration_us().max(0);
+                    self.state.playhead_us = self.playback.position_us().clamp(0, dur);
+                }
+            } else if !is_recording {
                 self.state.playhead_us = self.playback.position_us();
                 ctx.request_repaint();
             }
         }
 
+        self.poll_voiceover_session(ctx);
         self.sync_project_to_playback();
 
         // Update GPU preview texture from latest resolved timeline frame
@@ -3042,6 +3587,7 @@ impl eframe::App for CollieCutApp {
         ui::tts_modal::show(ctx, &mut self.state, &mut actions);
         ui::plugins_modal::show(ctx, &mut self.state, &mut actions);
         ui::update_modal::show(ctx, &mut self.state, &mut actions);
+        ui::voiceover_bar::show(ctx, &mut self.state, &mut actions);
         self.show_confirm_new_project_modal(ctx);
 
         // 6b. MagicShow 60fps Multi-Cursor Overlay, Live External AgentPresence & Completion Toast
@@ -3064,7 +3610,7 @@ impl eframe::App for CollieCutApp {
         }
 
         // 7. OS Drag-and-Drop hover overlay
-        if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
+        if !self.is_voiceover_active() && !ctx.input(|i| i.raw.hovered_files.is_empty()) {
             let screen = ctx.screen_rect();
             egui::Area::new(egui::Id::new("os_drop_overlay"))
                 .order(egui::Order::Foreground)
@@ -3092,8 +3638,51 @@ impl eframe::App for CollieCutApp {
                 });
         }
 
-        // 8. Global Keyboard Shortcuts (disabled while an OS file dialog, TTS modal, or confirm modal is active)
-        if self.pending_dialog.is_none()
+        // 8. Global Keyboard Shortcuts (guarded during active voiceover countdown/recording,
+        // and disabled while an OS file dialog, TTS modal, or confirm modal is active)
+        if self.is_voiceover_active() {
+            let wants_keyboard_input = ctx.wants_keyboard_input();
+            let (space_pressed, escape_pressed) = ctx.input(|i| {
+                let mut space = false;
+                let mut esc = false;
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if *key == egui::Key::Escape {
+                            esc = true;
+                        } else if *key == egui::Key::Space
+                            && !wants_keyboard_input
+                            && !modifiers.command
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                            && !modifiers.shift
+                        {
+                            space = true;
+                        }
+                    }
+                }
+                (space, esc)
+            });
+            if escape_pressed {
+                actions.voiceover_discard_record = true;
+            } else if space_pressed {
+                match self.voiceover_phase {
+                    VoiceoverPhase::Recording { .. } => {
+                        actions.voiceover_stop_record = true;
+                    }
+                    VoiceoverPhase::Countdown { .. } => {
+                        actions.voiceover_discard_record = true;
+                    }
+                    VoiceoverPhase::Idle => {}
+                }
+            }
+        } else if self.pending_dialog.is_none()
             && !self.confirm_new_project_open
             && !self.state.tts_modal_open
             && !self.state.plugins_modal_open
@@ -3909,4 +4498,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_utc_timestamp;
+
+    #[test]
+    fn format_utc_timestamp_formats_epoch_and_leap_day() {
+        assert_eq!(format_utc_timestamp(0), "19700101_000000");
+        assert_eq!(format_utc_timestamp(1_709_210_096), "20240229_123456");
+    }
 }
