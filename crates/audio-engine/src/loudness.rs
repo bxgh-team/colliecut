@@ -1,10 +1,13 @@
 //! ITU-R BS.1770-4 / EBU R128 K-weighted integrated loudness (LUFS) measurement,
 //! project loudness normalization, and dialogue-triggered BGM auto-ducking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use project_model::{AssetId, ClipId, ClipKind, Project, time::Micros};
+use project_model::{
+    AssetId, ClipId, ClipKeyframes, ClipKind, EasingKind, Keyframe, KeyframeTrack, Project,
+    time::Micros,
+};
 
 const SAMPLE_RATE_HZ: f64 = 48_000.0;
 const BLOCK_FRAMES: usize = 19_200; // 400 ms @ 48 kHz
@@ -338,6 +341,163 @@ pub fn apply_dialogue_ducking(project: &mut Project, duck_db: f32) -> usize {
     ducked
 }
 
+fn upsert_keyframe(track: &mut KeyframeTrack, time_us: Micros, value: f32, easing: EasingKind) {
+    if !value.is_finite() {
+        return;
+    }
+    let t = time_us.max(0);
+    if let Some(existing) = track.points.iter_mut().find(|k| k.time_us == t) {
+        existing.value = value;
+        existing.easing = easing;
+    } else {
+        track.points.push(Keyframe {
+            time_us: t,
+            value,
+            easing,
+        });
+        track.points.sort_by_key(|k| k.time_us);
+    }
+}
+
+/// Applies non-destructive, windowed `volume_db` keyframe ducking to unmuted background audio
+/// clips that overlap the specified `dialogue_clip_ids`.
+///
+/// Unlike [`apply_dialogue_ducking`], this leaves `clip.gain_db` untouched and writes smooth
+/// `EaseInOut` fade-in / fade-out ramps on `clip.keyframes.volume_db` only across overlapping
+/// dialogue windows, merging cleanly with any pre-existing volume automation or prior takes.
+pub fn apply_windowed_ducking_for_clips(
+    project: &mut Project,
+    dialogue_clip_ids: &HashSet<ClipId>,
+    duck_db: f32,
+    fade_in_us: Micros,
+    fade_out_us: Micros,
+) -> usize {
+    if dialogue_clip_ids.is_empty() {
+        return 0;
+    }
+
+    let clamped_duck = if duck_db.is_finite() {
+        duck_db.clamp(-36.0, -1.0)
+    } else {
+        -10.0
+    };
+    let fade_in_us = fade_in_us.max(0);
+    let fade_out_us = fade_out_us.max(0);
+
+    let muted_tracks: HashSet<_> = project
+        .audio_tracks
+        .iter()
+        .filter(|t| t.muted)
+        .map(|t| t.id.clone())
+        .collect();
+
+    let mut dialogue_ranges: Vec<(Micros, Micros)> = project
+        .clips
+        .iter()
+        .filter(|c| {
+            dialogue_clip_ids.contains(&c.id)
+                && c.duration_us > 0
+                && !muted_tracks.contains(&c.track_id)
+        })
+        .map(|c| (c.start_us, c.end_us()))
+        .collect();
+
+    if dialogue_ranges.is_empty() {
+        return 0;
+    }
+    dialogue_ranges.sort_unstable();
+
+    let mut ducked = 0usize;
+    for clip in &mut project.clips {
+        if clip.kind != ClipKind::Audio
+            || clip.duration_us <= 0
+            || muted_tracks.contains(&clip.track_id)
+            || dialogue_clip_ids.contains(&clip.id)
+        {
+            continue;
+        }
+
+        let clip_start = clip.start_us;
+        let clip_end = clip.end_us();
+        let clip_dur = clip.duration_us;
+        let mut touched = false;
+
+        for &(dlg_start, dlg_end) in &dialogue_ranges {
+            if clip_start >= dlg_end || clip_end <= dlg_start {
+                continue;
+            }
+            let local_start = (dlg_start - clip_start).clamp(0, clip_dur);
+            let local_end = (dlg_end - clip_start).clamp(0, clip_dur);
+            if local_end <= local_start {
+                continue;
+            }
+
+            let ramp_in = (local_start - fade_in_us).max(0);
+            let ramp_out = (local_end + fade_out_us).min(clip_dur);
+
+            let keyframes = clip.keyframes.get_or_insert_with(ClipKeyframes::default);
+            let vol = &mut keyframes.volume_db;
+
+            let existing_ramp_in = vol.evaluate(ramp_in).unwrap_or(0.0);
+            let existing_start = vol.evaluate(local_start).unwrap_or(0.0);
+            let existing_end = vol.evaluate(local_end).unwrap_or(0.0);
+            let existing_ramp_out = vol.evaluate(ramp_out).unwrap_or(0.0);
+
+            for pt in &mut vol.points {
+                if pt.time_us > local_start && pt.time_us < local_end {
+                    pt.value = pt.value.min(clamped_duck);
+                }
+            }
+
+            if local_start > 0 {
+                if ramp_in < local_start {
+                    upsert_keyframe(vol, ramp_in, existing_ramp_in, EasingKind::EaseInOut);
+                }
+                upsert_keyframe(
+                    vol,
+                    local_start,
+                    existing_start.min(clamped_duck),
+                    EasingKind::EaseInOut,
+                );
+            } else {
+                upsert_keyframe(
+                    vol,
+                    0,
+                    existing_start.min(clamped_duck),
+                    EasingKind::EaseInOut,
+                );
+            }
+
+            if local_end < clip_dur {
+                upsert_keyframe(
+                    vol,
+                    local_end,
+                    existing_end.min(clamped_duck),
+                    EasingKind::EaseInOut,
+                );
+                if ramp_out > local_end {
+                    upsert_keyframe(vol, ramp_out, existing_ramp_out, EasingKind::EaseInOut);
+                }
+            } else {
+                upsert_keyframe(
+                    vol,
+                    local_end,
+                    existing_end.min(clamped_duck),
+                    EasingKind::EaseInOut,
+                );
+            }
+
+            touched = true;
+        }
+
+        if touched {
+            ducked += 1;
+        }
+    }
+
+    ducked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,5 +559,144 @@ mod tests {
         assert_eq!(p.clip(&c2_id).unwrap().gain_db, 0.0, "VO A2 never ducked");
         assert_eq!(p.clip(&c3_id).unwrap().gain_db, -14.0, "overlapping BGM ducked");
         assert_eq!(p.clip(&c4_id).unwrap().gain_db, 0.0, "non-overlapping chorus stays full volume");
+    }
+
+    #[test]
+    fn windowed_ducking_opening_hook_ducks_only_voiceover_span_and_ramps_back() {
+        let mut p = Project::new("windowed_duck_opening_hook");
+        while p.audio_tracks.len() < 2 {
+            p.add_track(TrackKind::Audio);
+        }
+        let a1 = p.audio_tracks[0].id.clone();
+        let a2 = p.audio_tracks[1].id.clone();
+
+        let aid = AssetId::new();
+        p.assets.push(MediaAsset {
+            id: aid.clone(),
+            path: "/tmp/bgm.wav".into(),
+            relative_path: None,
+            name: "bgm.wav".into(),
+            kind: MediaKind::Audio,
+            duration_us: 60_000_000,
+            width: 0,
+            height: 0,
+            fps: project_model::time::FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        });
+
+        let mut bgm = Clip::new(a1, ClipKind::Audio, Some(aid.clone()), 0, 60_000_000);
+        bgm.gain_db = 0.0;
+        let bgm_id = bgm.id.clone();
+        p.clips.push(bgm);
+
+        let mut vo = Clip::new(a2, ClipKind::Audio, Some(aid), 0, 5_000_000);
+        vo.gain_db = 0.0;
+        let vo_id = vo.id.clone();
+        p.clips.push(vo);
+
+        let ducked = apply_windowed_ducking_for_clips(
+            &mut p,
+            &std::collections::HashSet::from([vo_id.clone()]),
+            -10.0,
+            250_000,
+            400_000,
+        );
+        assert_eq!(ducked, 1);
+
+        let vo_clip = p.clip(&vo_id).unwrap();
+        assert_eq!(vo_clip.keyframes, None, "voiceover clip itself must not be ducked");
+
+        let bgm_clip = p.clip(&bgm_id).unwrap();
+        assert_eq!(bgm_clip.gain_db, 0.0, "BGM clip static gain_db must remain unchanged");
+        let vol = &bgm_clip
+            .keyframes
+            .as_ref()
+            .expect("BGM should have volume_db keyframes")
+            .volume_db;
+        assert_eq!(vol.evaluate(0), Some(-10.0));
+        assert_eq!(vol.evaluate(4_900_000), Some(-10.0));
+        let mid_ramp = vol
+            .evaluate(5_200_000)
+            .expect("mid-ramp evaluation should exist");
+        assert!(
+            mid_ramp > -10.0 && mid_ramp < 0.0,
+            "expected mid-ramp strictly between -10.0 and 0.0, got {mid_ramp}"
+        );
+        assert_eq!(vol.evaluate(5_400_000), Some(0.0));
+        assert_eq!(vol.evaluate(30_000_000), Some(0.0));
+    }
+
+    #[test]
+    fn windowed_ducking_mid_song_and_multi_take_merge_preserves_both_windows() {
+        let mut p = Project::new("windowed_duck_multi_take");
+        while p.audio_tracks.len() < 2 {
+            p.add_track(TrackKind::Audio);
+        }
+        let a1 = p.audio_tracks[0].id.clone();
+        let a2 = p.audio_tracks[1].id.clone();
+
+        let aid = AssetId::new();
+        p.assets.push(MediaAsset {
+            id: aid.clone(),
+            path: "/tmp/bgm.wav".into(),
+            relative_path: None,
+            name: "bgm.wav".into(),
+            kind: MediaKind::Audio,
+            duration_us: 60_000_000,
+            width: 0,
+            height: 0,
+            fps: project_model::time::FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        });
+
+        let mut bgm = Clip::new(a1, ClipKind::Audio, Some(aid.clone()), 0, 60_000_000);
+        bgm.gain_db = 0.0;
+        let bgm_id = bgm.id.clone();
+        p.clips.push(bgm);
+
+        let take1 = Clip::new(
+            a2.clone(),
+            ClipKind::Audio,
+            Some(aid.clone()),
+            10_000_000,
+            5_000_000,
+        );
+        let take1_id = take1.id.clone();
+        p.clips.push(take1);
+
+        let take2 = Clip::new(a2, ClipKind::Audio, Some(aid), 25_000_000, 5_000_000);
+        let take2_id = take2.id.clone();
+        p.clips.push(take2);
+
+        let d1 = apply_windowed_ducking_for_clips(
+            &mut p,
+            &std::collections::HashSet::from([take1_id]),
+            -10.0,
+            250_000,
+            400_000,
+        );
+        assert_eq!(d1, 1);
+
+        let d2 = apply_windowed_ducking_for_clips(
+            &mut p,
+            &std::collections::HashSet::from([take2_id]),
+            -10.0,
+            250_000,
+            400_000,
+        );
+        assert_eq!(d2, 1);
+
+        let vol = &p
+            .clip(&bgm_id)
+            .unwrap()
+            .keyframes
+            .as_ref()
+            .expect("BGM should have merged volume_db keyframes")
+            .volume_db;
+        assert_eq!(vol.evaluate(9_500_000), Some(0.0));
+        assert_eq!(vol.evaluate(12_000_000), Some(-10.0));
+        assert_eq!(vol.evaluate(20_000_000), Some(0.0));
+        assert_eq!(vol.evaluate(27_000_000), Some(-10.0));
+        assert_eq!(vol.evaluate(31_000_000), Some(0.0));
     }
 }

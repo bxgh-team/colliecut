@@ -12,8 +12,9 @@ pub use limiter::{
     TruePeakLimiter, measure_true_peak_dbfs,
 };
 pub use loudness::{
-    LoudnessMeasurement, LoudnessNormalizeReport, apply_dialogue_ducking, measure_clip_slice_lufs,
-    measure_lufs_48k_stereo, normalize_project_loudness,
+    LoudnessMeasurement, LoudnessNormalizeReport, apply_dialogue_ducking,
+    apply_windowed_ducking_for_clips, measure_clip_slice_lufs, measure_lufs_48k_stereo,
+    normalize_project_loudness,
 };
 pub use meters::{AudioMeters, SCRUB_GRAIN_FRAMES_48K, ScrubGrainSlot, StereoLevels, hann_window};
 pub use mixer::{AudioTrackSource, mix_window, mix_window_unclipped, render_clip_pcm_48k};
@@ -32,6 +33,7 @@ use tracing::{info, warn};
 use crate::audio_decoder::{TARGET_CHANNELS, TARGET_SAMPLE_RATE};
 
 const FALLBACK_TICK_INTERVAL: Duration = Duration::from_millis(2);
+const STREAM_RECOVERY_DELAY: Duration = Duration::from_millis(150);
 const SCRATCH_48K_FRAMES: usize = 2048;
 
 pub fn crate_ready() -> bool {
@@ -102,6 +104,7 @@ pub struct AudioEngine {
     tracks_slot: Arc<TracksSlot>,
     meters: AudioMeters,
     scrub_slot: ScrubGrainSlot,
+    output_muted: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     host_thread: Option<JoinHandle<()>>,
 }
@@ -114,6 +117,7 @@ impl AudioEngine {
         let tracks_slot = Arc::new(TracksSlot::new(tracks));
         let meters = AudioMeters::new();
         let scrub_slot = ScrubGrainSlot::new();
+        let output_muted = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
@@ -121,6 +125,7 @@ impl AudioEngine {
         let thread_tracks = Arc::clone(&tracks_slot);
         let thread_meters = meters.clone();
         let thread_scrub = scrub_slot.clone();
+        let thread_muted = Arc::clone(&output_muted);
         let thread_stop = Arc::clone(&stop_flag);
 
         let host_thread = thread::Builder::new()
@@ -131,6 +136,7 @@ impl AudioEngine {
                     thread_clock,
                     thread_meters,
                     thread_scrub,
+                    thread_muted,
                     thread_stop,
                     ready_tx,
                 );
@@ -144,6 +150,7 @@ impl AudioEngine {
             tracks_slot,
             meters,
             scrub_slot,
+            output_muted,
             stop_flag,
             host_thread: Some(host_thread),
         }
@@ -168,6 +175,11 @@ impl AudioEngine {
     pub fn set_tracks(&self, tracks: Vec<AudioTrackSource>) {
         self.tracks_slot.set(tracks);
     }
+
+    /// Mutes or unmutes real-time audio output while keeping [`MasterClock`] advancing smoothly.
+    pub fn set_output_muted(&self, muted: bool) {
+        self.output_muted.store(muted, Ordering::Release);
+    }
 }
 
 impl Drop for AudioEngine {
@@ -187,6 +199,7 @@ struct CallbackState {
     clock: MasterClock,
     meters: AudioMeters,
     scrub_slot: ScrubGrainSlot,
+    output_muted: Arc<AtomicBool>,
     last_scrub_epoch: u64,
     scrub_start_48k: usize,
     scrub_cursor: usize,
@@ -207,6 +220,7 @@ impl CallbackState {
         clock: MasterClock,
         meters: AudioMeters,
         scrub_slot: ScrubGrainSlot,
+        output_muted: Arc<AtomicBool>,
         device_rate: u32,
         channels: usize,
     ) -> Self {
@@ -219,6 +233,7 @@ impl CallbackState {
             clock,
             meters,
             scrub_slot,
+            output_muted,
             last_scrub_epoch: 0,
             scrub_start_48k: 0,
             scrub_cursor: 0,
@@ -260,8 +275,20 @@ impl CallbackState {
         self.tracks_slot
             .try_refresh(&mut self.tracks_ver, &mut self.tracks);
 
+        let output_muted = self.output_muted.load(Ordering::Acquire);
         let (playing, seek_epoch, start_pos_us) = self.clock.snapshot();
         if !playing {
+            if output_muted {
+                let _ = self.scrub_slot.poll(&mut self.last_scrub_epoch);
+                self.scrub_remaining = 0;
+                for sample in data.iter_mut() {
+                    *sample = T::EQUILIBRIUM;
+                }
+                self.meters.decay_to_silence();
+                self.was_playing = false;
+                self.clock_rem_num = 0;
+                return;
+            }
             if let Some(scrub_us) = self.scrub_slot.poll(&mut self.last_scrub_epoch) {
                 let target_48k = ((scrub_us.max(0) as u128 * TARGET_SAMPLE_RATE as u128)
                     / MICROS_PER_SEC as u128) as usize;
@@ -312,7 +339,21 @@ impl CallbackState {
             self.last_seek_epoch = seek_epoch;
         }
 
-        if self.device_rate == TARGET_SAMPLE_RATE && self.sample_48k_rem == 0 {
+        if output_muted {
+            for sample in data.iter_mut() {
+                *sample = T::EQUILIBRIUM;
+            }
+            self.meters.decay_to_silence();
+            if self.device_rate == TARGET_SAMPLE_RATE && self.sample_48k_rem == 0 {
+                self.sample_48k_int += total_dev_frames;
+            } else {
+                let dev_rate = self.device_rate as u128;
+                let tgt_rate = TARGET_SAMPLE_RATE as u128;
+                let end_num = self.sample_48k_rem + (total_dev_frames as u128) * tgt_rate;
+                self.sample_48k_int += (end_num / dev_rate) as usize;
+                self.sample_48k_rem = end_num % dev_rate;
+            }
+        } else if self.device_rate == TARGET_SAMPLE_RATE && self.sample_48k_rem == 0 {
             let mut written = 0usize;
             while written < total_dev_frames {
                 let chunk = (total_dev_frames - written).min(SCRATCH_48K_FRAMES);
@@ -436,6 +477,9 @@ fn build_typed_stream<T>(
     clock: MasterClock,
     meters: AudioMeters,
     scrub_slot: ScrubGrainSlot,
+    output_muted: Arc<AtomicBool>,
+    stream_broken: Arc<AtomicBool>,
+    host_thread: thread::Thread,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -445,6 +489,7 @@ where
         clock,
         meters,
         scrub_slot,
+        output_muted,
         config.sample_rate.0,
         config.channels as usize,
     );
@@ -454,8 +499,11 @@ where
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 state.render(data);
             },
-            |err| {
+            move |err| {
                 warn!("cpal output stream error: {err}");
+                if !stream_broken.swap(true, Ordering::AcqRel) {
+                    host_thread.unpark();
+                }
             },
             None,
         )
@@ -467,6 +515,9 @@ fn try_start_cpal(
     clock: MasterClock,
     meters: AudioMeters,
     scrub_slot: ScrubGrainSlot,
+    output_muted: Arc<AtomicBool>,
+    stream_broken: Arc<AtomicBool>,
+    host_thread: thread::Thread,
 ) -> Result<(cpal::Stream, u32, u16, SampleFormat), String> {
     let host = cpal::default_host();
     let device = host
@@ -482,11 +533,61 @@ fn try_start_cpal(
     let config: cpal::StreamConfig = supported.into();
 
     let stream = match sample_format {
-        SampleFormat::F32 => build_typed_stream::<f32>(&device, &config, tracks_slot, clock, meters, scrub_slot)?,
-        SampleFormat::F64 => build_typed_stream::<f64>(&device, &config, tracks_slot, clock, meters, scrub_slot)?,
-        SampleFormat::I16 => build_typed_stream::<i16>(&device, &config, tracks_slot, clock, meters, scrub_slot)?,
-        SampleFormat::I32 => build_typed_stream::<i32>(&device, &config, tracks_slot, clock, meters, scrub_slot)?,
-        SampleFormat::U16 => build_typed_stream::<u16>(&device, &config, tracks_slot, clock, meters, scrub_slot)?,
+        SampleFormat::F32 => build_typed_stream::<f32>(
+            &device,
+            &config,
+            tracks_slot,
+            clock,
+            meters,
+            scrub_slot,
+            output_muted,
+            stream_broken,
+            host_thread,
+        )?,
+        SampleFormat::F64 => build_typed_stream::<f64>(
+            &device,
+            &config,
+            tracks_slot,
+            clock,
+            meters,
+            scrub_slot,
+            output_muted,
+            stream_broken,
+            host_thread,
+        )?,
+        SampleFormat::I16 => build_typed_stream::<i16>(
+            &device,
+            &config,
+            tracks_slot,
+            clock,
+            meters,
+            scrub_slot,
+            output_muted,
+            stream_broken,
+            host_thread,
+        )?,
+        SampleFormat::I32 => build_typed_stream::<i32>(
+            &device,
+            &config,
+            tracks_slot,
+            clock,
+            meters,
+            scrub_slot,
+            output_muted,
+            stream_broken,
+            host_thread,
+        )?,
+        SampleFormat::U16 => build_typed_stream::<u16>(
+            &device,
+            &config,
+            tracks_slot,
+            clock,
+            meters,
+            scrub_slot,
+            output_muted,
+            stream_broken,
+            host_thread,
+        )?,
         other => return Err(format!("unsupported cpal sample format: {other}")),
     };
 
@@ -502,31 +603,69 @@ fn run_audio_host(
     clock: MasterClock,
     meters: AudioMeters,
     scrub_slot: ScrubGrainSlot,
+    output_muted: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<()>,
 ) {
-    match try_start_cpal(tracks_slot, clock.clone(), meters, scrub_slot) {
-        Ok((stream, sample_rate, channels, sample_format)) => {
-            info!(
-                sample_rate,
-                channels,
-                format = %sample_format,
-                "started cpal audio output stream"
-            );
-            let _ = ready_tx.send(());
-            while !stop_flag.load(Ordering::Acquire) {
-                thread::park();
+    let host_thread = thread::current();
+    let mut ready_tx = Some(ready_tx);
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let stream_broken = Arc::new(AtomicBool::new(false));
+        match try_start_cpal(
+            Arc::clone(&tracks_slot),
+            clock.clone(),
+            meters.clone(),
+            scrub_slot.clone(),
+            Arc::clone(&output_muted),
+            Arc::clone(&stream_broken),
+            host_thread.clone(),
+        ) {
+            Ok((stream, sample_rate, channels, sample_format)) => {
+                info!(
+                    sample_rate,
+                    channels,
+                    format = %sample_format,
+                    "started cpal audio output stream"
+                );
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+                while !stop_flag.load(Ordering::Acquire) && !stream_broken.load(Ordering::Acquire) {
+                    thread::park();
+                }
+                drop(stream);
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                warn!(
+                    "cpal output stream interrupted; waiting {}ms before attempting recovery",
+                    STREAM_RECOVERY_DELAY.as_millis()
+                );
+                let deadline = Instant::now() + STREAM_RECOVERY_DELAY;
+                while !stop_flag.load(Ordering::Acquire) {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    thread::park_timeout(remaining);
+                }
             }
-            drop(stream);
+            Err(reason) => {
+                warn!(
+                    reason = %reason,
+                    "cpal output unavailable; falling back to monotonic wall-clock driver"
+                );
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+                run_wall_clock_fallback(&clock, &stop_flag);
+                break;
+            }
         }
-        Err(reason) => {
-            warn!(
-                reason = %reason,
-                "cpal output unavailable; falling back to monotonic wall-clock driver"
-            );
-            let _ = ready_tx.send(());
-            run_wall_clock_fallback(&clock, &stop_flag);
-        }
+    }
+
+    if let Some(tx) = ready_tx.take() {
+        let _ = tx.send(());
     }
 }
 
@@ -601,6 +740,7 @@ mod tests {
             clock.clone(),
             AudioMeters::new(),
             ScrubGrainSlot::new(),
+            Arc::new(AtomicBool::new(false)),
             48_000,
             2,
         );
@@ -639,6 +779,7 @@ mod tests {
             clock.clone(),
             AudioMeters::new(),
             ScrubGrainSlot::new(),
+            Arc::new(AtomicBool::new(false)),
             44_100,
             2,
         );
@@ -670,6 +811,7 @@ mod tests {
             clock.clone(),
             AudioMeters::new(),
             ScrubGrainSlot::new(),
+            Arc::new(AtomicBool::new(false)),
             48_000,
             2,
         );
@@ -684,6 +826,80 @@ mod tests {
             (buf[0] - expected_first).abs() < 1e-6,
             "expected seek re-seed to frame 48000 ({expected_first}), got {}",
             buf[0]
+        );
+    }
+
+    #[test]
+    fn callback_state_output_muted_silences_buffer_while_advancing_clock() {
+        let frame_count = 4_800;
+        let mut samples = Vec::with_capacity(frame_count * 2);
+        for i in 0..frame_count {
+            let phase = (i as f32) * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
+            let v = 0.8 * phase.sin();
+            samples.push(v);
+            samples.push(v);
+        }
+        let slot = Arc::new(TracksSlot::new(vec![AudioTrackSource {
+            samples_48k_stereo: Arc::new(samples),
+            offset_us: 0,
+            source_start_us: 0,
+            duration_us: None,
+            speed: 1.0,
+            gain: 1.0,
+            fade_in_us: 0,
+            fade_out_us: 0,
+        }]));
+        let clock = MasterClock::new();
+        let output_muted = Arc::new(AtomicBool::new(true));
+        clock.play();
+
+        let mut state = CallbackState::new(
+            slot,
+            clock.clone(),
+            AudioMeters::new(),
+            ScrubGrainSlot::new(),
+            output_muted,
+            48_000,
+            2,
+        );
+        let mut buf = vec![0.5f32; 480 * 2];
+        state.render(&mut buf);
+
+        assert!(
+            buf.iter().all(|&s| s == 0.0),
+            "muted output buffer must be completely silent"
+        );
+        assert_eq!(
+            clock.position_us(),
+            10_000,
+            "MasterClock must still advance 480 frames @ 48 kHz = 10_000 us while muted"
+        );
+    }
+
+    #[test]
+    fn callback_state_output_muted_skips_paused_scrub_grain() {
+        let slot = make_ramp_slot(4_800);
+        let clock = MasterClock::new();
+        let scrub_slot = ScrubGrainSlot::new();
+        let output_muted = Arc::new(AtomicBool::new(true));
+
+        let mut state = CallbackState::new(
+            slot,
+            clock,
+            AudioMeters::new(),
+            scrub_slot.clone(),
+            output_muted,
+            48_000,
+            2,
+        );
+        scrub_slot.trigger(20_000);
+
+        let mut buf = vec![0.25f32; 480 * 2];
+        state.render(&mut buf);
+
+        assert!(
+            buf.iter().all(|&s| s == 0.0),
+            "paused scrub grain must be silenced when output_muted is true"
         );
     }
 }
