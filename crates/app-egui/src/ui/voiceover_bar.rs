@@ -103,7 +103,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 // Mic device ComboBox (disabled during Countdown & Recording)
                 ui.add_enabled_ui(!is_locked, |ui| {
                     let devices_snapshot = state.voiceover.devices.clone();
-                    let current_id = state.voiceover.selected_device_id.clone();
+                    let effective_selected_id = selected_device.as_ref().map(|d| d.id.as_str());
                     egui::ComboBox::from_id_salt("voiceover_mic_picker")
                         .selected_text(
                             RichText::new(&selected_label)
@@ -120,7 +120,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                                 );
                             } else {
                                 for dev in &devices_snapshot {
-                                    let is_sel = current_id.as_deref() == Some(dev.id.as_str());
+                                    let is_sel = effective_selected_id == Some(dev.id.as_str());
                                     if ui
                                         .selectable_label(is_sel, device_display_label(dev))
                                         .clicked()
@@ -438,7 +438,21 @@ fn paint_input_vu_meter(ui: &mut egui::Ui, levels: InputLevels) {
         } else {
             theme::TEXT_MUTED
         };
-        ui.label(RichText::new(db_text).monospace().size(10.5).color(db_color));
+        ui.allocate_ui_with_layout(
+            Vec2::new(56.0, 14.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(db_text)
+                            .monospace()
+                            .size(10.5)
+                            .color(db_color),
+                    )
+                    .extend(),
+                );
+            },
+        );
     });
 }
 
@@ -632,5 +646,152 @@ mod tests {
             show(ctx, &mut state, &mut actions);
         });
         assert!(out.shapes.is_empty());
+    }
+
+    fn find_painted_text_pos(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => Some(t.pos),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| visit(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+    }
+
+    #[test]
+    fn vu_db_label_fixed_width_keeps_close_button_aligned_across_silence_and_signal() {
+        let render_close_x = |peak_db: f32, peak_linear: f32| -> f32 {
+            let ctx = egui::Context::default();
+            let mut state = EditorState::new();
+            state.voiceover.open = true;
+            state.voiceover.devices = vec![AudioInputDeviceInfo {
+                id: "mic-1".to_string(),
+                name: "USB Mic".to_string(),
+                channels: 1,
+                is_default: true,
+            }];
+            state.voiceover.selected_device_id = Some("mic-1".to_string());
+            state.voiceover.input_levels = InputLevels {
+                rms_db: peak_db,
+                peak_db,
+                peak_linear,
+            };
+            let mut actions = UiActions::default();
+            let mut out = egui::FullOutput::default();
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    ..Default::default()
+                };
+                out = ctx.run(raw, |ctx| {
+                    show(ctx, &mut state, &mut actions);
+                });
+            }
+            find_painted_text_pos(&out.shapes, "×")
+                .expect("close button '×' must be painted")
+                .x
+        };
+
+        let x_inf = render_close_x(-90.0, 0.0);
+        let x_mid = render_close_x(-12.3, 0.24);
+        let x_hot = render_close_x(-0.5, 0.94);
+        assert!(
+            (x_inf - x_mid).abs() < 0.1 && (x_mid - x_hot).abs() < 0.1,
+            "close button x must not shift across VU dB transitions: -∞={x_inf}, -12.3={x_mid}, -0.5={x_hot}"
+        );
+    }
+
+    #[test]
+    fn combobox_fallback_device_highlights_first_device_consistently() {
+        let render_open_popup = |selected_id: Option<&str>| -> Vec<egui::epaint::ClippedShape> {
+            let ctx = egui::Context::default();
+            let mut state = EditorState::new();
+            state.voiceover.open = true;
+            state.voiceover.devices = vec![
+                AudioInputDeviceInfo {
+                    id: "default-mic".to_string(),
+                    name: "MacBook Pro Mic".to_string(),
+                    channels: 1,
+                    is_default: true,
+                },
+                AudioInputDeviceInfo {
+                    id: "usb-mic".to_string(),
+                    name: "USB Condenser".to_string(),
+                    channels: 1,
+                    is_default: false,
+                },
+            ];
+            state.voiceover.selected_device_id = selected_id.map(str::to_string);
+
+            let mut actions = UiActions::default();
+            let raw_base = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run(raw_base(), |ctx| {
+                    show(ctx, &mut state, &mut actions);
+                });
+            }
+            let expected_closed = if selected_id == Some("usb-mic") {
+                device_display_label(&state.voiceover.devices[1])
+            } else {
+                device_display_label(&state.voiceover.devices[0])
+            };
+            let combo_pos = find_painted_text_pos(&out.shapes, &expected_closed)
+                .expect("closed ComboBox should display effective device label");
+
+            let click_pt = pos2(combo_pos.x + 10.0, combo_pos.y + 4.0);
+            for pressed in [true, false] {
+                let mut raw = raw_base();
+                raw.events = vec![
+                    egui::Event::PointerMoved(click_pt),
+                    egui::Event::PointerButton {
+                        pos: click_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                let _ = ctx.run(raw, |ctx| {
+                    show(ctx, &mut state, &mut actions);
+                });
+            }
+            let out = ctx.run(raw_base(), |ctx| {
+                show(ctx, &mut state, &mut actions);
+            });
+            let texts = collect_painted_texts(&out.shapes);
+            let first_label = device_display_label(&state.voiceover.devices[0]);
+            let second_label = device_display_label(&state.voiceover.devices[1]);
+            assert!(
+                texts.iter().any(|t| t == &first_label)
+                    && texts.iter().any(|t| t == &second_label),
+                "expected open ComboBox dropdown with both devices; texts={texts:?}"
+            );
+            out.shapes
+        };
+
+        let explicit_first = render_open_popup(Some("default-mic"));
+        let fallback_none = render_open_popup(None);
+        let fallback_stale = render_open_popup(Some("unplugged-mic"));
+        let explicit_second = render_open_popup(Some("usb-mic"));
+
+        assert_eq!(
+            fallback_none, explicit_first,
+            "None selected_device_id must render identical dropdown highlight to explicit first device"
+        );
+        assert_eq!(
+            fallback_stale, explicit_first,
+            "stale selected_device_id must render identical dropdown highlight to explicit first device"
+        );
+        assert_ne!(
+            fallback_stale, explicit_second,
+            "selecting second device must produce distinct dropdown highlight"
+        );
     }
 }

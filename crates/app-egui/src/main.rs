@@ -27,8 +27,8 @@ use app_egui::i18n::{Lang, TextKey, tr};
 use app_egui::shortcuts;
 use app_egui::state::{
     DroppedAction, EditorState, ExportUiState, LeftPanelTab, MIN_RECORDING_DURATION_US,
-    RecordingTimelineOverlay, UpdateCheckUiStatus, VoiceoverBarPhase, classify_dropped_paths,
-    compute_recording_playhead_us, resolve_recording_output_path,
+    RecordingTimelineOverlay, UpdateCheckUiStatus, VoiceoverBarPhase, VoiceoverUiState,
+    classify_dropped_paths, compute_recording_playhead_us, resolve_recording_output_path,
 };
 use app_egui::update_check::{self, UpdateCheckJob, UpdateCheckOutcome};
 use app_egui::theme;
@@ -86,6 +86,61 @@ enum VoiceoverPhase {
         record_start_us: Micros,
         target_track_id: Option<project_model::TrackId>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceoverCommitOutcome {
+    Committed,
+    DiscardedShort,
+    Failed,
+}
+
+fn finalize_missing_recorder_state(voiceover: &mut VoiceoverUiState, lang: Lang) {
+    if voiceover.error_message.is_none() {
+        voiceover.error_message = Some(tr(lang, TextKey::VoiceoverNoMic).to_string());
+    }
+    voiceover.phase = VoiceoverBarPhase::Idle;
+    voiceover.active_overlay = None;
+}
+
+fn apply_mid_recording_disconnect_ui(
+    voiceover: &mut VoiceoverUiState,
+    lang: Lang,
+    outcome: VoiceoverCommitOutcome,
+    stream_err: &str,
+) {
+    voiceover.input_levels = InputLevels::default();
+    match outcome {
+        VoiceoverCommitOutcome::Committed => {
+            // Preserve `voiceover.silent_hint` set by `insert_recorded_voiceover`
+            // if the salvaged take was completely silent.
+            voiceover.error_message = Some(match lang {
+                Lang::ZhCn => format!("麦克风输入中断，已自动保存已录片段：{stream_err}"),
+                Lang::En => format!("Microphone interrupted; salvaged recorded audio: {stream_err}"),
+            });
+        }
+        VoiceoverCommitOutcome::DiscardedShort => {
+            voiceover.silent_hint = false;
+            voiceover.error_message = Some(match lang {
+                Lang::ZhCn => format!("麦克风输入中断，录制时长过短未保存：{stream_err}"),
+                Lang::En => {
+                    format!("Microphone interrupted; recording was too short to save: {stream_err}")
+                }
+            });
+        }
+        VoiceoverCommitOutcome::Failed => {
+            voiceover.silent_hint = false;
+            let existing = voiceover.error_message.take();
+            voiceover.error_message = Some(match (lang, existing) {
+                (Lang::ZhCn, Some(detail)) => format!("麦克风输入中断（{stream_err}）：{detail}"),
+                (Lang::En, Some(detail)) => format!("Microphone interrupted ({stream_err}): {detail}"),
+                (Lang::ZhCn, None) => format!("麦克风输入中断，未能保存录音：{stream_err}"),
+                (Lang::En, None) => {
+                    format!("Microphone interrupted; failed to save recording: {stream_err}")
+                }
+            });
+        }
+    }
 }
 
 fn voiceover_timestamp_string() -> String {
@@ -1352,7 +1407,7 @@ impl CollieCutApp {
         if actions.voiceover_discard_record {
             self.discard_voiceover();
         } else if actions.voiceover_stop_record {
-            self.stop_and_commit_voiceover();
+            let _ = self.stop_and_commit_voiceover();
         }
         if voiceover_was_active || self.is_voiceover_active() {
             return;
@@ -2956,6 +3011,12 @@ impl CollieCutApp {
         if self.voiceover_recorder.is_none() {
             self.reopen_voiceover_recorder();
         }
+        if self.voiceover_recorder.is_none() {
+            finalize_missing_recorder_state(&mut self.state.voiceover, self.state.lang);
+            self.voiceover_phase = VoiceoverPhase::Idle;
+            self.playback.set_audio_muted(false);
+            return;
+        }
 
         let output_path = resolve_recording_output_path(
             self.state.project_path.as_deref(),
@@ -2978,11 +3039,10 @@ impl CollieCutApp {
                 .map(|t| t.id.clone())
         };
 
-        let start_res = match self.voiceover_recorder.as_mut() {
-            Some(recorder) => recorder.start_recording(output_path),
-            None => Err(RecorderError::NoInputDevice),
+        let Some(recorder) = self.voiceover_recorder.as_mut() else {
+            return;
         };
-        if let Err(err) = start_res {
+        if let Err(err) = recorder.start_recording(output_path) {
             warn!(error = %err, "failed to start voiceover recording");
             self.state.voiceover.error_message = Some(self.format_recorder_error(&err));
             self.voiceover_phase = VoiceoverPhase::Idle;
@@ -3104,18 +3164,16 @@ impl CollieCutApp {
                     .as_ref()
                     .and_then(AudioRecorder::take_stream_error)
                 {
-                    warn!(error = %err, "cpal input stream errored mid-recording; salvaging audio");
-                    self.stop_and_commit_voiceover();
+                    warn!(error = %err, "cpal input stream errored mid-recording; attempting salvage");
+                    let outcome = self.stop_and_commit_voiceover();
                     self.voiceover_recorder = None;
-                    self.state.voiceover.input_levels = InputLevels::default();
                     self.voiceover_zero_signal_since = None;
-                    self.state.voiceover.silent_hint = false;
-                    self.state.voiceover.error_message = Some(match self.state.lang {
-                        Lang::ZhCn => format!("麦克风输入中断，已自动保存已录片段：{err}"),
-                        Lang::En => {
-                            format!("Microphone interrupted; salvaged recorded audio: {err}")
-                        }
-                    });
+                    apply_mid_recording_disconnect_ui(
+                        &mut self.state.voiceover,
+                        self.state.lang,
+                        outcome,
+                        &err,
+                    );
                     return;
                 }
 
@@ -3153,12 +3211,12 @@ impl CollieCutApp {
         }
     }
 
-    fn stop_and_commit_voiceover(&mut self) {
+    fn stop_and_commit_voiceover(&mut self) -> VoiceoverCommitOutcome {
         let VoiceoverPhase::Recording {
             record_start_us, ..
         } = self.voiceover_phase
         else {
-            return;
+            return VoiceoverCommitOutcome::Failed;
         };
 
         self.playback.set_audio_muted(false);
@@ -3170,7 +3228,7 @@ impl CollieCutApp {
 
         let Some(ref mut recorder) = self.voiceover_recorder else {
             self.seek_to(record_start_us);
-            return;
+            return VoiceoverCommitOutcome::Failed;
         };
 
         match recorder.stop_recording() {
@@ -3184,7 +3242,7 @@ impl CollieCutApp {
                             "Recording was too short (< 0.1s) and was discarded.".to_string()
                         }
                     });
-                    return;
+                    return VoiceoverCommitOutcome::DiscardedShort;
                 }
 
                 match self.state.insert_recorded_voiceover(
@@ -3198,12 +3256,14 @@ impl CollieCutApp {
                         self.sync_project_to_playback();
                         self.playback.seek(record_start_us);
                         self.mark_preview_pending();
+                        VoiceoverCommitOutcome::Committed
                     }
                     Err(err) => {
                         warn!(error = %err, "failed to insert recorded voiceover");
                         self.state.voiceover.error_message = Some(err.clone());
                         self.state.status_message = Some(err);
                         self.seek_to(record_start_us);
+                        VoiceoverCommitOutcome::Failed
                     }
                 }
             }
@@ -3211,6 +3271,7 @@ impl CollieCutApp {
                 warn!(error = %err, "failed to stop voiceover recording");
                 self.state.voiceover.error_message = Some(self.format_recorder_error(&err));
                 self.seek_to(record_start_us);
+                VoiceoverCommitOutcome::Failed
             }
         }
     }
@@ -4537,11 +4598,123 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::format_utc_timestamp;
+    use super::{
+        VoiceoverCommitOutcome, apply_mid_recording_disconnect_ui, finalize_missing_recorder_state,
+        format_utc_timestamp,
+    };
+    use app_egui::i18n::{Lang, TextKey, tr};
+    use app_egui::state::{RecordingTimelineOverlay, VoiceoverBarPhase, VoiceoverUiState};
+    use audio_engine::InputLevels;
 
     #[test]
     fn format_utc_timestamp_formats_epoch_and_leap_day() {
         assert_eq!(format_utc_timestamp(0), "19700101_000000");
         assert_eq!(format_utc_timestamp(1_709_210_096), "20240229_123456");
+    }
+
+    #[test]
+    fn mid_recording_disconnect_ui_handles_commit_short_and_failure_outcomes() {
+        // 1. Committed take preserves silent_hint (e.g. salvaged take was all-silent) and reports salvage.
+        let mut vo = VoiceoverUiState::default();
+        vo.silent_hint = true;
+        vo.input_levels = InputLevels {
+            rms_db: -12.0,
+            peak_db: -6.0,
+            peak_linear: 0.5,
+        };
+        apply_mid_recording_disconnect_ui(
+            &mut vo,
+            Lang::En,
+            VoiceoverCommitOutcome::Committed,
+            "USB unplugged",
+        );
+        assert!(vo.silent_hint, "silent_hint set on committed salvaged take must be preserved");
+        assert_eq!(vo.input_levels.peak_linear, 0.0);
+        assert!(
+            vo.error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("salvaged recorded audio") && m.contains("USB unplugged")),
+            "unexpected committed error banner: {:?}",
+            vo.error_message
+        );
+
+        // 2. DiscardedShort must NOT claim audio was salvaged and clears silent_hint.
+        let mut vo = VoiceoverUiState::default();
+        vo.silent_hint = true;
+        apply_mid_recording_disconnect_ui(
+            &mut vo,
+            Lang::En,
+            VoiceoverCommitOutcome::DiscardedShort,
+            "USB unplugged",
+        );
+        assert!(!vo.silent_hint);
+        let msg = vo.error_message.as_deref().unwrap_or("");
+        assert!(
+            !msg.contains("salvaged") && msg.contains("too short") && msg.contains("USB unplugged"),
+            "unexpected short disconnect banner: {msg}"
+        );
+
+        // 3. Failed preserves a specific failure error without clobbering it or claiming salvage.
+        let mut vo = VoiceoverUiState::default();
+        vo.silent_hint = true;
+        vo.error_message = Some("Recording I/O error: disk full".to_string());
+        apply_mid_recording_disconnect_ui(
+            &mut vo,
+            Lang::En,
+            VoiceoverCommitOutcome::Failed,
+            "USB unplugged",
+        );
+        assert!(!vo.silent_hint);
+        let msg = vo.error_message.as_deref().unwrap_or("");
+        assert!(
+            !msg.contains("salvaged")
+                && msg.contains("disk full")
+                && msg.contains("USB unplugged"),
+            "unexpected failed disconnect banner: {msg}"
+        );
+
+        // 4. Failed with no prior error still emits an accurate disconnect failure message (ZhCn).
+        let mut vo = VoiceoverUiState::default();
+        apply_mid_recording_disconnect_ui(
+            &mut vo,
+            Lang::ZhCn,
+            VoiceoverCommitOutcome::Failed,
+            "device lost",
+        );
+        let msg = vo.error_message.as_deref().unwrap_or("");
+        assert!(
+            !msg.contains("已自动保存") && msg.contains("未能保存") && msg.contains("device lost"),
+            "unexpected ZhCn failed disconnect banner: {msg}"
+        );
+    }
+
+    #[test]
+    fn finalize_missing_recorder_state_preserves_specific_error_and_falls_back_when_none() {
+        let mut vo = VoiceoverUiState::default();
+        vo.phase = VoiceoverBarPhase::Countdown { remaining_secs: 1 };
+        vo.active_overlay = Some(RecordingTimelineOverlay {
+            start_us: 0,
+            duration_us: 1_000_000,
+            target_track_id: None,
+            peaks: vec![0.5],
+        });
+        vo.error_message = Some("Failed to open input stream: device busy".to_string());
+
+        finalize_missing_recorder_state(&mut vo, Lang::En);
+        assert_eq!(vo.phase, VoiceoverBarPhase::Idle);
+        assert!(vo.active_overlay.is_none());
+        assert_eq!(
+            vo.error_message.as_deref(),
+            Some("Failed to open input stream: device busy")
+        );
+
+        let mut vo_empty = VoiceoverUiState::default();
+        vo_empty.phase = VoiceoverBarPhase::Countdown { remaining_secs: 1 };
+        finalize_missing_recorder_state(&mut vo_empty, Lang::En);
+        assert_eq!(vo_empty.phase, VoiceoverBarPhase::Idle);
+        assert_eq!(
+            vo_empty.error_message.as_deref(),
+            Some(tr(Lang::En, TextKey::VoiceoverNoMic))
+        );
     }
 }

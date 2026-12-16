@@ -1267,3 +1267,80 @@ fn voiceover_recording_locks_timeline_edits_and_scrubbing_while_rendering_crimso
     );
 }
 
+#[test]
+fn voiceover_recording_overlay_clips_to_vertical_scroll_viewport() {
+    let ctx = egui::Context::default();
+    let mut state = EditorState::new();
+    let mut interaction = TimelineInteraction::new();
+    let mut actions = UiActions::default();
+    let mut anchors = UiLayoutAnchors::default();
+
+    // Add enough video & audio tracks to force vertical scrolling in a short timeline pane.
+    state.commit_edit("Add tracks for scroll test", |proj| {
+        for _ in 0..5 {
+            proj.video_tracks
+                .push(project_model::Track::new(project_model::TrackKind::Video));
+        }
+        for _ in 0..4 {
+            proj.audio_tracks
+                .push(project_model::Track::new(project_model::TrackKind::Audio));
+        }
+    });
+    let bottom_audio_id = state
+        .active_project()
+        .audio_tracks
+        .last()
+        .expect("bottom audio track")
+        .id
+        .clone();
+
+    // Target the bottom-most audio track, which starts scrolled below the visible viewport.
+    state.voiceover.open = true;
+    state.voiceover.phase = VoiceoverBarPhase::Recording {
+        elapsed_us: 2_000_000,
+    };
+    state.voiceover.active_overlay = Some(RecordingTimelineOverlay {
+        start_us: 0,
+        duration_us: 2_000_000,
+        target_track_id: Some(bottom_audio_id),
+        peaks: vec![0.4, 0.8, 0.6],
+    });
+
+    // Short 220px screen forces vertical scrolling so bottom_audio_id is completely below the visible viewport.
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 220.0));
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let out = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+        });
+    });
+
+    let crimson_fill = egui::Color32::from_rgba_unmultiplied(0x8C, 0x1D, 0x24, 228);
+    let crimson_stroke = egui::Color32::from_rgb(0xF0, 0x48, 0x48);
+    let mut leaked_overlay = false;
+    fn has_overlay_shape(
+        shape: &egui::Shape,
+        fill: egui::Color32,
+        stroke: egui::Color32,
+    ) -> bool {
+        match shape {
+            egui::Shape::Rect(r) => r.fill == fill || r.stroke.color == stroke,
+            egui::Shape::Text(t) => t.galley.text().contains("● REC"),
+            egui::Shape::Vec(v) => v.iter().any(|s| has_overlay_shape(s, fill, stroke)),
+            _ => false,
+        }
+    }
+    for cs in &out.shapes {
+        if has_overlay_shape(&cs.shape, crimson_fill, crimson_stroke) {
+            leaked_overlay = true;
+        }
+    }
+    assert!(
+        !leaked_overlay,
+        "recording overlay on off-screen scrolled track must be clipped out and never bleed over scrollbar/ruler"
+    );
+}
+

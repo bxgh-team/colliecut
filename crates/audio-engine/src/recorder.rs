@@ -374,8 +374,8 @@ impl StreamingWavWriter {
                 offset += 2;
             }
             self.writer.write_all(&byte_buf[..offset])?;
+            self.frames_written += chunk.len() as u64;
         }
-        self.frames_written = next_frames;
         Ok(())
     }
 
@@ -678,6 +678,34 @@ fn drain_consumer(
     }
 }
 
+fn finalize_active_recording(
+    rec: ActiveRecording,
+    shared: &RecorderShared,
+    sample_rate: u32,
+) -> Result<RecordedAudio, RecorderError> {
+    if let Some(io_err) = rec.io_error {
+        rec.writer.abort();
+        return Err(RecorderError::Io(io_err));
+    }
+    let path = rec.path.clone();
+    match rec.writer.finish() {
+        Ok(frames) => {
+            shared.written_frames.store(frames, Ordering::Release);
+            Ok(RecordedAudio {
+                path: rec.path,
+                duration_us: frames_to_micros(frames, sample_rate),
+                sample_rate,
+                dropped_samples: shared.dropped_samples.load(Ordering::Acquire),
+                all_silent: is_recording_silent(rec.max_peak_linear),
+            })
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&path);
+            Err(RecorderError::Io(err.to_string()))
+        }
+    }
+}
+
 enum RecorderCmd {
     Start(PathBuf, mpsc::SyncSender<Result<(), RecorderError>>),
     Stop(mpsc::SyncSender<Result<RecordedAudio, RecorderError>>),
@@ -772,29 +800,7 @@ fn run_recorder_host(
                         &mut pending_peaks,
                     );
                     let rec = active.take().expect("active checked above");
-                    if let Some(io_err) = rec.io_error {
-                        rec.writer.abort();
-                        let _ = reply.send(Err(RecorderError::Io(io_err)));
-                    } else {
-                        match rec.writer.finish() {
-                            Ok(frames) => {
-                                shared.written_frames.store(frames, Ordering::Release);
-                                let recorded = RecordedAudio {
-                                    path: rec.path,
-                                    duration_us: frames_to_micros(frames, sample_rate),
-                                    sample_rate,
-                                    dropped_samples: shared
-                                        .dropped_samples
-                                        .load(Ordering::Acquire),
-                                    all_silent: is_recording_silent(rec.max_peak_linear),
-                                };
-                                let _ = reply.send(Ok(recorded));
-                            }
-                            Err(err) => {
-                                let _ = reply.send(Err(RecorderError::Io(err.to_string())));
-                            }
-                        }
-                    }
+                    let _ = reply.send(finalize_active_recording(rec, &shared, sample_rate));
                 } else {
                     let _ = reply.send(Err(RecorderError::NotRecording));
                 }
@@ -1213,5 +1219,40 @@ mod tests {
         assert!(path.exists());
 
         let _ = std::fs::remove_dir_all(&nested_dir);
+    }
+
+    #[test]
+    fn finalize_active_recording_removes_orphan_wav_on_finish_error() {
+        let path = unique_temp_wav("finish_err_cleanup");
+        let mut writer = StreamingWavWriter::create(&path, 48_000).expect("create wav");
+        writer.write_samples(&[0.25_f32; 16]).expect("write samples");
+        // Force finish() to fail with 32-bit RIFF size overflow while the partial file exists.
+        writer.frames_written = u64::from(u32::MAX);
+        assert!(path.exists(), "partial file should exist before finish");
+
+        let shared = RecorderShared::new(InputChannelMode::MonoMix);
+        let active = ActiveRecording::new(writer, path.clone(), 48_000);
+        let res = finalize_active_recording(active, &shared, 48_000);
+        assert!(
+            matches!(res, Err(RecorderError::Io(_))),
+            "expected Io error when WAV finish fails, got {res:?}"
+        );
+        assert!(
+            !path.exists(),
+            "orphan unfinalized WAV file must be deleted when finish() returns Err"
+        );
+    }
+
+    #[test]
+    fn streaming_wav_writer_updates_frames_written_across_multiple_chunks() {
+        let path = unique_temp_wav("multi_chunk_count");
+        let mut writer = StreamingWavWriter::create(&path, 48_000).expect("create wav");
+        // 2500 samples spans 3 internal 1024-sample chunks (1024 + 1024 + 452).
+        let samples = vec![0.1_f32; 2500];
+        writer.write_samples(&samples).expect("write multi-chunk");
+        assert_eq!(writer.frames_written(), 2500);
+        let total = writer.finish().expect("finish wav");
+        assert_eq!(total, 2500);
+        let _ = std::fs::remove_file(&path);
     }
 }

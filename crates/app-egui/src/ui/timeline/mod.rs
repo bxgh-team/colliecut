@@ -926,12 +926,13 @@ fn paint_recording_timeline_overlay(
         pos2(x0, area_top_y + row.y_min + 3.0),
         pos2(x1, area_top_y + row.y_max - 3.0),
     );
-    let clip_vis = clip_rect.intersect(lanes_rect);
+    let lanes_vis = lanes_rect.intersect(ui.clip_rect());
+    let clip_vis = clip_rect.intersect(lanes_vis);
     if clip_vis.width() <= 0.5 || clip_vis.height() <= 0.5 {
         return;
     }
 
-    let painter = ui.painter().with_clip_rect(lanes_rect);
+    let painter = ui.painter().with_clip_rect(lanes_vis);
     let rounding = CornerRadius::same(4);
     painter.rect_filled(
         clip_rect,
