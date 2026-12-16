@@ -4,6 +4,7 @@ pub mod limiter;
 pub mod loudness;
 pub mod meters;
 pub mod mixer;
+pub mod recorder;
 
 pub use audio_decoder::{AudioError, decode_audio_48k_stereo};
 pub use clock::MasterClock;
@@ -19,6 +20,10 @@ pub use loudness::{
 pub use meters::{AudioMeters, SCRUB_GRAIN_FRAMES_48K, ScrubGrainSlot, StereoLevels, hann_window};
 pub use mixer::{AudioTrackSource, mix_window, mix_window_unclipped, render_clip_pcm_48k};
 pub use project_model;
+pub use recorder::{
+    AudioInputDeviceInfo, AudioRecorder, InputChannelMode, InputLevels, RecordedAudio,
+    RecorderError, StreamingWavWriter, downmix_frame, list_input_devices,
+};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
