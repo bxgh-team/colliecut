@@ -1520,4 +1520,118 @@ fn track_inline_rename_atomic_undo_and_state_hygiene() {
     assert!(!state.renaming_track_focus);
 }
 
+#[test]
+fn track_inline_rename_escape_is_consumed_and_does_not_leak_to_global_shortcuts() {
+    let ctx = egui::Context::default();
+    app_egui::theme::configure_fonts_and_style(&ctx);
+
+    let mut state = EditorState::new();
+    let v1 = state.active_project().video_tracks[0].id.clone();
+    assert!(state.rename_track_atomic(&v1, Some("Main Cam".to_string())));
+
+    // Seed an active clip selection and Blade tool so a leaked ShortcutEvent::Escape
+    // would visibly clear `selected_clips` and reset `tool` to `EditTool::Select`.
+    let clip_id = state.add_solid_at_playhead().expect("solid clip");
+    state.select_clip(&clip_id, false, false);
+    state.tool = EditTool::Blade;
+    assert!(state.selected_clips.contains(&clip_id));
+
+    state.renaming_track_id = Some(v1.clone());
+    state.renaming_track_buf = "Aborted Name".to_string();
+    state.renaming_track_focus = true;
+
+    let mut interaction = TimelineInteraction::new();
+    let mut actions = UiActions::default();
+    let mut anchors = UiLayoutAnchors::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 320.0));
+
+    // Pass 1: mount & focus inline track rename TextEdit.
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+            });
+            handle_shortcuts(ctx, &mut state, &mut interaction, &mut actions);
+        },
+    );
+    assert_eq!(state.renaming_track_id.as_ref(), Some(&v1));
+    assert!(!state.renaming_track_focus);
+
+    // Pass 2: press Escape while renaming -> must cancel rename WITHOUT leaking into handle_shortcuts.
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+            });
+            handle_shortcuts(ctx, &mut state, &mut interaction, &mut actions);
+        },
+    );
+    assert_eq!(
+        state.renaming_track_id, None,
+        "Escape must close inline track rename"
+    );
+    assert_eq!(
+        state.active_project().track(&v1).unwrap().name.as_deref(),
+        Some("Main Cam"),
+        "Escape must never commit the pending rename buffer"
+    );
+    assert!(
+        state.selected_clips.contains(&clip_id),
+        "Escape inside inline track rename must be consumed and preserve existing clip selection"
+    );
+    assert_eq!(
+        state.tool,
+        EditTool::Blade,
+        "Escape inside inline track rename must be consumed and preserve active tool state"
+    );
+
+    // Pass 3 (control): release Escape, then press Escape again when NOT renaming ->
+    // global ShortcutEvent::Escape MUST fire, clearing selection and resetting tool to Select.
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+            });
+            handle_shortcuts(ctx, &mut state, &mut interaction, &mut actions);
+        },
+    );
+    assert!(state.selected_clips.is_empty());
+    assert_eq!(state.tool, EditTool::Select);
+}
+
 

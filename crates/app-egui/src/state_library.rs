@@ -457,22 +457,25 @@ impl EditorState {
             let mut matched_path: Option<PathBuf> = None;
 
             // Priority 1: Exact `fast_content_hash` match (via previously indexed library path).
-            let expected_hash = store.as_ref().and_then(|s| {
-                s.lookup_content_hash_by_path(Path::new(&asset.path))
-                    .ok()
-                    .flatten()
-                    .or_else(|| {
-                        let rel = asset.relative_path.as_deref()?;
-                        let dir = project_dir.as_deref()?;
-                        let mut p = dir.to_path_buf();
-                        for seg in rel.split('/') {
-                            if !seg.is_empty() {
-                                p.push(seg);
+            let expected_hash = store
+                .as_ref()
+                .and_then(|s| {
+                    s.lookup_content_hash_by_path(Path::new(&asset.path))
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            let rel = asset.relative_path.as_deref()?;
+                            let dir = project_dir.as_deref()?;
+                            let mut p = dir.to_path_buf();
+                            for seg in rel.split('/') {
+                                if !seg.is_empty() {
+                                    p.push(seg);
+                                }
                             }
-                        }
-                        s.lookup_content_hash_by_path(&p).ok().flatten()
-                    })
-            });
+                            s.lookup_content_hash_by_path(&p).ok().flatten()
+                        })
+                })
+                .filter(|h| !h.trim().is_empty());
 
             if let Some(ref hash) = expected_hash {
                 // 1a. Live existing file in AssetLibraryStore with exact content_hash.
@@ -510,7 +513,11 @@ impl EditorState {
             }
 
             // Priority 2: Filename + compatible media kind + duration match fallback.
-            if matched_path.is_none() {
+            // Strictly gated on `expected_hash.is_none()`: when a known content hash exists in
+            // AssetLibraryStore, Priority 1a + 1b already exhaustively checked all live library
+            // rows and `extra_search_dir` files against it, so falling back to filename matching
+            // would silently relink a different-content file that merely shares the same name.
+            if matched_path.is_none() && expected_hash.is_none() {
                 let mut target_names: Vec<String> = Vec::new();
                 if let Some(fname) = Path::new(&asset.path)
                     .file_name()
@@ -617,13 +624,10 @@ impl EditorState {
                 .filter_map(|(aid, _, _)| self.active_project().asset(aid).cloned())
                 .collect();
             for asset in &reloaded_assets {
-                self.asset_cache.audio_pcm.remove(&asset.id);
-                self.asset_cache.waveforms.remove(&asset.id);
-                self.asset_cache.scrub_caches.remove(&asset.id);
-                self.asset_cache.still_thumbs.remove(&asset.id);
-                self.proxy_ready_assets.remove(&asset.id);
+                self.evict_asset_runtime_caches(&asset.id);
                 self.asset_cache.load_asset_extras(asset);
             }
+            self.bump_asset_paths_revision();
 
             // Best-effort upsert relinked files into AssetLibraryStore if DB exists.
             if let Some(ref s) = store {
@@ -1167,6 +1171,202 @@ mod tests {
                 still_missing: 1,
             }
         );
+
+        unsafe {
+            match prev_db {
+                Some(v) => std::env::set_var(mcp_server::ENV_LIBRARY_DB, v),
+                None => std::env::remove_var(mcp_server::ENV_LIBRARY_DB),
+            }
+            match prev_dir {
+                Some(v) => std::env::set_var(mcp_server::ENV_LIBRARY_DIR, v),
+                None => std::env::remove_var(mcp_server::ENV_LIBRARY_DIR),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn relink_never_falls_back_to_filename_when_known_content_hash_mismatches() {
+        let _lock = crate::LIB_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev_db = std::env::var_os(mcp_server::ENV_LIBRARY_DB);
+        let prev_dir = std::env::var_os(mcp_server::ENV_LIBRARY_DIR);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "colliecut_relink_hash_mismatch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let old_dir = tmp_dir.join("original");
+        let lib_dir = tmp_dir.join("library_root");
+        let search_dir = tmp_dir.join("extra_search");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&search_dir).unwrap();
+
+        let db_path = tmp_dir.join("asset_library.sqlite");
+        unsafe {
+            std::env::set_var(mcp_server::ENV_LIBRARY_DB, &db_path);
+            std::env::set_var(mcp_server::ENV_LIBRARY_DIR, &lib_dir);
+        }
+
+        // Index the true original file (440 Hz, 1.0s) in AssetLibraryStore, then delete it.
+        let orig_wav = old_dir.join("same_name.wav");
+        write_test_wav(&orig_wav, 48_000, 48_000, 440.0);
+        let store = mcp_server::AssetLibraryStore::open_default().unwrap();
+        store.index_single_file(&orig_wav, true).unwrap();
+        std::fs::remove_file(&orig_wav).unwrap();
+
+        // Plant TWO impostor files with the EXACT same filename, kind, and duration (1.0s),
+        // but different audio content (different content_hash): one indexed in AssetLibraryStore
+        // and one inside `extra_search_dir`.
+        let lib_impostor = lib_dir.join("same_name.wav");
+        write_test_wav(&lib_impostor, 48_000, 48_000, 880.0);
+        store.index_single_file(&lib_impostor, true).unwrap();
+
+        let folder_impostor = search_dir.join("same_name.wav");
+        write_test_wav(&folder_impostor, 48_000, 48_000, 660.0);
+
+        let orig_path_str = orig_wav.to_string_lossy().into_owned();
+        let aid = AssetId::new();
+        let mut state = EditorState::new();
+        state.commit_edit("Seed Missing Asset", |p| {
+            p.assets.push(MediaAsset {
+                id: aid.clone(),
+                path: orig_path_str.clone(),
+                relative_path: None,
+                name: "same_name.wav".to_string(),
+                kind: MediaKind::Audio,
+                duration_us: 1_000_000,
+                width: 0,
+                height: 0,
+                fps: FrameRate { num: 30, den: 1 },
+                has_audio: true,
+            });
+        });
+
+        // Neither library-only nor folder-assisted relink may link a hash-mismatched impostor.
+        let lib_report = state.relink_missing_assets(None);
+        assert_eq!(
+            lib_report,
+            RelinkReport {
+                relinked: 0,
+                still_missing: 1,
+            }
+        );
+        assert_eq!(state.active_project().asset(&aid).unwrap().path, orig_path_str);
+
+        let folder_report = state.relink_missing_assets(Some(&search_dir));
+        assert_eq!(
+            folder_report,
+            RelinkReport {
+                relinked: 0,
+                still_missing: 1,
+            }
+        );
+        assert_eq!(state.active_project().asset(&aid).unwrap().path, orig_path_str);
+
+        unsafe {
+            match prev_db {
+                Some(v) => std::env::set_var(mcp_server::ENV_LIBRARY_DB, v),
+                None => std::env::remove_var(mcp_server::ENV_LIBRARY_DB),
+            }
+            match prev_dir {
+                Some(v) => std::env::set_var(mcp_server::ENV_LIBRARY_DIR, v),
+                None => std::env::remove_var(mcp_server::ENV_LIBRARY_DIR),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn relink_undo_and_redo_evict_and_reload_asset_caches_and_bump_paths_revision() {
+        let _lock = crate::LIB_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev_db = std::env::var_os(mcp_server::ENV_LIBRARY_DB);
+        let prev_dir = std::env::var_os(mcp_server::ENV_LIBRARY_DIR);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "colliecut_relink_undo_cache_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let old_dir = tmp_dir.join("old");
+        let recovered_dir = tmp_dir.join("recovered");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&recovered_dir).unwrap();
+
+        let db_path = tmp_dir.join("never_created.sqlite");
+        unsafe {
+            std::env::set_var(mcp_server::ENV_LIBRARY_DB, &db_path);
+            std::env::set_var(mcp_server::ENV_LIBRARY_DIR, &tmp_dir);
+        }
+
+        let old_wav = old_dir.join("narration.wav");
+        let new_wav = recovered_dir.join("narration.wav");
+        write_test_wav(&new_wav, 48_000, 24_000, 440.0);
+
+        let aid = AssetId::new();
+        let mut state = EditorState::new();
+        state.commit_edit("Seed Offline Audio", |p| {
+            p.assets.push(MediaAsset {
+                id: aid.clone(),
+                path: old_wav.to_string_lossy().into_owned(),
+                relative_path: None,
+                name: "narration.wav".to_string(),
+                kind: MediaKind::Audio,
+                duration_us: 500_000,
+                width: 0,
+                height: 0,
+                fps: FrameRate { num: 30, den: 1 },
+                has_audio: true,
+            });
+        });
+
+        let rev_before = state.asset_paths_revision;
+        assert!(!state.asset_cache.audio_pcm.contains_key(&aid));
+        assert!(!state.asset_cache.waveforms.contains_key(&aid));
+
+        // Relink loads runtime extras and bumps asset_paths_revision.
+        let report = state.relink_missing_assets(Some(&recovered_dir));
+        assert_eq!(
+            report,
+            RelinkReport {
+                relinked: 1,
+                still_missing: 0,
+            }
+        );
+        let rev_after_relink = state.asset_paths_revision;
+        assert!(rev_after_relink > rev_before);
+        assert!(state.asset_cache.audio_pcm.contains_key(&aid));
+        assert!(state.asset_cache.waveforms.contains_key(&aid));
+        state.proxy_ready_assets.insert(aid.clone());
+
+        // Non-asset-path edit + Undo/Redo must NOT spuriously bump asset_paths_revision.
+        let v1 = state.active_project().video_tracks[0].id.clone();
+        assert!(state.rename_track_atomic(&v1, Some("Main".to_string())));
+        assert_eq!(state.asset_paths_revision, rev_after_relink);
+        assert!(state.undo());
+        assert_eq!(state.asset_paths_revision, rev_after_relink);
+
+        // Undo of Relink evicts audio_pcm, waveforms, and proxy_ready_assets, and bumps revision.
+        assert!(state.undo());
+        let rev_after_undo = state.asset_paths_revision;
+        assert!(rev_after_undo > rev_after_relink);
+        assert!(!state.asset_cache.audio_pcm.contains_key(&aid));
+        assert!(!state.asset_cache.waveforms.contains_key(&aid));
+        assert!(!state.proxy_ready_assets.contains(&aid));
+        assert!(state.missing_asset_ids().contains(&aid));
+
+        // Redo of Relink reloads audio_pcm & waveforms and bumps asset_paths_revision again.
+        assert!(state.redo());
+        let rev_after_redo = state.asset_paths_revision;
+        assert!(rev_after_redo > rev_after_undo);
+        assert!(state.asset_cache.audio_pcm.contains_key(&aid));
+        assert!(state.asset_cache.waveforms.contains_key(&aid));
+        assert!(!state.missing_asset_ids().contains(&aid));
 
         unsafe {
             match prev_db {

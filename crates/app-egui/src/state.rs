@@ -604,6 +604,7 @@ pub struct EditorState {
     pub selected_asset: Option<AssetId>,
     pub asset_cache: AssetRuntimeCache,
     pub project_revision_synced: u64,
+    pub asset_paths_revision: u64,
     live_revision: u64,
     drag_baseline: Option<Arc<Project>>,
     drag_preview: Option<Project>,
@@ -773,6 +774,7 @@ impl EditorState {
             selected_asset: None,
             asset_cache: AssetRuntimeCache::new(),
             project_revision_synced: u64::MAX,
+            asset_paths_revision: 0,
             live_revision: 0,
             drag_baseline: None,
             drag_preview: None,
@@ -1141,7 +1143,9 @@ impl EditorState {
         if &updated_project == self.history.current().as_ref() {
             return false;
         }
+        let prev_asset_paths = self.snapshot_asset_paths();
         self.history.commit(updated_project, label);
+        self.reconcile_asset_paths_after_transition(&prev_asset_paths);
         let assets = self.history.current().assets.clone();
         for asset in &assets {
             self.asset_cache.load_asset_extras(asset);
@@ -1208,7 +1212,9 @@ impl EditorState {
         self.cancel_drag_edit();
         self.subtitle_editing_clip = None;
         self.subtitle_editing_buf.clear();
+        let prev_asset_paths = self.snapshot_asset_paths();
         self.history = next_history;
+        self.reconcile_asset_paths_after_transition(&prev_asset_paths);
         let assets = self.history.current().assets.clone();
         for asset in &assets {
             self.asset_cache.load_asset_extras(asset);
@@ -1462,6 +1468,62 @@ impl EditorState {
         self.missing_assets_checked_at = None;
     }
 
+    pub(crate) fn bump_asset_paths_revision(&mut self) {
+        self.asset_paths_revision = self.asset_paths_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn evict_asset_runtime_caches(&mut self, asset_id: &AssetId) {
+        self.asset_cache.audio_pcm.remove(asset_id);
+        self.asset_cache.waveforms.remove(asset_id);
+        self.asset_cache.scrub_caches.remove(asset_id);
+        self.asset_cache.still_thumbs.remove(asset_id);
+        self.proxy_ready_assets.remove(asset_id);
+    }
+
+    fn snapshot_asset_paths(&self) -> HashMap<AssetId, (String, Option<String>)> {
+        self.history
+            .current()
+            .assets
+            .iter()
+            .map(|a| (a.id.clone(), (a.path.clone(), a.relative_path.clone())))
+            .collect()
+    }
+
+    fn reconcile_asset_paths_after_transition(
+        &mut self,
+        prev_paths: &HashMap<AssetId, (String, Option<String>)>,
+    ) {
+        let current_assets = self.history.current().assets.clone();
+        let current_ids: HashSet<AssetId> = current_assets.iter().map(|a| a.id.clone()).collect();
+        let mut any_changed = false;
+
+        for prev_id in prev_paths.keys() {
+            if !current_ids.contains(prev_id) {
+                self.evict_asset_runtime_caches(prev_id);
+                any_changed = true;
+            }
+        }
+
+        for asset in &current_assets {
+            let changed_or_restored = match prev_paths.get(&asset.id) {
+                Some((prev_path, prev_rel)) => {
+                    *prev_path != asset.path || *prev_rel != asset.relative_path
+                }
+                None => true,
+            };
+            if changed_or_restored {
+                self.evict_asset_runtime_caches(&asset.id);
+                self.asset_cache.load_asset_extras(asset);
+                any_changed = true;
+            }
+        }
+
+        if any_changed {
+            self.invalidate_missing_assets_cache();
+            self.bump_asset_paths_revision();
+        }
+    }
+
     pub fn rename_track_atomic(&mut self, track_id: &TrackId, name: Option<String>) -> bool {
         self.commit_project_edit("Rename Track", |p| p.rename_track(track_id, name))
     }
@@ -1483,12 +1545,14 @@ impl EditorState {
         self.show_inspector = false;
         self.selected_asset = None;
         self.asset_cache.clear();
+        self.proxy_ready_assets.clear();
         self.asset_notes_cache.clear();
         self.template_editor_draft = None;
         self.magic_last_summary = None;
         self.magic_last_changed = false;
         self.magic_last_error = None;
         self.project_revision_synced = u64::MAX;
+        self.bump_asset_paths_revision();
         self.bump_live_revision();
         self.status_message = Some(tr(self.lang, TextKey::StatusProjectCreated).to_string());
     }
@@ -1511,6 +1575,7 @@ impl EditorState {
         self.show_inspector = false;
         self.selected_asset = None;
         self.asset_cache.clear();
+        self.proxy_ready_assets.clear();
         self.template_editor_draft = None;
 
         let assets = self.history.current().assets.clone();
@@ -1519,6 +1584,7 @@ impl EditorState {
         }
         self.refresh_asset_notes_from_default();
         self.project_revision_synced = u64::MAX;
+        self.bump_asset_paths_revision();
         self.bump_live_revision();
         self.record_recent_project(path);
 
@@ -1569,6 +1635,7 @@ impl EditorState {
         self.show_inspector = false;
         self.selected_asset = None;
         self.asset_cache.clear();
+        self.proxy_ready_assets.clear();
         self.template_editor_draft = None;
 
         let assets = self.history.current().assets.clone();
@@ -1577,6 +1644,7 @@ impl EditorState {
         }
         self.refresh_asset_notes_from_default();
         self.project_revision_synced = u64::MAX;
+        self.bump_asset_paths_revision();
         self.bump_live_revision();
         self.record_recent_project(path);
         self.status_message = Some(tr(self.lang, TextKey::StatusProjectOpened).to_string());
@@ -2389,7 +2457,9 @@ impl EditorState {
         } else {
             self.cancel_drag_edit();
         }
+        let prev_asset_paths = self.snapshot_asset_paths();
         if self.history.undo().is_some() {
+            self.reconcile_asset_paths_after_transition(&prev_asset_paths);
             self.prune_selection();
             self.bump_live_revision();
             self.status_message = Some(tr(self.lang, TextKey::StatusUndone).to_string());
@@ -2402,7 +2472,9 @@ impl EditorState {
 
     pub fn redo(&mut self) -> bool {
         self.cancel_drag_edit();
+        let prev_asset_paths = self.snapshot_asset_paths();
         if self.history.redo().is_some() {
+            self.reconcile_asset_paths_after_transition(&prev_asset_paths);
             self.prune_selection();
             self.bump_live_revision();
             self.status_message = Some(tr(self.lang, TextKey::StatusRedone).to_string());

@@ -689,11 +689,14 @@ fn render_track_label_or_rename(
             resp.request_focus();
             state.renaming_track_focus = false;
         }
-        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if escape && (resp.has_focus() || resp.lost_focus()) {
+        let escape = (resp.has_focus() || resp.lost_focus())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let enter = !escape
+            && (resp.has_focus() || resp.lost_focus())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        if escape {
             state.clear_track_rename_state();
-        } else if !just_requested_focus && (resp.lost_focus() || (enter && resp.has_focus())) {
+        } else if !just_requested_focus && (enter || resp.lost_focus()) {
             *deferred_rename = Some((row.track.id.clone(), Some(state.renaming_track_buf.clone())));
             state.clear_track_rename_state();
         }
@@ -745,6 +748,7 @@ fn render_track_label_or_rename(
         state.renaming_track_id = Some(row.track.id.clone());
         state.renaming_track_buf = row.track.name.clone().unwrap_or_default();
         state.renaming_track_focus = true;
+        ui.ctx().request_repaint();
     }
 
     false

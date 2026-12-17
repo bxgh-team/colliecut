@@ -210,6 +210,7 @@ struct CollieCutApp {
     pending_dialog: Option<PendingFileDialog>,
     confirm_new_project_open: bool,
     last_synced_live_rev: u64,
+    last_synced_asset_paths_rev: u64,
     last_seen_frame: Option<Arc<ResolvedFrame>>,
     pending_preview_until: Option<Instant>,
     thumbs_poll_until: Option<Instant>,
@@ -258,6 +259,7 @@ impl CollieCutApp {
             state.decode_backend,
         );
         let last_synced_live_rev = state.live_revision();
+        let last_synced_asset_paths_rev = state.asset_paths_revision;
 
         let initial_watched_path = state.project_path.clone();
         let initial_watched_mtime = initial_watched_path
@@ -301,6 +303,7 @@ impl CollieCutApp {
             pending_dialog: None,
             confirm_new_project_open: false,
             last_synced_live_rev,
+            last_synced_asset_paths_rev,
             last_seen_frame: None,
             pending_preview_until: Some(Instant::now() + PREVIEW_SETTLE_TIMEOUT),
             thumbs_poll_until: opened_any.then(|| Instant::now() + THUMB_POLL_TIMEOUT),
@@ -840,12 +843,7 @@ impl CollieCutApp {
 
     fn apply_relink_result(&mut self, report: app_egui::state::RelinkReport) {
         if report.relinked > 0 {
-            self.renderer.clear_thumbnails();
-            self.timeline_interaction.clear_textures();
-            self.renderer.invalidate_preview();
             self.sync_project_to_playback();
-            self.mark_thumbs_pending();
-            self.mark_preview_pending();
         }
     }
 
@@ -853,8 +851,18 @@ impl CollieCutApp {
         if self.magic_show.is_some() && self.playback_showing_magic_preview {
             return;
         }
+        let paths_rev = self.state.asset_paths_revision;
+        let paths_changed = paths_rev != self.last_synced_asset_paths_rev;
+        if paths_changed {
+            self.last_synced_asset_paths_rev = paths_rev;
+            self.renderer.clear_thumbnails();
+            self.timeline_interaction.clear_textures();
+            self.renderer.invalidate_preview();
+            self.mark_thumbs_pending();
+            self.mark_preview_pending();
+        }
         let rev = self.state.live_revision();
-        if rev != self.last_synced_live_rev {
+        if rev != self.last_synced_live_rev || paths_changed {
             let snapshot = Arc::new(self.state.active_project().clone());
             self.renderer.retain_thumbnails(&snapshot.assets);
             self.timeline_interaction.retain_assets(&snapshot.assets);
