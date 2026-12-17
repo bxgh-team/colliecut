@@ -94,7 +94,8 @@ impl ShortcutEvent {
 }
 
 /// Resolves a single key press to a [`ShortcutEvent`], strictly gated on `!wants_keyboard_input`
-/// (with the single exception of `Escape` canceling an active timeline drag).
+/// (except `Escape` canceling an active non-text drag, and `Cmd/Ctrl+S` / `Cmd/Ctrl+Shift+S`
+/// saving the project so pressing Save while editing subtitles always commits and saves).
 pub fn resolve_shortcut_key(
     key: Key,
     modifiers: ShortcutModifiers,
@@ -106,6 +107,14 @@ pub fn resolve_shortcut_key(
             return Some(ShortcutEvent::Escape);
         }
         return None;
+    }
+
+    if modifiers.primary() && !modifiers.alt && key == Key::S {
+        return Some(if modifiers.shift {
+            ShortcutEvent::SaveProjectAs
+        } else {
+            ShortcutEvent::SaveProject
+        });
     }
 
     if wants_keyboard_input {
@@ -299,7 +308,12 @@ pub fn apply_shortcut(
         ShortcutEvent::OpenSettings => actions.open_settings_modal = true,
         ShortcutEvent::ToggleHelpModal => state.help_modal_open = !state.help_modal_open,
         ShortcutEvent::Escape => {
-            if timeline.is_dragging() || state.is_dragging_edit() {
+            if timeline.is_dragging() {
+                timeline.cancel_drag(state);
+            } else if state.is_text_drag_edit() {
+                // Never discard typed text/subtitle edits on Escape; commit them cleanly.
+                state.flush_pending_edits();
+            } else if state.is_dragging_edit() {
                 timeline.cancel_drag(state);
             } else if state.magic_show_active {
                 actions.skip_magic_show = true;
@@ -331,7 +345,9 @@ pub fn handle_shortcuts(
     actions: &mut UiActions,
 ) {
     let wants_keyboard_input = ctx.wants_keyboard_input();
-    let has_active_drag = timeline.is_dragging() || state.is_dragging_edit() || state.magic_show_active;
+    let has_active_drag = timeline.is_dragging()
+        || (state.is_dragging_edit() && !state.is_text_drag_edit())
+        || state.magic_show_active;
 
     let pressed_keys: Vec<(Key, ShortcutModifiers, bool)> = ctx.input(|i| {
         i.events

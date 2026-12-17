@@ -371,35 +371,36 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                             });
                         });
 
-                        // Inline text editor (commits atomically on Enter / blur)
-                        let is_editing = state.subtitle_editing_clip.as_ref() == Some(clip_id);
-                        let mut local_buf = if is_editing {
-                            state.subtitle_editing_buf.clone()
-                        } else {
-                            text.clone()
-                        };
+                        // Inline text editor: updates live preview immediately via coalesced drag
+                        // preview and commits atomically on blur / Enter / focus handoff / Save.
+                        let owner = format!("subtitle_panel_text:{}", clip_id.as_str());
+                        let mut local_buf = text.clone();
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut local_buf)
                                 .id_salt(("sub_edit", clip_id.as_str()))
                                 .desired_width(ui.available_width()),
                         );
                         if resp.gained_focus() {
-                            state.subtitle_editing_clip = Some(clip_id.clone());
-                            state.subtitle_editing_buf = text.clone();
                             state.select_clip(clip_id, false, false);
+                            state.begin_drag_edit_for(&owner);
                         }
-                        if resp.has_focus() {
-                            state.subtitle_editing_buf = local_buf.clone();
+                        if resp.changed() {
+                            if resp.lost_focus() && state.drag_owner() != Some(owner.as_str()) {
+                                // Focus moved to an earlier widget in the same frame while this
+                                // row also delivered a final edit / IME commit on blur.
+                                state.update_subtitle_text(clip_id, local_buf.clone());
+                            } else {
+                                let cid = clip_id.clone();
+                                let next_text = local_buf.clone();
+                                state.update_drag_edit_for(&owner, |p| {
+                                    if let Some(c) = p.clip_mut(&cid) {
+                                        c.text.text = next_text;
+                                    }
+                                });
+                            }
                         }
-                        let enter_pressed =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (resp.lost_focus() || enter_pressed)
-                            && state.subtitle_editing_clip.as_ref() == Some(clip_id)
-                        {
-                            let committed = state.subtitle_editing_buf.clone();
-                            state.update_subtitle_text(clip_id, committed);
-                            state.subtitle_editing_clip = None;
-                            state.subtitle_editing_buf.clear();
+                        if resp.lost_focus() {
+                            state.finish_drag_edit_for(&owner, "Edit Subtitle Text");
                         }
 
                         // Surgical timing controls (expanded for selected or active row)

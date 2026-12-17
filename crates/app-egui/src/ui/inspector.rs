@@ -3085,26 +3085,32 @@ fn render_text_section(
             .size(11.5)
             .color(theme::TEXT_MUTED),
     );
+    let owner = format!("inspector_text_content:{}", clip_id.as_str());
     let mut text_buf = text_style.text.clone();
     let text_resp = ui.add(
         egui::TextEdit::multiline(&mut text_buf)
+            .id_salt(("inspector_text_content", clip_id.as_str()))
             .desired_rows(3)
             .desired_width(f32::INFINITY),
     );
     if text_resp.gained_focus() {
-        state.begin_drag_edit_for("inspector_text_content");
+        state.begin_drag_edit_for(&owner);
     }
     if text_resp.changed() {
-        let cid = clip_id.clone();
-        let next_text = text_buf.clone();
-        state.update_drag_edit_for("inspector_text_content", |p| {
-            if let Some(c) = p.clip_mut(&cid) {
-                c.text.text = next_text;
-            }
-        });
+        if text_resp.lost_focus() && state.drag_owner() != Some(owner.as_str()) {
+            state.update_subtitle_text(clip_id, text_buf.clone());
+        } else {
+            let cid = clip_id.clone();
+            let next_text = text_buf.clone();
+            state.update_drag_edit_for(&owner, |p| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    c.text.text = next_text;
+                }
+            });
+        }
     }
     if text_resp.lost_focus() {
-        state.finish_drag_edit_for("inspector_text_content", "Edit Text");
+        state.finish_drag_edit_for(&owner, "Edit Text");
     }
 
     ui.add_space(4.0);

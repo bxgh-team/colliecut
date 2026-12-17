@@ -212,7 +212,7 @@ pub fn show(
             state.finish_drag_edit_for("top_bar_project_name", "Rename Project");
         }
 
-        let is_dirty = state.history.is_dirty();
+        let is_dirty = state.has_unsaved_changes();
         let dot_color = if is_dirty {
             theme::ACCENT
         } else {

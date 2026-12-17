@@ -562,9 +562,7 @@ impl CollieCutApp {
         self.pause_playback();
         self.magic_completion_toast = None;
         self.state.magic_completion_toast_visible = false;
-        if self.state.is_dragging_edit() {
-            self.state.finish_drag_edit("Edit");
-        }
+        self.state.flush_pending_edits();
 
         if self.state.magic_mode == MagicMode::AiAgent
             && let Err(err) = validate_magic_config(&self.state.magic_config)
@@ -959,6 +957,9 @@ impl CollieCutApp {
         if self.state.playing {
             return;
         }
+        if self.state.is_text_drag_edit() || self.state.subtitle_editing_clip.is_some() {
+            self.state.flush_pending_edits();
+        }
         let dur = self.state.active_project().duration_us();
         if dur > 0 {
             if self.state.playhead_us >= dur {
@@ -995,8 +996,11 @@ impl CollieCutApp {
             return;
         }
         self.pause_playback();
-        if self.state.is_dragging_edit() {
-            self.state.finish_drag_edit("Edit");
+        self.state.flush_pending_edits();
+        if self.state.flush_dirty_template_draft() {
+            self.renderer.invalidate_preview();
+            self.mark_thumbs_pending();
+            self.mark_preview_pending();
         }
         let project = self.state.active_project().clone();
         if project.duration_us() <= 0 {
@@ -1069,12 +1073,22 @@ impl CollieCutApp {
                 // User canceled Open dialog: preserve current project and edits completely untouched.
             }
             PendingDialogResult::SaveProject(Some(path)) => {
+                let had_dirty_tpl = self
+                    .state
+                    .template_editor_draft
+                    .as_ref()
+                    .is_some_and(|d| d.dirty);
                 if let Err(err) = self.state.save_project_as(&path) {
                     self.state.status_message = Some(format!(
                         "{}: {err}",
                         tr(self.state.lang, TextKey::StatusProjectSaveFailed)
                     ));
                 } else {
+                    if had_dirty_tpl {
+                        self.renderer.invalidate_preview();
+                        self.mark_thumbs_pending();
+                        self.mark_preview_pending();
+                    }
                     self.last_watched_path = Some(path.clone());
                     self.last_watched_mtime = std::fs::metadata(&path)
                         .ok()
@@ -1137,6 +1151,7 @@ impl CollieCutApp {
             }
             PendingDialogResult::ImportTimelineSrt(None) => {}
             PendingDialogResult::ExportTimelineSrt(Some(out_path)) => {
+                self.state.flush_pending_edits();
                 let content = self.state.export_text_clips_as_srt();
                 match std::fs::write(&out_path, content) {
                     Ok(()) => {
@@ -1314,7 +1329,7 @@ impl CollieCutApp {
         }
 
         if actions.new_project {
-            let has_unsaved_or_content = self.state.history.is_dirty()
+            let has_unsaved_or_content = self.state.has_unsaved_changes()
                 || !self.state.active_project().clips.is_empty()
                 || !self.state.active_project().assets.is_empty();
             if has_unsaved_or_content {
@@ -1325,16 +1340,12 @@ impl CollieCutApp {
         }
 
         if let Some(recent_path) = actions.open_recent_project.clone() {
-            if self.state.is_dragging_edit() {
-                self.state.finish_drag_edit("Edit");
-            }
+            self.state.flush_pending_edits();
             self.open_project_in_gui(&recent_path);
         }
 
         if actions.open_project_dialog && self.pending_dialog.is_none() {
-            if self.state.is_dragging_edit() {
-                self.state.finish_drag_edit("Edit");
-            }
+            self.state.flush_pending_edits();
             let initial_dir = file_dialog::default_projects_dir(self.state.project_path.as_deref());
             self.pending_dialog = PendingFileDialog::spawn(move || {
                 PendingDialogResult::OpenProject(file_dialog::pick_open_project_in(
@@ -1344,11 +1355,19 @@ impl CollieCutApp {
         }
 
         if actions.save_project {
-            if self.state.is_dragging_edit() {
-                self.state.finish_drag_edit("Edit");
-            }
+            self.state.flush_pending_edits();
+            let had_dirty_tpl = self
+                .state
+                .template_editor_draft
+                .as_ref()
+                .is_some_and(|d| d.dirty);
             match self.state.save_project() {
                 Ok(true) => {
+                    if had_dirty_tpl {
+                        self.renderer.invalidate_preview();
+                        self.mark_thumbs_pending();
+                        self.mark_preview_pending();
+                    }
                     if let Some(ref p) = self.state.project_path {
                         self.last_watched_path = Some(p.clone());
                         self.last_watched_mtime = std::fs::metadata(p)
@@ -1376,9 +1395,7 @@ impl CollieCutApp {
         }
 
         if actions.save_project_as && self.pending_dialog.is_none() {
-            if self.state.is_dragging_edit() {
-                self.state.finish_drag_edit("Edit");
-            }
+            self.state.flush_pending_edits();
             let default_name = self.state.active_project().name.clone();
             self.pending_dialog = PendingFileDialog::spawn(move || {
                 PendingDialogResult::SaveProject(file_dialog::pick_save_project(&default_name))
@@ -2914,6 +2931,7 @@ impl eframe::App for CollieCutApp {
                         )
                         .clicked()
                     {
+                        self.state.flush_pending_edits();
                         self.state.left_panel_tab = LeftPanelTab::Media;
                     }
 
@@ -2939,6 +2957,7 @@ impl eframe::App for CollieCutApp {
                         )
                         .clicked()
                     {
+                        self.state.flush_pending_edits();
                         self.state.left_panel_tab = LeftPanelTab::Effects;
                     }
 

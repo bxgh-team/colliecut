@@ -1171,6 +1171,8 @@ impl EditorState {
     /// reloading asset extras, clamping playhead, and bumping the live revision.
     pub fn sync_from_external_history(&mut self, next_history: ProjectHistory) {
         self.cancel_drag_edit();
+        self.subtitle_editing_clip = None;
+        self.subtitle_editing_buf.clear();
         self.history = next_history;
         let assets = self.history.current().assets.clone();
         for asset in &assets {
@@ -1191,6 +1193,78 @@ impl EditorState {
 
     pub fn is_dragging_edit(&self) -> bool {
         self.drag_preview.is_some()
+    }
+
+    /// Returns `true` when the active coalesced edit belongs to a text input (Subtitle Panel,
+    /// Inspector Text Content, or Top Bar project name) rather than a pointer/timeline drag.
+    pub fn is_text_drag_edit(&self) -> bool {
+        self.drag_owner.as_deref().is_some_and(|owner| {
+            owner == "inspector_text_content"
+                || owner.starts_with("inspector_text_content:")
+                || owner.starts_with("subtitle_panel_text:")
+                || owner == "top_bar_project_name"
+        })
+    }
+
+    /// Returns `true` when either committed history is dirty or an in-progress live edit /
+    /// SVG template draft differs from the last saved snapshot.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.history.is_dirty()
+            || self
+                .drag_preview
+                .as_ref()
+                .is_some_and(|p| p != self.history.current().as_ref())
+            || self.subtitle_editing_clip.is_some()
+            || self
+                .template_editor_draft
+                .as_ref()
+                .is_some_and(|d| d.dirty)
+    }
+
+    /// Commits any pending inline subtitle buffer or active coalesced drag preview to history.
+    pub fn flush_pending_edits(&mut self) -> bool {
+        let mut flushed = false;
+        if let Some(cid) = self.subtitle_editing_clip.take() {
+            let committed = std::mem::take(&mut self.subtitle_editing_buf);
+            if self.update_subtitle_text(&cid, committed) {
+                flushed = true;
+            }
+        }
+        if self.is_dragging_edit() {
+            let label = match self.drag_owner.as_deref() {
+                Some(o) if o.starts_with("subtitle_panel_text:") => "Edit Subtitle Text",
+                Some(o)
+                    if o == "inspector_text_content"
+                        || o.starts_with("inspector_text_content:") =>
+                {
+                    "Edit Text"
+                }
+                Some("top_bar_project_name") => "Rename Project",
+                _ => "Edit",
+            };
+            if self.finish_drag_edit(label) {
+                flushed = true;
+            }
+        }
+        flushed
+    }
+
+    /// Applies any dirty parametric SVG template draft in place so saving or exporting never
+    /// drops uncommitted title/subtitle/prologue edits.
+    pub fn flush_dirty_template_draft(&mut self) -> bool {
+        let Some((clip_id, preset, params_patch)) = self
+            .template_editor_draft
+            .as_ref()
+            .filter(|d| d.dirty)
+            .map(|d| {
+                let (preset, params_patch) = d.build_params_patch();
+                (d.clip_id.clone(), preset, params_patch)
+            })
+        else {
+            return false;
+        };
+        self.apply_clip_template_update(&clip_id, preset, &params_patch)
+            .is_ok()
     }
 
     pub fn drag_owner(&self) -> Option<&str> {
@@ -1333,6 +1407,8 @@ impl EditorState {
 
     pub fn new_project(&mut self) {
         self.cancel_drag_edit();
+        self.subtitle_editing_clip = None;
+        self.subtitle_editing_buf.clear();
         self.history = ProjectHistory::new(Project::default());
         self.project_path = None;
         self.selected_clips.clear();
@@ -1356,6 +1432,8 @@ impl EditorState {
     pub fn open_project(&mut self, path: &Path) -> Result<(), ProjectIoError> {
         let loaded = project_model::load_project(path)?;
         self.cancel_drag_edit();
+        self.subtitle_editing_clip = None;
+        self.subtitle_editing_buf.clear();
         self.history = ProjectHistory::new(loaded.project);
         self.project_path = Some(path.to_path_buf());
         self.selected_clips.clear();
@@ -1409,6 +1487,8 @@ impl EditorState {
         compile_storyboard_into_project(&mut project, &spec, base_dir, Some(&tts_cache))?;
 
         self.cancel_drag_edit();
+        self.subtitle_editing_clip = None;
+        self.subtitle_editing_buf.clear();
         self.history = ProjectHistory::new(project);
         self.project_path = None;
         self.selected_clips.clear();
@@ -1454,6 +1534,7 @@ impl EditorState {
 
     /// Saves to `self.project_path` if already set; returns `Ok(false)` when a Save As path is needed.
     pub fn save_project(&mut self) -> Result<bool, ProjectIoError> {
+        self.flush_pending_edits();
         let Some(path) = self.project_path.clone() else {
             return Ok(false);
         };
@@ -1462,6 +1543,21 @@ impl EditorState {
     }
 
     pub fn save_project_as(&mut self, path: &Path) -> Result<(), ProjectIoError> {
+        self.flush_pending_edits();
+        if self
+            .template_editor_draft
+            .as_ref()
+            .is_some_and(|d| d.dirty)
+        {
+            let prev_path = self.project_path.clone();
+            if self.project_path.is_none() {
+                self.project_path = Some(path.to_path_buf());
+            }
+            let _ = self.flush_dirty_template_draft();
+            if prev_path.is_none() {
+                self.project_path = prev_path;
+            }
+        }
         project_model::save_project(self.history.current(), path)?;
         self.history.mark_saved();
         self.project_path = Some(path.to_path_buf());
@@ -2193,9 +2289,7 @@ impl EditorState {
         label: impl Into<String>,
         f: impl FnOnce(&mut Project) -> R,
     ) -> R {
-        if self.is_dragging_edit() {
-            self.finish_drag_edit("Edit");
-        }
+        self.flush_pending_edits();
         let mut next = (**self.history.current()).clone();
         let result = f(&mut next);
         if &next != self.history.current().as_ref() {
@@ -2311,7 +2405,11 @@ impl EditorState {
     }
 
     pub fn undo(&mut self) -> bool {
-        self.cancel_drag_edit();
+        if self.is_text_drag_edit() || self.subtitle_editing_clip.is_some() {
+            self.flush_pending_edits();
+        } else {
+            self.cancel_drag_edit();
+        }
         if self.history.undo().is_some() {
             self.prune_selection();
             self.bump_live_revision();
@@ -2337,6 +2435,17 @@ impl EditorState {
     }
 
     pub fn select_clip(&mut self, id: &ClipId, additive: bool, include_linked: bool) {
+        // Commit any pending text edit belonging to a different clip before switching selection
+        // so Inspector/Subtitle Panel unmount or focus handoff never orphans typed text.
+        let editing_other_text = self.subtitle_editing_clip.as_ref().is_some_and(|c| c != id)
+            || (self.is_text_drag_edit()
+                && !self.drag_owner.as_deref().is_some_and(|o| {
+                    o.strip_prefix("inspector_text_content:") == Some(id.as_str())
+                        || o.strip_prefix("subtitle_panel_text:") == Some(id.as_str())
+                }));
+        if editing_other_text {
+            self.flush_pending_edits();
+        }
         if self.active_project().clip(id).is_none() {
             return;
         }
@@ -2364,6 +2473,9 @@ impl EditorState {
     }
 
     pub fn clear_selection(&mut self) {
+        if self.is_text_drag_edit() || self.subtitle_editing_clip.is_some() {
+            self.flush_pending_edits();
+        }
         self.selected_clips.clear();
         self.show_inspector = false;
         self.template_editor_draft = None;

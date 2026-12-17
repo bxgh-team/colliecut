@@ -260,7 +260,6 @@ fn shortcuts_are_strictly_gated_by_wants_keyboard_input_except_escape_canceling_
         (Key::Backspace, none),
         (Key::Delete, shift),
         (Key::Z, cmd),
-        (Key::S, cmd),
         (Key::E, cmd),
         (Key::Escape, none),
     ] {
@@ -271,7 +270,17 @@ fn shortcuts_are_strictly_gated_by_wants_keyboard_input_except_escape_canceling_
         );
     }
 
-    // Exception: Escape cancels an active timeline drag even if wants_keyboard_input is true.
+    // Exception 1: Cmd/Ctrl+S and Cmd/Ctrl+Shift+S always save even while typing in a text box.
+    assert_eq!(
+        resolve_shortcut_key(Key::S, cmd, true, false),
+        Some(ShortcutEvent::SaveProject)
+    );
+    assert_eq!(
+        resolve_shortcut_key(Key::S, cmd_shift, true, false),
+        Some(ShortcutEvent::SaveProjectAs)
+    );
+
+    // Exception 2: Escape cancels an active timeline drag even if wants_keyboard_input is true.
     assert_eq!(
         resolve_shortcut_key(Key::Escape, none, true, true),
         Some(ShortcutEvent::Escape)
