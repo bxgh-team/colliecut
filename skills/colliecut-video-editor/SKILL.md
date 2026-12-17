@@ -1,6 +1,6 @@
 ---
 name: colliecut-video-editor
-description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, searching/remembering footage in the Global Asset Library, or producing promo/story/social videos using CollieCut (declarative storyboard.json, native SVG brand_frame/story_card templates, CLI surgical patch & smart-render, or 73 MCP tools), from raw footage and creative brief to verified final render.
+description: Use when editing, assembling, cutting, color grading, adding voiceover/captions, removing watermarks, searching/remembering footage in the Global Asset Library, or producing promo/story/social videos using CollieCut (declarative storyboard.json, native SVG brand_frame/story_card templates, CLI surgical patch & smart-render, or 74 MCP tools), from raw footage and creative brief to verified final render.
 ---
 
 # CollieCut AI-Native Video Editing Workflow
@@ -16,7 +16,7 @@ Think and work like a senior commercial film editor wielding a programmable Rust
 
 - Turning raw clips, photos, or screen recordings into a promo, documentary, tutorial, vlog, or social reel in CollieCut.
 - Re-cutting, dubbing (TTS voiceover), removing watermarks (GPU Delogo), or reframing (16:9 / 9:16 / 1:1 / 4:5) an existing `.ccut.json` project.
-- Driving CollieCut headlessly via CLI (`colliecut --build`, `--smart-render`, `--inspect-at`, `--patch`, `--preview-range`, `--gui-mode review|live`, `--contact-sheet`, `library`, `templates`, `render-template`, `--doctor`) or live via its 73 MCP tools (`colliecut --mcp`).
+- Driving CollieCut headlessly via CLI (`colliecut --build`, `--smart-render`, `--inspect-at`, `--patch`, `--preview-range`, `--gui-mode review|live`, `--contact-sheet`, `library`, `templates`, `render-template`, `--doctor`) or live via its 74 MCP tools (`colliecut --mcp`).
 
 For specialized formats, also check sibling skills:
 - `colliecut-product-promo` — SaaS/app launch trailers & feature showcases.

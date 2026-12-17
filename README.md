@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>AI-Agent-Native Programmable Video Editing Engine — <em>Remotion for Real Footage &amp; Multi-Track NLE</em></strong><br>
-  Declarative <code>storyboard.json</code> Compiler · 73 MCP Tools · 10× Smart Segment Render · Timeline Voiceover &amp; Voice EQ · Hardware WGSL Compositor · 60fps Live Review GUI
+  Declarative <code>storyboard.json</code> Compiler · 74 MCP Tools · 10× Smart Segment Render · Timeline Voiceover &amp; Voice EQ · Hardware WGSL Compositor · 60fps Live Review GUI
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/AI_AGENT_GUIDE.md">AI Agent MCP Guide (73 Tools)</a> · <a href="examples/declarative_promo.storyboard.json">Storyboard Example</a> · <a href="LICENSE">MIT License</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ Notice</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/AI_AGENT_GUIDE.md">AI Agent MCP Guide (74 Tools)</a> · <a href="examples/declarative_promo.storyboard.json">Storyboard Example</a> · <a href="LICENSE">MIT License</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ Notice</a>
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ Code-first motion frameworks (like Remotion) excel at programmatic SVG/React gra
 - **Parametric SVG Brand Frame Templates & Global Asset Library**: Ship consistent series aesthetics with built-in parametric SVG templates (`cinema_frame` 9:16, `cinema_frame_horizontal` 16:9 dark/cream/minimal, `story_card`, plus custom project templates via `colliecut templates` / `render-template`). Index reusable footage across projects with the SQLite-backed **Global Asset Library** (`colliecut library`), path-independent `fast_content_hash` memory, `library://` URIs, and automatic Delogo inheritance.
 - **Multi-Platform Draft Publisher & Automatic Update Checker**: Derive matched `9:16` / `3:4` / `16:9` covers, lint platform compliance redlines into [`publish.schema.json`](schemas/publish.schema.json) (`colliecut publish-kit`), and dispatch drafts directly to Douyin / Xiaohongshu / WeChat Channels / Bilibili via `colliecut publish` or the GUI **Publish Drafts** button — plus a non-blocking GitHub Release **Auto-Update Checker** (`↑ vX.Y.Z` top-bar pill & Settings panel).
 - **60fps Live Companion Review GUI (`--gui-mode review|live`, `--watch`)**: Keep `colliecut --project edit.ccut.json --watch` open (or auto-launch via `--gui-mode review`). Whenever an AI agent compiles or patches a clip, the monitor **automatically seeks to the edited frame**. Review inside a decluttered tabbed Inspector (`Basic / Crop`, `Color`, `Audio`, `FX`), live stereo VU meter, and export timestamped **Review Pins** (with auto-saved JPEG frame snapshots in `review_pins/`) straight back to your AI Agent.
-- **73 Atomic MCP Tools + 5-Skill Scenario Matrix + Open Plugin Ecosystem**: Connect Claude Code / Cursor / Codex / Antigravity in one command (`--install-mcp`, `--install-skills`) with **20 built-in & bundled plugins** spanning local SOTA open-source TTS (**Qwen3-TTS 1.7B MLX**, **Kokoro-82M MLX**, **Chatterbox Turbo**, **CosyVoice**, **IndexTTS2**, **Fish Speech**), **Edge Neural**, **Aliyun Bailian**, **4-region WGSL GPU / LaMa Delogo**, **Demucs Vocal Separation**, **Mixkit / Pexels** stock search, **Motion Render**, and **Chrome Draft Publisher**.
+- **74 Atomic MCP Tools + 5-Skill Scenario Matrix + Open Plugin Ecosystem**: Connect Claude Code / Cursor / Codex / Antigravity in one command (`--install-mcp`, `--install-skills`) with **20 built-in & bundled plugins** spanning local SOTA open-source TTS (**Qwen3-TTS 1.7B MLX**, **Kokoro-82M MLX**, **Chatterbox Turbo**, **CosyVoice**, **IndexTTS2**, **Fish Speech**), **Edge Neural**, **Aliyun Bailian**, **4-region WGSL GPU / LaMa Delogo**, **Demucs Vocal Separation**, **Mixkit / Pexels** stock search, **Motion Render**, and **Chrome Draft Publisher**.
 - **Zero-Proxy 4K Hardware Pipeline & Strict MIT + LGPL-2.1+**: VideoToolbox / MediaFoundation / NVENC / VAAPI hardware decode & encode, dynamic LGPL FFmpeg 8.x (zero GPL `libx264`/`libx265`), and FCPXML v1.10 / CMX 3600 EDL / SRT / ASS interchange.
 
 ---
@@ -57,7 +57,7 @@ colliecut doctor
 # 2. Install all 5 bundled AI editor skills into ~/.agents/skills/ (and ~/.claude/skills/)
 colliecut --install-skills
 
-# 3. Register CollieCut's 73-tool MCP server in Claude Code / Cursor / Codex / Antigravity
+# 3. Register CollieCut's 74-tool MCP server in Claude Code / Cursor / Codex / Antigravity
 colliecut --install-mcp all
 
 # (Optional) One-click local SOTA TTS or Chrome Draft Publisher plugin setup

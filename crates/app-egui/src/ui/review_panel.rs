@@ -398,16 +398,25 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
             )
             .clicked()
         {
-            let proj_dir = state.project_path.as_deref().and_then(|p| p.parent());
+            let proj_dir = state.project_dir().map(std::path::Path::to_path_buf);
             let md = EditorState::export_review_pins_markdown_with_snapshots(
                 state.active_project(),
-                proj_dir,
+                proj_dir.as_deref(),
             );
             ui.ctx().copy_text(md);
-            state.set_status(if lang == Lang::ZhCn {
-                format!("已复制 {total_count} 条审片批注（含截图路径与镜头文件名），可直接粘贴给 AI 返工")
-            } else {
-                format!("Copied {total_count} review pins (with frame snapshots) for AI Agent")
+            state.set_status(match (lang, proj_dir.is_some()) {
+                (Lang::ZhCn, true) => {
+                    format!("已复制 {total_count} 条审片批注（含截图路径与镜头文件名），可直接粘贴给 AI 返工")
+                }
+                (Lang::ZhCn, false) => {
+                    format!("已复制 {total_count} 条审片批注（未保存工程，未生成帧截图），可直接粘贴给 AI 返工")
+                }
+                (Lang::En, true) => {
+                    format!("Copied {total_count} review pins (with frame snapshots) for AI Agent")
+                }
+                (Lang::En, false) => {
+                    format!("Copied {total_count} review pins (save project to include frame snapshots) for AI Agent")
+                }
             });
         }
 
@@ -480,13 +489,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
     // Snapshot active-clip context strings for each visible pin before mutating state
     let clip_contexts: Vec<String> = {
         let proj = state.active_project();
+        let dur_us = proj.duration_us().max(0);
         filtered
             .iter()
             .map(|m| {
                 let descs: Vec<String> = proj
                     .clips
                     .iter()
-                    .filter(|c| m.time_us >= c.start_us && m.time_us < c.end_us())
+                    .filter(|c| {
+                        let end_us = c.end_us();
+                        m.time_us >= c.start_us
+                            && (m.time_us < end_us
+                                || (m.time_us == dur_us && end_us == dur_us && c.duration_us > 0))
+                    })
                     .take(2)
                     .map(|c| {
                         let trk = proj
@@ -607,6 +622,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                                 {
                                     state.review_editing_pin_id = Some(m.id.clone());
                                     state.review_editing_buf = m.name.clone();
+                                    state.review_editing_focus = true;
+                                    ui.ctx().request_repaint();
                                 }
 
                                 // Resolve / Reopen toggle button
@@ -645,6 +662,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                         // Body: inline editor or clickable note label
                         let is_editing = state.review_editing_pin_id.as_ref() == Some(&m.id);
                         if is_editing {
+                            let any_modal_open = state.help_modal_open
+                                || state.export_modal_open
+                                || state.settings_modal_open
+                                || state.tts_modal_open
+                                || state.plugins_modal_open
+                                || state.update_modal_open
+                                || state.magic_show_active;
                             let mut save_edit = false;
                             let mut cancel_edit = false;
                             let edit_resp = ui.add(
@@ -652,13 +676,28 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                                     .id(egui::Id::new(("review_pin_edit", m.id.as_str())))
                                     .desired_width((ui.available_width() - 8.0).max(60.0)),
                             );
-                            if edit_resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if state.review_editing_focus {
+                                if !any_modal_open {
+                                    edit_resp.request_focus();
+                                    ui.ctx().request_repaint();
+                                }
+                                state.review_editing_focus = false;
+                            }
+                            let has_or_lost = edit_resp.has_focus() || edit_resp.lost_focus();
+                            if !any_modal_open
+                                && has_or_lost
+                                && ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                                })
+                            {
+                                cancel_edit = true;
+                            } else if !any_modal_open
+                                && has_or_lost
+                                && ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                })
                             {
                                 save_edit = true;
-                            }
-                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                cancel_edit = true;
                             }
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
@@ -698,9 +737,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                                 state.update_review_pin_note(&m.id, &updated);
                                 state.review_editing_pin_id = None;
                                 state.review_editing_buf.clear();
+                                state.review_editing_focus = false;
                             } else if cancel_edit {
                                 state.review_editing_pin_id = None;
                                 state.review_editing_buf.clear();
+                                state.review_editing_focus = false;
                             }
                         } else {
                             let mut note_rt = RichText::new(m.name.trim()).size(11.5).color(
@@ -721,6 +762,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                             if note_resp.double_clicked() {
                                 state.review_editing_pin_id = Some(m.id.clone());
                                 state.review_editing_buf = m.name.clone();
+                                state.review_editing_focus = true;
+                                ui.ctx().request_repaint();
                             } else if note_resp.clicked() {
                                 state.playhead_us = m.time_us;
                                 actions.seek_to_us = Some(m.time_us);
@@ -916,5 +959,142 @@ mod tests {
                 panel_rect.max.x + 1.0
             );
         }
+    }
+
+    #[test]
+    fn review_panel_inline_edit_consumes_escape_and_respects_modals() {
+        use crate::shortcuts::handle_shortcuts;
+        use crate::state::EditTool;
+        use crate::ui::timeline::TimelineInteraction;
+
+        let mut proj = Project::new("Inline Edit Escape Guard");
+        proj.fps = FrameRate { num: 30, den: 1 };
+        let v1 = proj.video_tracks[0].id.clone();
+        let clip = project_model::Clip::new(v1, ClipKind::Solid, None, 0, 2_000_000);
+        let clip_id = clip.id.clone();
+        proj.clips.push(clip);
+        proj.add_marker(500_000, "Original note", MarkerTint::Red);
+        let pin_id = proj.markers[0].id.clone();
+
+        let mut state = EditorState::new();
+        state.history = ProjectHistory::new(proj);
+        state.left_panel_tab = LeftPanelTab::Review;
+        state.selected_clips.insert(clip_id.clone());
+        state.tool = EditTool::Blade;
+        state.review_editing_pin_id = Some(pin_id.clone());
+        state.review_editing_buf = "Edited draft".to_string();
+        state.review_editing_focus = true;
+
+        let ctx = egui::Context::default();
+        let mut timeline = TimelineInteraction::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 640.0));
+
+        // Frame 1: mount inline editor -> consumes review_editing_focus and focuses TextEdit.
+        let mut actions = UiActions::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(ui, &mut state, &mut actions);
+                });
+            },
+        );
+        assert!(
+            !state.review_editing_focus,
+            "one-shot review_editing_focus must be cleared after requesting focus"
+        );
+        assert!(
+            ctx.wants_keyboard_input(),
+            "inline pin TextEdit should hold keyboard focus after mount"
+        );
+
+        // Frame 2: with a modal open, Escape must NOT cancel inline pin editing behind the modal;
+        // instead handle_shortcuts receives Escape and closes the modal.
+        state.help_modal_open = true;
+        let esc_event = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut actions2 = UiActions::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![esc_event.clone()],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(ui, &mut state, &mut actions2);
+                });
+                handle_shortcuts(ctx, &mut state, &mut timeline, &mut actions2);
+            },
+        );
+        assert_eq!(
+            state.review_editing_pin_id.as_ref(),
+            Some(&pin_id),
+            "Escape while a modal is open must not cancel inline pin editing behind it"
+        );
+        assert!(
+            !state.help_modal_open,
+            "Escape must still reach global shortcuts to close the open modal"
+        );
+
+        // Frame 3: re-focus inline TextEdit with no modal open.
+        state.review_editing_focus = true;
+        let mut actions3 = UiActions::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(ui, &mut state, &mut actions3);
+                });
+            },
+        );
+        assert!(ctx.wants_keyboard_input());
+
+        // Frame 4: press Escape while inline-editing -> cancels inline edit AND consumes Escape
+        // so handle_shortcuts does NOT fire ShortcutEvent::Escape (selection & Blade tool preserved).
+        let mut actions4 = UiActions::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![esc_event],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(ui, &mut state, &mut actions4);
+                });
+                handle_shortcuts(ctx, &mut state, &mut timeline, &mut actions4);
+            },
+        );
+        assert!(
+            state.review_editing_pin_id.is_none(),
+            "Escape while focused in inline pin editor must cancel editing"
+        );
+        assert!(state.review_editing_buf.is_empty());
+        assert_eq!(
+            state.active_project().markers[0].name,
+            "Original note",
+            "cancelling inline edit must not modify the pin note"
+        );
+        assert!(
+            state.selected_clips.contains(&clip_id),
+            "consumed Escape must not leak into ShortcutEvent::Escape and clear clip selection"
+        );
+        assert_eq!(
+            state.tool,
+            EditTool::Blade,
+            "consumed Escape must not leak into ShortcutEvent::Escape and reset active tool"
+        );
     }
 }

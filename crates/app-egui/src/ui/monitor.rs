@@ -939,16 +939,25 @@ fn render_transport_bar(
             .on_hover_text(tr(lang, TextKey::ReviewPinCopyBtn))
             .clicked()
     {
-        let proj_dir = state.project_path.as_deref().and_then(|p| p.parent());
+        let proj_dir = state.project_dir().map(std::path::Path::to_path_buf);
         let md = EditorState::export_review_pins_markdown_with_snapshots(
             state.active_project(),
-            proj_dir,
+            proj_dir.as_deref(),
         );
         right_ui.ctx().copy_text(md);
-        state.set_status(if lang == Lang::ZhCn {
-            format!("已复制 {pin_count} 条审片批注（含截图路径与镜头文件名），可直接粘贴给 AI 返工")
-        } else {
-            format!("Copied {pin_count} review pins (with frame snapshots) for AI Agent")
+        state.set_status(match (lang, proj_dir.is_some()) {
+            (Lang::ZhCn, true) => {
+                format!("已复制 {pin_count} 条审片批注（含截图路径与镜头文件名），可直接粘贴给 AI 返工")
+            }
+            (Lang::ZhCn, false) => {
+                format!("已复制 {pin_count} 条审片批注（未保存工程，未生成帧截图），可直接粘贴给 AI 返工")
+            }
+            (Lang::En, true) => {
+                format!("Copied {pin_count} review pins (with frame snapshots) for AI Agent")
+            }
+            (Lang::En, false) => {
+                format!("Copied {pin_count} review pins (save project to include frame snapshots) for AI Agent")
+            }
         });
     }
 

@@ -668,20 +668,157 @@ pub fn apply_clip_patch_with_context(
     project_dir: Option<&Path>,
 ) -> Result<ClipPatchResult, String> {
     let cid = resolve_target_clip_id(project, patch)?;
-    let has_template_patch = patch.template_preset.is_some() || patch.template_params.is_some();
-    if has_template_patch {
-        let is_tpl = project
+    let (target_track_id, orig_duration_us, is_template_clip) = {
+        let clip = project
             .clip(&cid)
-            .is_some_and(|c| c.svg_template.is_some());
-        if !is_tpl {
-            return Err(format!(
-                "clip '{}' is not a parametric SVG template clip (missing svg_template binding)",
-                cid.as_str()
-            ));
-        }
+            .ok_or_else(|| format!("clip '{}' not found in project", cid.as_str()))?;
+        (
+            clip.track_id.clone(),
+            clip.duration_us,
+            clip.svg_template.is_some(),
+        )
+    };
+    if project.is_track_locked(&target_track_id) {
+        let label = track_label_for_id(project, &target_track_id)
+            .map(|(l, _, _)| l)
+            .unwrap_or_else(|| target_track_id.as_str().to_string());
+        return Err(format!("track '{label}' is locked"));
     }
-    let mut updated = Vec::new();
+
+    let has_template_patch = patch.template_preset.is_some() || patch.template_params.is_some();
+    if has_template_patch && !is_template_clip {
+        return Err(format!(
+            "clip '{}' is not a parametric SVG template clip (missing svg_template binding)",
+            cid.as_str()
+        ));
+    }
+
+    // Pre-validate all enum/spec fields BEFORE mutating `&mut Project` so callers never observe
+    // partial mutations on `Err`.
     let base_audio_enhance = effective_audio_enhance_base(project, &cid);
+    let resolved_audio_enhance = match patch.audio_enhance {
+        Some(ref ae_spec) => Some(ae_spec.resolve(base_audio_enhance)?),
+        None => None,
+    };
+
+    let effective_duration_us = patch
+        .duration_s
+        .map(|dur| s_to_us(dur.max(0.05)))
+        .unwrap_or(orig_duration_us);
+    let parsed_zoom: Option<Option<ZoomMove>> = match patch.zoom {
+        Some(ref zraw) => {
+            let dur_s = (effective_duration_us as f64) / (MICROS_PER_SEC as f64);
+            let zm = match zraw.trim().to_ascii_lowercase().as_str() {
+                "none" | "off" | "" => None,
+                "in" | "zoom_in" => Some(ZoomMove {
+                    mode: ZoomMode::ZoomIn,
+                    p1: 0.0,
+                    p2: (dur_s * 0.25).min(dur_s),
+                    p3: dur_s,
+                    p4: dur_s,
+                    smooth: true,
+                }),
+                "out" | "zoom_out" => Some(ZoomMove {
+                    mode: ZoomMode::ZoomOut,
+                    p1: 0.0,
+                    p2: (dur_s * 0.25).min(dur_s),
+                    p3: dur_s,
+                    p4: dur_s,
+                    smooth: true,
+                }),
+                "in_out" | "in-out" => {
+                    ZoomMode::from_name("in_out").map(|mode| ZoomMove::starter(mode, dur_s))
+                }
+                other => {
+                    return Err(format!(
+                        "unknown zoom mode '{other}' (use in, out, in_out, or none)"
+                    ));
+                }
+            };
+            Some(zm)
+        }
+        None => None,
+    };
+
+    let parsed_fit_mode = match patch.fit_mode {
+        Some(ref fm) => Some(FitMode::from_str_loose(fm).ok_or_else(|| {
+            format!("unknown fit_mode '{fm}' (use fit, fill, or contain_blurred_bg)")
+        })?),
+        None => None,
+    };
+
+    let parsed_blend_mode = match patch.blend_mode {
+        Some(ref bm) => Some(BlendMode::from_str_loose(bm).ok_or_else(|| {
+            format!("unknown blend_mode '{bm}' (use normal, multiply, screen, or add)")
+        })?),
+        None => None,
+    };
+
+    let parsed_text_animation = match patch.text_animation {
+        Some(ref anim_raw) => Some(
+            project_model::TextAnimation::from_slug(anim_raw).ok_or_else(|| {
+                format!(
+                    "unknown text_animation '{anim_raw}' (use none, fade_up, pop_bounce, slide_left, blur_reveal, or zoom_in)"
+                )
+            })?,
+        ),
+        None => None,
+    };
+
+    let parsed_transition_in: Option<Option<Transition>> = match patch.transition_in {
+        Some(ref tr_in) => {
+            let dur_us = s_to_us(patch.transition_duration_s.unwrap_or(0.35).clamp(0.05, 3.0));
+            let tr_norm = tr_in.trim().to_ascii_lowercase();
+            let tr = if matches!(tr_norm.as_str(), "none" | "off" | "") {
+                None
+            } else if let Some(kind) = TransitionKind::from_slug(&tr_norm) {
+                Some(Transition {
+                    kind,
+                    duration_us: dur_us,
+                })
+            } else {
+                return Err(format!(
+                    "unknown transition_in '{tr_in}' (use dissolve, whip_pan, zoom_blur, flash_white, dip_to_black, slide_left, slide_up, glitch_cut, light_leak, circle_reveal, or none)"
+                ));
+            };
+            Some(tr)
+        }
+        None => None,
+    };
+
+    // Perform potentially-fallible SVG template regeneration before mutating scalar fields.
+    if has_template_patch {
+        let existing_asset_parent = project
+            .clip(&cid)
+            .and_then(|c| c.asset_id.as_ref())
+            .and_then(|aid| project.asset(aid))
+            .and_then(|a| Path::new(&a.path).parent().map(Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty());
+
+        let eff_cards_dir = cards_dir
+            .map(Path::to_path_buf)
+            .or_else(|| existing_asset_parent.clone())
+            .or_else(|| project_dir.map(|d| d.join("cards")))
+            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_svg_templates"));
+        let eff_project_dir = project_dir.map(Path::to_path_buf).or_else(|| {
+            existing_asset_parent.as_deref().and_then(|p| {
+                (p.file_name().and_then(|n| n.to_str()) == Some("cards"))
+                    .then(|| p.parent().map(Path::to_path_buf))
+                    .flatten()
+            })
+        });
+
+        apply_template_update_to_project(
+            project,
+            &cid,
+            patch.template_preset.clone(),
+            patch.template_params.as_ref(),
+            &eff_cards_dir,
+            eff_project_dir.as_deref(),
+        )?;
+    }
+
+    let mut updated = Vec::new();
 
     let (track_id, start_us, end_us, mirror_audio) = {
         let clip = project
@@ -712,11 +849,8 @@ pub fn apply_clip_patch_with_context(
             clip.gain_db = g.clamp(-60.0, 12.0);
             updated.push("gain_db".to_string());
         }
-        let mut resolved_audio_enhance = None;
-        if let Some(ref ae_spec) = patch.audio_enhance {
-            let resolved = ae_spec.resolve(base_audio_enhance)?;
+        if let Some(resolved) = resolved_audio_enhance {
             clip.audio_enhance = resolved;
-            resolved_audio_enhance = Some(resolved);
             updated.push("audio_enhance".to_string());
         }
         if let Some(fi) = patch.fade_in_s {
@@ -737,7 +871,7 @@ pub fn apply_clip_patch_with_context(
         if patch.scale.is_some()
             || patch.x.is_some()
             || patch.y.is_some()
-            || patch.zoom.is_some()
+            || parsed_zoom.is_some()
         {
             let mut tr = clip.transform.unwrap_or_default();
             if let Some(sc) = patch.scale {
@@ -752,34 +886,8 @@ pub fn apply_clip_patch_with_context(
                 tr.y = y.clamp(-2.0, 2.0);
                 updated.push("y".to_string());
             }
-            if let Some(ref zraw) = patch.zoom {
-                let dur_s = (clip.duration_us as f64) / (MICROS_PER_SEC as f64);
-                tr.zoom = match zraw.trim().to_ascii_lowercase().as_str() {
-                    "none" | "off" | "" => None,
-                    "in" | "zoom_in" => Some(ZoomMove {
-                        mode: ZoomMode::ZoomIn,
-                        p1: 0.0,
-                        p2: (dur_s * 0.25).min(dur_s),
-                        p3: dur_s,
-                        p4: dur_s,
-                        smooth: true,
-                    }),
-                    "out" | "zoom_out" => Some(ZoomMove {
-                        mode: ZoomMode::ZoomOut,
-                        p1: 0.0,
-                        p2: (dur_s * 0.25).min(dur_s),
-                        p3: dur_s,
-                        p4: dur_s,
-                        smooth: true,
-                    }),
-                    "in_out" | "in-out" => ZoomMode::from_name("in_out")
-                        .map(|mode| ZoomMove::starter(mode, dur_s)),
-                    other => {
-                        return Err(format!(
-                            "unknown zoom mode '{other}' (use in, out, in_out, or none)"
-                        ));
-                    }
-                };
+            if let Some(zm) = parsed_zoom {
+                tr.zoom = zm;
                 updated.push("zoom".to_string());
             }
             clip.transform = if tr.is_identity() && tr.zoom.is_none() {
@@ -789,8 +897,8 @@ pub fn apply_clip_patch_with_context(
             };
         }
 
-        if patch.fit_mode.is_some()
-            || patch.blend_mode.is_some()
+        if parsed_fit_mode.is_some()
+            || parsed_blend_mode.is_some()
             || patch.blur_radius.is_some()
             || patch.corner_radius.is_some()
             || patch.vignette.is_some()
@@ -805,21 +913,11 @@ pub fn apply_clip_patch_with_context(
             || patch.delogos.is_some()
         {
             let mut fx = clip.effects.unwrap_or_default();
-            if let Some(ref fm) = patch.fit_mode {
-                let parsed = FitMode::from_str_loose(fm).ok_or_else(|| {
-                    format!(
-                        "unknown fit_mode '{fm}' (use fit, fill, or contain_blurred_bg)"
-                    )
-                })?;
+            if let Some(parsed) = parsed_fit_mode {
                 fx.fit_mode = parsed;
                 updated.push("fit_mode".to_string());
             }
-            if let Some(ref bm) = patch.blend_mode {
-                let parsed = BlendMode::from_str_loose(bm).ok_or_else(|| {
-                    format!(
-                        "unknown blend_mode '{bm}' (use normal, multiply, screen, or add)"
-                    )
-                })?;
+            if let Some(parsed) = parsed_blend_mode {
                 fx.blend_mode = parsed;
                 updated.push("blend_mode".to_string());
             }
@@ -886,12 +984,7 @@ pub fn apply_clip_patch_with_context(
             clip.effects = if fx.is_identity() { None } else { Some(fx) };
         }
 
-        if let Some(ref anim_raw) = patch.text_animation {
-            let parsed = project_model::TextAnimation::from_slug(anim_raw).ok_or_else(|| {
-                format!(
-                    "unknown text_animation '{anim_raw}' (use none, fade_up, pop_bounce, slide_left, blur_reveal, or zoom_in)"
-                )
-            })?;
+        if let Some(parsed) = parsed_text_animation {
             clip.text.animation = parsed;
             updated.push("text_animation".to_string());
         }
@@ -903,21 +996,8 @@ pub fn apply_clip_patch_with_context(
             updated.push("opacity".to_string());
         }
 
-        if let Some(ref tr_in) = patch.transition_in {
-            let dur_us = s_to_us(patch.transition_duration_s.unwrap_or(0.35).clamp(0.05, 3.0));
-            let tr_norm = tr_in.trim().to_ascii_lowercase();
-            clip.transition_in = if matches!(tr_norm.as_str(), "none" | "off" | "") {
-                None
-            } else if let Some(kind) = TransitionKind::from_slug(&tr_norm) {
-                Some(Transition {
-                    kind,
-                    duration_us: dur_us,
-                })
-            } else {
-                return Err(format!(
-                    "unknown transition_in '{tr_in}' (use dissolve, whip_pan, zoom_blur, flash_white, dip_to_black, slide_left, slide_up, glitch_cut, light_leak, circle_reveal, or none)"
-                ));
-            };
+        if let Some(tr) = parsed_transition_in {
+            clip.transition_in = tr;
             updated.push("transition_in".to_string());
         }
 
@@ -959,41 +1039,11 @@ pub fn apply_clip_patch_with_context(
         }
     }
 
-    if has_template_patch {
-        let existing_asset_parent = project
-            .clip(&cid)
-            .and_then(|c| c.asset_id.as_ref())
-            .and_then(|aid| project.asset(aid))
-            .and_then(|a| Path::new(&a.path).parent().map(Path::to_path_buf))
-            .filter(|p| !p.as_os_str().is_empty());
-
-        let eff_cards_dir = cards_dir
-            .map(Path::to_path_buf)
-            .or_else(|| existing_asset_parent.clone())
-            .or_else(|| project_dir.map(|d| d.join("cards")))
-            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_svg_templates"));
-        let eff_project_dir = project_dir.map(Path::to_path_buf).or_else(|| {
-            existing_asset_parent.as_deref().and_then(|p| {
-                (p.file_name().and_then(|n| n.to_str()) == Some("cards"))
-                    .then(|| p.parent().map(Path::to_path_buf))
-                    .flatten()
-            })
-        });
-
-        apply_template_update_to_project(
-            project,
-            &cid,
-            patch.template_preset.clone(),
-            patch.template_params.as_ref(),
-            &eff_cards_dir,
-            eff_project_dir.as_deref(),
-        )?;
-        if patch.template_preset.is_some() {
-            updated.push("template_preset".to_string());
-        }
-        if patch.template_params.is_some() {
-            updated.push("template_params".to_string());
-        }
+    if patch.template_preset.is_some() {
+        updated.push("template_preset".to_string());
+    }
+    if patch.template_params.is_some() {
+        updated.push("template_params".to_string());
     }
 
     let track_label = track_label_for_id(project, &track_id)
@@ -1221,5 +1271,87 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_clip_patch_rejects_locked_track_and_prevalidates_enums_atomically() {
+        // 1. Locked target track must be rejected without mutating the project.
+        let mut locked_proj = sample_project();
+        let cid = locked_proj.clips[0].id.clone();
+        locked_proj.video_tracks[0].locked = true;
+        let before_locked = locked_proj.clone();
+        let patch = ClipPatchSpec {
+            clip_id: Some(cid.as_str().to_string()),
+            scale: Some(1.5),
+            speed: Some(1.5),
+            ..Default::default()
+        };
+        let err = apply_clip_patch(&mut locked_proj, &patch)
+            .expect_err("locked track must reject patch_clip");
+        assert!(
+            err.contains("locked"),
+            "expected locked track error, got: {err}"
+        );
+        assert_eq!(
+            locked_proj, before_locked,
+            "rejected patch on locked track must leave project untouched"
+        );
+
+        // 2. Invalid enum/spec fields must fail before ANY mutation occurs on &mut Project.
+        let bad_patches = vec![
+            ClipPatchSpec {
+                clip_id: Some(cid.as_str().to_string()),
+                speed: Some(2.0),
+                gain_db: Some(-3.0),
+                scale: Some(1.25),
+                blend_mode: Some("bogus_blend".to_string()),
+                ..Default::default()
+            },
+            ClipPatchSpec {
+                clip_id: Some(cid.as_str().to_string()),
+                speed: Some(2.0),
+                scale: Some(1.25),
+                blend_mode: Some("screen".to_string()),
+                transition_in: Some("bogus_transition".to_string()),
+                ..Default::default()
+            },
+            ClipPatchSpec {
+                clip_id: Some(cid.as_str().to_string()),
+                speed: Some(2.0),
+                zoom: Some("bogus_zoom".to_string()),
+                ..Default::default()
+            },
+            ClipPatchSpec {
+                clip_id: Some(cid.as_str().to_string()),
+                speed: Some(2.0),
+                fit_mode: Some("bogus_fit".to_string()),
+                ..Default::default()
+            },
+            ClipPatchSpec {
+                clip_id: Some(cid.as_str().to_string()),
+                speed: Some(2.0),
+                text_animation: Some("bogus_anim".to_string()),
+                ..Default::default()
+            },
+            ClipPatchSpec {
+                clip_id: Some(cid.as_str().to_string()),
+                speed: Some(2.0),
+                audio_enhance: Some(AudioEnhanceSpec::Preset("bogus_eq".to_string())),
+                ..Default::default()
+            },
+        ];
+
+        for bad in bad_patches {
+            let mut proj = sample_project();
+            let before = proj.clone();
+            assert!(
+                apply_clip_patch(&mut proj, &bad).is_err(),
+                "invalid enum patch should return Err: {bad:?}"
+            );
+            assert_eq!(
+                proj, before,
+                "failed patch must never leave partial mutations on &mut Project: {bad:?}"
+            );
+        }
     }
 }

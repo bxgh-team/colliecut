@@ -142,7 +142,7 @@ url = "http://127.0.0.1:17865/mcp"
 | `add_track` | `kind` (`video`/`audio`/`text`) | Append a new video, audio, or text/subtitle track |
 | `set_track` | `track_id?`, `track?`, `hidden?`, `muted?`, `solo?`, `locked?`, `gain_db?` | Toggle track flags or adjust track gain |
 | `set_sequence` | `aspect?`, `width?`, `height?`, `fps?` | Change canvas aspect (`16:9`/`9:16`/`1:1`/`4:5`), dimensions, or FPS |
-| `set_marker` | `action` (`add`/`remove`), `time?`, `name?`, `tint?`, `marker_id?` | Add or remove color-coded timeline markers / review pins (`green` marks a review pin resolved) |
+| `set_marker` | `action` (`add`/`remove`), `time?`, `name?`, `tint?`, `marker_id?` | Add or remove color-coded timeline markers / review pins (to resolve an existing pin, `remove` by `marker_id` and `add` at the same `time` with `tint="green"`) |
 | `delete_markers` | `marker_ids?[]`, `start_s?`, `end_s?`, `all?` | Delete markers by IDs, time range, or all |
 | `set_in_out` | `in?`, `out?`, `clear?` | Set or clear In/Out work area |
 | `playback` | `action` (`play`/`pause`/`seek`), `time?` | Control live GUI playback and playhead position |
@@ -196,7 +196,7 @@ url = "http://127.0.0.1:17865/mcp"
    - patch_clip(clip_id="...", blend_mode="screen", audio_enhance="clear_voice", preserve_pitch=true)
    - or set_effects / set_audio / set_speed / update_clip_template
 5. get_frame(time=<pin_time_s>) or preview_range(...) to verify each fix visually.
-6. Mark addressed pins resolved via set_marker (green tint) and commit_draft(label="Resolve review pins").
+6. Mark addressed pins resolved via set_marker(action="remove", marker_id=...) + set_marker(action="add", time=..., name=..., tint="green") and commit_draft(label="Resolve review pins").
 ```
 
 ### Playbook 2: Declarative Storyboard with Blend Modes, Audio Cleanup & WSOLA

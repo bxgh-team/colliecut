@@ -1773,6 +1773,14 @@ fn compile_storyboard_into_project_inner(
         None => TtsProvider::LocalSystem,
     };
 
+    let tts_default_audio_enhance = match spec.tts.audio_enhance {
+        Some(ref ae) => Some(
+            ae.resolve(AudioEnhance::default())
+                .map_err(|e| format!("tts.audio_enhance: {e}"))?,
+        ),
+        None => None,
+    };
+
     let mut asset_cache = HashMap::new();
     let mut cursor_us: Micros = if spec.clear_existing {
         0
@@ -1943,17 +1951,23 @@ fn compile_storyboard_into_project_inner(
             let vo_asset_id = vo_asset.id.clone();
             project.assets.push(vo_asset);
             project.set_asset_transcript(vo_asset_id.clone(), transcript);
-            let vo_audio_enhance = match vo_spec
-                .audio_enhance()
-                .or(beat.audio_enhance.as_ref())
-                .or(spec.tts.audio_enhance.as_ref())
-            {
-                Some(ae) => Some(
-                    ae.resolve(AudioEnhance::default())
+            let mut vo_audio_enhance = tts_default_audio_enhance;
+            if let Some(ref beat_ae) = beat.audio_enhance {
+                let base = vo_audio_enhance.unwrap_or_default();
+                vo_audio_enhance = Some(
+                    beat_ae
+                        .resolve(base)
+                        .map_err(|e| format!("beat #{} audio_enhance: {e}", idx + 1))?,
+                );
+            }
+            if let Some(vo_ae) = vo_spec.audio_enhance() {
+                let base = vo_audio_enhance.unwrap_or_default();
+                vo_audio_enhance = Some(
+                    vo_ae
+                        .resolve(base)
                         .map_err(|e| format!("beat #{} voiceover: {e}", idx + 1))?,
-                ),
-                None => None,
-            };
+                );
+            }
             let vo_preserve_pitch = vo_spec
                 .preserve_pitch()
                 .or(beat.preserve_pitch)

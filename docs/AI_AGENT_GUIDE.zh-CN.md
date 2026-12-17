@@ -151,7 +151,7 @@ url = "http://127.0.0.1:17865/mcp"
 | `add_track` | `kind` (`video`/`audio`/`text`) | 新增空白视频、音频或字幕文字轨道 |
 | `set_track` | `track_id?`, `track?`, `hidden?`, `muted?`, `solo?`, `locked?`, `gain_db?` | 控制轨道静音/独奏/锁定/隐藏/增益 |
 | `set_sequence` | `aspect?`, `width?`, `height?`, `fps?` | 修改工程画幅预设（`16:9`/`9:16`/`1:1`/`4:5`）、分辨率或帧率 |
-| `set_marker` | `action` (`add`/`remove`), `time?`, `name?`, `tint?`, `marker_id?` | 添加或移除时间线标记/审片批注（绿色标记代表批注已解决） |
+| `set_marker` | `action` (`add`/`remove`), `time?`, `name?`, `tint?`, `marker_id?` | 添加或移除时间线标记/审片批注（要将已有批注标为已解决，先 `remove` 指定 `marker_id`，再在同 `time` 处 `add` 并传 `tint="green"`） |
 | `delete_markers` | `marker_ids?[]`, `start_s?`, `end_s?`, `all?` | 按 ID、时间段或全部删除标记点 |
 | `set_in_out` | `in?`, `out?`, `clear?` | 设置或清除播放/导出出入点区间 |
 | `playback` | `action` (`play`/`pause`/`seek`), `time?` | 远程控制桌面监视器播放、暂停或定位播放头 |
@@ -199,7 +199,7 @@ url = "http://127.0.0.1:17865/mcp"
 1. 用户在桌面端左侧 **「审片 (Review)」** 面板（`Shift+M` 或监视器 `📌`）打下逐帧批注并通知 Agent 返工。
 2. Agent 调用 `get_review_pins(include_resolved=false, render_snapshots=true)`，读取每条未处理批注的精确 `timecode`、`frame_index`、`note`、`active_clips` 与实渲帧路径。
 3. 开启 `begin_draft()`，逐条调用 `patch_clip` / `set_effects` / `set_audio` / `set_speed` 完成定点修复（如开启 `audio_enhance: "clear_voice"`、调整叠加层 `blend_mode: "screen"` 或关闭某段加速音效的 `preserve_pitch: false`）。
-4. 用 `get_frame` / `preview_range` 核验画面与声音后，调用 `commit_draft(label="完成逐帧审片返工")`。
+4. 用 `get_frame` / `preview_range` 核验画面与声音后，对已修复的批注通过 `set_marker(action="remove", marker_id=...)` + `set_marker(action="add", time=..., name=..., tint="green")` 标为已解决，最后调用 `commit_draft(label="完成逐帧审片返工")`。
 
 ### 剧本 2：声明式分镜集成混合模式、音频降噪 EQ 与保音高变速
 ```json

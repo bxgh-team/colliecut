@@ -14,6 +14,7 @@ pub(super) fn tool_get_project(
         tracks.push(json!({
             "label": format!("T{}", i + 1),
             "id": t.id.as_str(),
+            "name": t.name,
             "kind": "text",
             "hidden": t.hidden,
             "muted": t.muted,
@@ -26,6 +27,7 @@ pub(super) fn tool_get_project(
         tracks.push(json!({
             "label": format!("V{}", i + 1),
             "id": t.id.as_str(),
+            "name": t.name,
             "kind": "video",
             "hidden": t.hidden,
             "muted": t.muted,
@@ -38,6 +40,7 @@ pub(super) fn tool_get_project(
         tracks.push(json!({
             "label": format!("A{}", i + 1),
             "id": t.id.as_str(),
+            "name": t.name,
             "kind": "audio",
             "hidden": t.hidden,
             "muted": t.muted,

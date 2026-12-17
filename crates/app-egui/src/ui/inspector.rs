@@ -1084,6 +1084,7 @@ fn render_review_pins_section(ui: &mut egui::Ui, state: &mut EditorState, lang: 
         .on_hover_text(tr(lang, TextKey::ReviewTabTooltip))
         .clicked()
     {
+        state.flush_pending_edits();
         state.left_panel_tab = LeftPanelTab::Review;
         state.review_focus_input = true;
     }

@@ -196,7 +196,7 @@ fn blend_modes_and_audio_eq_presets_stay_in_sync_across_model_schema_and_mcp() {
         );
     }
 
-    for layer_def in ["shot", "overlay", "title", "titleCard", "brandFrame"] {
+    for layer_def in ["shot", "overlay", "title", "subtitles", "titleCard", "brandFrame"] {
         let props = schema["definitions"][layer_def]["properties"]
             .as_object()
             .unwrap_or_else(|| panic!("storyboard definition '{layer_def}' properties"));
@@ -265,11 +265,19 @@ fn blend_modes_and_audio_eq_presets_stay_in_sync_across_model_schema_and_mcp() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    let mcp_patch_obj_eq_enum: Vec<&str> =
+        patch_props["audio_enhance"]["oneOf"][1]["properties"]["preset"]["enum"]
+            .as_array()
+            .expect("MCP patch_clip audio_enhance object preset enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
 
     assert_eq!(sb_eq_enum.len(), AudioEqPreset::ALL.len());
     assert_eq!(mcp_audio_eq_enum.len(), AudioEqPreset::ALL.len());
     assert_eq!(mcp_audio_obj_eq_enum.len(), AudioEqPreset::ALL.len());
     assert_eq!(mcp_patch_eq_enum.len(), AudioEqPreset::ALL.len());
+    assert_eq!(mcp_patch_obj_eq_enum.len(), AudioEqPreset::ALL.len());
 
     for &preset in &AudioEqPreset::ALL {
         let slug = preset.as_str();
@@ -295,6 +303,10 @@ fn blend_modes_and_audio_eq_presets_stay_in_sync_across_model_schema_and_mcp() {
         assert!(
             mcp_patch_eq_enum.contains(&slug),
             "MCP patch_clip missing audio_enhance preset '{slug}'"
+        );
+        assert!(
+            mcp_patch_obj_eq_enum.contains(&slug),
+            "MCP patch_clip object missing audio_enhance.preset '{slug}'"
         );
     }
 
@@ -894,4 +906,67 @@ fn linked_av_audio_enhance_and_preserve_pitch_sync_bidirectionally_without_clobb
             "locked linked V1 audio_enhance must stay untouched"
         );
     }
+}
+
+#[test]
+fn storyboard_validates_tts_audio_enhance_eagerly_and_get_project_exposes_track_names() {
+    // 1. Invalid tts.audio_enhance fails eagerly even when no beat synthesizes voiceover.
+    let tmp = std::env::temp_dir().join(format!(
+        "colliecut_eager_tts_enhance_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let shot_img = tmp.join("frame.png");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([40, 80, 120]))
+        .save(&shot_img)
+        .expect("write test png");
+    let spec: StoryboardSpec = serde_json::from_value(json!({
+        "name": "Eager TTS Enhance Validation",
+        "tts": {
+            "audio_enhance": "nonexistent_preset"
+        },
+        "beats": [
+            {
+                "name": "Silent beat",
+                "duration": 1.0,
+                "shots": [{ "path": shot_img.to_string_lossy() }]
+            }
+        ]
+    }))
+    .expect("parse storyboard spec");
+    let mut proj = Project::new("EagerTest");
+    let err = compile_storyboard_into_project(&mut proj, &spec, Some(&tmp), Some(&tmp))
+        .expect_err("invalid tts.audio_enhance must fail eagerly even without VO beats");
+    assert!(
+        err.contains("tts.audio_enhance"),
+        "expected tts.audio_enhance error, got: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 2. MCP get_project exposes custom track names (and null when unset).
+    let mut named_proj = Project::new("TrackNameMcp");
+    named_proj.video_tracks[0].name = Some("Main Cam".to_string());
+    named_proj.audio_tracks[0].name = Some("Voiceover".to_string());
+    let t1 = named_proj.add_track(project_model::TrackKind::Text);
+    named_proj.rename_track(&t1, Some("Lyrics".to_string()));
+    let host = SharedProjectHost::in_memory(named_proj).expect("in-memory host");
+    let res = execute_tool(&host, None, "get_project", &json!({}));
+    assert!(!res.is_error, "get_project failed: {:?}", res.content);
+    let body = match res.content.first() {
+        Some(mcp_server::ToolContent::Text(s)) => s.as_str(),
+        other => panic!("expected text content from get_project, got {other:?}"),
+    };
+    let parsed: Value = serde_json::from_str(body).expect("parse get_project JSON");
+    let tracks = parsed["tracks"].as_array().expect("tracks array");
+    let find_track = |label: &str| {
+        tracks
+            .iter()
+            .find(|t| t["label"].as_str() == Some(label))
+            .unwrap_or_else(|| panic!("missing track {label}"))
+    };
+    assert_eq!(find_track("V1")["name"], json!("Main Cam"));
+    assert_eq!(find_track("V2")["name"], Value::Null);
+    assert_eq!(find_track("A1")["name"], json!("Voiceover"));
+    assert_eq!(find_track("T1")["name"], json!("Lyrics"));
 }

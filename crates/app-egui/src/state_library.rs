@@ -34,8 +34,8 @@ pub enum MediaBinMode {
     Library,
 }
 
-/// Resolves an existing on-disk file path for `asset`, checking `asset.path` directly,
-/// `project_dir.join(&asset.path)` (if relative), and `project_dir.join(&asset.relative_path)`.
+/// Resolves an existing on-disk file path for `asset`, checking `project_dir.join(&asset.path)`
+/// (first when relative), `asset.path` directly, and `project_dir.join(&asset.relative_path)`.
 pub fn resolve_existing_asset_path(
     asset: &MediaAsset,
     project_dir: Option<&Path>,
@@ -43,9 +43,6 @@ pub fn resolve_existing_asset_path(
     let raw = asset.path.trim();
     if !raw.is_empty() {
         let p = Path::new(raw);
-        if p.is_file() {
-            return Some(p.to_path_buf());
-        }
         if !p.is_absolute()
             && let Some(dir) = project_dir
         {
@@ -53,6 +50,9 @@ pub fn resolve_existing_asset_path(
             if joined.is_file() {
                 return Some(joined);
             }
+        }
+        if p.is_file() {
+            return Some(p.to_path_buf());
         }
     }
     if let Some(rel) = asset.relative_path.as_deref() {
@@ -452,6 +452,7 @@ impl EditorState {
         let mut dir_by_hash: HashMap<String, Vec<(PathBuf, MediaKind)>> = HashMap::new();
 
         let mut updates: Vec<(AssetId, PathBuf, Option<String>)> = Vec::new();
+        let mut claimed_priority2_paths: HashSet<PathBuf> = HashSet::new();
 
         for asset in &missing_assets {
             let mut matched_path: Option<PathBuf> = None;
@@ -460,9 +461,13 @@ impl EditorState {
             let expected_hash = store
                 .as_ref()
                 .and_then(|s| {
-                    s.lookup_content_hash_by_path(Path::new(&asset.path))
-                        .ok()
+                    let raw_path = Path::new(&asset.path);
+                    let rel_asset_hash = (!raw_path.is_absolute())
+                        .then(|| project_dir.as_deref().map(|dir| dir.join(raw_path)))
                         .flatten()
+                        .and_then(|joined| s.lookup_content_hash_by_path(&joined).ok().flatten());
+                    rel_asset_hash
+                        .or_else(|| s.lookup_content_hash_by_path(raw_path).ok().flatten())
                         .or_else(|| {
                             let rel = asset.relative_path.as_deref()?;
                             let dir = project_dir.as_deref()?;
@@ -535,64 +540,86 @@ impl EditorState {
                     target_names.push(asset_name_trimmed.to_string());
                 }
 
-                let mut seen_norm: HashSet<PathBuf> = HashSet::new();
-                let mut pool: Vec<RelinkCandidate> = Vec::new();
-
-                for target_name in &target_names {
-                    let target_lower = target_name.to_lowercase();
-
-                    // 2a. Candidates from `extra_search_dir` (if provided).
-                    if let Some(entries) = dir_by_lower_name.get(&target_lower) {
-                        for (cand_path, cand_kind) in entries {
-                            if *cand_kind != asset.kind || !cand_path.is_file() {
-                                continue;
-                            }
-                            let norm = normalize_library_path(cand_path);
-                            if seen_norm.insert(norm.clone()) {
-                                let exact_case = cand_path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .is_some_and(|n| n == target_name);
-                                pool.push(RelinkCandidate {
-                                    path: norm,
-                                    exact_case_name: exact_case,
-                                    duration_us: None,
-                                });
-                            }
-                        }
-                    }
-
-                    // 2b. Live candidates from `AssetLibraryStore`.
-                    if let Some(ref s) = store
-                        && let Ok(items) = s.find_items_by_name(target_name)
-                    {
-                        for item in items {
-                            if !library_kind_matches(&item.media_kind, asset.kind) {
-                                continue;
-                            }
-                            let cand_path = PathBuf::from(&item.path);
-                            if !cand_path.is_file() {
-                                continue;
-                            }
-                            let norm = normalize_library_path(&cand_path);
-                            if seen_norm.insert(norm.clone()) {
-                                let exact_case = item.name == *target_name;
-                                let dur_us = if item.duration_sec > 0.0 {
-                                    Some((item.duration_sec * (MICROS_PER_SEC as f64)).round() as Micros)
-                                } else {
-                                    None
-                                };
-                                pool.push(RelinkCandidate {
-                                    path: norm,
-                                    exact_case_name: exact_case,
-                                    duration_us: dur_us,
-                                });
+                // 2a. When the user explicitly selected `extra_search_dir`, evaluate its candidates
+                // first so a matching file inside the chosen folder isn't invalidated by an
+                // unrelated same-named file sitting in the global library.
+                if extra_search_dir.is_some() {
+                    let mut seen_dir_norm: HashSet<PathBuf> = HashSet::new();
+                    let mut dir_pool: Vec<RelinkCandidate> = Vec::new();
+                    for target_name in &target_names {
+                        let target_lower = target_name.to_lowercase();
+                        if let Some(entries) = dir_by_lower_name.get(&target_lower) {
+                            for (cand_path, cand_kind) in entries {
+                                if *cand_kind != asset.kind || !cand_path.is_file() {
+                                    continue;
+                                }
+                                let norm = normalize_library_path(cand_path);
+                                if claimed_priority2_paths.contains(&norm) {
+                                    continue;
+                                }
+                                if seen_dir_norm.insert(norm.clone()) {
+                                    let exact_case = cand_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .is_some_and(|n| n == target_name);
+                                    dir_pool.push(RelinkCandidate {
+                                        path: norm,
+                                        exact_case_name: exact_case,
+                                        duration_us: None,
+                                    });
+                                }
                             }
                         }
                     }
+                    matched_path = select_unambiguous_candidate(asset, dir_pool);
                 }
 
-                matched_path = select_unambiguous_candidate(asset, pool);
+                // 2b. Fall back to live candidates from `AssetLibraryStore` only if `extra_search_dir`
+                // yielded no unambiguous match.
+                if matched_path.is_none()
+                    && let Some(ref s) = store
+                {
+                    let mut seen_lib_norm: HashSet<PathBuf> = HashSet::new();
+                    let mut lib_pool: Vec<RelinkCandidate> = Vec::new();
+                    for target_name in &target_names {
+                        if let Ok(items) = s.find_items_by_name(target_name) {
+                            for item in items {
+                                if !library_kind_matches(&item.media_kind, asset.kind) {
+                                    continue;
+                                }
+                                let cand_path = PathBuf::from(&item.path);
+                                if !cand_path.is_file() {
+                                    continue;
+                                }
+                                let norm = normalize_library_path(&cand_path);
+                                if claimed_priority2_paths.contains(&norm) {
+                                    continue;
+                                }
+                                if seen_lib_norm.insert(norm.clone()) {
+                                    let exact_case = item.name == *target_name;
+                                    let dur_us = if item.duration_sec > 0.0 {
+                                        Some(
+                                            (item.duration_sec * (MICROS_PER_SEC as f64)).round()
+                                                as Micros,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    lib_pool.push(RelinkCandidate {
+                                        path: norm,
+                                        exact_case_name: exact_case,
+                                        duration_us: dur_us,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    matched_path = select_unambiguous_candidate(asset, lib_pool);
+                }
+
+                if let Some(ref p) = matched_path {
+                    claimed_priority2_paths.insert(normalize_library_path(p));
+                }
             }
 
             if let Some(new_path) = matched_path {
@@ -1367,6 +1394,130 @@ mod tests {
         assert!(state.asset_cache.audio_pcm.contains_key(&aid));
         assert!(state.asset_cache.waveforms.contains_key(&aid));
         assert!(!state.missing_asset_ids().contains(&aid));
+
+        unsafe {
+            match prev_db {
+                Some(v) => std::env::set_var(mcp_server::ENV_LIBRARY_DB, v),
+                None => std::env::remove_var(mcp_server::ENV_LIBRARY_DB),
+            }
+            match prev_dir {
+                Some(v) => std::env::set_var(mcp_server::ENV_LIBRARY_DIR, v),
+                None => std::env::remove_var(mcp_server::ENV_LIBRARY_DIR),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn relink_priority2_prefers_selected_folder_over_global_library_and_dedups_claimed_paths() {
+        let _lock = crate::LIB_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev_db = std::env::var_os(mcp_server::ENV_LIBRARY_DB);
+        let prev_dir = std::env::var_os(mcp_server::ENV_LIBRARY_DIR);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "colliecut_relink_p2_folder_dedup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let lib_dir = tmp_dir.join("library_root");
+        let search_dir = tmp_dir.join("chosen_folder");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&search_dir).unwrap();
+
+        let db_path = tmp_dir.join("asset_library.sqlite");
+        unsafe {
+            std::env::set_var(mcp_server::ENV_LIBRARY_DB, &db_path);
+            std::env::set_var(mcp_server::ENV_LIBRARY_DIR, &lib_dir);
+        }
+
+        // Plant a same-named different-content file (same duration = 1.0s) in BOTH global library
+        // and user-selected `search_dir`.
+        let lib_copy = lib_dir.join("shared_take.wav");
+        write_test_wav(&lib_copy, 48_000, 48_000, 330.0);
+        let store = mcp_server::AssetLibraryStore::open_default().unwrap();
+        store.index_single_file(&lib_copy, true).unwrap();
+
+        let folder_copy = search_dir.join("shared_take.wav");
+        write_test_wav(&folder_copy, 48_000, 48_000, 660.0);
+
+        // Also plant a single physical file `solo_dup.wav` ONLY in `search_dir` (not in library).
+        let solo_copy = search_dir.join("solo_dup.wav");
+        write_test_wav(&solo_copy, 48_000, 24_000, 520.0);
+
+        let a_folder = AssetId::new();
+        let a_dup1 = AssetId::new();
+        let a_dup2 = AssetId::new();
+
+        let make_audio = |id: AssetId, path: &str, name: &str, dur_us: i64| MediaAsset {
+            id,
+            path: path.to_string(),
+            relative_path: None,
+            name: name.to_string(),
+            kind: MediaKind::Audio,
+            duration_us: dur_us,
+            width: 0,
+            height: 0,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        };
+
+        let mut state = EditorState::new();
+        state.commit_edit("Seed Unhashed Missing Assets", |p| {
+            // Unhashed asset matching both `search_dir/shared_take.wav` and `lib_dir/shared_take.wav`
+            p.assets.push(make_audio(
+                a_folder.clone(),
+                "/missing/orig/shared_take.wav",
+                "shared_take.wav",
+                1_000_000,
+            ));
+            // Two distinct unhashed missing assets sharing filename `solo_dup.wav`
+            p.assets.push(make_audio(
+                a_dup1.clone(),
+                "/missing/take_a/solo_dup.wav",
+                "solo_dup.wav",
+                500_000,
+            ));
+            p.assets.push(make_audio(
+                a_dup2.clone(),
+                "/missing/take_b/solo_dup.wav",
+                "solo_dup.wav",
+                500_000,
+            ));
+        });
+
+        let report = state.relink_missing_assets(Some(&search_dir));
+        assert_eq!(
+            report,
+            RelinkReport {
+                relinked: 2,
+                still_missing: 1,
+            },
+            "folder-first should resolve shared_take.wav and claimed_priority2_paths must prevent binding both solo_dup.wav assets to the same file"
+        );
+
+        let norm_folder_copy = mcp_server::normalize_library_path(&folder_copy);
+        let norm_solo_copy = mcp_server::normalize_library_path(&solo_copy);
+        assert_eq!(
+            mcp_server::normalize_library_path(Path::new(
+                &state.active_project().asset(&a_folder).unwrap().path
+            )),
+            norm_folder_copy,
+            "Priority 2 must prefer extra_search_dir over global library when both have same-named different files"
+        );
+        assert_eq!(
+            mcp_server::normalize_library_path(Path::new(
+                &state.active_project().asset(&a_dup1).unwrap().path
+            )),
+            norm_solo_copy,
+            "first unhashed asset should claim solo_dup.wav"
+        );
+        assert_eq!(
+            state.active_project().asset(&a_dup2).unwrap().path,
+            "/missing/take_b/solo_dup.wav",
+            "second distinct unhashed asset must not silently bind to an already-claimed physical file"
+        );
 
         unsafe {
             match prev_db {

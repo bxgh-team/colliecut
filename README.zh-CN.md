@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>AI-Agent 原生可编程视频剪辑引擎 —— <em>实拍素材与多轨剪辑领域的 Remotion</em></strong><br>
-  声明式 <code>storyboard.json</code> 编译器 · 73 个 MCP 工具 · 10× 智能分段增量渲染 · 时间线录音与语音 EQ · 硬件 WGSL 合成 · 60fps 实时审片 GUI
+  声明式 <code>storyboard.json</code> 编译器 · 74 个 MCP 工具 · 10× 智能分段增量渲染 · 时间线录音与语音 EQ · 硬件 WGSL 合成 · 60fps 实时审片 GUI
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="docs/USER_GUIDE.zh-CN.md">完整使用手册</a> · <a href="docs/AI_AGENT_GUIDE.zh-CN.md">AI Agent 接入指南（73 工具 MCP）</a> · <a href="examples/declarative_promo.storyboard.json">声明式分镜示例</a> · <a href="LICENSE">MIT 协议</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ 合规声明</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="docs/USER_GUIDE.zh-CN.md">完整使用手册</a> · <a href="docs/AI_AGENT_GUIDE.zh-CN.md">AI Agent 接入指南（74 工具 MCP）</a> · <a href="examples/declarative_promo.storyboard.json">声明式分镜示例</a> · <a href="LICENSE">MIT 协议</a> · <a href="THIRD_PARTY_LICENSES.md">LGPL-2.1+ 合规声明</a>
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 - **参数化 SVG 品牌画框模板与全局素材库**：内置 `cinema_frame`（竖屏 9:16）、`cinema_frame_horizontal`（横屏 16:9 深色/米白/极简主题）与 `story_card` 参数化 SVG 模板（`colliecut templates` / `render-template`，OpenType 精确测量中文字宽）；内置 SQLite 零拷贝**全局素材库（`colliecut library`）**，基于路径无关的 `fast_content_hash` 支持 `library://` 引用及去水印区域自动记忆继承。
 - **多平台草稿一键发布与自动版本更新检查**：通过 `colliecut publish-kit` 自动派生 `9:16` / `3:4` / `16:9` 封面并执行合规红线校验（[`publish.schema.json`](schemas/publish.schema.json)），通过 `colliecut publish` 或 GUI **立即发布草稿** 按钮直发抖音 / 小红书 / 微信视频号 / B 站草稿箱；内置非阻塞 GitHub Release **自动更新检查**（顶栏 `↑ vX.Y.Z` 提示胶囊与设置页手动检查）。
 - **可配置 60fps 实时伴随审片 GUI（`--gui-mode review|live` + `--watch` 自动跳转）**：保持 `colliecut --project edit.ccut.json --watch` 打开（或在编译时传入 `--gui-mode review`），AI 每次修改后监视器**自动将播放头精准跳转到刚修改的那一帧**。右侧精简 4 分页属性面板（`基础/裁切`、`调色`、`音频`、`特效`）、监视器实时立体声 VU 电平表，以及自带自动截图（`review_pins/`）的**审片批注**可一键复制回传给 AI Agent。
-- **73 个原子 MCP 工具 + 5 大场景 Skills 矩阵 + 开放插件生态**：一条命令完成环境诊断、Skills 安装与 MCP 接入（`doctor` / `--install-skills` / `--install-mcp all`），内置与随附 **20 款开放插件**，覆盖本地 SOTA 开源语音模型（**Qwen3-TTS 1.7B MLX**、**Kokoro-82M MLX**、**Chatterbox Turbo**、**CosyVoice**、**IndexTTS2**、**Fish Speech**）、**Edge Neural**、**阿里云百炼**、**4 区域 WGSL GPU / LaMa 去水印**、**Demucs 人声分离**、**Mixkit / Pexels** 素材检索、**Motion Render 动效插件**与 **Chrome 草稿发布插件**。
+- **74 个原子 MCP 工具 + 5 大场景 Skills 矩阵 + 开放插件生态**：一条命令完成环境诊断、Skills 安装与 MCP 接入（`doctor` / `--install-skills` / `--install-mcp all`），内置与随附 **20 款开放插件**，覆盖本地 SOTA 开源语音模型（**Qwen3-TTS 1.7B MLX**、**Kokoro-82M MLX**、**Chatterbox Turbo**、**CosyVoice**、**IndexTTS2**、**Fish Speech**）、**Edge Neural**、**阿里云百炼**、**4 区域 WGSL GPU / LaMa 去水印**、**Demucs 人声分离**、**Mixkit / Pexels** 素材检索、**Motion Render 动效插件**与 **Chrome 草稿发布插件**。
 - **零代理 4K 硬解硬编 & 严格 MIT + LGPL-2.1+ 边界**：跨平台原生硬件加速（VideoToolbox / MediaFoundation / NVENC / VAAPI），动态链接 LGPL FFmpeg 8.x（零 `libx264`/`libx265` GPL 依赖），支持导出 FCPXML v1.10、CMX 3600 EDL、SRT 与 ASS。
 
 ---
@@ -57,7 +57,7 @@ colliecut doctor
 # 2. 一键安装全部 5 套官方剪辑与发布 Skills 到 ~/.agents/skills/（以及 ~/.claude/skills/）
 colliecut --install-skills
 
-# 3. 一键注册 CollieCut 73 工具 MCP 到 Claude Code / Cursor / Codex / Antigravity
+# 3. 一键注册 CollieCut 74 工具 MCP 到 Claude Code / Cursor / Codex / Antigravity
 colliecut --install-mcp all
 
 # （可选）一键配置本地 SOTA 开源配音或 Chrome 多平台草稿发布插件

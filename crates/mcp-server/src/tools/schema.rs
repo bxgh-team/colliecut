@@ -958,7 +958,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "patch_clip",
             title: "Surgically patch a single clip by clip_id or (time_s, track)",
-            description: "Atomically updates only the specified properties (scale, x, y, zoom, fit_mode, blur_radius, corner_radius, source_start_s, start_s, duration_s, speed, gain_db, captioned, transition_in, delogos) on one clip without rebuilding unaffected beats, and seeks any open CollieCut GUI window to that timestamp.",
+            description: "Atomically updates only the specified properties (scale, x, y, zoom, fit_mode, blend_mode, blur_radius, corner_radius, source_start_s, start_s, duration_s, speed, preserve_pitch, gain_db, audio_enhance, captioned, transition_in, delogos) on one clip without rebuilding unaffected beats, and seeks any open CollieCut GUI window to that timestamp.",
             input_schema: schema_obj(
                 json!({
                     "clip_id": { "type": "string", "description": "Target clip ID (optional if time_s is given)." },

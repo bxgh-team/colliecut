@@ -26,22 +26,26 @@
 
 - **Top Bar**: Project New / Open / Save, Undo / Redo, Canvas Aspect Presets (`16:9 1080p`, `16:9 4K`, `9:16 Vertical`, `1:1 Square`, `4:5 Portrait`), Language Toggle (`ZH` / `EN`), Telemetry HUD, **`Voice` (Pluggable TTS)**, **`Delogo` (One-Click GPU Watermark Removal)**, **`Plugins (N)` (Visual Plugin Center)**, `✦ Magic` Drawer, Shortcut Help (`?`), Settings (`⚙`), and `Export`.
 - **Left Dock (4 Tabs)**:
-  - **Media Bin**: `+ Import`, **`720p Proxy`** batch generator, quick-create buttons (**`Aa Text`** / **`■ Solid`** / **`♪ Voice` TTS**), full-text search (filenames + visual tags/manual notes + spoken transcripts), **`/`** paste bar for local paths or `http(s)://` URL downloads, Media Folders, and hover Source Preview.
-  - **Global Asset Library**: Zero-copy cross-project mood & clip library with content-hash memory (mood tags, notes, Delogo regions, favorite subclip ranges).
-  - **Templates & FX**: Built-in parametric SVG templates (`cinema_frame`, `story_card`) and visual effect presets.
-  - **Review (`审片`)**: Dedicated **Frame-by-Frame Review Panel** with pending badge counter, `All` / `Open` / `Resolved` filters, click-to-seek, resolve toggle, and **Copy Markdown (with frame snapshots)** for instant AI Agent rework.
+  - **`Media`**: Switches between **Project** media bin (`+ Import`, **`720p Proxy`** batch generator, quick-create **`Aa Text`** / **`■ Solid`** / **`♪ Voice` TTS**, full-text search across filenames + manual notes + transcripts, **`/`** URL/path bar, Media Folders, hover Source Preview, and **Missing Media One-Click Relink** via **`Auto-Relink`** / **`Locate Folder…`**) and **Library** (zero-copy cross-project Global Asset Library with content-hash memory for mood tags, notes, Delogo regions, and favorite subclip ranges).
+  - **`FX`**: Visual effects, GPU transitions, atmosphere shaders, text animations, and parametric SVG templates (`cinema_frame`, `story_card`).
+  - **`Sub`**: Chronological subtitle list & inline editor for `T1..Tn` text/subtitle tracks with search, track filter, timing shift, and CJK font controls.
+  - **`Review`**: Dedicated **Frame-by-Frame Review Panel** with live open-pin badge counter, `All` / `Open` / `Resolved` filters, click-to-seek, inline note editing, resolve toggle, **`Copy for Agent`** (Markdown with frame snapshots), and **`Export JSON`** (`.review.json`).
 - **Monitor (Center)**: Real-time `wgpu` GPU preview (Metal / DirectX 12 / Vulkan), transport controls (`J/K/L`, frame step, In/Out `I/O`, Marker `M`, **Quick Review Pin `📌` / `Shift+M`**), preview scale (`Auto` / `Half` / `Full`), live **Stereo L/R VU Meters**, and Telemetry HUD.
 - **Inspector (Right)**: Auto-opens for the selected clip — Playback (Speed, **Preserve Pitch (WSOLA)**, Hero Speed Ramp, Reverse, 2s Freeze Frame), Audio (**Voice Cleanup & 3-Band EQ** presets/sliders, `-14 LUFS` Normalize, Auto-Duck BGM), Transform (Scale, Pan, Zoom Move, Opacity, **6-Channel Bezier Keyframes**), Color (8 built-in 3D Film LUTs, **Apple Log / S-Log3 / D-Log M IDT**, custom `.cube` 3D LUTs), Creative FX (**GPU Blend Modes `Normal`/`Multiply`/`Screen`/`Add`**, Rotation, Vignette, Film Grain, Atmosphere Shaders, Rounded PiP, Chroma Key, Multi-Region Delogo), Transitions (10 GPU shaders), and Captions (ASR Transcribe, Import SRT, CaptionFix, Export SRT / ASS).
-- **Magnetic Timeline (Bottom)**: Multi-track Text (`T1..Tn`), Video (`V1..Vn`) & Audio (`A1..An`), Select (`V`) / Blade (`B`), **`Q`/`W` Ripple Trim**, **Timeline Voiceover Recording (Mic)** with BGM auto-ducking, magnetic snapping, ripple delete, Detach Audio, Caption Track toggle, **`♪ Beat Marks`**, Marker Editor & Clear Marks, track controls (Mute / Solo / Lock / Hide / Gain dB / Remove Empty Track), and golden **`◆`** keyframe diamonds.
+- **Magnetic Timeline (Bottom)**: Multi-track Text (`T1..Tn`), Video (`V1..Vn`) & Audio (`A1..An`) with **double-click inline track renaming**, Select (`V`) / Blade (`B`), **`Q`/`W` Ripple Trim**, **Timeline Voiceover Recording (Mic)** with BGM auto-ducking, magnetic snapping, ripple delete, Detach Audio, Caption Track toggle, **`♪ Beat Marks`**, Marker Editor & Clear Marks, track controls (Mute / Solo / Lock / Hide / Gain dB / Remove Empty Track), and golden **`◆`** keyframe diamonds.
 
 ---
 
-## 3. Importing, URL Download, 720p Proxies & Manual Notes
+## 3. Importing, URL Download, Proxies, Notes & Missing Media Relink
 
 1. **Local Media**: Click **`+ Import`** or drag-and-drop video, audio, images, or folders onto the window.
 2. **Download Media from URL**: Click **`/`** beside the search bar, paste any `http://` or `https://` media URL, and press Enter — CollieCut downloads it in the background and adds it to your library.
 3. **720p Editing Proxies**: Click **`720p Proxy`** in the Media Bin header to generate smooth 720p proxies for 4K/HD clips in the background (marked with a green **`PXY`** badge; final exports always render from original full-res media).
 4. **Manual Searchable Notes**: Click **`✎`** on any media card to add or edit custom notes stored in SQLite FTS5 — immediately searchable in the Media Bin and readable by Magic AI / external MCP agents.
+5. **Missing Media One-Click Relink (`Auto-Relink` & `Locate Folder…`)**:
+   - When project media files are moved or renamed on disk, CollieCut automatically highlights offline assets with a warning banner inside the **`Media`** tab.
+   - Click **`Auto-Relink`** to match missing files automatically against your **Global Asset Library** (prioritizing exact `fast_content_hash` matches even across file renames, followed by unambiguous filename + media-kind + duration matching).
+   - Click **`Locate Folder…`** to choose a drive or directory where the moved media lives; CollieCut scans it recursively, prioritizes matches inside your selected folder, reloads waveforms/thumbnails, and commits every relinked path in **1 atomic Undo step**.
 
 ---
 
@@ -53,7 +57,7 @@
    - Click any pin to jump the playhead directly to that exact frame.
    - Toggle a pin's checkmark to mark it **Resolved** (turns its timeline marker green).
 3. **Hand Off to an AI Agent**:
-   - Click **Copy Markdown (with frame snapshots)** to copy a structured list of pins (SMPTE timecode, frame index, active clips, note, and exported snapshot paths) into any AI coding chat.
+   - Click **`Copy for Agent`** to copy a structured Markdown list of pins (SMPTE timecode, frame index, active clips, note, and exported JPEG snapshot paths for saved projects) into any AI coding chat, or click **`Export JSON`** to save a structured `.review.json` sidecar file.
    - Or connect an MCP Agent directly: the Agent calls **`get_review_pins(include_resolved=false, render_snapshots=true)`**, applies surgical fixes via `patch_clip`, and verifies each frame with `get_frame`.
 
 ---
@@ -76,9 +80,10 @@
 
 ## 6. Editing, Color, Blend Modes, Audio Cleanup & Pitch-True Speed
 
-### 6.1 Pitch-Preserving Time Stretch (Pure-Rust WSOLA) & `Q`/`W` Ripple Trim
+### 6.1 Pitch-Preserving Time Stretch (Pure-Rust WSOLA), `Q`/`W` Ripple Trim & Track Renaming
 - **Preserve Pitch (WSOLA)**: In **Inspector → Playback / Speed**, **`Preserve Pitch`** is enabled by default so sped-up (`1.25×`–`4.0×`) or slowed-down (`0.25×`–`0.75×`) dialogue and music keep their natural pitch in both live playback and export. Uncheck it for classic varispeed pitch shift.
 - **`Q` / `W` Ripple Trim**: Position the playhead inside a clip and press **`Q`** to ripple-trim the clip start to the playhead (closing the upstream gap automatically), or **`W`** to ripple-trim the clip end to the playhead (pulling trailing clips cleanly forward).
+- **Double-Click Timeline Track Renaming**: Double-click any track label (`V1`, `A1`, `T1`, etc.) in the timeline header to assign an inline custom name (e.g. `V1 Main Cam`, `A2 Voiceover`, `T1 Lyrics`). Press `Enter` (or click away) to commit in 1 atomic Undo step, press `Esc` to cancel, or submit an empty name to revert to the default track code. Custom track names persist in `.ccut.json` and are visible to MCP Agents via `get_project`.
 - **Speed Ramp, Reverse & Freeze Frame**: Apply smooth log-eased speed ramps (`hero_slowmo`, `ramp_in`), reverse playback, or 2-second freeze-frame holds.
 
 ### 6.2 Pure-Rust Audio Cleanup & 3-Band EQ (`audio_enhance`)

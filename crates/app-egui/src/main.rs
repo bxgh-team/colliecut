@@ -1705,10 +1705,7 @@ impl CollieCutApp {
             let report = self.state.relink_missing_assets(None);
             self.apply_relink_result(report);
         }
-        if actions.relink_missing_pick_folder
-            && self.pending_dialog.is_none()
-            && self.bg_util_job.is_none()
-        {
+        if actions.relink_missing_pick_folder && self.pending_dialog.is_none() {
             let initial_dir = self
                 .state
                 .project_dir()

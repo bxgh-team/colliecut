@@ -685,6 +685,7 @@ pub struct EditorState {
     pub review_focus_input: bool,
     pub review_editing_pin_id: Option<MarkerId>,
     pub review_editing_buf: String,
+    pub review_editing_focus: bool,
     pub bg_task_running: Option<String>,
     pub proxy_ready_assets: HashSet<AssetId>,
 
@@ -853,6 +854,7 @@ impl EditorState {
             review_focus_input: false,
             review_editing_pin_id: None,
             review_editing_buf: String::new(),
+            review_editing_focus: false,
             bg_task_running: None,
             proxy_ready_assets: HashSet::new(),
             left_panel_tab: LeftPanelTab::Media,
@@ -1452,6 +1454,7 @@ impl EditorState {
         self.review_pin_draft.clear();
         self.review_editing_pin_id = None;
         self.review_editing_buf.clear();
+        self.review_editing_focus = false;
         self.review_focus_input = false;
         self.editing_marker_id = None;
         self.editing_marker_name.clear();
@@ -2434,6 +2437,7 @@ impl EditorState {
         {
             self.review_editing_pin_id = None;
             self.review_editing_buf.clear();
+            self.review_editing_focus = false;
         }
         if let Some(ref mid) = self.editing_marker_id
             && !current.markers.iter().any(|m| &m.id == mid)
@@ -3129,13 +3133,19 @@ impl EditorState {
             let _ = std::fs::create_dir_all(sd);
         }
 
+        let dur_us = project.duration_us().max(0);
         for (idx, m) in markers.iter().enumerate() {
             let tc = Self::format_timecode(m.time_us, project.fps);
             let t_s = (m.time_us as f64) / (MICROS_PER_SEC as f64);
             let active_desc: Vec<String> = project
                 .clips
                 .iter()
-                .filter(|c| m.time_us >= c.start_us && m.time_us < c.end_us())
+                .filter(|c| {
+                    let end_us = c.end_us();
+                    m.time_us >= c.start_us
+                        && (m.time_us < end_us
+                            || (m.time_us == dur_us && end_us == dur_us && c.duration_us > 0))
+                })
                 .map(|c| {
                     let trk = project
                         .track_label(&c.track_id)
@@ -3187,6 +3197,7 @@ impl EditorState {
     pub fn export_review_pins_json(project: &Project) -> String {
         let mut markers = project.markers.clone();
         markers.sort_by_key(|m| m.time_us);
+        let dur_us = project.duration_us().max(0);
         let pins: Vec<serde_json::Value> = markers
             .iter()
             .enumerate()
@@ -3196,7 +3207,12 @@ impl EditorState {
                 let active_clip_ids: Vec<&str> = project
                     .clips
                     .iter()
-                    .filter(|c| m.time_us >= c.start_us && m.time_us < c.end_us())
+                    .filter(|c| {
+                        let end_us = c.end_us();
+                        m.time_us >= c.start_us
+                            && (m.time_us < end_us
+                                || (m.time_us == dur_us && end_us == dur_us && c.duration_us > 0))
+                    })
                     .map(|c| c.id.as_str())
                     .collect();
                 serde_json::json!({

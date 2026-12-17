@@ -2968,24 +2968,31 @@ pub(super) fn tool_get_review_pins(
         .count();
     let open_count = markers.len().saturating_sub(resolved_count);
 
-    let snap_dir = if render_snapshots {
+    let has_matching_pins = markers
+        .iter()
+        .any(|m| include_resolved || m.tint != MarkerTint::Green);
+    let should_render_snapshots = render_snapshots && has_matching_pins;
+
+    let snap_dir = if should_render_snapshots {
         let dir = project_dir
             .as_deref()
             .map(|d| d.join("review_pins"))
             .or_else(|| ctx.cache_dir.as_deref().map(|d| d.join("review_pins")))
-            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_review_pins"));
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("colliecut_review_pins_{}", std::process::id()))
+            });
         let _ = std::fs::create_dir_all(&dir);
         Some(dir)
     } else {
         None
     };
 
-    let mut pool = if render_snapshots {
+    let mut pool = if should_render_snapshots {
         Some(TimelineDecoderPool::new(ctx.decode_backend))
     } else {
         None
     };
-    let mut compositor = if render_snapshots {
+    let mut compositor = if should_render_snapshots {
         GpuCompositor::new_headless().ok()
     } else {
         None
