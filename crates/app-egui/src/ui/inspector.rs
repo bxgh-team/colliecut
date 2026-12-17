@@ -1789,6 +1789,49 @@ fn enhance_matches_preset(cur: AudioEnhance, preset: AudioEqPreset) -> bool {
         && (a.high_db - b.high_db).abs() < 0.05
 }
 
+fn gate_ui_from_db(noise_gate_db: f32) -> f32 {
+    if !noise_gate_db.is_finite() || noise_gate_db <= -79.5 {
+        -61.0
+    } else {
+        noise_gate_db.clamp(-60.0, -20.0)
+    }
+}
+
+fn gate_db_from_ui(ui_gate: f32) -> f32 {
+    if !ui_gate.is_finite() || ui_gate <= -60.5 {
+        -80.0
+    } else {
+        ui_gate.clamp(-60.0, -20.0)
+    }
+}
+
+fn format_gate_ui(v: f64, lang: Lang) -> String {
+    if !v.is_finite() || v <= -60.5 {
+        tr(lang, TextKey::EqPresetOff).to_string()
+    } else {
+        format!("{v:.0} dB")
+    }
+}
+
+fn parse_gate_ui(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off") || trimmed == "关闭" {
+        return Some(-61.0);
+    }
+    let parsed = trimmed
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
+        .parse::<f64>()
+        .ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    if parsed <= -60.5 {
+        Some(-61.0)
+    } else {
+        Some(parsed.clamp(-60.0, -20.0))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspector_formatted_slider(
     ui: &mut egui::Ui,
@@ -1898,43 +1941,20 @@ fn render_voice_eq_section(
         },
     );
 
-    let mut gate = if enhance.noise_gate_db <= -79.5 {
-        -80.0
-    } else {
-        enhance.noise_gate_db.clamp(-79.5, -20.0)
-    };
+    let mut gate = gate_ui_from_db(enhance.noise_gate_db);
     let aid_gate = audio_clip_id.clone();
     inspector_formatted_slider(
         ui,
         state,
         tr(lang, TextKey::EqNoiseGate),
         &mut gate,
-        -80.0..=-20.0,
+        -61.0..=-20.0,
         "Adjust Noise Gate",
-        |v, _| {
-            if v <= -79.5 {
-                "Off".to_string()
-            } else {
-                format!("{v:.0} dB")
-            }
-        },
-        |raw| {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("off") || trimmed == "关闭" {
-                return Some(-80.0);
-            }
-            trimmed
-                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
-                .parse::<f64>()
-                .ok()
-        },
+        move |v, _| format_gate_ui(v, lang),
+        parse_gate_ui,
         move |p, v| {
             if let Some(c) = p.clip_mut(&aid_gate) {
-                c.audio_enhance.noise_gate_db = if v <= -79.5 {
-                    -80.0
-                } else {
-                    v.clamp(-79.5, -20.0)
-                };
+                c.audio_enhance.noise_gate_db = gate_db_from_ui(v);
             }
         },
     );
@@ -4542,8 +4562,9 @@ mod tests {
                     "expected Voice & EQ slider labels for {lang:?}, got {texts:?}"
                 );
                 assert!(
-                    texts.iter().any(|t| t == "Off"),
-                    "expected 'Off' readout for bypassed High-Pass / Noise Gate, got {texts:?}"
+                    texts.iter().any(|t| t == "Off")
+                        && texts.iter().any(|t| t == tr(lang, TextKey::EqPresetOff)),
+                    "expected 'Off' / localized Off readout for bypassed High-Pass / Noise Gate, got {texts:?}"
                 );
             }
 
@@ -4596,5 +4617,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn noise_gate_ui_model_mapping_has_no_dead_zone() {
+        // Off (-80.0) and values <= -79.5 map to UI Off sentinel (-61.0) and back to -80.0.
+        assert_eq!(gate_ui_from_db(-80.0), -61.0);
+        assert_eq!(gate_ui_from_db(-79.5), -61.0);
+        assert_eq!(gate_ui_from_db(f32::NAN), -61.0);
+        assert_eq!(gate_db_from_ui(-61.0), -80.0);
+        assert_eq!(gate_db_from_ui(-60.5), -80.0);
+        assert_eq!(gate_db_from_ui(f32::NAN), -80.0);
+
+        // No dead zone between Off and -60.0..-20.0 dB: every UI value > -60.5 maps into AudioEnhance's active [-60.0, -20.0] range.
+        assert_eq!(gate_db_from_ui(-60.4), -60.0);
+        assert_eq!(gate_ui_from_db(-79.4), -60.0);
+        for db in [-60, -45, -32, -20] {
+            let db_f = db as f32;
+            let ui_val = gate_ui_from_db(db_f);
+            assert_eq!(ui_val, db_f);
+            assert_eq!(gate_db_from_ui(ui_val), db_f);
+            let sanitized = AudioEnhance {
+                noise_gate_db: gate_db_from_ui(ui_val),
+                ..AudioEnhance::default()
+            }
+            .sanitized();
+            assert_eq!(sanitized.noise_gate_db, db_f);
+        }
+
+        // Clamping beyond bounds.
+        assert_eq!(gate_ui_from_db(-10.0), -20.0);
+        assert_eq!(gate_db_from_ui(-10.0), -20.0);
+
+        // Localized formatting & parsing roundtrip.
+        assert_eq!(format_gate_ui(-61.0, Lang::En), "Off");
+        assert_eq!(format_gate_ui(-60.5, Lang::ZhCn), "关闭");
+        assert_eq!(format_gate_ui(-60.0, Lang::En), "-60 dB");
+        assert_eq!(format_gate_ui(-45.0, Lang::ZhCn), "-45 dB");
+
+        assert_eq!(parse_gate_ui("off"), Some(-61.0));
+        assert_eq!(parse_gate_ui("关闭"), Some(-61.0));
+        assert_eq!(parse_gate_ui("-80 dB"), Some(-61.0));
+        assert_eq!(parse_gate_ui("-60.5"), Some(-61.0));
+        assert_eq!(parse_gate_ui("-60.4"), Some(-60.0));
+        assert_eq!(parse_gate_ui("-45 dB"), Some(-45.0));
+        assert_eq!(parse_gate_ui("-10 dB"), Some(-20.0));
+        assert_eq!(parse_gate_ui("invalid"), None);
     }
 }
