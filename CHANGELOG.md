@@ -2,6 +2,24 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.10.0] - 2026-12-17
+
+### Added
+- **First-Class Frame-by-Frame Review Panel & MCP `get_review_pins` Tool (`app-egui`, `mcp-server`)**:
+  - Promoted Frame-by-Frame Review Pins out of the buried Inspector `FX` footer into a dedicated 4th Left Dock tab (**`审片 / Review`** with live open-pin badge count, `ui/review_panel.rs`). Supports playhead `HH:MM:SS:FF` + `#frame` pinning, Red/Yellow/Green status tints, `All / Open / Resolved` filters, click-to-seek, Undoable resolve / inline-edit (with auto-focus and consumed `Escape`) / delete, 1-click **`Copy for Agent / 复制给 AI`** Markdown export with auto-rendered frame snapshots, and `.review.json` export.
+  - Added a custom vector-painted quick-pin button beside `M` on the Monitor transport bar (`monitor.rs`) and global **`Shift+M`** shortcut (`ShortcutEvent::QuickReviewPin`) with Help modal & bilingual `ZhCn`/`En` support; replaced the old Inspector `FX` form with a compact jump button.
+  - Added read-only MCP tool **`get_review_pins(include_resolved?, render_snapshots?)`** (raising total MCP tools from `73 -> 74`) returning chronologically sorted pins with SMPTE timecode, frame index, active clips, resolved flag, and strict exact-timestamp JPEG frame snapshots (never leaking unrelated clips on black gaps or portrait media).
+- **Pure-Rust WSOLA Pitch-Preserving Time Stretch (`project-model`, `audio-engine::time_stretch`, `timeline-engine`, `app-egui`)**:
+  - Added `Clip.preserve_pitch` (defaults to `true`, skipped in JSON when default for backward compatibility) and a zero-dependency pure-Rust stereo WSOLA time-stretcher (`WIN=1920`, `HS=960`, two-stage normalized cross-correlation, slow-mo tail clamping) wired into live preview, MP4 export, Smart Render v2 segment cache hashing (`b"wsola_stretch_v1"`), and the Inspector **`保音高 / Preserve Pitch`** toggle (with locked-track protection).
+- **4-Surface AI Parity (`AudioEnhance`, `BlendMode`, `preserve_pitch`) & 74-Tool Documentation Sync (`mcp-server`, `schemas/`, `docs/`, `README*.md`, `skills/`)**:
+  - Exposed `blend_mode`, `audio_enhance` (preset shorthand string or custom object with sequential `tts -> beat -> voiceover` layering), and `preserve_pitch` across `schemas/storyboard.schema.json`, `compile_storyboard`, `patch_clip` (with target track-lock enforcement & atomic pre-validation), and MCP `set_clip_effects` / `set_clip_audio` / `set_clip_speed` (with bidirectional linked A/V sync without clobbering `A1` edits), locked by `schema_parity_tests.rs`.
+  - Synced `README.md`, `README.zh-CN.md`, `docs/AI_AGENT_GUIDE*.md`, `docs/USER_GUIDE*.md`, and `skills/colliecut-video-editor/SKILL.md` to exact **74 MCP tools** and `v0.9–v0.10` capabilities.
+- **Content-Hash One-Click Relink Missing Media & Double-Click Track Renaming (`project-model`, `app-egui`, `mcp-server`)**:
+  - Added an amber missing-media banner in Media Bin (`media_bin.rs`) with **`一键重连 / Auto-Relink`** (via `AssetLibraryStore` content hash) and **`选目录找回 / Locate Folder…`** (hash-first with strict no-cross-hash guard, folder-first & deduplicated filename+duration fallback for unhashed legacy projects), committing all updates in 1 atomic Undo step and evicting/reloading audio PCM, waveforms, scrub caches, thumbnails, and preview across Relink, Undo, and Redo.
+  - Added `Track.name: Option<String>` (exposed in `.ccut.json` and MCP `get_project`) and double-click inline track header renaming (`toolbar_and_ruler.rs`) with `Enter` atomic Undo commit, consumed `Escape` cancellation, and voiceover recording lockout.
+
+---
+
 ## [0.9.0] - 2026-12-17
 
 ### Added
