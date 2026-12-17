@@ -616,6 +616,7 @@ pub(super) fn tool_set_speed(
         let group_factor = opt_f64(args, "group_factor")?;
         let abs_speed = opt_f64(args, "speed")?;
         let out = mutate_active(host, draft_token, "Set group speed", |project, _| {
+            let unlocked_ids = project.unlocked_clip_ids(&ids);
             let mut changed = if let Some(factor) = group_factor {
                 if factor <= 0.0 {
                     return Err(McpToolError::InvalidArg {
@@ -623,7 +624,11 @@ pub(super) fn tool_set_speed(
                         message: "group_factor must be positive".to_string(),
                     });
                 }
-                project.scale_clips_group_speed(&ids, factor)
+                if unlocked_ids.is_empty() {
+                    false
+                } else {
+                    project.scale_clips_group_speed(&unlocked_ids, factor)
+                }
             } else if let Some(spd) = abs_speed {
                 if spd <= 0.0 {
                     return Err(McpToolError::InvalidArg {
@@ -631,15 +636,18 @@ pub(super) fn tool_set_speed(
                         message: "speed must be positive".to_string(),
                     });
                 }
-                project.set_clips_speed(&ids, spd)
+                project.set_clips_speed(&unlocked_ids, spd)
             } else if preserve_pitch.is_some() {
                 false
             } else {
                 return Err(McpToolError::MissingArg("speed or group_factor"));
             };
-            if let Some(pp) = preserve_pitch {
-                let linked = project.linked_clip_ids(&ids);
-                for cid in &linked {
+            if let Some(pp) = preserve_pitch
+                && !unlocked_ids.is_empty()
+            {
+                let linked = project.linked_clip_ids(&unlocked_ids);
+                let unlocked = project.unlocked_clip_ids(&linked);
+                for cid in &unlocked {
                     if let Some(c) = project.clip_mut(cid)
                         && c.preserve_pitch != pp
                     {
@@ -690,13 +698,14 @@ pub(super) fn tool_set_speed(
             )));
         }
         let linked = project.linked_clip_ids(&HashSet::from([clip_id.clone()]));
+        let unlocked = project.unlocked_clip_ids(&linked);
         let mut changed = if let Some(sp) = speed {
-            project.set_clips_speed(&linked, sp)
+            project.set_clips_speed(&unlocked, sp)
         } else {
             false
         };
         if let Some(pp) = preserve_pitch {
-            for cid in &linked {
+            for cid in &unlocked {
                 if let Some(c) = project.clip_mut(cid)
                     && c.preserve_pitch != pp
                 {
@@ -1155,16 +1164,11 @@ pub(super) fn tool_set_audio(
     }
 
     let out = mutate_active(host, draft_token, "Set audio", |project, _| {
-        let (track_id, link_id, kind, existing_enhance) = {
+        let (track_id, link_id, kind) = {
             let clip = project
                 .clip(&clip_id)
                 .ok_or_else(|| McpToolError::ClipNotFound(clip_id.to_string()))?;
-            (
-                clip.track_id.clone(),
-                clip.link_id.clone(),
-                clip.kind,
-                clip.audio_enhance,
-            )
+            (clip.track_id.clone(), clip.link_id.clone(), clip.kind)
         };
         if project.is_track_locked(&track_id) {
             return Err(McpToolError::OperationFailed(format!(
@@ -1173,8 +1177,9 @@ pub(super) fn tool_set_audio(
             )));
         }
 
+        let base_enhance = crate::surgical::effective_audio_enhance_base(project, &clip_id);
         let resolved_enhance = match audio_enhance_spec {
-            Some(ref spec) => Some(spec.resolve(existing_enhance).map_err(|msg| {
+            Some(ref spec) => Some(spec.resolve(base_enhance).map_err(|msg| {
                 McpToolError::InvalidArg {
                     name: "audio_enhance",
                     message: msg,
@@ -1216,13 +1221,16 @@ pub(super) fn tool_set_audio(
                 .collect();
             for (pid, pkind) in linked_partner_ids {
                 if let Some(pc) = project.clip_mut(&pid) {
-                    if kind == ClipKind::Video && pkind == ClipKind::Audio {
-                        if let Some(db) = gain_db {
-                            pc.gain_db = db;
-                        }
-                        if let Some(ae) = resolved_enhance {
-                            pc.audio_enhance = ae;
-                        }
+                    if kind == ClipKind::Video
+                        && pkind == ClipKind::Audio
+                        && let Some(db) = gain_db
+                    {
+                        pc.gain_db = db;
+                    }
+                    let is_av_pair = (kind == ClipKind::Video && pkind == ClipKind::Audio)
+                        || (kind == ClipKind::Audio && pkind == ClipKind::Video);
+                    if is_av_pair && let Some(ae) = resolved_enhance {
+                        pc.audio_enhance = ae;
                     }
                     if let Some(pp) = preserve_pitch {
                         pc.preserve_pitch = pp;

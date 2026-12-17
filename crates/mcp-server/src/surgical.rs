@@ -625,6 +625,32 @@ pub fn apply_template_update_to_project(
     Ok((svg_path, warnings))
 }
 
+/// Returns the effective base [`AudioEnhance`] for resolving a partial [`AudioEnhanceSpec`] on
+/// `clip_id`. When targeting a `Video` clip whose own `audio_enhance` is still identity (default),
+/// seeds from any linked `Audio` partner with a non-identity `audio_enhance` so prior edits
+/// applied directly to `A1` (via GUI Inspector, `set_audio`, or `patch_clip`) are preserved
+/// instead of clobbered by a partial tweak on `V1`.
+pub(crate) fn effective_audio_enhance_base(project: &Project, clip_id: &ClipId) -> AudioEnhance {
+    let Some(clip) = project.clip(clip_id) else {
+        return AudioEnhance::default();
+    };
+    if !clip.audio_enhance.is_identity() {
+        return clip.audio_enhance;
+    }
+    if clip.kind == ClipKind::Video
+        && let Some(link) = clip.link_id.as_ref()
+        && let Some(audio_partner) = project.clips.iter().find(|c| {
+            c.id != *clip_id
+                && c.kind == ClipKind::Audio
+                && c.link_id.as_ref() == Some(link)
+                && !c.audio_enhance.is_identity()
+        })
+    {
+        return audio_partner.audio_enhance;
+    }
+    clip.audio_enhance
+}
+
 /// Applies a strongly-typed partial [`ClipPatchSpec`] to a single clip in `project`.
 pub fn apply_clip_patch(
     project: &mut Project,
@@ -655,6 +681,7 @@ pub fn apply_clip_patch_with_context(
         }
     }
     let mut updated = Vec::new();
+    let base_audio_enhance = effective_audio_enhance_base(project, &cid);
 
     let (track_id, start_us, end_us, mirror_audio) = {
         let clip = project
@@ -687,7 +714,7 @@ pub fn apply_clip_patch_with_context(
         }
         let mut resolved_audio_enhance = None;
         if let Some(ref ae_spec) = patch.audio_enhance {
-            let resolved = ae_spec.resolve(clip.audio_enhance)?;
+            let resolved = ae_spec.resolve(base_audio_enhance)?;
             clip.audio_enhance = resolved;
             resolved_audio_enhance = Some(resolved);
             updated.push("audio_enhance".to_string());
@@ -894,34 +921,39 @@ pub fn apply_clip_patch_with_context(
             updated.push("transition_in".to_string());
         }
 
-        let mirror = (clip.kind == ClipKind::Video)
+        let mirror = matches!(clip.kind, ClipKind::Video | ClipKind::Audio)
             .then(|| clip.link_id.clone())
             .flatten()
-            .map(|link| (link, patch.preserve_pitch, resolved_audio_enhance));
+            .map(|link| (link, clip.kind, patch.preserve_pitch, resolved_audio_enhance));
         (clip.track_id.clone(), clip.start_us, clip.end_us(), mirror)
     };
 
-    if let Some((link, mirror_pp, mirror_ae)) = mirror_audio
+    if let Some((link, source_kind, mirror_pp, mirror_ae)) = mirror_audio
         && (mirror_pp.is_some() || mirror_ae.is_some())
     {
-        let linked_audio_ids: Vec<ClipId> = project
+        let partner_kind = match source_kind {
+            ClipKind::Video => ClipKind::Audio,
+            ClipKind::Audio => ClipKind::Video,
+            _ => unreachable!(),
+        };
+        let linked_partner_ids: Vec<ClipId> = project
             .clips
             .iter()
             .filter(|c| {
                 c.id != cid
-                    && c.kind == ClipKind::Audio
+                    && c.kind == partner_kind
                     && c.link_id.as_ref() == Some(&link)
                     && !project.is_track_locked(&c.track_id)
             })
             .map(|c| c.id.clone())
             .collect();
-        for aid in linked_audio_ids {
-            if let Some(ac) = project.clip_mut(&aid) {
+        for pid in linked_partner_ids {
+            if let Some(pc) = project.clip_mut(&pid) {
                 if let Some(pp) = mirror_pp {
-                    ac.preserve_pitch = pp;
+                    pc.preserve_pitch = pp;
                 }
                 if let Some(ae) = mirror_ae {
-                    ac.audio_enhance = ae;
+                    pc.audio_enhance = ae;
                 }
             }
         }

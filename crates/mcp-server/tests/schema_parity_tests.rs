@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use mcp_server::storyboard::{StoryboardSpec, compile_storyboard_into_project};
 use mcp_server::surgical::{ClipPatchSpec, apply_clip_patch, inspect_project_at};
 use mcp_server::tools::{SharedProjectHost, execute_tool, tool_definitions};
-use project_model::{AudioEnhance, AudioEqPreset, BlendMode, Project, TextAnimation, TransitionKind};
+use project_model::{
+    AudioEnhance, AudioEqPreset, BlendMode, Clip, ClipId, ClipKind, LinkId, Project,
+    TextAnimation, TransitionKind,
+};
 use serde_json::{Value, json};
 
 fn load_storyboard_schema() -> Value {
@@ -643,4 +646,252 @@ fn storyboard_and_patch_clip_apply_blend_mode_audio_enhance_and_preserve_pitch()
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn make_linked_av_project() -> (Project, ClipId, ClipId) {
+    let mut project = Project::default();
+    let v_track = project.video_tracks[0].id.clone();
+    let a_track = project.audio_tracks[0].id.clone();
+    let link_id = LinkId::new();
+
+    let mut video_clip = Clip::new(v_track, ClipKind::Video, None, 0, 5_000_000);
+    video_clip.link_id = Some(link_id.clone());
+    let video_id = video_clip.id.clone();
+
+    let mut audio_clip = Clip::new(a_track, ClipKind::Audio, None, 0, 5_000_000);
+    audio_clip.link_id = Some(link_id);
+    let audio_id = audio_clip.id.clone();
+
+    project.clips.push(video_clip);
+    project.clips.push(audio_clip);
+    (project, video_id, audio_id)
+}
+
+#[test]
+fn set_speed_preserve_pitch_respects_track_locks() {
+    let (mut project, video_id, audio_id) = make_linked_av_project();
+    project.audio_tracks[0].locked = true;
+    let host = SharedProjectHost::in_memory(project).expect("in-memory host");
+
+    // 1. Single-clip set_speed(clip_id=unlocked_video_id, preserve_pitch=false)
+    //    when linked audio track is locked -> video updates, locked audio stays true.
+    let single_res = execute_tool(
+        &host,
+        None,
+        "set_speed",
+        &json!({
+            "clip_id": video_id.as_str(),
+            "preserve_pitch": false
+        }),
+    );
+    assert!(
+        !single_res.is_error,
+        "single-clip set_speed failed: {:?}",
+        single_res
+    );
+    let snap = host.project_snapshot();
+    assert!(!snap.clip(&video_id).unwrap().preserve_pitch);
+    assert!(
+        snap.clip(&audio_id).unwrap().preserve_pitch,
+        "locked linked audio clip must remain preserve_pitch == true"
+    );
+
+    // 2. Group set_speed(clip_ids=[locked_audio_id], preserve_pitch=false)
+    //    -> locked clip (and its unlocked partner) remain untouched, changed == false.
+    {
+        let mut guard = host.state();
+        let mut p = (**guard.history.current()).clone();
+        p.clip_mut(&video_id).unwrap().preserve_pitch = true;
+        guard.history.commit(p, "Reset V1 preserve_pitch");
+    }
+    let group_locked_res = execute_tool(
+        &host,
+        None,
+        "set_speed",
+        &json!({
+            "clip_ids": [audio_id.as_str()],
+            "preserve_pitch": false
+        }),
+    );
+    assert!(
+        !group_locked_res.is_error,
+        "group set_speed failed: {:?}",
+        group_locked_res
+    );
+    let group_val: Value = match &group_locked_res.content[0] {
+        mcp_server::tools::ToolContent::Text(s) => serde_json::from_str(s).unwrap(),
+        _ => panic!("expected text"),
+    };
+    assert_eq!(group_val["changed"].as_bool(), Some(false));
+    let snap = host.project_snapshot();
+    assert!(
+        snap.clip(&audio_id).unwrap().preserve_pitch,
+        "locked clip in clip_ids must stay untouched"
+    );
+    assert!(
+        snap.clip(&video_id).unwrap().preserve_pitch,
+        "unlocked partner must not be mutated when only locked clips are selected"
+    );
+
+    // 3. Group set_speed(clip_ids=[unlocked_video_id], preserve_pitch=false)
+    //    -> unlocked video updates, locked linked audio stays untouched.
+    let group_unlocked_res = execute_tool(
+        &host,
+        None,
+        "set_speed",
+        &json!({
+            "clip_ids": [video_id.as_str()],
+            "preserve_pitch": false
+        }),
+    );
+    assert!(!group_unlocked_res.is_error);
+    let snap = host.project_snapshot();
+    assert!(!snap.clip(&video_id).unwrap().preserve_pitch);
+    assert!(
+        snap.clip(&audio_id).unwrap().preserve_pitch,
+        "locked linked audio clip must stay untouched in group set_speed"
+    );
+}
+
+#[test]
+fn linked_av_audio_enhance_and_preserve_pitch_sync_bidirectionally_without_clobbering() {
+    let clear_voice = AudioEqPreset::ClearVoice.to_enhance();
+    let expected_tweaked = AudioEnhance {
+        low_db: 2.0,
+        ..clear_voice
+    };
+
+    // --- Part 1: MCP set_audio bidirectional sync & partial-update base seeding ---
+    {
+        let (project, video_id, audio_id) = make_linked_av_project();
+        let host = SharedProjectHost::in_memory(project).expect("in-memory host");
+
+        // Apply "clear_voice" to A1 via set_audio -> mirrors to unlocked V1
+        let r1 = execute_tool(
+            &host,
+            None,
+            "set_audio",
+            &json!({ "clip_id": audio_id.as_str(), "audio_enhance": "clear_voice" }),
+        );
+        assert!(!r1.is_error, "set_audio A1 clear_voice failed: {:?}", r1);
+        let snap = host.project_snapshot();
+        assert_eq!(snap.clip(&audio_id).unwrap().audio_enhance, clear_voice);
+        assert_eq!(snap.clip(&video_id).unwrap().audio_enhance, clear_voice);
+
+        // Apply partial { "low_db": 2.0 } on V1 -> preserves clear_voice fields on both V1 & A1
+        let r2 = execute_tool(
+            &host,
+            None,
+            "set_audio",
+            &json!({ "clip_id": video_id.as_str(), "audio_enhance": { "low_db": 2.0 } }),
+        );
+        assert!(!r2.is_error, "set_audio V1 partial failed: {:?}", r2);
+        let snap = host.project_snapshot();
+        assert_eq!(snap.clip(&video_id).unwrap().audio_enhance, expected_tweaked);
+        assert_eq!(snap.clip(&audio_id).unwrap().audio_enhance, expected_tweaked);
+
+        // Simulate GUI Inspector editing A1 directly (leaving V1.audio_enhance at default/identity)
+        {
+            let mut guard = host.state();
+            let mut p = (**guard.history.current()).clone();
+            p.clip_mut(&video_id).unwrap().audio_enhance = AudioEnhance::default();
+            p.clip_mut(&audio_id).unwrap().audio_enhance = clear_voice;
+            guard.history.commit(p, "Simulate GUI Inspector A1 edit");
+        }
+        let r3 = execute_tool(
+            &host,
+            None,
+            "set_audio",
+            &json!({ "clip_id": video_id.as_str(), "audio_enhance": { "low_db": 2.0 } }),
+        );
+        assert!(!r3.is_error, "set_audio V1 seeded partial failed: {:?}", r3);
+        let snap = host.project_snapshot();
+        assert_eq!(
+            snap.clip(&video_id).unwrap().audio_enhance,
+            expected_tweaked,
+            "set_audio partial on V1 must seed from linked A1 instead of clobbering"
+        );
+        assert_eq!(
+            snap.clip(&audio_id).unwrap().audio_enhance,
+            expected_tweaked,
+            "linked A1 must preserve highpass/gate/mid/high and update low_db"
+        );
+    }
+
+    // --- Part 2: surgical patch_clip bidirectional sync, base seeding, & track lock respect ---
+    {
+        let (mut project, video_id, audio_id) = make_linked_av_project();
+
+        // Apply "clear_voice" to A1 via patch_clip -> mirrors to unlocked V1
+        let p1: ClipPatchSpec = serde_json::from_value(json!({
+            "clip_id": audio_id.as_str(),
+            "audio_enhance": "clear_voice"
+        }))
+        .unwrap();
+        apply_clip_patch(&mut project, &p1).expect("patch_clip A1 clear_voice");
+        assert_eq!(project.clip(&audio_id).unwrap().audio_enhance, clear_voice);
+        assert_eq!(project.clip(&video_id).unwrap().audio_enhance, clear_voice);
+
+        // Apply partial { "low_db": 2.0 } on V1 via patch_clip -> preserves fields on both V1 & A1
+        let p2: ClipPatchSpec = serde_json::from_value(json!({
+            "clip_id": video_id.as_str(),
+            "audio_enhance": { "low_db": 2.0 }
+        }))
+        .unwrap();
+        apply_clip_patch(&mut project, &p2).expect("patch_clip V1 partial");
+        assert_eq!(project.clip(&video_id).unwrap().audio_enhance, expected_tweaked);
+        assert_eq!(project.clip(&audio_id).unwrap().audio_enhance, expected_tweaked);
+
+        // Simulate GUI Inspector editing A1 directly (V1 still identity) then partial patch on V1
+        project.clip_mut(&video_id).unwrap().audio_enhance = AudioEnhance::default();
+        project.clip_mut(&audio_id).unwrap().audio_enhance = clear_voice;
+        apply_clip_patch(&mut project, &p2).expect("patch_clip V1 seeded partial");
+        assert_eq!(
+            project.clip(&video_id).unwrap().audio_enhance,
+            expected_tweaked,
+            "patch_clip partial on V1 must seed from linked A1 instead of clobbering"
+        );
+        assert_eq!(
+            project.clip(&audio_id).unwrap().audio_enhance,
+            expected_tweaked,
+            "linked A1 must preserve highpass/gate/mid/high and update low_db via patch_clip"
+        );
+
+        // Applying preserve_pitch: false on A1 via patch_clip mirrors to unlocked linked V1
+        let pp_false: ClipPatchSpec = serde_json::from_value(json!({
+            "clip_id": audio_id.as_str(),
+            "preserve_pitch": false
+        }))
+        .unwrap();
+        apply_clip_patch(&mut project, &pp_false).expect("patch_clip A1 preserve_pitch=false");
+        assert!(!project.clip(&audio_id).unwrap().preserve_pitch);
+        assert!(
+            !project.clip(&video_id).unwrap().preserve_pitch,
+            "patch_clip preserve_pitch on A1 must mirror to unlocked linked V1"
+        );
+
+        // Locking V1 prevents A1 patch_clip from mutating V1's preserve_pitch or audio_enhance
+        project.video_tracks[0].locked = true;
+        let pp_true_warm: ClipPatchSpec = serde_json::from_value(json!({
+            "clip_id": audio_id.as_str(),
+            "preserve_pitch": true,
+            "audio_enhance": "warm_podcast"
+        }))
+        .unwrap();
+        apply_clip_patch(&mut project, &pp_true_warm).expect("patch_clip A1 while V1 locked");
+        assert!(project.clip(&audio_id).unwrap().preserve_pitch);
+        assert_eq!(
+            project.clip(&audio_id).unwrap().audio_enhance,
+            AudioEqPreset::WarmPodcast.to_enhance()
+        );
+        assert!(
+            !project.clip(&video_id).unwrap().preserve_pitch,
+            "locked linked V1 preserve_pitch must stay untouched"
+        );
+        assert_eq!(
+            project.clip(&video_id).unwrap().audio_enhance,
+            expected_tweaked,
+            "locked linked V1 audio_enhance must stay untouched"
+        );
+    }
 }
