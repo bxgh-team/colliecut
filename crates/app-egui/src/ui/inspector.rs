@@ -1789,6 +1789,49 @@ fn enhance_matches_preset(cur: AudioEnhance, preset: AudioEqPreset) -> bool {
         && (a.high_db - b.high_db).abs() < 0.05
 }
 
+fn hpf_ui_from_hz(highpass_hz: f32) -> f32 {
+    if !highpass_hz.is_finite() || highpass_hz < 20.0 {
+        19.0
+    } else {
+        highpass_hz.clamp(20.0, 400.0)
+    }
+}
+
+fn hpf_hz_from_ui(ui_hp: f32) -> f32 {
+    if !ui_hp.is_finite() || ui_hp <= 19.5 {
+        0.0
+    } else {
+        ui_hp.clamp(20.0, 400.0)
+    }
+}
+
+fn format_hpf_ui(v: f64, lang: Lang) -> String {
+    if !v.is_finite() || v <= 19.5 {
+        tr(lang, TextKey::EqPresetOff).to_string()
+    } else {
+        format!("{v:.0} Hz")
+    }
+}
+
+fn parse_hpf_ui(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off") || trimmed == "关闭" {
+        return Some(19.0);
+    }
+    let parsed = trimmed
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
+        .parse::<f64>()
+        .ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    if parsed <= 19.5 {
+        Some(19.0)
+    } else {
+        Some(parsed.clamp(20.0, 400.0))
+    }
+}
+
 fn gate_ui_from_db(noise_gate_db: f32) -> f32 {
     if !noise_gate_db.is_finite() || noise_gate_db <= -79.5 {
         -61.0
@@ -1904,39 +1947,20 @@ fn render_voice_eq_section(
         }
     });
 
-    let mut hp = if enhance.highpass_hz < 20.0 {
-        0.0
-    } else {
-        enhance.highpass_hz.clamp(20.0, 300.0)
-    };
+    let mut hp = hpf_ui_from_hz(enhance.highpass_hz);
     let aid_hp = audio_clip_id.clone();
     inspector_formatted_slider(
         ui,
         state,
         tr(lang, TextKey::EqHighPass),
         &mut hp,
-        0.0..=300.0,
+        19.0..=400.0,
         "Adjust High-Pass",
-        |v, _| {
-            if v < 20.0 {
-                "Off".to_string()
-            } else {
-                format!("{v:.0} Hz")
-            }
-        },
-        |raw| {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("off") || trimmed == "关闭" {
-                return Some(0.0);
-            }
-            trimmed
-                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
-                .parse::<f64>()
-                .ok()
-        },
+        move |v, _| format_hpf_ui(v, lang),
+        parse_hpf_ui,
         move |p, v| {
             if let Some(c) = p.clip_mut(&aid_hp) {
-                c.audio_enhance.highpass_hz = if v < 20.0 { 0.0 } else { v.clamp(20.0, 300.0) };
+                c.audio_enhance.highpass_hz = hpf_hz_from_ui(v);
             }
         },
     );
@@ -4561,11 +4585,18 @@ mod tests {
                         && texts.iter().any(|t| t == tr(lang, TextKey::EqHigh)),
                     "expected Voice & EQ slider labels for {lang:?}, got {texts:?}"
                 );
+                let off_label = tr(lang, TextKey::EqPresetOff);
+                let off_count = texts.iter().filter(|t| t.as_str() == off_label).count();
                 assert!(
-                    texts.iter().any(|t| t == "Off")
-                        && texts.iter().any(|t| t == tr(lang, TextKey::EqPresetOff)),
-                    "expected 'Off' / localized Off readout for bypassed High-Pass / Noise Gate, got {texts:?}"
+                    off_count >= 3,
+                    "expected localized '{off_label}' for Off preset chip + bypassed High-Pass & Noise Gate in {lang:?}, got {off_count} in {texts:?}"
                 );
+                if lang == Lang::ZhCn {
+                    assert!(
+                        !texts.iter().any(|t| t == "Off"),
+                        "expected no hardcoded English 'Off' readout in ZhCn inspector, got {texts:?}"
+                    );
+                }
             }
 
             // 2. Visual clips (Video, Image, Solid, Text) render Blend Mode selector without panic.
@@ -4663,5 +4694,51 @@ mod tests {
         assert_eq!(parse_gate_ui("-45 dB"), Some(-45.0));
         assert_eq!(parse_gate_ui("-10 dB"), Some(-20.0));
         assert_eq!(parse_gate_ui("invalid"), None);
+    }
+
+    #[test]
+    fn highpass_ui_model_mapping_has_no_dead_zone_and_matches_400hz_ceiling() {
+        // Off (0.0) and values < 20.0 map to UI Off sentinel (19.0) and back to 0.0.
+        assert_eq!(hpf_ui_from_hz(0.0), 19.0);
+        assert_eq!(hpf_ui_from_hz(19.9), 19.0);
+        assert_eq!(hpf_ui_from_hz(f32::NAN), 19.0);
+        assert_eq!(hpf_hz_from_ui(19.0), 0.0);
+        assert_eq!(hpf_hz_from_ui(19.5), 0.0);
+        assert_eq!(hpf_hz_from_ui(f32::NAN), 0.0);
+
+        // No dead zone between Off and 20.0..=400.0 Hz: every UI value > 19.5 maps into AudioEnhance's active [20.0, 400.0] range.
+        assert_eq!(hpf_hz_from_ui(19.6), 20.0);
+        for hz in [20, 80, 120, 300, 400] {
+            let hz_f = hz as f32;
+            let ui_val = hpf_ui_from_hz(hz_f);
+            assert_eq!(ui_val, hz_f);
+            assert_eq!(hpf_hz_from_ui(ui_val), hz_f);
+            let sanitized = AudioEnhance {
+                highpass_hz: hpf_hz_from_ui(ui_val),
+                ..AudioEnhance::default()
+            }
+            .sanitized();
+            assert_eq!(sanitized.highpass_hz, hz_f);
+        }
+
+        // Clamping beyond 400 Hz ceiling.
+        assert_eq!(hpf_ui_from_hz(550.0), 400.0);
+        assert_eq!(hpf_hz_from_ui(550.0), 400.0);
+
+        // Localized formatting & parsing roundtrip.
+        assert_eq!(format_hpf_ui(19.0, Lang::En), "Off");
+        assert_eq!(format_hpf_ui(19.5, Lang::ZhCn), "关闭");
+        assert_eq!(format_hpf_ui(20.0, Lang::En), "20 Hz");
+        assert_eq!(format_hpf_ui(400.0, Lang::ZhCn), "400 Hz");
+
+        assert_eq!(parse_hpf_ui("off"), Some(19.0));
+        assert_eq!(parse_hpf_ui("关闭"), Some(19.0));
+        assert_eq!(parse_hpf_ui("0 Hz"), Some(19.0));
+        assert_eq!(parse_hpf_ui("19.5"), Some(19.0));
+        assert_eq!(parse_hpf_ui("19.6"), Some(20.0));
+        assert_eq!(parse_hpf_ui("120 Hz"), Some(120.0));
+        assert_eq!(parse_hpf_ui("400 Hz"), Some(400.0));
+        assert_eq!(parse_hpf_ui("600 Hz"), Some(400.0));
+        assert_eq!(parse_hpf_ui("invalid"), None);
     }
 }

@@ -1361,6 +1361,8 @@ impl CollieCutApp {
                 || actions.step_frames != 0
                 || actions.jump_prev_edit
                 || actions.jump_next_edit
+                || actions.ripple_trim_start
+                || actions.ripple_trim_end
                 || actions.add_text_at_playhead
                 || actions.add_solid_at_playhead
                 || actions.append_asset.is_some()

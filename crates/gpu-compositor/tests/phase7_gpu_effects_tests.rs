@@ -1,6 +1,6 @@
 use gpu_compositor::{
-    GpuCompositor, LayerEffects, RenderLayer, bake_composed_lut3d, log_channel_to_rec709,
-    parse_cube_lut_str,
+    BlendMode, CompositorError, GpuCompositor, LayerEffects, RenderLayer, bake_composed_lut3d,
+    log_channel_to_rec709, parse_cube_lut_str,
 };
 use project_model::LogProfile;
 
@@ -206,5 +206,158 @@ fn gpu_multi_delogo_erases_top_left_and_top_right_simultaneously() {
         out[tr_center] < 50 && out[tr_center + 1] < 75 && out[tr_center + 2] > 60,
         "top-right watermark should be inpainted to navy blue, got {:?}",
         &out[tr_center..tr_center + 4]
+    );
+}
+
+fn srgb_to_linear_ch(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_ch(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn expected_premul_blend_step(
+    dst_srgb_u8: [u8; 4],
+    fg_srgb: [f32; 4],
+    opacity: f32,
+    mode: BlendMode,
+) -> [u8; 4] {
+    let dst_lin = [
+        srgb_to_linear_ch(dst_srgb_u8[0] as f32 / 255.0),
+        srgb_to_linear_ch(dst_srgb_u8[1] as f32 / 255.0),
+        srgb_to_linear_ch(dst_srgb_u8[2] as f32 / 255.0),
+    ];
+    let dst_a = dst_srgb_u8[3] as f32 / 255.0;
+
+    // Solid layers upload quantized Rgba8Unorm bytes and decode sRGB -> linear in composite.wgsl.
+    let fg_q = [
+        (fg_srgb[0].clamp(0.0, 1.0) * 255.0).round() / 255.0,
+        (fg_srgb[1].clamp(0.0, 1.0) * 255.0).round() / 255.0,
+        (fg_srgb[2].clamp(0.0, 1.0) * 255.0).round() / 255.0,
+        (fg_srgb[3].clamp(0.0, 1.0) * 255.0).round() / 255.0,
+    ];
+    let src_lin = [
+        srgb_to_linear_ch(fg_q[0]),
+        srgb_to_linear_ch(fg_q[1]),
+        srgb_to_linear_ch(fg_q[2]),
+    ];
+    let a = (fg_q[3] * opacity).clamp(0.0, 1.0);
+
+    let mut out = [0u8; 4];
+    for i in 0..3 {
+        let s = src_lin[i] * a;
+        let d = dst_lin[i];
+        let blended_lin = match mode {
+            BlendMode::Normal => s + d * (1.0 - a),
+            BlendMode::Multiply => s * d + d * (1.0 - a),
+            BlendMode::Screen => s * (1.0 - d) + d,
+            BlendMode::Add => s + d,
+        }
+        .clamp(0.0, 1.0);
+        out[i] = (linear_to_srgb_ch(blended_lin) * 255.0).round() as u8;
+    }
+    let out_a = (a + dst_a * (1.0 - a)).clamp(0.0, 1.0);
+    out[3] = (out_a * 255.0).round() as u8;
+    out
+}
+
+fn assert_rgba_within_tolerance(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
+    for ch in 0..4 {
+        let diff = actual[ch].abs_diff(expected[ch]);
+        assert!(
+            diff <= tol,
+            "{label}: channel {ch} mismatch (actual={actual:?}, expected={expected:?}, diff={diff}, tol={tol})"
+        );
+    }
+}
+
+#[test]
+fn blend_modes_render_exact_premultiplied_pixels_at_zero_half_and_full_opacity() {
+    let mut comp = match GpuCompositor::new_headless() {
+        Ok(c) => c,
+        Err(CompositorError::NoAdapter) => return,
+        Err(err) => panic!("unexpected headless GPU compositor error: {err:?}"),
+    };
+
+    let (w, h) = (16u32, 16u32);
+    let center = (((h / 2) * w + (w / 2)) * 4) as usize;
+    let base_color = [0.80_f32, 0.50, 0.25, 1.0];
+    let fg_color = [0.75_f32, 0.40, 0.65, 1.0];
+    let base_dst = expected_premul_blend_step([0, 0, 0, 255], base_color, 1.0, BlendMode::Normal);
+
+    for mode in [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Add,
+    ] {
+        for opacity in [0.0_f32, 0.5, 1.0] {
+            let base = RenderLayer::solid(base_color);
+            let mut fg = RenderLayer::solid(fg_color);
+            fg.opacity = opacity;
+            fg.blend_mode = mode;
+
+            let out = comp
+                .render_layers_offscreen_rgba(w, h, &[base, fg])
+                .expect("blend mode offscreen render");
+            let actual = [
+                out[center],
+                out[center + 1],
+                out[center + 2],
+                out[center + 3],
+            ];
+            let expected = expected_premul_blend_step(base_dst, fg_color, opacity, mode);
+            assert_rgba_within_tolerance(
+                actual,
+                expected,
+                2,
+                &format!("mode={mode:?}, opacity={opacity}"),
+            );
+        }
+    }
+
+    // Multi-layer single render pass switching pipelines mid-pass: Normal -> Multiply -> Screen -> Add -> Normal.
+    let multi_steps: [([f32; 4], f32, BlendMode); 5] = [
+        (base_color, 1.0, BlendMode::Normal),
+        ([0.70, 0.80, 0.50, 1.0], 0.75, BlendMode::Multiply),
+        ([0.45, 0.35, 0.60, 1.0], 0.50, BlendMode::Screen),
+        ([0.30, 0.25, 0.20, 1.0], 0.50, BlendMode::Add),
+        ([0.20, 0.60, 0.90, 1.0], 0.25, BlendMode::Normal),
+    ];
+    let mut layers = Vec::with_capacity(multi_steps.len());
+    let mut expected_multi = [0u8, 0, 0, 255];
+    for (color, opacity, mode) in multi_steps {
+        let mut layer = RenderLayer::solid(color);
+        layer.opacity = opacity;
+        layer.blend_mode = mode;
+        layers.push(layer);
+        expected_multi = expected_premul_blend_step(expected_multi, color, opacity, mode);
+    }
+
+    let multi_out = comp
+        .render_layers_offscreen_rgba(w, h, &layers)
+        .expect("multi-layer blend mode render");
+    let multi_actual = [
+        multi_out[center],
+        multi_out[center + 1],
+        multi_out[center + 2],
+        multi_out[center + 3],
+    ];
+    assert_rgba_within_tolerance(
+        multi_actual,
+        expected_multi,
+        2,
+        "multi-layer mid-pass blend switch",
     );
 }
