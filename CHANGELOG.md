@@ -2,6 +2,30 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.9.0] - 2026-12-17
+
+### Added
+- **Non-Modal Timeline Voiceover Recording (`audio-engine`, `timeline-engine`, `app-egui`, `scripts/package-macos.sh`)**:
+  - Added lock-free cross-platform microphone capture (`audio-engine::recorder`, `cpal 0.15` + `ringbuf 0.4`, zero new crates) with streaming 16-bit PCM WAV output, device enumeration/hot-refresh, `Mix / Ch1 / Ch2` multi-channel routing for USB audio interfaces, 40ms live waveform peaks, and silent-input permission hints.
+  - Added a non-modal floating **Voiceover Bar** (`● 录音 / ● Record` in Timeline toolbar & Media Bin dock) with 16-segment dBFS input meter, visual 3-2-1 Monitor countdown badge, **Mute Timeline** (silencing speakers while keeping 60fps `MasterClock` sync + Bluetooth HFP stream-error recovery), **Auto-Duck BGM** via windowed `volume_db` keyframe automation (`apply_windowed_ducking_for_clips`: `-10 dB`, 250ms fade-in / 400ms fade-out, merging multiple takes cleanly without crushing the whole song), **Clear Voice** auto-enhance toggle, live growing crimson timeline waveform clip, `Space`/`Escape` recording shortcuts, destructive edit lockout while active, and `NSMicrophoneUsageDescription` in macOS `Info.plist`.
+- **Built-In Pure-Rust Voice Cleanup, Noise Gate & 3-Band Biquad EQ (`project-model`, `audio-engine::dsp`, `timeline-engine`, `app-egui`)**:
+  - Added `AudioEnhance` & `AudioEqPreset` (`Off`, `ClearVoice`, `WarmPodcast`, `BackgroundMusic`) powered by `f64` RBJ Biquad filters (20–400 Hz Butterworth high-pass, 120 Hz low-shelf, 2.5 kHz presence peaking, 8 kHz high-shelf) + smooth stereo-linked RMS noise gate with 8ms look-ahead seed and 4 dB hysteresis for seamless Smart Render segment boundaries.
+  - Wired identically into live preview, MP4 export, and Smart Segment Render cache hashing, with Inspector preset chips and coalesced-Undo sliders.
+- **`Q` / `W` Ripple Trim & Hardware-Exact WGSL Blend Modes (`project-model`, `gpu-compositor`, `timeline-engine`, `app-egui`)**:
+  - Added `Q` (Ripple Trim Start to Playhead) and `W` (Ripple Trim End from Playhead) atomic timeline operations with selected-track scoping, downstream linked A/V sync, and Help modal entries.
+  - Added hardware premultiplied `wgpu` Blend Mode pipelines (`Normal`, `Multiply`, `Screen`, `Add`) with zero extra render targets, Inspector selector for all visual clips, Smart Render cache invalidation, and real GPU pixel readback tests.
+
+### Fixed
+- **Subtitle Editing & Persistence (`app-egui`)**:
+  - Fixed IME same-frame commit/Enter handling, row-switch edit preservation, `Cmd/Ctrl+S` save-while-typing, and dirty SVG template subtitle draft flushing on project save.
+
+### Changed
+- **Modularization & Documentation (`app-egui`, `README.md`, `README.zh-CN.md`)**:
+  - Extracted `app_voiceover.rs`, `state_voiceover.rs`, and `state_library.rs` cleanly from `main.rs` (-688 lines) and `state.rs` (-924 lines) with zero breaking public API changes.
+  - Synced `README.md` and `README.zh-CN.md` to current shipped capabilities (73 MCP tools, 15 CLI subcommands, 5 skills, 20 plugins).
+
+---
+
 ## [0.8.2] - 2026-12-15
 
 ### Fixed
