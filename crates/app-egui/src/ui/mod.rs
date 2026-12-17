@@ -77,6 +77,8 @@ pub struct UiActions {
     pub set_out_point: bool,
     pub clear_in_out: bool,
     pub add_marker: bool,
+    pub ripple_trim_start: bool,
+    pub ripple_trim_end: bool,
     pub open_export_modal: bool,
     pub start_export: bool,
     pub switch_export_to_h264_and_retry: bool,

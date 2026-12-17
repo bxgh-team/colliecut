@@ -759,6 +759,44 @@ impl FitMode {
     }
 }
 
+/// Hardware GPU compositing blend mode for visual layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Add,
+}
+
+impl BlendMode {
+    pub const ALL: [Self; 4] = [Self::Normal, Self::Multiply, Self::Screen, Self::Add];
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Multiply => "multiply",
+            Self::Screen => "screen",
+            Self::Add => "add",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "normal" | "default" | "over" => Some(Self::Normal),
+            "multiply" | "mul" => Some(Self::Multiply),
+            "screen" => Some(Self::Screen),
+            "add" | "additive" | "linear_dodge" | "plus" => Some(Self::Add),
+            _ => None,
+        }
+    }
+}
+
 /// Creative WGSL GPU effects applied per visual clip in preview and export.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClipEffects {
@@ -780,6 +818,9 @@ pub struct ClipEffects {
     /// Canvas framing mode (`fit`, `fill`, or `contain_blurred_bg`).
     #[serde(default, skip_serializing_if = "FitMode::is_default")]
     pub fit_mode: FitMode,
+    /// Hardware GPU layer blend mode (`normal`, `multiply`, `screen`, `add`).
+    #[serde(default, skip_serializing_if = "BlendMode::is_default")]
+    pub blend_mode: BlendMode,
     /// Enables green/blue/custom color Chroma Key matting.
     #[serde(default)]
     pub chroma_key_enabled: bool,
@@ -840,6 +881,7 @@ impl Default for ClipEffects {
             corner_radius: 0.0,
             blur_radius: 0.0,
             fit_mode: FitMode::Fit,
+            blend_mode: BlendMode::Normal,
             chroma_key_enabled: false,
             chroma_key_color: default_chroma_green(),
             chroma_key_tolerance: default_chroma_tolerance(),
@@ -939,6 +981,7 @@ impl ClipEffects {
             && self.crop_top <= 1e-4
             && self.crop_bottom <= 1e-4
             && self.fit_mode == FitMode::Fit
+            && self.blend_mode == BlendMode::Normal
             && !self.chroma_key_enabled
             && self.delogo.is_none()
             && self.extra_delogos.iter().all(Option::is_none)
@@ -1690,5 +1733,57 @@ mod tests {
         assert_eq!(s.low_db, 12.0);
         assert_eq!(s.mid_db, -12.0);
         assert_eq!(s.high_db, 0.0);
+    }
+
+    #[test]
+    fn blend_mode_default_skipped_and_non_default_breaks_effects_identity() {
+        assert_eq!(
+            BlendMode::ALL,
+            [
+                BlendMode::Normal,
+                BlendMode::Multiply,
+                BlendMode::Screen,
+                BlendMode::Add,
+            ]
+        );
+        assert!(BlendMode::Normal.is_default());
+        assert!(!BlendMode::Multiply.is_default());
+        assert!(!BlendMode::Screen.is_default());
+        assert!(!BlendMode::Add.is_default());
+
+        assert_eq!(BlendMode::Normal.as_str(), "normal");
+        assert_eq!(BlendMode::Multiply.as_str(), "multiply");
+        assert_eq!(BlendMode::Screen.as_str(), "screen");
+        assert_eq!(BlendMode::Add.as_str(), "add");
+
+        assert_eq!(BlendMode::from_str_loose("normal"), Some(BlendMode::Normal));
+        assert_eq!(BlendMode::from_str_loose("MULTIPLY"), Some(BlendMode::Multiply));
+        assert_eq!(BlendMode::from_str_loose("screen"), Some(BlendMode::Screen));
+        assert_eq!(BlendMode::from_str_loose("additive"), Some(BlendMode::Add));
+        assert_eq!(BlendMode::from_str_loose("unknown_mode"), None);
+
+        let default_fx = ClipEffects::default();
+        assert_eq!(default_fx.blend_mode, BlendMode::Normal);
+        assert!(default_fx.is_identity());
+        let default_json = serde_json::to_string(&default_fx).expect("serialize default effects");
+        assert!(
+            !default_json.contains("blend_mode"),
+            "default BlendMode::Normal should be omitted from JSON: {default_json}"
+        );
+
+        let legacy: ClipEffects =
+            serde_json::from_str(&default_json).expect("deserialize legacy effects");
+        assert_eq!(legacy.blend_mode, BlendMode::Normal);
+        assert!(legacy.is_identity());
+
+        let mut fx = ClipEffects::default();
+        fx.blend_mode = BlendMode::Screen;
+        assert!(!fx.is_identity());
+        let screen_json = serde_json::to_string(&fx).expect("serialize screen effects");
+        assert!(screen_json.contains("\"blend_mode\":\"screen\""));
+        let roundtrip: ClipEffects =
+            serde_json::from_str(&screen_json).expect("deserialize screen effects");
+        assert_eq!(roundtrip.blend_mode, BlendMode::Screen);
+        assert!(!roundtrip.is_identity());
     }
 }

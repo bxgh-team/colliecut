@@ -50,6 +50,8 @@ pub enum ShortcutEvent {
     SetToolBlade,
     ToggleSnap,
     SplitAtPlayhead,
+    RippleTrimStart,
+    RippleTrimEnd,
     SetInPoint,
     SetOutPoint,
     ClearInOut,
@@ -189,6 +191,8 @@ pub fn resolve_shortcut_key(
             Key::A => Some(ShortcutEvent::SelectForwardFromPlayhead),
             Key::B => Some(ShortcutEvent::SetToolBlade),
             Key::N => Some(ShortcutEvent::ToggleSnap),
+            Key::Q => Some(ShortcutEvent::RippleTrimStart),
+            Key::W => Some(ShortcutEvent::RippleTrimEnd),
             Key::S => Some(ShortcutEvent::SplitAtPlayhead),
             Key::I => Some(ShortcutEvent::SetInPoint),
             Key::O => Some(ShortcutEvent::SetOutPoint),
@@ -245,6 +249,8 @@ pub fn apply_shortcut(
         ShortcutEvent::SplitAtPlayhead => {
             state.split_at_playhead();
         }
+        ShortcutEvent::RippleTrimStart => actions.ripple_trim_start = true,
+        ShortcutEvent::RippleTrimEnd => actions.ripple_trim_end = true,
         ShortcutEvent::SetInPoint => actions.set_in_point = true,
         ShortcutEvent::SetOutPoint => actions.set_out_point = true,
         ShortcutEvent::ClearInOut => actions.clear_in_out = true,
@@ -377,5 +383,61 @@ pub fn handle_shortcuts(
             continue;
         }
         apply_shortcut(event, state, timeline, actions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q_and_w_resolve_to_ripple_trim_start_and_end() {
+        let none = ShortcutModifiers::default();
+        assert_eq!(
+            resolve_shortcut_key(Key::Q, none, false, false),
+            Some(ShortcutEvent::RippleTrimStart)
+        );
+        assert_eq!(
+            resolve_shortcut_key(Key::W, none, false, false),
+            Some(ShortcutEvent::RippleTrimEnd)
+        );
+
+        // Suppressed when a text field has keyboard focus.
+        assert_eq!(resolve_shortcut_key(Key::Q, none, true, false), None);
+        assert_eq!(resolve_shortcut_key(Key::W, none, true, false), None);
+
+        // Suppressed when modifier keys are held.
+        let cmd = ShortcutModifiers {
+            command: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_shortcut_key(Key::Q, cmd, false, false), None);
+        assert_eq!(resolve_shortcut_key(Key::W, cmd, false, false), None);
+
+        assert!(!ShortcutEvent::RippleTrimStart.allows_repeat());
+        assert!(!ShortcutEvent::RippleTrimEnd.allows_repeat());
+
+        let mut state = EditorState::default();
+        let mut timeline = TimelineInteraction::default();
+        let mut actions = UiActions::default();
+
+        apply_shortcut(
+            ShortcutEvent::RippleTrimStart,
+            &mut state,
+            &mut timeline,
+            &mut actions,
+        );
+        assert!(actions.ripple_trim_start);
+        assert!(!actions.ripple_trim_end);
+
+        let mut actions_end = UiActions::default();
+        apply_shortcut(
+            ShortcutEvent::RippleTrimEnd,
+            &mut state,
+            &mut timeline,
+            &mut actions_end,
+        );
+        assert!(!actions_end.ripple_trim_start);
+        assert!(actions_end.ripple_trim_end);
     }
 }

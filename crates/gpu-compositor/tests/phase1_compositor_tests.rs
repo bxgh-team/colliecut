@@ -347,6 +347,7 @@ fn cjk_and_english_text_rasterizer_and_preview_offscreen_parity() {
         },
         apply_aspect_fit: true,
         effects: Default::default(),
+        blend_mode: gpu_compositor::BlendMode::Normal,
         log_profile: project_model::LogProfile::None,
         custom_lut_path: None,
     };

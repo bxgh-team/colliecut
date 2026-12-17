@@ -15,6 +15,7 @@ use bytemuck::{Pod, Zeroable};
 pub use egui_wgpu::wgpu;
 use media_engine::{ColorSpace, DecodedFrame, PixelLayout};
 pub use project_model;
+pub use project_model::BlendMode;
 use project_model::LogProfile;
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -258,6 +259,8 @@ pub struct RenderLayer<'a> {
     pub apply_aspect_fit: bool,
     /// Creative GPU effects, rotation, chroma key, grain, vignette, and creative transitions.
     pub effects: LayerEffects,
+    /// Hardware GPU compositing blend mode for this layer.
+    pub blend_mode: BlendMode,
     /// Optional camera Log-to-Rec.709 input transfer profile.
     pub log_profile: LogProfile,
     /// Optional path to an external `.cube` 3D LUT file.
@@ -275,6 +278,7 @@ impl<'a> RenderLayer<'a> {
             transform: LayerTransform::default(),
             apply_aspect_fit: true,
             effects: LayerEffects::default(),
+            blend_mode: BlendMode::Normal,
             log_profile: LogProfile::None,
             custom_lut_path: None,
         }
@@ -294,6 +298,7 @@ impl<'a> RenderLayer<'a> {
             transform: LayerTransform::default(),
             apply_aspect_fit: true,
             effects: LayerEffects::default(),
+            blend_mode: BlendMode::Normal,
             log_profile: LogProfile::None,
             custom_lut_path: None,
         }
@@ -309,6 +314,7 @@ impl<'a> RenderLayer<'a> {
             transform: LayerTransform::default(),
             apply_aspect_fit: false,
             effects: LayerEffects::default(),
+            blend_mode: BlendMode::Normal,
             log_profile: LogProfile::None,
             custom_lut_path: None,
         }
@@ -334,6 +340,7 @@ impl<'a> From<&CompositeLayer<'a>> for RenderLayer<'a> {
             // Preserve exact Phase 0 stretch-to-target behavior for legacy CompositeLayer callers.
             apply_aspect_fit: false,
             effects: LayerEffects::default(),
+            blend_mode: BlendMode::Normal,
             log_profile: LogProfile::None,
             custom_lut_path: None,
         }
@@ -531,6 +538,63 @@ struct CustomLutKey {
     cube_path: Option<String>,
 }
 
+/// Four hardware-exact premultiplied `wgpu::RenderPipeline`s for one target texture format.
+struct BlendPipelineSet {
+    pipeline_normal: wgpu::RenderPipeline,
+    pipeline_multiply: wgpu::RenderPipeline,
+    pipeline_screen: wgpu::RenderPipeline,
+    pipeline_add: wgpu::RenderPipeline,
+}
+
+impl BlendPipelineSet {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        Self {
+            pipeline_normal: create_composite_pipeline(
+                device,
+                layout,
+                shader,
+                target_format,
+                BlendMode::Normal,
+            ),
+            pipeline_multiply: create_composite_pipeline(
+                device,
+                layout,
+                shader,
+                target_format,
+                BlendMode::Multiply,
+            ),
+            pipeline_screen: create_composite_pipeline(
+                device,
+                layout,
+                shader,
+                target_format,
+                BlendMode::Screen,
+            ),
+            pipeline_add: create_composite_pipeline(
+                device,
+                layout,
+                shader,
+                target_format,
+                BlendMode::Add,
+            ),
+        }
+    }
+
+    fn for_mode(&self, mode: BlendMode) -> &wgpu::RenderPipeline {
+        match mode {
+            BlendMode::Normal => &self.pipeline_normal,
+            BlendMode::Multiply => &self.pipeline_multiply,
+            BlendMode::Screen => &self.pipeline_screen,
+            BlendMode::Add => &self.pipeline_add,
+        }
+    }
+}
+
 /// Shared `wgpu` compositor used for both live `egui` preview and exact offscreen export.
 pub struct GpuCompositor {
     device: Arc<wgpu::Device>,
@@ -538,8 +602,8 @@ pub struct GpuCompositor {
     surface_format: wgpu::TextureFormat,
     supports_16bit_norm: bool,
     bind_group_layout: wgpu::BindGroupLayout,
-    surface_pipeline: wgpu::RenderPipeline,
-    offscreen_pipeline: Option<wgpu::RenderPipeline>,
+    surface_pipelines: BlendPipelineSet,
+    offscreen_pipelines: Option<BlendPipelineSet>,
     linear_sampler: wgpu::Sampler,
     // Keep underlying 3D textures alive alongside their views for all 9 LookId entries.
     _lut_textures: Vec<wgpu::Texture>,
@@ -677,12 +741,12 @@ impl GpuCompositor {
             push_constant_ranges: &[],
         });
 
-        let surface_pipeline =
-            create_composite_pipeline(&device, &pipeline_layout, &shader, surface_format);
-        let offscreen_pipeline = if surface_format == wgpu::TextureFormat::Rgba8UnormSrgb {
+        let surface_pipelines =
+            BlendPipelineSet::new(&device, &pipeline_layout, &shader, surface_format);
+        let offscreen_pipelines = if surface_format == wgpu::TextureFormat::Rgba8UnormSrgb {
             None
         } else {
-            Some(create_composite_pipeline(
+            Some(BlendPipelineSet::new(
                 &device,
                 &pipeline_layout,
                 &shader,
@@ -760,8 +824,8 @@ impl GpuCompositor {
             surface_format,
             supports_16bit_norm,
             bind_group_layout,
-            surface_pipeline,
-            offscreen_pipeline,
+            surface_pipelines,
+            offscreen_pipelines,
             linear_sampler,
             _lut_textures: lut_textures,
             lut_views,
@@ -808,14 +872,14 @@ impl GpuCompositor {
         }
 
         let target_is_srgb = self.surface_format.is_srgb();
-        let bind_groups = self.prepare_render_layers(layers, width, height, target_is_srgb)?;
+        let prepared_layers = self.prepare_render_layers(layers, width, height, target_is_srgb)?;
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("compositor-render-to-texture"),
             });
-        record_composite_pass(&mut encoder, target, &self.surface_pipeline, &bind_groups);
+        record_composite_pass(&mut encoder, target, &self.surface_pipelines, &prepared_layers);
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
@@ -840,11 +904,11 @@ impl GpuCompositor {
             self.offscreen = Some(OffscreenTarget::new(&self.device, width, height));
         }
 
-        let bind_groups = self.prepare_render_layers(layers, width, height, true)?;
-        let pipeline = self
-            .offscreen_pipeline
+        let prepared_layers = self.prepare_render_layers(layers, width, height, true)?;
+        let pipelines = self
+            .offscreen_pipelines
             .as_ref()
-            .unwrap_or(&self.surface_pipeline);
+            .unwrap_or(&self.surface_pipelines);
         let offscreen = self.offscreen.as_ref().expect("offscreen target allocated");
 
         let mut encoder = self
@@ -852,7 +916,7 @@ impl GpuCompositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("compositor-render-offscreen-rgba"),
             });
-        record_composite_pass(&mut encoder, &offscreen.view, pipeline, &bind_groups);
+        record_composite_pass(&mut encoder, &offscreen.view, pipelines, &prepared_layers);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &offscreen.texture,
@@ -926,8 +990,8 @@ impl GpuCompositor {
         target_w: u32,
         target_h: u32,
         target_is_srgb: bool,
-    ) -> Result<Vec<wgpu::BindGroup>, CompositorError> {
-        let mut bind_groups = Vec::with_capacity(layers.len());
+    ) -> Result<Vec<(wgpu::BindGroup, BlendMode)>, CompositorError> {
+        let mut prepared = Vec::with_capacity(layers.len());
 
         for (slot_idx, layer) in layers.iter().enumerate() {
             let (src_w, src_h, pixel_mode, color_space_code) = match layer.source {
@@ -1404,10 +1468,46 @@ impl GpuCompositor {
                     },
                 ],
             });
-            bind_groups.push(bind_group);
+            prepared.push((bind_group, layer.blend_mode));
         }
 
-        Ok(bind_groups)
+        Ok(prepared)
+    }
+}
+
+/// Returns the hardware-exact premultiplied `wgpu::BlendState` for `mode`.
+pub fn blend_state_for(mode: BlendMode) -> wgpu::BlendState {
+    let premul_alpha = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    match mode {
+        BlendMode::Normal => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        BlendMode::Multiply => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: premul_alpha,
+        },
+        BlendMode::Screen => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDst,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: premul_alpha,
+        },
+        BlendMode::Add => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: premul_alpha,
+        },
     }
 }
 
@@ -1426,9 +1526,16 @@ fn create_composite_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     target_format: wgpu::TextureFormat,
+    blend_mode: BlendMode,
 ) -> wgpu::RenderPipeline {
+    let label = match blend_mode {
+        BlendMode::Normal => "colliecut-composite-pipeline-normal",
+        BlendMode::Multiply => "colliecut-composite-pipeline-multiply",
+        BlendMode::Screen => "colliecut-composite-pipeline-screen",
+        BlendMode::Add => "colliecut-composite-pipeline-add",
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("colliecut-composite-pipeline"),
+        label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -1453,7 +1560,7 @@ fn create_composite_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                blend: Some(blend_state_for(blend_mode)),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -1465,8 +1572,8 @@ fn create_composite_pipeline(
 fn record_composite_pass(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    bind_groups: &[wgpu::BindGroup],
+    pipelines: &BlendPipelineSet,
+    layers: &[(wgpu::BindGroup, BlendMode)],
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("colliecut-composite-pass"),
@@ -1488,8 +1595,12 @@ fn record_composite_pass(
         occlusion_query_set: None,
     });
 
-    pass.set_pipeline(pipeline);
-    for bg in bind_groups {
+    let mut active_mode: Option<BlendMode> = None;
+    for (bg, mode) in layers {
+        if active_mode != Some(*mode) {
+            pass.set_pipeline(pipelines.for_mode(*mode));
+            active_mode = Some(*mode);
+        }
         pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -1503,5 +1614,55 @@ mod tests {
     fn layer_uniforms_matches_wgsl_16_byte_alignment() {
         assert_eq!(std::mem::size_of::<LayerUniforms>(), 288);
         assert_eq!(std::mem::size_of::<LayerUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn blend_state_matches_exact_premultiplied_factors_for_all_four_modes() {
+        assert_eq!(
+            blend_state_for(BlendMode::Normal),
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        );
+
+        let expected_alpha = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+
+        assert_eq!(
+            blend_state_for(BlendMode::Multiply),
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: expected_alpha,
+            }
+        );
+
+        assert_eq!(
+            blend_state_for(BlendMode::Screen),
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::OneMinusDst,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: expected_alpha,
+            }
+        );
+
+        assert_eq!(
+            blend_state_for(BlendMode::Add),
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: expected_alpha,
+            }
+        );
     }
 }

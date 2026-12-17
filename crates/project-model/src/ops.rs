@@ -774,6 +774,150 @@ impl Project {
         false
     }
 
+    /// Performs an NLE Q/W ripple trim at `playhead_us` on selected straddling clip(s) (or the
+    /// topmost unlocked clip straddling `playhead_us` when no selected clip straddles it), along
+    /// with any linked audio/video partner, closing the trimmed gap by pulling downstream clips
+    /// on each affected track leftward.
+    ///
+    /// - `trim_head == true` (`Q`): trims head `[clip.start_us .. playhead_us)`, keeping the clip
+    ///   anchored at its original `start_us` and advancing `source_start_us` for source-backed
+    ///   clips; returns `Some(clip.start_us)` so the playhead lands at the cut point.
+    /// - `trim_head == false` (`W`): trims tail `[playhead_us .. clip.end_us())` and pulls
+    ///   downstream clips left to `playhead_us`; returns `Some(playhead_us)`.
+    ///
+    /// Returns `None` without mutating the project if no clip strictly straddles `playhead_us`,
+    /// if any target clip or linked partner resides on a locked track, or if trimming would leave
+    /// a clip shorter than [`Project::min_clip_duration_us`].
+    pub fn ripple_trim_to_playhead(
+        &mut self,
+        playhead_us: Micros,
+        selected_clips: &HashSet<ClipId>,
+        trim_head: bool,
+    ) -> Option<Micros> {
+        let straddles = |c: &Clip| c.start_us < playhead_us && playhead_us < c.end_us();
+
+        // 1. Resolve seed clips: prefer selected clips that strictly straddle playhead_us.
+        let selected_straddling: HashSet<ClipId> = self
+            .clips
+            .iter()
+            .filter(|c| selected_clips.contains(&c.id) && straddles(c))
+            .map(|c| c.id.clone())
+            .collect();
+
+        let (seeds, primary_id) = if !selected_straddling.is_empty() {
+            let primary = self
+                .video_tracks
+                .iter()
+                .rev()
+                .chain(self.audio_tracks.iter())
+                .chain(self.text_tracks.iter().rev())
+                .find_map(|t| {
+                    self.clips
+                        .iter()
+                        .find(|c| c.track_id == t.id && selected_straddling.contains(&c.id))
+                        .map(|c| c.id.clone())
+                })?;
+            (selected_straddling, primary)
+        } else {
+            let fallback = self
+                .video_tracks
+                .iter()
+                .rev()
+                .chain(self.audio_tracks.iter())
+                .chain(self.text_tracks.iter().rev())
+                .filter(|t| !t.locked)
+                .find_map(|t| {
+                    self.clips
+                        .iter()
+                        .find(|c| c.track_id == t.id && straddles(c))
+                        .map(|c| c.id.clone())
+                })?;
+            (HashSet::from([fallback.clone()]), fallback)
+        };
+
+        // 2. Expand linked partners and validate all targets atomically before mutating.
+        let expanded = self.linked_clip_ids(&seeds);
+        let min_dur = self.min_clip_duration_us();
+        let mut trim_ids: HashSet<ClipId> = HashSet::new();
+
+        for cid in &expanded {
+            let clip = self.clip(cid)?;
+            if self.is_track_locked(&clip.track_id) {
+                return None;
+            }
+            if straddles(clip) {
+                let (delta, remaining) = if trim_head {
+                    let d = playhead_us.saturating_sub(clip.start_us);
+                    (d, clip.duration_us.saturating_sub(d))
+                } else {
+                    let d = clip.end_us().saturating_sub(playhead_us);
+                    (d, playhead_us.saturating_sub(clip.start_us))
+                };
+                if delta <= 0 || remaining < min_dur {
+                    return None;
+                }
+                trim_ids.insert(cid.clone());
+            }
+        }
+
+        if trim_ids.is_empty() {
+            return None;
+        }
+
+        let primary_start_us = self.clip(&primary_id)?.start_us;
+
+        // 3. Apply trim to each target clip and record downstream ripple shifts per track.
+        let mut track_shifts: Vec<(TrackId, Micros, Micros)> = Vec::with_capacity(trim_ids.len());
+        for clip in &mut self.clips {
+            if !trim_ids.contains(&clip.id) {
+                continue;
+            }
+            let old_start = clip.start_us;
+            let old_end = clip.end_us();
+            let delta = if trim_head {
+                let d = playhead_us.saturating_sub(old_start);
+                if let Some(ref kf) = clip.keyframes {
+                    let (_, right_kf) = kf.split_at(d);
+                    clip.keyframes = (!right_kf.is_empty()).then_some(right_kf);
+                }
+                clip.trim_head_unchecked(playhead_us);
+                clip.start_us = old_start;
+                d
+            } else {
+                let d = old_end.saturating_sub(playhead_us);
+                let new_dur = playhead_us.saturating_sub(old_start);
+                if let Some(ref kf) = clip.keyframes {
+                    let (left_kf, _) = kf.split_at(new_dur);
+                    clip.keyframes = (!left_kf.is_empty()).then_some(left_kf);
+                }
+                clip.trim_tail_unchecked(playhead_us);
+                d
+            };
+            track_shifts.push((clip.track_id.clone(), old_end, delta));
+        }
+
+        // 4. Shift downstream clips on each affected unlocked track leftward by delta.
+        for (track_id, old_end, delta) in track_shifts {
+            if delta <= 0 || self.is_track_locked(&track_id) {
+                continue;
+            }
+            for other in &mut self.clips {
+                if !trim_ids.contains(&other.id)
+                    && other.track_id == track_id
+                    && other.start_us >= old_end
+                {
+                    other.start_us = other.start_us.saturating_sub(delta).max(0);
+                }
+            }
+        }
+
+        Some(if trim_head {
+            primary_start_us
+        } else {
+            playhead_us
+        })
+    }
+
     /// Splits unlocked clips in `ids` at `t_us`, preserving `source_start_us` and `speed`,
     /// and assigning a fresh shared [`LinkId`] to right-hand halves of linked pairs.
     pub fn split_clips_at(&mut self, ids: &HashSet<ClipId>, t_us: Micros) -> Vec<ClipId> {
@@ -2012,5 +2156,195 @@ impl Project {
             track.gain_db = g.clamp(-60.0, 18.0);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::FrameRate;
+
+    fn make_video_asset(name: &str, duration_us: Micros, has_audio: bool) -> MediaAsset {
+        MediaAsset {
+            id: AssetId::new(),
+            path: format!("/tmp/{name}"),
+            relative_path: None,
+            name: name.to_string(),
+            kind: MediaKind::Video,
+            duration_us,
+            width: 1920,
+            height: 1080,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio,
+        }
+    }
+
+    #[test]
+    fn ripple_trim_head_trims_clip_and_shifts_following_clips_and_linked_audio() {
+        let mut p = Project::new("RippleTrimHead");
+        let a1 = p.add_asset(make_video_asset("clip1.mp4", 10 * MICROS_PER_SEC, true));
+        let a2 = p.add_asset(make_video_asset("clip2.mp4", 5 * MICROS_PER_SEC, true));
+
+        let c1_ids = p.append_asset(&a1);
+        let c1_video = c1_ids[0].clone();
+        let c1_audio = c1_ids[1].clone();
+
+        let c2_ids = p.append_asset(&a2);
+        let c2_video = c2_ids[0].clone();
+        let c2_audio = c2_ids[1].clone();
+
+        // Confirm initial layout: [0..10s] and [10s..15s]
+        assert_eq!(p.clip(&c1_video).unwrap().start_us, 0);
+        assert_eq!(p.clip(&c1_video).unwrap().duration_us, 10 * MICROS_PER_SEC);
+        assert_eq!(p.clip(&c2_video).unwrap().start_us, 10 * MICROS_PER_SEC);
+        assert_eq!(p.clip(&c2_audio).unwrap().start_us, 10 * MICROS_PER_SEC);
+
+        let selected = HashSet::from([c1_video.clone()]);
+        let new_playhead = p.ripple_trim_to_playhead(3 * MICROS_PER_SEC, &selected, true);
+        assert_eq!(new_playhead, Some(0));
+
+        let v1 = p.clip(&c1_video).unwrap();
+        assert_eq!(v1.start_us, 0);
+        assert_eq!(v1.duration_us, 7 * MICROS_PER_SEC);
+        assert_eq!(v1.source_start_us, 3 * MICROS_PER_SEC);
+
+        let aud1 = p.clip(&c1_audio).unwrap();
+        assert_eq!(aud1.start_us, 0);
+        assert_eq!(aud1.duration_us, 7 * MICROS_PER_SEC);
+        assert_eq!(aud1.source_start_us, 3 * MICROS_PER_SEC);
+
+        let v2 = p.clip(&c2_video).unwrap();
+        assert_eq!(v2.start_us, 7 * MICROS_PER_SEC);
+        assert_eq!(v2.end_us(), 12 * MICROS_PER_SEC);
+
+        let aud2 = p.clip(&c2_audio).unwrap();
+        assert_eq!(aud2.start_us, 7 * MICROS_PER_SEC);
+        assert_eq!(aud2.end_us(), 12 * MICROS_PER_SEC);
+    }
+
+    #[test]
+    fn ripple_trim_tail_trims_clip_and_pulls_following_clips_left() {
+        let mut p = Project::new("RippleTrimTail");
+        let a1 = p.add_asset(make_video_asset("clip1.mp4", 10 * MICROS_PER_SEC, true));
+        let a2 = p.add_asset(make_video_asset("clip2.mp4", 5 * MICROS_PER_SEC, true));
+
+        let c1_ids = p.append_asset(&a1);
+        let c1_video = c1_ids[0].clone();
+        let c1_audio = c1_ids[1].clone();
+
+        let c2_ids = p.append_asset(&a2);
+        let c2_video = c2_ids[0].clone();
+        let c2_audio = c2_ids[1].clone();
+
+        // Empty selection should fall back to topmost unlocked video clip straddling playhead.
+        let empty = HashSet::new();
+        let new_playhead = p.ripple_trim_to_playhead(6 * MICROS_PER_SEC, &empty, false);
+        assert_eq!(new_playhead, Some(6 * MICROS_PER_SEC));
+
+        let v1 = p.clip(&c1_video).unwrap();
+        assert_eq!(v1.start_us, 0);
+        assert_eq!(v1.duration_us, 6 * MICROS_PER_SEC);
+        assert_eq!(v1.source_start_us, 0);
+
+        let aud1 = p.clip(&c1_audio).unwrap();
+        assert_eq!(aud1.start_us, 0);
+        assert_eq!(aud1.duration_us, 6 * MICROS_PER_SEC);
+
+        let v2 = p.clip(&c2_video).unwrap();
+        assert_eq!(v2.start_us, 6 * MICROS_PER_SEC);
+        assert_eq!(v2.end_us(), 11 * MICROS_PER_SEC);
+
+        let aud2 = p.clip(&c2_audio).unwrap();
+        assert_eq!(aud2.start_us, 6 * MICROS_PER_SEC);
+        assert_eq!(aud2.end_us(), 11 * MICROS_PER_SEC);
+    }
+
+    #[test]
+    fn ripple_trim_rejects_locked_track_outside_playhead_and_tiny_remainder() {
+        let mut p = Project::new("RippleTrimGuards");
+        let a1 = p.add_asset(make_video_asset("clip1.mp4", 10 * MICROS_PER_SEC, true));
+        let c1_ids = p.append_asset(&a1);
+        let c1_video = c1_ids[0].clone();
+        let c1_audio_track = p.clip(&c1_ids[1]).unwrap().track_id.clone();
+        let c1_video_track = p.clip(&c1_video).unwrap().track_id.clone();
+        let selected = HashSet::from([c1_video.clone()]);
+
+        let snapshot = p.clone();
+
+        // 1. Playhead at or outside boundaries -> None, no mutation.
+        assert_eq!(p.ripple_trim_to_playhead(0, &selected, true), None);
+        assert_eq!(p.ripple_trim_to_playhead(10 * MICROS_PER_SEC, &selected, false), None);
+        assert_eq!(p.ripple_trim_to_playhead(12 * MICROS_PER_SEC, &selected, true), None);
+        assert_eq!(p, snapshot);
+
+        // 2. Remainder smaller than min_clip_duration_us -> None, no mutation.
+        let min_dur = p.min_clip_duration_us();
+        assert_eq!(
+            p.ripple_trim_to_playhead(10 * MICROS_PER_SEC - (min_dur - 1), &selected, true),
+            None
+        );
+        assert_eq!(
+            p.ripple_trim_to_playhead(min_dur - 1, &selected, false),
+            None
+        );
+        assert_eq!(p, snapshot);
+
+        // 3. Locked linked audio track -> rejects cleanly without mutating video or audio.
+        p.track_mut(&c1_audio_track).unwrap().locked = true;
+        let locked_audio_snap = p.clone();
+        assert_eq!(p.ripple_trim_to_playhead(4 * MICROS_PER_SEC, &selected, true), None);
+        assert_eq!(p.ripple_trim_to_playhead(4 * MICROS_PER_SEC, &HashSet::new(), false), None);
+        assert_eq!(p, locked_audio_snap);
+
+        // 4. Locked video track -> rejects cleanly without mutation.
+        p.track_mut(&c1_audio_track).unwrap().locked = false;
+        p.track_mut(&c1_video_track).unwrap().locked = true;
+        let locked_video_snap = p.clone();
+        assert_eq!(p.ripple_trim_to_playhead(4 * MICROS_PER_SEC, &selected, true), None);
+        assert_eq!(p, locked_video_snap);
+    }
+
+    #[test]
+    fn ripple_trim_scales_source_start_by_speed_and_handles_non_source_clips() {
+        let mut p = Project::new("RippleTrimSpeedAndText");
+        let a1 = p.add_asset(make_video_asset("fast.mp4", 20 * MICROS_PER_SEC, false));
+        let v1_track = p.video_tracks[0].id.clone();
+
+        // Clip 0 at [0..2s], Clip 1 at [2s..12s] at 2.0x speed, Clip 2 at [12s..16s]
+        let c0 = p
+            .insert_solid_clip(Rgba::BLACK, Some(&v1_track), 0, 2 * MICROS_PER_SEC)
+            .expect("solid");
+        let c1 = p.insert_asset_at(&a1, Some(&v1_track), 2 * MICROS_PER_SEC)[0].clone();
+        {
+            let clip1 = p.clip_mut(&c1).unwrap();
+            clip1.duration_us = 10 * MICROS_PER_SEC;
+            clip1.source_start_us = MICROS_PER_SEC;
+            clip1.speed = 2.0;
+        }
+        let c2 = p
+            .insert_solid_clip(Rgba::WHITE, Some(&v1_track), 12 * MICROS_PER_SEC, 4 * MICROS_PER_SEC)
+            .expect("solid 2");
+
+        // Head trim at 5s (delta = 3s) on Clip 1 -> source_start advances by 3s * 2.0 = 6s (to 7s),
+        // Clip 0 stays at [0..2s], Clip 1 becomes [2s..9s], Clip 2 shifts to [9s..13s].
+        let new_ph = p.ripple_trim_to_playhead(5 * MICROS_PER_SEC, &HashSet::from([c1.clone()]), true);
+        assert_eq!(new_ph, Some(2 * MICROS_PER_SEC));
+        assert_eq!(p.clip(&c0).unwrap().start_us, 0);
+        assert_eq!(p.clip(&c0).unwrap().duration_us, 2 * MICROS_PER_SEC);
+        assert_eq!(p.clip(&c1).unwrap().start_us, 2 * MICROS_PER_SEC);
+        assert_eq!(p.clip(&c1).unwrap().duration_us, 7 * MICROS_PER_SEC);
+        assert_eq!(p.clip(&c1).unwrap().source_start_us, 7 * MICROS_PER_SEC);
+        assert_eq!(p.clip(&c2).unwrap().start_us, 9 * MICROS_PER_SEC);
+
+        // Text clip (non-source): head trim shrinks duration without mutating source_start_us.
+        let t1 = p
+            .insert_text_clip("Title", None, 0, 6 * MICROS_PER_SEC)
+            .expect("text");
+        let t_ph = p.ripple_trim_to_playhead(2 * MICROS_PER_SEC, &HashSet::from([t1.clone()]), true);
+        assert_eq!(t_ph, Some(0));
+        let text_clip = p.clip(&t1).unwrap();
+        assert_eq!(text_clip.start_us, 0);
+        assert_eq!(text_clip.duration_us, 4 * MICROS_PER_SEC);
+        assert_eq!(text_clip.source_start_us, 0);
     }
 }

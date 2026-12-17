@@ -10,8 +10,8 @@ use std::thread;
 
 pub use audio_engine;
 use gpu_compositor::{
-    BasicGrade, CompositorError, GpuCompositor, LayerEffects, LayerSource, LayerTransform, LookId,
-    RasterizedText, RenderLayer, TextRasterizer, wgpu,
+    BasicGrade, BlendMode, CompositorError, GpuCompositor, LayerEffects, LayerSource,
+    LayerTransform, LookId, RasterizedText, RenderLayer, TextRasterizer, wgpu,
 };
 pub use gpu_compositor;
 use media_engine::{
@@ -68,6 +68,7 @@ pub struct ResolvedLayer {
     pub transform: LayerTransform,
     pub apply_aspect_fit: bool,
     pub effects: LayerEffects,
+    pub blend_mode: BlendMode,
     pub log_profile: LogProfile,
     pub custom_lut_path: Option<String>,
 }
@@ -384,6 +385,10 @@ impl TimelineDecoderPool {
                 .effects
                 .map(|e| e.fit_mode)
                 .unwrap_or(FitMode::Fit);
+            let blend_mode = clip
+                .effects
+                .map(|e| e.blend_mode)
+                .unwrap_or(BlendMode::Normal);
             let canvas_aspect = (canvas_w.max(1) as f32) / (canvas_h.max(1) as f32);
 
             match active.kind {
@@ -422,6 +427,7 @@ impl TimelineDecoderPool {
                                     },
                                     apply_aspect_fit: true,
                                     effects: bg_fx,
+                                    blend_mode: BlendMode::Normal,
                                     log_profile,
                                     custom_lut_path: custom_lut_path.clone(),
                                 });
@@ -436,6 +442,7 @@ impl TimelineDecoderPool {
                             transform,
                             apply_aspect_fit: true,
                             effects,
+                            blend_mode,
                             log_profile,
                             custom_lut_path,
                         });
@@ -482,6 +489,7 @@ impl TimelineDecoderPool {
                                         },
                                         apply_aspect_fit: true,
                                         effects: bg_fx,
+                                        blend_mode: BlendMode::Normal,
                                         log_profile,
                                         custom_lut_path: custom_lut_path.clone(),
                                     });
@@ -496,6 +504,7 @@ impl TimelineDecoderPool {
                                 transform,
                                 apply_aspect_fit: true,
                                 effects,
+                                blend_mode,
                                 log_profile,
                                 custom_lut_path,
                             });
@@ -518,6 +527,7 @@ impl TimelineDecoderPool {
                         transform,
                         apply_aspect_fit: false,
                         effects,
+                        blend_mode,
                         log_profile,
                         custom_lut_path,
                     });
@@ -578,6 +588,7 @@ impl TimelineDecoderPool {
                         transform: text_transform,
                         apply_aspect_fit: false,
                         effects: text_fx,
+                        blend_mode,
                         log_profile: LogProfile::None,
                         custom_lut_path: None,
                     });
@@ -600,6 +611,7 @@ impl TimelineDecoderPool {
                 transform: LayerTransform::default(),
                 apply_aspect_fit: false,
                 effects: LayerEffects::default(),
+                blend_mode: BlendMode::Normal,
                 log_profile: LogProfile::None,
                 custom_lut_path: None,
             });
@@ -795,6 +807,7 @@ fn to_render_layers(frame: &ResolvedFrame) -> Vec<RenderLayer<'_>> {
                 transform: layer.transform,
                 apply_aspect_fit: layer.apply_aspect_fit,
                 effects: layer.effects,
+                blend_mode: layer.blend_mode,
                 log_profile: layer.log_profile,
                 custom_lut_path: layer.custom_lut_path.as_deref(),
             }
@@ -823,4 +836,41 @@ pub fn render_resolved_offscreen_rgba(
 ) -> Result<Vec<u8>, CompositorError> {
     let layers = to_render_layers(frame);
     compositor.render_layers_offscreen_rgba(width, height, &layers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_model::{BlendMode, ClipEffects, Rgba, time::MICROS_PER_SEC};
+
+    #[test]
+    fn resolved_layer_propagates_blend_mode_to_render_layer() {
+        let mut project = Project::new("BlendModePropagation");
+        let v1 = project.video_tracks[0].id.clone();
+        let v2 = project.video_tracks[1].id.clone();
+
+        let base = project
+            .insert_solid_clip(Rgba::new(0.4, 0.5, 0.6, 1.0), Some(&v1), 0, 2 * MICROS_PER_SEC)
+            .expect("insert base");
+        let top = project
+            .insert_solid_clip(Rgba::new(0.8, 0.2, 0.1, 1.0), Some(&v2), 0, 2 * MICROS_PER_SEC)
+            .expect("insert top");
+        let _ = base;
+        project.clip_mut(&top).unwrap().effects = Some(ClipEffects {
+            blend_mode: BlendMode::Add,
+            ..Default::default()
+        });
+
+        let mut pool = TimelineDecoderPool::new(DecodeBackend::Auto);
+        let frame = pool
+            .resolve_frame_at(&project, MICROS_PER_SEC, 640, 360, false)
+            .expect("resolve solid frame");
+        assert_eq!(frame.layers.len(), 2);
+        assert_eq!(frame.layers[0].blend_mode, BlendMode::Normal);
+        assert_eq!(frame.layers[1].blend_mode, BlendMode::Add);
+
+        let render_layers = to_render_layers(&frame);
+        assert_eq!(render_layers[0].blend_mode, BlendMode::Normal);
+        assert_eq!(render_layers[1].blend_mode, BlendMode::Add);
+    }
 }
