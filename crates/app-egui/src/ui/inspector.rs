@@ -1618,6 +1618,34 @@ fn render_playback_section(
         return;
     }
 
+    // Pitch-preserving WSOLA toggle (always discoverable in Speed section for Video/Audio clips)
+    let pitch_source_id = audio_clip_id.unwrap_or(clip_id);
+    let mut preserve_pitch = state
+        .active_project()
+        .clip(pitch_source_id)
+        .map(|c| c.preserve_pitch)
+        .unwrap_or(true);
+    if ui
+        .checkbox(
+            &mut preserve_pitch,
+            RichText::new(tr(lang, TextKey::PreservePitch))
+                .size(11.0)
+                .color(theme::TEXT_PRIMARY),
+        )
+        .changed()
+    {
+        let cid_pitch = clip_id.clone();
+        let target_val = preserve_pitch;
+        state.commit_edit("Toggle Preserve Pitch", |p| {
+            let targets = p.linked_clip_ids(&HashSet::from([cid_pitch]));
+            for tid in targets {
+                if let Some(c) = p.clip_mut(&tid) {
+                    c.preserve_pitch = target_val;
+                }
+            }
+        });
+    }
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let ramp_btn = egui::Button::new(
@@ -4740,5 +4768,59 @@ mod tests {
         assert_eq!(parse_hpf_ui("400 Hz"), Some(400.0));
         assert_eq!(parse_hpf_ui("600 Hz"), Some(400.0));
         assert_eq!(parse_hpf_ui("invalid"), None);
+    }
+
+    #[test]
+    fn inspector_renders_preserve_pitch_toggle_in_both_languages_for_video_and_audio() {
+        for lang in [Lang::ZhCn, Lang::En] {
+            for kind in [ClipKind::Audio, ClipKind::Video] {
+                let mut state = EditorState::new();
+                state.lang = lang;
+                let mut project = Project::new("PreservePitchInspectorTest");
+                let track_id = if kind == ClipKind::Audio {
+                    project.audio_tracks[0].id.clone()
+                } else {
+                    project.video_tracks[0].id.clone()
+                };
+                let mut clip = Clip::new(track_id, kind, None, 0, 5_000_000);
+                clip.speed = 1.5;
+                let cid = clip.id.clone();
+                project.clips.push(clip);
+                state.history = project_model::ProjectHistory::new(project);
+                state.select_clip(&cid, false, false);
+                state.inspector_tab = InspectorTab::Audio;
+
+                let ctx = egui::Context::default();
+                let mut actions = UiActions::default();
+                let mut out = egui::FullOutput::default();
+                for _ in 0..2 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(1280.0, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    out = ctx.run(raw, |ctx| {
+                        egui::SidePanel::right(egui::Id::new((
+                            "test_preserve_pitch",
+                            kind as u8,
+                            lang,
+                        )))
+                        .default_width(300.0)
+                        .show(ctx, |ui| {
+                            show_with_actions(ui, &mut state, &mut actions);
+                        });
+                    });
+                }
+
+                assert!(!state.history.can_undo());
+                let texts = collect_inspector_texts(&out.shapes);
+                assert!(
+                    texts.iter().any(|t| t == tr(lang, TextKey::PreservePitch)),
+                    "expected PreservePitch toggle for {kind:?} / {lang:?}, got {texts:?}"
+                );
+            }
+        }
     }
 }

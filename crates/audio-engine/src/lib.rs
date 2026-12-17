@@ -6,6 +6,7 @@ pub mod loudness;
 pub mod meters;
 pub mod mixer;
 pub mod recorder;
+pub mod time_stretch;
 
 pub use audio_decoder::{AudioError, decode_audio_48k_stereo};
 pub use clock::MasterClock;
@@ -26,6 +27,7 @@ pub use recorder::{
     AudioInputDeviceInfo, AudioRecorder, InputChannelMode, InputLevels, RecordedAudio,
     RecorderError, StreamingWavWriter, downmix_frame, is_recording_silent, list_input_devices,
 };
+pub use time_stretch::time_stretch_wsola_48k_stereo;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use audio_engine::{
     AudioEngine, AudioMeters, AudioTrackSource, MasterClock, StereoLevels,
-    process_audio_enhance_48k_stereo, render_clip_pcm_48k,
+    process_audio_enhance_48k_stereo, render_clip_pcm_48k, time_stretch_wsola_48k_stereo,
 };
 use media_engine::DecodeBackend;
 use project_model::{AssetId, Project, time::Micros};
@@ -57,16 +57,30 @@ pub fn build_audio_tracks_from_project(
             .filter(|t| !t.is_empty());
 
         let has_enhance = !clip.audio_enhance.is_identity();
+        let use_wsola = clip.preserve_pitch
+            && !clip.reversed
+            && clip.speed_ramp.is_none()
+            && (clip.speed - 1.0).abs() > 1e-3;
 
-        if clip.reversed || clip.speed_ramp.is_some() || vol_kf.is_some() || has_enhance {
-            let mut warped = render_clip_pcm_48k(
-                pcm,
-                clip.source_start_us,
-                clip.duration_us,
-                clip.speed,
-                clip.speed_ramp,
-                clip.reversed,
-            );
+        if use_wsola || clip.reversed || clip.speed_ramp.is_some() || vol_kf.is_some() || has_enhance
+        {
+            let mut warped = if use_wsola {
+                time_stretch_wsola_48k_stereo(
+                    pcm,
+                    clip.source_start_us,
+                    clip.duration_us,
+                    clip.speed,
+                )
+            } else {
+                render_clip_pcm_48k(
+                    pcm,
+                    clip.source_start_us,
+                    clip.duration_us,
+                    clip.speed,
+                    clip.speed_ramp,
+                    clip.reversed,
+                )
+            };
             if warped.is_empty() {
                 continue;
             }
@@ -654,5 +668,68 @@ mod tests {
             "untouched clip should reuse original PCM Arc without alteration"
         );
         assert_eq!(*tracks[1].samples_48k_stereo, *raw_pcm);
+    }
+
+    #[test]
+    fn build_audio_tracks_uses_wsola_when_preserve_pitch_enabled_and_resamples_when_disabled() {
+        let mut project = Project::new("WsolaToggleTest");
+        let a1 = project.audio_tracks[0].id.clone();
+        let a2 = project.audio_tracks[1].id.clone();
+
+        let asset_id = project_model::AssetId::new();
+        project.add_asset(MediaAsset {
+            id: asset_id.clone(),
+            path: "/tmp/tone440.wav".to_string(),
+            relative_path: None,
+            name: "tone440.wav".to_string(),
+            kind: MediaKind::Audio,
+            duration_us: 1_000_000,
+            width: 0,
+            height: 0,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        });
+
+        let dur_us = 666_667;
+        let mut wsola_clip = Clip::new(a1, ClipKind::Audio, Some(asset_id.clone()), 0, dur_us);
+        wsola_clip.speed = 1.5;
+        wsola_clip.preserve_pitch = true;
+
+        let mut resample_clip = Clip::new(a2, ClipKind::Audio, Some(asset_id.clone()), 0, dur_us);
+        resample_clip.speed = 1.5;
+        resample_clip.preserve_pitch = false;
+
+        project.clips.push(wsola_clip);
+        project.clips.push(resample_clip);
+
+        let raw_pcm = Arc::new(sine_48k_stereo(440.0, 0.6, 1.0));
+        let mut pcm_map = HashMap::new();
+        pcm_map.insert(asset_id, Arc::clone(&raw_pcm));
+
+        let tracks = build_audio_tracks_from_project(&project, &pcm_map);
+        assert_eq!(tracks.len(), 2);
+
+        // Track 0 (preserve_pitch=true): pre-stretched at speed 1.0 via WSOLA -> pitch stays ~440 Hz.
+        assert!((tracks[0].speed - 1.0).abs() < 1e-6);
+        assert!(!Arc::ptr_eq(&tracks[0].samples_48k_stereo, &raw_pcm));
+        let buf = &tracks[0].samples_48k_stereo;
+        let mut crossings: Vec<f64> = Vec::new();
+        for i in 6_000..26_000 {
+            let a = buf[i * 2];
+            let b = buf[(i + 1) * 2];
+            if a <= 0.0 && b > 0.0 {
+                crossings.push((i as f64) + (-a / (b - a)) as f64);
+            }
+        }
+        let freq = ((crossings.len() - 1) as f64) * 48_000.0
+            / (crossings[crossings.len() - 1] - crossings[0]);
+        assert!(
+            (425.0..=455.0).contains(&freq),
+            "expected WSOLA track pitch near 440 Hz, got {freq:.2} Hz"
+        );
+
+        // Track 1 (preserve_pitch=false): bypasses WSOLA and keeps raw buffer at 1.5x resampling speed.
+        assert!((tracks[1].speed - 1.5).abs() < 1e-6);
+        assert!(Arc::ptr_eq(&tracks[1].samples_48k_stereo, &raw_pcm));
     }
 }

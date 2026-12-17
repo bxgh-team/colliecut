@@ -444,6 +444,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// Supported transition types between adjacent visual clips on the same track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1195,6 +1199,9 @@ pub struct Clip {
     pub source_start_us: Micros,
     #[serde(default = "default_one_f64")]
     pub speed: f64,
+    /// When `true` (default), constant-speed time-stretching preserves original pitch via WSOLA.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub preserve_pitch: bool,
     #[serde(default)]
     pub fade_in_us: Micros,
     #[serde(default)]
@@ -1267,6 +1274,7 @@ impl Clip {
             duration_us: duration_us.max(0),
             source_start_us: 0,
             speed: 1.0,
+            preserve_pitch: true,
             fade_in_us: 0,
             fade_out_us: 0,
             fade_in_curve: FadeCurve::Linear,
@@ -1785,5 +1793,37 @@ mod tests {
             serde_json::from_str(&screen_json).expect("deserialize screen effects");
         assert_eq!(roundtrip.blend_mode, BlendMode::Screen);
         assert!(!roundtrip.is_identity());
+    }
+
+    #[test]
+    fn clip_preserve_pitch_defaults_true_and_omits_default_in_json() {
+        let mut clip = Clip::new(
+            TrackId::new(),
+            ClipKind::Audio,
+            Some(AssetId::new()),
+            0,
+            5_000_000,
+        );
+        assert!(clip.preserve_pitch, "Clip::new must default preserve_pitch to true");
+
+        let default_json = serde_json::to_string(&clip).expect("serialize default clip");
+        assert!(
+            !default_json.contains("preserve_pitch"),
+            "default preserve_pitch=true should be omitted from JSON: {default_json}"
+        );
+
+        let legacy: Clip =
+            serde_json::from_str(&default_json).expect("deserialize legacy clip without preserve_pitch");
+        assert!(legacy.preserve_pitch, "legacy JSON without preserve_pitch must default to true");
+
+        clip.preserve_pitch = false;
+        let disabled_json = serde_json::to_string(&clip).expect("serialize preserve_pitch=false clip");
+        assert!(
+            disabled_json.contains("\"preserve_pitch\":false"),
+            "preserve_pitch=false should serialize explicitly: {disabled_json}"
+        );
+        let roundtrip: Clip =
+            serde_json::from_str(&disabled_json).expect("deserialize preserve_pitch=false clip");
+        assert!(!roundtrip.preserve_pitch);
     }
 }
