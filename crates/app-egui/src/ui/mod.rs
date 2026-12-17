@@ -14,10 +14,12 @@ pub mod timeline;
 pub mod top_bar;
 pub mod tts_modal;
 pub mod update_modal;
+pub mod voiceover_bar;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use audio_engine::InputChannelMode;
 use project_model::{AssetId, ClipId, time::Micros};
 
 /// Deferred SVG template edit submitted from the Inspector's in-place template editor.
@@ -97,4 +99,12 @@ pub struct UiActions {
     pub toggle_auto_update: Option<bool>,
     pub open_update_url: Option<String>,
     pub skip_update_version: Option<String>,
+    pub toggle_voiceover_bar: bool,
+    pub close_voiceover_bar: bool,
+    pub voiceover_refresh_devices: bool,
+    pub voiceover_select_device: Option<String>,
+    pub voiceover_set_channel_mode: Option<InputChannelMode>,
+    pub voiceover_start_record: bool,
+    pub voiceover_stop_record: bool,
+    pub voiceover_discard_record: bool,
 }

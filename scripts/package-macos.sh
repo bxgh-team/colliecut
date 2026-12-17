@@ -131,6 +131,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>CollieCut needs microphone access to record voiceovers onto your timeline.</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

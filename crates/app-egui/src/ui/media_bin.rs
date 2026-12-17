@@ -620,10 +620,22 @@ pub fn show(
 
     ui.add_space(6.0);
 
-    // Dedicated full-width quick-create row so "Aa 文字", "■ 纯色", and "♪ 配音" are always visible and unmistakable.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        let btn_w = ((ui.available_width() - 10.0) / 3.0).max(56.0);
+    // Dedicated full-width quick-create row (4 buttons wide, or 2×2 compact grid when narrow)
+    // so "Aa 文字", "■ 纯色", "♪ 配音", and "● 录音" are always visible and unmistakable.
+    let avail_w = ui.available_width();
+    let vo_open = state.voiceover.open;
+    let rec_fill = if vo_open {
+        Color32::from_rgb(0x6E, 0x20, 0x25)
+    } else {
+        Color32::from_rgb(0x46, 0x22, 0x26)
+    };
+    let rec_stroke = if vo_open {
+        Color32::from_rgb(0xE0, 0x3E, 0x3E)
+    } else {
+        theme::BORDER
+    };
+
+    let render_text_btn = |ui: &mut egui::Ui, w: f32, actions: &mut UiActions| {
         if ui
             .add(
                 egui::Button::new(
@@ -634,14 +646,15 @@ pub fn show(
                 )
                 .fill(theme::CLIP_TEXT)
                 .stroke(Stroke::new(1.0, theme::BORDER))
-                .min_size(Vec2::new(btn_w, 26.0)),
+                .min_size(Vec2::new(w, 26.0)),
             )
             .on_hover_text(tr(lang, TextKey::AddTextClip))
             .clicked()
         {
             actions.add_text_at_playhead = true;
         }
-
+    };
+    let render_solid_btn = |ui: &mut egui::Ui, w: f32, actions: &mut UiActions| {
         if ui
             .add(
                 egui::Button::new(
@@ -652,14 +665,15 @@ pub fn show(
                 )
                 .fill(theme::CLIP_SOLID)
                 .stroke(Stroke::new(1.0, theme::BORDER))
-                .min_size(Vec2::new(btn_w, 26.0)),
+                .min_size(Vec2::new(w, 26.0)),
             )
             .on_hover_text(tr(lang, TextKey::AddSolidClip))
             .clicked()
         {
             actions.add_solid_at_playhead = true;
         }
-
+    };
+    let render_tts_btn = |ui: &mut egui::Ui, w: f32, actions: &mut UiActions| {
         if ui
             .add(
                 egui::Button::new(
@@ -670,14 +684,57 @@ pub fn show(
                 )
                 .fill(theme::CLIP_AUDIO)
                 .stroke(Stroke::new(1.0, theme::BORDER))
-                .min_size(Vec2::new(btn_w, 26.0)),
+                .min_size(Vec2::new(w, 26.0)),
             )
             .on_hover_text(tr(lang, TextKey::TtsTitle))
             .clicked()
         {
             actions.open_tts_modal = true;
         }
-    });
+    };
+    let render_rec_btn = |ui: &mut egui::Ui, w: f32, actions: &mut UiActions| {
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("● {}", tr(lang, TextKey::RecordVoiceover)))
+                        .size(11.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(rec_fill)
+                .stroke(Stroke::new(1.0, rec_stroke))
+                .min_size(Vec2::new(w, 26.0)),
+            )
+            .on_hover_text(tr(lang, TextKey::VoiceoverBarTitle))
+            .clicked()
+        {
+            actions.toggle_voiceover_bar = true;
+        }
+    };
+
+    if avail_w >= 276.0 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let btn_w = ((avail_w - 12.0) / 4.0).max(52.0);
+            render_text_btn(ui, btn_w, actions);
+            render_solid_btn(ui, btn_w, actions);
+            render_tts_btn(ui, btn_w, actions);
+            render_rec_btn(ui, btn_w, actions);
+        });
+    } else {
+        let btn_w = ((avail_w - 5.0) / 2.0).max(56.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            render_text_btn(ui, btn_w, actions);
+            render_solid_btn(ui, btn_w, actions);
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            render_tts_btn(ui, btn_w, actions);
+            render_rec_btn(ui, btn_w, actions);
+        });
+    }
 
     ui.add_space(6.0);
 

@@ -9,8 +9,15 @@ pub(super) enum TrackToggleKind {
     Lock,
 }
 
-pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_viewport_w: f32) {
+pub(super) fn render_toolbar(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    lane_viewport_w: f32,
+    actions: &mut UiActions,
+) {
     let lang = state.lang;
+    let voiceover_locked = !matches!(state.voiceover.phase, VoiceoverBarPhase::Idle);
+    let can_edit = !voiceover_locked;
     let has_selection = !state.selected_clips.is_empty();
     let duration_us = state.active_project().duration_us();
 
@@ -20,41 +27,64 @@ pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_vi
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
 
-            // Left: Select (V) / Blade (B)
-            let is_select = state.tool == EditTool::Select;
-            if toolbar_toggle_btn(ui, tr(lang, TextKey::ToolSelect), is_select, false).clicked() {
-                state.tool = EditTool::Select;
-            }
-            if toolbar_toggle_btn(ui, tr(lang, TextKey::ToolBlade), !is_select, false).clicked() {
-                state.tool = EditTool::Blade;
-            }
+            // Left: Select (V) / Blade (B) / Snap (N)
+            ui.add_enabled_ui(can_edit, |ui| {
+                let is_select = state.tool == EditTool::Select;
+                if toolbar_toggle_btn(ui, tr(lang, TextKey::ToolSelect), is_select, false).clicked()
+                {
+                    state.tool = EditTool::Select;
+                }
+                if toolbar_toggle_btn(ui, tr(lang, TextKey::ToolBlade), !is_select, false).clicked()
+                {
+                    state.tool = EditTool::Blade;
+                }
 
-            // Snap (N) with vermilion indicator dot when active
-            if toolbar_toggle_btn(ui, tr(lang, TextKey::SnapToggle), state.snap_enabled, true)
-                .clicked()
-            {
-                state.snap_enabled = !state.snap_enabled;
-            }
+                // Snap (N) with vermilion indicator dot when active
+                if toolbar_toggle_btn(ui, tr(lang, TextKey::SnapToggle), state.snap_enabled, true)
+                    .clicked()
+                {
+                    state.snap_enabled = !state.snap_enabled;
+                }
+            });
 
             ui.separator();
 
             // Editing operations
-            if toolbar_btn(ui, tr(lang, TextKey::SplitAtPlayhead), true).clicked() {
+            if toolbar_btn(ui, tr(lang, TextKey::SplitAtPlayhead), can_edit).clicked() {
                 state.split_at_playhead();
             }
-            if toolbar_btn(ui, tr(lang, TextKey::DeleteClips), has_selection).clicked() {
+            if toolbar_btn(ui, tr(lang, TextKey::DeleteClips), can_edit && has_selection).clicked()
+            {
                 state.delete_selected(false);
             }
-            if toolbar_btn(ui, tr(lang, TextKey::RippleDelete), has_selection).clicked() {
+            if toolbar_btn(
+                ui,
+                tr(lang, TextKey::RippleDelete),
+                can_edit && has_selection,
+            )
+            .clicked()
+            {
                 state.delete_selected(true);
             }
-            if toolbar_btn(ui, tr(lang, TextKey::CloseGaps), true).clicked() {
+            if toolbar_btn(ui, tr(lang, TextKey::CloseGaps), can_edit).clicked() {
                 state.close_gaps_for_selected_or_all();
             }
-            if toolbar_btn(ui, tr(lang, TextKey::DetachAudio), has_selection).clicked() {
+            if toolbar_btn(
+                ui,
+                tr(lang, TextKey::DetachAudio),
+                can_edit && has_selection,
+            )
+            .clicked()
+            {
                 state.detach_audio_for_selected();
             }
-            if toolbar_btn(ui, tr(lang, TextKey::DuplicateClips), has_selection).clicked() {
+            if toolbar_btn(
+                ui,
+                tr(lang, TextKey::DuplicateClips),
+                can_edit && has_selection,
+            )
+            .clicked()
+            {
                 state.duplicate_selected();
             }
 
@@ -112,22 +142,67 @@ pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_vi
 
                 ui.separator();
 
-                if toolbar_btn(ui, tr(lang, TextKey::AddAudioTrack), true).clicked() {
+                let vo_open = state.voiceover.open;
+                let vo_recording =
+                    matches!(state.voiceover.phase, VoiceoverBarPhase::Recording { .. });
+                let rec_fill = if vo_recording {
+                    Color32::from_rgb(0xC6, 0x28, 0x28)
+                } else if vo_open {
+                    Color32::from_rgb(0x4A, 0x1A, 0x1D)
+                } else {
+                    theme::BG_SURFACE
+                };
+                let rec_stroke = if vo_open {
+                    Color32::from_rgb(0xE0, 0x3E, 0x3E)
+                } else {
+                    theme::BORDER
+                };
+                let rec_text_color = if vo_recording {
+                    Color32::WHITE
+                } else if vo_open {
+                    Color32::from_rgb(0xFF, 0x80, 0x80)
+                } else {
+                    theme::TEXT_PRIMARY
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("● {}", tr(lang, TextKey::RecordVoiceover)))
+                                .size(11.0)
+                                .color(rec_text_color),
+                        )
+                        .fill(rec_fill)
+                        .stroke(Stroke::new(1.0, rec_stroke))
+                        .min_size(Vec2::new(0.0, 22.0)),
+                    )
+                    .on_hover_text(tr(lang, TextKey::VoiceoverBarTitle))
+                    .clicked()
+                    && can_edit
+                {
+                    actions.toggle_voiceover_bar = true;
+                }
+
+                if toolbar_btn(ui, tr(lang, TextKey::AddAudioTrack), can_edit).clicked() {
                     state.commit_edit("Add Audio Track", |p| {
                         p.add_track(TrackKind::Audio);
                     });
                 }
-                if toolbar_btn(ui, tr(lang, TextKey::AddVideoTrack), true).clicked() {
+                if toolbar_btn(ui, tr(lang, TextKey::AddVideoTrack), can_edit).clicked() {
                     state.commit_edit("Add Video Track", |p| {
                         p.add_track(TrackKind::Video);
                     });
                 }
-                if toolbar_btn(ui, tr(lang, TextKey::AddTextTrack), true).clicked() {
+                if toolbar_btn(ui, tr(lang, TextKey::AddTextTrack), can_edit).clicked() {
                     state.commit_edit("Add Subtitle Track", |p| {
                         p.add_track(TrackKind::Text);
                     });
                 }
-                if toolbar_btn(ui, &format!("Aa {}", tr(lang, TextKey::AddTextClip)), true).clicked()
+                if toolbar_btn(
+                    ui,
+                    &format!("Aa {}", tr(lang, TextKey::AddTextClip)),
+                    can_edit,
+                )
+                .clicked()
                 {
                     state.add_text_at_playhead();
                 }
@@ -136,21 +211,23 @@ pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_vi
                     .captions
                     .as_ref()
                     .is_some_and(|t| !t.hidden);
-                if toolbar_toggle_btn(ui, tr(lang, TextKey::ToggleCaptions), captions_on, true)
-                    .clicked()
-                {
-                    if captions_on {
-                        state.commit_edit("Hide Captions", |p| {
-                            if let Some(ref mut t) = p.captions {
-                                t.hidden = true;
-                            }
-                        });
-                    } else {
-                        state.commit_edit("Enable Captions", |p| {
-                            p.enable_captions(None);
-                        });
+                ui.add_enabled_ui(can_edit, |ui| {
+                    if toolbar_toggle_btn(ui, tr(lang, TextKey::ToggleCaptions), captions_on, true)
+                        .clicked()
+                    {
+                        if captions_on {
+                            state.commit_edit("Hide Captions", |p| {
+                                if let Some(ref mut t) = p.captions {
+                                    t.hidden = true;
+                                }
+                            });
+                        } else {
+                            state.commit_edit("Enable Captions", |p| {
+                                p.enable_captions(None);
+                            });
+                        }
                     }
-                }
+                });
 
                 // BPM Beat Auto-Markers from active/first audio clip or asset
                 let has_audio_for_bpm = state
@@ -158,7 +235,13 @@ pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_vi
                     .clips
                     .iter()
                     .any(|c| c.kind == ClipKind::Audio && c.asset_id.is_some());
-                if toolbar_btn(ui, tr(lang, TextKey::BeatMarkersBtn), has_audio_for_bpm).clicked() {
+                if toolbar_btn(
+                    ui,
+                    tr(lang, TextKey::BeatMarkersBtn),
+                    can_edit && has_audio_for_bpm,
+                )
+                .clicked()
+                {
                     let target = state
                         .active_project()
                         .clips
@@ -243,7 +326,7 @@ pub(super) fn render_toolbar(ui: &mut egui::Ui, state: &mut EditorState, lane_vi
                     && toolbar_btn(
                         ui,
                         &format!("{} ({marker_count})", tr(lang, TextKey::ClearMarkersBtn)),
-                        true,
+                        can_edit,
                     )
                     .clicked()
                 {
@@ -357,11 +440,16 @@ pub(super) fn render_ruler(
     let lane_left_x = ruler_rect.min.x;
     let zoom = state.zoom_px_per_sec;
     let scroll_x = state.scroll_x_px;
+    let voiceover_locked = !matches!(state.voiceover.phase, VoiceoverBarPhase::Idle);
 
     let ruler_resp = ui.interact(
         ruler_rect,
         ui.make_persistent_id("timeline_ruler"),
-        Sense::click_and_drag(),
+        if voiceover_locked {
+            Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        },
     );
 
     let painter = ui.painter().with_clip_rect(ruler_rect);
@@ -477,7 +565,8 @@ pub(super) fn render_ruler(
         ));
 
         let hit_rect = Rect::from_center_size(center, Vec2::splat(14.0));
-        if let Some(pos) = interact_pos
+        if !voiceover_locked
+            && let Some(pos) = interact_pos
             && hit_rect.contains(pos)
         {
             if ruler_resp.double_clicked_by(egui::PointerButton::Primary) {
@@ -513,7 +602,11 @@ pub(super) fn render_ruler(
         }
     }
 
-    // Ruler scrubbing (primary button only; deduplicates stationary pointer seeks)
+    // Ruler scrubbing (primary button only; deduplicates stationary pointer seeks; locked during voiceover)
+    if voiceover_locked {
+        state.is_scrubbing = false;
+        return;
+    }
     let primary_drag_started = ruler_resp.drag_started_by(egui::PointerButton::Primary);
     let scrubbing_now = ruler_resp.dragged_by(egui::PointerButton::Primary);
     let scrub_stopped = ruler_resp.drag_stopped_by(egui::PointerButton::Primary);
@@ -568,6 +661,7 @@ pub(super) fn render_track_header(
     deferred_remove: &mut Option<TrackId>,
 ) {
     let lang = state.lang;
+    let voiceover_locked = !matches!(state.voiceover.phase, VoiceoverBarPhase::Idle);
     let painter = ui.painter();
     painter.line_segment(
         [rect.left_bottom(), rect.right_bottom()],
@@ -598,6 +692,9 @@ pub(super) fn render_track_header(
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if voiceover_locked {
+                        ui.disable();
+                    }
                     ui.spacing_mut().item_spacing.x = 3.0;
                     if row.can_remove
                         && header_tiny_btn(
@@ -648,6 +745,9 @@ pub(super) fn render_track_header(
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if voiceover_locked {
+                        ui.disable();
+                    }
                     ui.spacing_mut().item_spacing.x = 3.0;
                     if row.can_remove
                         && header_tiny_btn(
@@ -698,6 +798,9 @@ pub(super) fn render_track_header(
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if voiceover_locked {
+                        ui.disable();
+                    }
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if row.can_remove
                         && header_tiny_btn(
@@ -745,6 +848,9 @@ pub(super) fn render_track_header(
 
             // Compact Gain dB DragValue with clean drag coalescing
             child.horizontal(|ui| {
+                if voiceover_locked {
+                    ui.disable();
+                }
                 ui.label(
                     RichText::new(tr(lang, TextKey::TrackGain))
                         .size(9.5)

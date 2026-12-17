@@ -499,6 +499,21 @@ pub enum TextKey {
     LibraryNoMatchingHint,
     DelogoSaveToLibraryBtn,
     DelogoSavedToLibraryStatus,
+    // Timeline Voiceover Recording
+    RecordVoiceover,
+    VoiceoverBarTitle,
+    VoiceoverStart,
+    VoiceoverStop,
+    VoiceoverDiscard,
+    VoiceoverCountdown,
+    VoiceoverMuteTimeline,
+    VoiceoverAutoDuck,
+    VoiceoverNoMic,
+    VoiceoverSilentHint,
+    VoiceoverRefreshDevices,
+    VoiceoverChannelMix,
+    VoiceoverChannelLeft,
+    VoiceoverChannelRight,
 }
 
 impl TextKey {
@@ -909,6 +924,20 @@ impl TextKey {
         TextKey::LibraryNoMatchingHint,
         TextKey::DelogoSaveToLibraryBtn,
         TextKey::DelogoSavedToLibraryStatus,
+        TextKey::RecordVoiceover,
+        TextKey::VoiceoverBarTitle,
+        TextKey::VoiceoverStart,
+        TextKey::VoiceoverStop,
+        TextKey::VoiceoverDiscard,
+        TextKey::VoiceoverCountdown,
+        TextKey::VoiceoverMuteTimeline,
+        TextKey::VoiceoverAutoDuck,
+        TextKey::VoiceoverNoMic,
+        TextKey::VoiceoverSilentHint,
+        TextKey::VoiceoverRefreshDevices,
+        TextKey::VoiceoverChannelMix,
+        TextKey::VoiceoverChannelLeft,
+        TextKey::VoiceoverChannelRight,
     ];
 }
 
@@ -1785,6 +1814,39 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::DelogoSavedToLibraryStatus) => {
             "Saved Delogo memory to global asset library"
         }
+        // Timeline Voiceover Recording
+        (Lang::ZhCn, TextKey::RecordVoiceover) => "录音",
+        (Lang::En, TextKey::RecordVoiceover) => "Record",
+        (Lang::ZhCn, TextKey::VoiceoverBarTitle) => "时间线配音录制",
+        (Lang::En, TextKey::VoiceoverBarTitle) => "Voiceover Recording",
+        (Lang::ZhCn, TextKey::VoiceoverStart) => "开始录制",
+        (Lang::En, TextKey::VoiceoverStart) => "Record",
+        (Lang::ZhCn, TextKey::VoiceoverStop) => "停止并插入",
+        (Lang::En, TextKey::VoiceoverStop) => "Stop & Insert",
+        (Lang::ZhCn, TextKey::VoiceoverDiscard) => "放弃",
+        (Lang::En, TextKey::VoiceoverDiscard) => "Discard",
+        (Lang::ZhCn, TextKey::VoiceoverCountdown) => "3秒倒计时",
+        (Lang::En, TextKey::VoiceoverCountdown) => "3s Countdown",
+        (Lang::ZhCn, TextKey::VoiceoverMuteTimeline) => "录音时静音时间线",
+        (Lang::En, TextKey::VoiceoverMuteTimeline) => "Mute Timeline",
+        (Lang::ZhCn, TextKey::VoiceoverAutoDuck) => "自动压低背景音 (-10 dB)",
+        (Lang::En, TextKey::VoiceoverAutoDuck) => "Auto-Duck BGM (-10 dB)",
+        (Lang::ZhCn, TextKey::VoiceoverNoMic) => "未检测到可用麦克风",
+        (Lang::En, TextKey::VoiceoverNoMic) => "No microphone detected",
+        (Lang::ZhCn, TextKey::VoiceoverSilentHint) => {
+            "未检测到声音，请检查系统麦克风权限或输入设备"
+        }
+        (Lang::En, TextKey::VoiceoverSilentHint) => {
+            "No sound detected — check microphone permission or input device"
+        }
+        (Lang::ZhCn, TextKey::VoiceoverRefreshDevices) => "刷新设备",
+        (Lang::En, TextKey::VoiceoverRefreshDevices) => "Refresh",
+        (Lang::ZhCn, TextKey::VoiceoverChannelMix) => "混合单声道",
+        (Lang::En, TextKey::VoiceoverChannelMix) => "Mono Mix",
+        (Lang::ZhCn, TextKey::VoiceoverChannelLeft) => "仅左声道 (Ch 1)",
+        (Lang::En, TextKey::VoiceoverChannelLeft) => "Left (Ch 1)",
+        (Lang::ZhCn, TextKey::VoiceoverChannelRight) => "仅右声道 (Ch 2)",
+        (Lang::En, TextKey::VoiceoverChannelRight) => "Right (Ch 2)",
     }
 }
 

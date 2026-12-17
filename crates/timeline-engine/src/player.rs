@@ -251,6 +251,11 @@ impl TimelinePlaybackController {
         self.audio_engine.meters()
     }
 
+    /// Mutes or unmutes real-time audio output while keeping timeline playback and [`MasterClock`] running.
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_engine.set_output_muted(muted);
+    }
+
     /// Updates target canvas size used for text rasterization and layout resolution.
     pub fn set_render_size(&self, width: u32, height: u32) {
         let w = width.max(1);
