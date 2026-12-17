@@ -381,6 +381,25 @@ impl Project {
         false
     }
 
+    /// Sets or clears a custom display name on `track_id`.
+    ///
+    /// Surrounding whitespace is trimmed; empty or whitespace-only values normalize to `None`
+    /// (reverting to the default `V1`/`A1`/`T1` badge). Returns `false` if the track does not
+    /// exist or if the normalized value is unchanged.
+    pub fn rename_track(&mut self, track_id: &TrackId, name: Option<String>) -> bool {
+        let normalized = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        if track.name == normalized {
+            return false;
+        }
+        track.name = normalized;
+        true
+    }
+
     // -------------------------------------------------------------------------
     // Overwrite Overlap Resolution
     // -------------------------------------------------------------------------
@@ -2564,5 +2583,46 @@ mod tests {
             None
         );
         assert_eq!(blocked_proj, blocked_snap);
+    }
+
+    #[test]
+    fn rename_track_sets_trims_and_clears_custom_name() {
+        let mut p = Project::new("TrackRename");
+        let v1 = p.video_tracks[0].id.clone();
+
+        // Default track name is None and omitted from JSON for backward compatibility.
+        assert_eq!(p.track(&v1).unwrap().name, None);
+        let default_track_json = serde_json::to_string(p.track(&v1).unwrap()).unwrap();
+        assert!(
+            !default_track_json.contains("\"name\""),
+            "default Track::name=None should be skipped in serialized JSON: {default_track_json}"
+        );
+
+        // Setting a padded name trims surrounding whitespace and returns true.
+        assert!(p.rename_track(&v1, Some("  B-Roll  ".to_string())));
+        assert_eq!(p.track(&v1).unwrap().name.as_deref(), Some("B-Roll"));
+
+        // Setting the same normalized name is a no-op (returns false).
+        assert!(!p.rename_track(&v1, Some("B-Roll".to_string())));
+        assert!(!p.rename_track(&v1, Some("  B-Roll \t".to_string())));
+
+        // JSON round-trip preserves custom name; legacy JSON without `name` deserializes to None.
+        let roundtrip: Track =
+            serde_json::from_str(&serde_json::to_string(p.track(&v1).unwrap()).unwrap()).unwrap();
+        assert_eq!(roundtrip.name.as_deref(), Some("B-Roll"));
+        let legacy: Track = serde_json::from_str(&default_track_json).unwrap();
+        assert_eq!(legacy.name, None);
+
+        // Whitespace-only clears custom name back to None.
+        assert!(p.rename_track(&v1, Some("   ".to_string())));
+        assert_eq!(p.track(&v1).unwrap().name, None);
+
+        // Clearing when already None is a no-op.
+        assert!(!p.rename_track(&v1, None));
+        assert!(!p.rename_track(&v1, Some(String::new())));
+
+        // Unknown track id returns false.
+        let unknown = TrackId::new();
+        assert!(!p.rename_track(&unknown, Some("Ghost".to_string())));
     }
 }

@@ -331,6 +331,7 @@ pub fn show(
             interaction.cancel_drag(state);
         }
         state.is_scrubbing = false;
+        state.clear_track_rename_state();
     }
 
     // 1. Compact Toolbar (32px)
@@ -516,6 +517,8 @@ pub fn show(
     // Track mutations deferred until after row rendering
     let mut deferred_track_toggle: Option<(TrackId, TrackToggleKind)> = None;
     let mut deferred_remove_track: Option<TrackId> = None;
+    let mut deferred_rename_track: Option<(TrackId, Option<String>)> = None;
+    let allow_track_rename = !voiceover_locked && magic_preview.is_none();
     let mut lanes_outer_rect = content_rect_for_zoom;
 
     egui::ScrollArea::vertical()
@@ -797,8 +800,10 @@ pub fn show(
                     h_rect,
                     row,
                     state,
+                    allow_track_rename,
                     &mut deferred_track_toggle,
                     &mut deferred_remove_track,
+                    &mut deferred_rename_track,
                 );
             }
 
@@ -880,6 +885,9 @@ pub fn show(
         state.commit_edit("Remove Track", |p| {
             p.remove_track(&tid);
         });
+    }
+    if allow_track_rename && let Some((tid, new_name)) = deferred_rename_track {
+        state.rename_track_atomic(&tid, new_name);
     }
 
     // 4. Full-height Snap Guide + Playhead overlay spanning ruler through lanes

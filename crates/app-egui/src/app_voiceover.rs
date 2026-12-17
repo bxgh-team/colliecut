@@ -266,6 +266,7 @@ impl CollieCutApp {
         self.state.editing_marker_name.clear();
         self.state.review_editing_pin_id = None;
         self.state.review_editing_buf.clear();
+        self.state.clear_track_rename_state();
         self.confirm_new_project_open = false;
         self.pause_playback();
 
@@ -294,6 +295,7 @@ impl CollieCutApp {
         self.state.editing_marker_name.clear();
         self.state.review_editing_pin_id = None;
         self.state.review_editing_buf.clear();
+        self.state.clear_track_rename_state();
 
         if self.voiceover_recorder.is_none() {
             self.reopen_voiceover_recorder();

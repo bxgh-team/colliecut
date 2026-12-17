@@ -85,6 +85,7 @@ enum PendingDialogResult {
     PickTtsRefAudio(Option<PathBuf>),
     PickLibraryDefaultDir(Option<PathBuf>),
     PickLibraryAddFolder(Option<PathBuf>),
+    PickRelinkFolder(Option<PathBuf>),
 }
 
 enum LibraryBgAction {
@@ -837,6 +838,17 @@ impl CollieCutApp {
         self.thumbs_poll_until = Some(Instant::now() + THUMB_POLL_TIMEOUT);
     }
 
+    fn apply_relink_result(&mut self, report: app_egui::state::RelinkReport) {
+        if report.relinked > 0 {
+            self.renderer.clear_thumbnails();
+            self.timeline_interaction.clear_textures();
+            self.renderer.invalidate_preview();
+            self.sync_project_to_playback();
+            self.mark_thumbs_pending();
+            self.mark_preview_pending();
+        }
+    }
+
     fn sync_project_to_playback(&mut self) {
         if self.magic_show.is_some() && self.playback_showing_magic_preview {
             return;
@@ -1249,6 +1261,11 @@ impl CollieCutApp {
                 self.start_library_scan(LibraryBgAction::AddRootAndScan(dir));
             }
             PendingDialogResult::PickLibraryAddFolder(None) => {}
+            PendingDialogResult::PickRelinkFolder(Some(dir)) => {
+                let report = self.state.relink_missing_assets(Some(&dir));
+                self.apply_relink_result(report);
+            }
+            PendingDialogResult::PickRelinkFolder(None) => {}
         }
         ctx.request_repaint();
     }
@@ -1675,6 +1692,34 @@ impl CollieCutApp {
         }
         if actions.library_refresh_scan {
             self.start_library_scan(LibraryBgAction::RefreshAll);
+        }
+        if actions.relink_missing_from_library {
+            let report = self.state.relink_missing_assets(None);
+            self.apply_relink_result(report);
+        }
+        if actions.relink_missing_pick_folder
+            && self.pending_dialog.is_none()
+            && self.bg_util_job.is_none()
+        {
+            let initial_dir = self
+                .state
+                .project_dir()
+                .map(Path::to_path_buf)
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    Some(PathBuf::from(&self.state.library_default_dir))
+                        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                });
+            let title = match self.state.lang {
+                Lang::ZhCn => "选择包含离线素材的文件夹",
+                Lang::En => "Locate Folder Containing Missing Media",
+            };
+            self.pending_dialog = PendingFileDialog::spawn(move || {
+                PendingDialogResult::PickRelinkFolder(file_dialog::pick_folder_in(
+                    initial_dir.as_deref(),
+                    title,
+                ))
+            });
         }
         if let Some(clip_id) = actions.save_clip_delogo_to_library
             && let Err(err) = self.state.save_clip_delogo_to_library(&clip_id)

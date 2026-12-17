@@ -130,6 +130,8 @@ pub enum TrackKind {
 pub struct Track {
     pub id: TrackId,
     pub kind: TrackKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -147,6 +149,7 @@ impl Track {
         Self {
             id: TrackId::new(),
             kind,
+            name: None,
             hidden: false,
             muted: false,
             solo: false,

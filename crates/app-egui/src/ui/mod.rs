@@ -98,6 +98,8 @@ pub struct UiActions {
     pub library_change_default_dir: bool,
     pub library_add_folder: bool,
     pub library_refresh_scan: bool,
+    pub relink_missing_from_library: bool,
+    pub relink_missing_pick_folder: bool,
     pub save_clip_delogo_to_library: Option<ClipId>,
     pub check_for_updates: bool,
     pub toggle_auto_update: Option<bool>,

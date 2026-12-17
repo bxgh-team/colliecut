@@ -719,6 +719,16 @@ pub struct EditorState {
     pub library_needs_reload: bool,
     pub library_loaded_once: bool,
 
+    // Cached missing-media asset IDs (refreshed on live_revision change or 1s TTL)
+    pub(crate) missing_assets_cache: HashSet<AssetId>,
+    pub(crate) missing_assets_cache_rev: u64,
+    pub(crate) missing_assets_checked_at: Option<Instant>,
+
+    // Inline double-click timeline track renaming state
+    pub renaming_track_id: Option<TrackId>,
+    pub renaming_track_buf: String,
+    pub renaming_track_focus: bool,
+
     // Automatic & manual GitHub Releases update checker
     pub update_prefs: UpdatePrefs,
     pub available_update: Option<ReleaseUpdateInfo>,
@@ -865,6 +875,12 @@ impl EditorState {
             library_has_delogo_only: false,
             library_needs_reload: false,
             library_loaded_once: false,
+            missing_assets_cache: HashSet::new(),
+            missing_assets_cache_rev: u64::MAX,
+            missing_assets_checked_at: None,
+            renaming_track_id: None,
+            renaming_track_buf: String::new(),
+            renaming_track_focus: false,
             update_prefs: UpdatePrefs::default(),
             available_update: None,
             update_modal_open: false,
@@ -1435,11 +1451,28 @@ impl EditorState {
         self.editing_marker_name.clear();
     }
 
+    pub fn clear_track_rename_state(&mut self) {
+        self.renaming_track_id = None;
+        self.renaming_track_buf.clear();
+        self.renaming_track_focus = false;
+    }
+
+    pub fn invalidate_missing_assets_cache(&mut self) {
+        self.missing_assets_cache_rev = u64::MAX;
+        self.missing_assets_checked_at = None;
+    }
+
+    pub fn rename_track_atomic(&mut self, track_id: &TrackId, name: Option<String>) -> bool {
+        self.commit_project_edit("Rename Track", |p| p.rename_track(track_id, name))
+    }
+
     pub fn new_project(&mut self) {
         self.cancel_drag_edit();
         self.subtitle_editing_clip = None;
         self.subtitle_editing_buf.clear();
         self.clear_review_edit_state();
+        self.clear_track_rename_state();
+        self.invalidate_missing_assets_cache();
         self.history = ProjectHistory::new(Project::default());
         self.project_path = None;
         self.selected_clips.clear();
@@ -1466,6 +1499,8 @@ impl EditorState {
         self.subtitle_editing_clip = None;
         self.subtitle_editing_buf.clear();
         self.clear_review_edit_state();
+        self.clear_track_rename_state();
+        self.invalidate_missing_assets_cache();
         self.history = ProjectHistory::new(loaded.project);
         self.project_path = Some(path.to_path_buf());
         self.selected_clips.clear();
@@ -1522,6 +1557,8 @@ impl EditorState {
         self.subtitle_editing_clip = None;
         self.subtitle_editing_buf.clear();
         self.clear_review_edit_state();
+        self.clear_track_rename_state();
+        self.invalidate_missing_assets_cache();
         self.history = ProjectHistory::new(project);
         self.project_path = None;
         self.selected_clips.clear();
@@ -2335,6 +2372,13 @@ impl EditorState {
         {
             self.editing_marker_id = None;
             self.editing_marker_name.clear();
+        }
+        if let Some(ref tid) = self.renaming_track_id
+            && current.track(tid).is_none()
+        {
+            self.renaming_track_id = None;
+            self.renaming_track_buf.clear();
+            self.renaming_track_focus = false;
         }
         self.prune_template_editor_draft();
     }

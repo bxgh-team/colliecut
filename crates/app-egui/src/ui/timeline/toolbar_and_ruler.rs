@@ -655,13 +655,111 @@ pub(super) fn render_ruler(
     }
 }
 
+fn render_track_label_or_rename(
+    ui: &mut egui::Ui,
+    row: &LaneRowMeta,
+    state: &mut EditorState,
+    label_color: Color32,
+    btns_w: f32,
+    allow_rename: bool,
+    deferred_rename: &mut Option<(TrackId, Option<String>)>,
+) -> bool {
+    let lang = state.lang;
+    let is_renaming =
+        allow_rename && state.renaming_track_id.as_ref() == Some(&row.track.id);
+
+    if is_renaming {
+        ui.label(
+            RichText::new(&row.label)
+                .monospace()
+                .strong()
+                .size(11.0)
+                .color(label_color),
+        );
+        let edit_w = ui.available_width().max(48.0);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut state.renaming_track_buf)
+                .id(ui.make_persistent_id(("track_rename_input", &row.track.id)))
+                .desired_width(edit_w)
+                .font(FontId::proportional(11.0))
+                .hint_text(tr(lang, TextKey::TrackRenameHint)),
+        );
+        let just_requested_focus = state.renaming_track_focus;
+        if state.renaming_track_focus {
+            resp.request_focus();
+            state.renaming_track_focus = false;
+        }
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if escape && (resp.has_focus() || resp.lost_focus()) {
+            state.clear_track_rename_state();
+        } else if !just_requested_focus && (resp.lost_focus() || (enter && resp.has_focus())) {
+            *deferred_rename = Some((row.track.id.clone(), Some(state.renaming_track_buf.clone())));
+            state.clear_track_rename_state();
+        }
+        return true;
+    }
+
+    let label_w = (ui.available_width() - btns_w).max(24.0);
+    let display_text = match row.track.name.as_deref() {
+        Some(custom) if !custom.is_empty() => format!("{} {custom}", row.label),
+        _ => row.label.clone(),
+    };
+    let full_name = match row.track.name.as_deref() {
+        Some(custom) if !custom.is_empty() => format!("{} · {custom}", row.label),
+        _ => row.label.clone(),
+    };
+    let tooltip = if allow_rename {
+        format!("{full_name}\n{}", tr(lang, TextKey::TrackDoubleClickRenameTip))
+    } else {
+        full_name
+    };
+
+    let label_resp = ui
+        .allocate_ui_with_layout(
+            Vec2::new(label_w, 18.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_max_width(label_w);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(display_text)
+                            .monospace()
+                            .strong()
+                            .size(11.0)
+                            .color(label_color),
+                    )
+                    .truncate()
+                    .sense(if allow_rename {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    }),
+                )
+            },
+        )
+        .inner
+        .on_hover_text(tooltip);
+
+    if allow_rename && label_resp.double_clicked() {
+        state.renaming_track_id = Some(row.track.id.clone());
+        state.renaming_track_buf = row.track.name.clone().unwrap_or_default();
+        state.renaming_track_focus = true;
+    }
+
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_track_header(
     ui: &mut egui::Ui,
     rect: Rect,
     row: &LaneRowMeta,
     state: &mut EditorState,
+    allow_rename: bool,
     deferred_toggle: &mut Option<(TrackId, TrackToggleKind)>,
     deferred_remove: &mut Option<TrackId>,
+    deferred_rename: &mut Option<(TrackId, Option<String>)>,
 ) {
     let lang = state.lang;
     let voiceover_locked = !matches!(state.voiceover.phase, VoiceoverBarPhase::Idle);
@@ -681,172 +779,197 @@ pub(super) fn render_track_header(
 
     match row.track.kind {
         TrackKind::Text => {
+            let btns_count = 2 + usize::from(row.can_remove);
+            let btns_w = (btns_count as f32) * 19.0 + ((btns_count - 1) as f32) * 3.0 + 4.0;
+            let label_color = if row.track.hidden {
+                theme::TEXT_MUTED
+            } else {
+                Color32::from_rgb(0xE8, 0xB8, 0x6D)
+            };
             child.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&row.label)
-                        .monospace()
-                        .strong()
-                        .size(11.5)
-                        .color(if row.track.hidden {
-                            theme::TEXT_MUTED
-                        } else {
-                            Color32::from_rgb(0xE8, 0xB8, 0x6D)
-                        }),
+                let renaming = render_track_label_or_rename(
+                    ui,
+                    row,
+                    state,
+                    label_color,
+                    btns_w,
+                    allow_rename,
+                    deferred_rename,
                 );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if voiceover_locked {
-                        ui.disable();
-                    }
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if row.can_remove
-                        && header_tiny_btn(
+                if !renaming {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if voiceover_locked {
+                            ui.disable();
+                        }
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if row.can_remove
+                            && header_tiny_btn(
+                                ui,
+                                "×",
+                                false,
+                                tr(lang, TextKey::DeleteEmptyTrackTip),
+                            )
+                            .clicked()
+                        {
+                            *deferred_remove = Some(row.track.id.clone());
+                        }
+                        if header_tiny_btn(
                             ui,
-                            "×",
-                            false,
-                            tr(lang, TextKey::DeleteEmptyTrackTip),
+                            "L",
+                            row.track.locked,
+                            tr(lang, TextKey::TrackLock),
                         )
                         .clicked()
-                    {
-                        *deferred_remove = Some(row.track.id.clone());
-                    }
-                    if header_tiny_btn(
-                        ui,
-                        "L",
-                        row.track.locked,
-                        tr(lang, TextKey::TrackLock),
-                    )
-                    .clicked()
-                    {
-                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Lock));
-                    }
-                    if header_tiny_btn(
-                        ui,
-                        if row.track.hidden { "—" } else { "◉" },
-                        row.track.hidden,
-                        tr(lang, TextKey::TrackHide),
-                    )
-                    .clicked()
-                    {
-                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Hide));
-                    }
-                });
+                        {
+                            *deferred_toggle =
+                                Some((row.track.id.clone(), TrackToggleKind::Lock));
+                        }
+                        if header_tiny_btn(
+                            ui,
+                            if row.track.hidden { "—" } else { "◉" },
+                            row.track.hidden,
+                            tr(lang, TextKey::TrackHide),
+                        )
+                        .clicked()
+                        {
+                            *deferred_toggle =
+                                Some((row.track.id.clone(), TrackToggleKind::Hide));
+                        }
+                    });
+                }
             });
         }
         TrackKind::Video => {
+            let btns_count = 2 + usize::from(row.can_remove);
+            let btns_w = (btns_count as f32) * 19.0 + ((btns_count - 1) as f32) * 3.0 + 4.0;
+            let label_color = if row.track.hidden {
+                theme::TEXT_MUTED
+            } else {
+                theme::TEXT_PRIMARY
+            };
             child.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&row.label)
-                        .monospace()
-                        .strong()
-                        .size(11.5)
-                        .color(if row.track.hidden {
-                            theme::TEXT_MUTED
-                        } else {
-                            theme::TEXT_PRIMARY
-                        }),
+                let renaming = render_track_label_or_rename(
+                    ui,
+                    row,
+                    state,
+                    label_color,
+                    btns_w,
+                    allow_rename,
+                    deferred_rename,
                 );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if voiceover_locked {
-                        ui.disable();
-                    }
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if row.can_remove
-                        && header_tiny_btn(
+                if !renaming {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if voiceover_locked {
+                            ui.disable();
+                        }
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if row.can_remove
+                            && header_tiny_btn(
+                                ui,
+                                "×",
+                                false,
+                                tr(lang, TextKey::DeleteEmptyTrackTip),
+                            )
+                            .clicked()
+                        {
+                            *deferred_remove = Some(row.track.id.clone());
+                        }
+                        if header_tiny_btn(
                             ui,
-                            "×",
-                            false,
-                            tr(lang, TextKey::DeleteEmptyTrackTip),
+                            "L",
+                            row.track.locked,
+                            tr(lang, TextKey::TrackLock),
                         )
                         .clicked()
-                    {
-                        *deferred_remove = Some(row.track.id.clone());
-                    }
-                    if header_tiny_btn(
-                        ui,
-                        "L",
-                        row.track.locked,
-                        tr(lang, TextKey::TrackLock),
-                    )
-                    .clicked()
-                    {
-                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Lock));
-                    }
-                    if header_tiny_btn(
-                        ui,
-                        if row.track.hidden { "—" } else { "◉" },
-                        row.track.hidden,
-                        tr(lang, TextKey::TrackHide),
-                    )
-                    .clicked()
-                    {
-                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Hide));
-                    }
-                });
+                        {
+                            *deferred_toggle =
+                                Some((row.track.id.clone(), TrackToggleKind::Lock));
+                        }
+                        if header_tiny_btn(
+                            ui,
+                            if row.track.hidden { "—" } else { "◉" },
+                            row.track.hidden,
+                            tr(lang, TextKey::TrackHide),
+                        )
+                        .clicked()
+                        {
+                            *deferred_toggle =
+                                Some((row.track.id.clone(), TrackToggleKind::Hide));
+                        }
+                    });
+                }
             });
         }
         TrackKind::Audio => {
+            let btns_count = 3 + usize::from(row.can_remove);
+            let btns_w = (btns_count as f32) * 19.0 + ((btns_count - 1) as f32) * 2.0 + 4.0;
+            let label_color = if row.track.muted {
+                theme::TEXT_MUTED
+            } else {
+                theme::TEXT_PRIMARY
+            };
             child.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&row.label)
-                        .monospace()
-                        .strong()
-                        .size(11.5)
-                        .color(if row.track.muted {
-                            theme::TEXT_MUTED
-                        } else {
-                            theme::TEXT_PRIMARY
-                        }),
+                let renaming = render_track_label_or_rename(
+                    ui,
+                    row,
+                    state,
+                    label_color,
+                    btns_w,
+                    allow_rename,
+                    deferred_rename,
                 );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if voiceover_locked {
-                        ui.disable();
-                    }
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if row.can_remove
-                        && header_tiny_btn(
+                if !renaming {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if voiceover_locked {
+                            ui.disable();
+                        }
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if row.can_remove
+                            && header_tiny_btn(
+                                ui,
+                                "×",
+                                false,
+                                tr(lang, TextKey::DeleteEmptyTrackTip),
+                            )
+                            .clicked()
+                        {
+                            *deferred_remove = Some(row.track.id.clone());
+                        }
+                        if header_tiny_btn(
                             ui,
-                            "×",
-                            false,
-                            tr(lang, TextKey::DeleteEmptyTrackTip),
+                            "L",
+                            row.track.locked,
+                            tr(lang, TextKey::TrackLock),
                         )
                         .clicked()
-                    {
-                        *deferred_remove = Some(row.track.id.clone());
-                    }
-                    if header_tiny_btn(
-                        ui,
-                        "L",
-                        row.track.locked,
-                        tr(lang, TextKey::TrackLock),
-                    )
-                    .clicked()
-                    {
-                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Lock));
-                    }
-                    if header_tiny_btn(
-                        ui,
-                        "S",
-                        row.track.solo,
-                        tr(lang, TextKey::TrackSolo),
-                    )
-                    .clicked()
-                    {
-                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Solo));
-                    }
-                    if header_tiny_btn(
-                        ui,
-                        "M",
-                        row.track.muted,
-                        tr(lang, TextKey::TrackMute),
-                    )
-                    .clicked()
-                    {
-                        *deferred_toggle = Some((row.track.id.clone(), TrackToggleKind::Mute));
-                    }
-                });
+                        {
+                            *deferred_toggle =
+                                Some((row.track.id.clone(), TrackToggleKind::Lock));
+                        }
+                        if header_tiny_btn(
+                            ui,
+                            "S",
+                            row.track.solo,
+                            tr(lang, TextKey::TrackSolo),
+                        )
+                        .clicked()
+                        {
+                            *deferred_toggle =
+                                Some((row.track.id.clone(), TrackToggleKind::Solo));
+                        }
+                        if header_tiny_btn(
+                            ui,
+                            "M",
+                            row.track.muted,
+                            tr(lang, TextKey::TrackMute),
+                        )
+                        .clicked()
+                        {
+                            *deferred_toggle =
+                                Some((row.track.id.clone(), TrackToggleKind::Mute));
+                        }
+                    });
+                }
             });
 
             // Compact Gain dB DragValue with clean drag coalescing

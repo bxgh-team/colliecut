@@ -1484,6 +1484,65 @@ impl AssetLibraryStore {
         load_memory_by_hash(&self.conn, content_hash)
     }
 
+    /// Looks up any previously indexed `content_hash` for `path` (including rows currently marked
+    /// `missing = 1`), checking both normalized and raw path forms.
+    pub fn lookup_content_hash_by_path(&self, path: &Path) -> Result<Option<String>, LibraryError> {
+        let norm_str = path_to_string(&normalize_library_path(path));
+        if let Some(hash) = self
+            .conn
+            .query_row(
+                "SELECT content_hash FROM library_items WHERE path = ?1 LIMIT 1",
+                params![&norm_str],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(hash));
+        }
+        let raw_str = path.to_string_lossy().replace('\\', "/");
+        if raw_str != norm_str
+            && let Some(hash) = self
+                .conn
+                .query_row(
+                    "SELECT content_hash FROM library_items WHERE path = ?1 LIMIT 1",
+                    params![&raw_str],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            return Ok(Some(hash));
+        }
+        Ok(None)
+    }
+
+    /// Finds indexed library items matching `content_hash`, prioritizing active non-missing rows.
+    /// Callers verifying relink targets should check `Path::new(&item.path).is_file()`.
+    pub fn find_items_by_hash(&self, content_hash: &str) -> Result<Vec<LibraryItem>, LibraryError> {
+        let sql = "SELECT i.id, i.path, i.root_label, i.content_hash, i.name, i.media_kind,
+                          i.width, i.height, i.duration_us, i.fps, i.orientation,
+                          i.auto_tags_json, i.missing,
+                          m.mood_tags_json, m.notes, m.delogos_json, m.ranges_json
+                   FROM library_items i
+                   LEFT JOIN asset_memory m ON m.content_hash = i.content_hash
+                   WHERE i.content_hash = ?1
+                   ORDER BY i.missing ASC, i.indexed_at DESC, i.id DESC";
+        self.query_items(sql, vec![SqlValue::Text(content_hash.to_string())])
+    }
+
+    /// Finds indexed library items matching `name` case-insensitively, prioritizing active rows.
+    /// Callers verifying relink targets should check `Path::new(&item.path).is_file()`.
+    pub fn find_items_by_name(&self, name: &str) -> Result<Vec<LibraryItem>, LibraryError> {
+        let sql = "SELECT i.id, i.path, i.root_label, i.content_hash, i.name, i.media_kind,
+                          i.width, i.height, i.duration_us, i.fps, i.orientation,
+                          i.auto_tags_json, i.missing,
+                          m.mood_tags_json, m.notes, m.delogos_json, m.ranges_json
+                   FROM library_items i
+                   LEFT JOIN asset_memory m ON m.content_hash = i.content_hash
+                   WHERE LOWER(i.name) = LOWER(?1)
+                   ORDER BY i.missing ASC, i.indexed_at DESC, i.id DESC";
+        self.query_items(sql, vec![SqlValue::Text(name.to_string())])
+    }
+
     /// Searches indexed library items using FTS5 (with safe query escaping) and CJK / substring
     /// `LIKE` fallback, combined with structured metadata and memory filters.
     pub fn search(&self, query: &LibrarySearchQuery) -> Result<Vec<LibraryItem>, LibraryError> {

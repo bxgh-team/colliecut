@@ -556,6 +556,14 @@ pub enum TextKey {
     ReviewPinSaveBtn,
     ReviewPinCancelBtn,
     OpenReviewPanelBtn,
+    // Relink Missing Media & Inline Track Renaming
+    RelinkAutoBtn,
+    RelinkAutoTooltip,
+    RelinkLocateFolderBtn,
+    RelinkLocateFolderTooltip,
+    MediaOfflineBadge,
+    TrackDoubleClickRenameTip,
+    TrackRenameHint,
 }
 
 impl TextKey {
@@ -1020,6 +1028,13 @@ impl TextKey {
         TextKey::ReviewPinSaveBtn,
         TextKey::ReviewPinCancelBtn,
         TextKey::OpenReviewPanelBtn,
+        TextKey::RelinkAutoBtn,
+        TextKey::RelinkAutoTooltip,
+        TextKey::RelinkLocateFolderBtn,
+        TextKey::RelinkLocateFolderTooltip,
+        TextKey::MediaOfflineBadge,
+        TextKey::TrackDoubleClickRenameTip,
+        TextKey::TrackRenameHint,
     ];
 }
 
@@ -2010,6 +2025,30 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::En, TextKey::ReviewPinCancelBtn) => "Cancel",
         (Lang::ZhCn, TextKey::OpenReviewPanelBtn) => "打开审片批注面板",
         (Lang::En, TextKey::OpenReviewPanelBtn) => "Open Review Panel",
+        (Lang::ZhCn, TextKey::RelinkAutoBtn) => "一键重连",
+        (Lang::En, TextKey::RelinkAutoBtn) => "Auto-Relink",
+        (Lang::ZhCn, TextKey::RelinkAutoTooltip) => {
+            "优先按内容哈希从全局素材库自动重连离线素材"
+        }
+        (Lang::En, TextKey::RelinkAutoTooltip) => {
+            "Automatically relink missing media from the Asset Library by content hash"
+        }
+        (Lang::ZhCn, TextKey::RelinkLocateFolderBtn) => "选目录找回",
+        (Lang::En, TextKey::RelinkLocateFolderBtn) => "Locate Folder…",
+        (Lang::ZhCn, TextKey::RelinkLocateFolderTooltip) => {
+            "选择文件夹递归扫描并按内容哈希/文件名找回离线素材"
+        }
+        (Lang::En, TextKey::RelinkLocateFolderTooltip) => {
+            "Pick a folder to scan recursively and relink missing media"
+        }
+        (Lang::ZhCn, TextKey::MediaOfflineBadge) => "离线",
+        (Lang::En, TextKey::MediaOfflineBadge) => "Offline",
+        (Lang::ZhCn, TextKey::TrackDoubleClickRenameTip) => "双击重命名轨道（留空恢复默认）",
+        (Lang::En, TextKey::TrackDoubleClickRenameTip) => {
+            "Double-click to rename track (clear to reset)"
+        }
+        (Lang::ZhCn, TextKey::TrackRenameHint) => "轨道名称...",
+        (Lang::En, TextKey::TrackRenameHint) => "Track name...",
     }
 }
 

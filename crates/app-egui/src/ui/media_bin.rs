@@ -551,6 +551,107 @@ pub fn show_library_tab(ui: &mut egui::Ui, state: &mut EditorState, actions: &mu
         });
 }
 
+/// Renders the amber missing-media warning banner with compact dark-friendly relink buttons
+/// designed to fit cleanly inside `LEFT_DOCK_MIN_WIDTH = 244.0` (`224px` inner width).
+pub fn show_missing_media_banner(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    missing_count: usize,
+    actions: &mut UiActions,
+) {
+    if missing_count == 0 {
+        return;
+    }
+    let amber_bg = Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 28);
+    let amber_border = Color32::from_rgb(0xD9, 0x77, 0x06);
+    let amber_text = Color32::from_rgb(0xFB, 0xBF, 0x24);
+    let primary_btn_fill = Color32::from_rgb(0x3B, 0x2A, 0x10);
+
+    egui::Frame::new()
+        .fill(amber_bg)
+        .stroke(Stroke::new(1.0, amber_border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = match lang {
+                Lang::ZhCn => format!("⚠ {missing_count} 个素材文件离线"),
+                Lang::En => format!("⚠ {missing_count} missing media file(s)"),
+            };
+            ui.add(
+                egui::Label::new(RichText::new(title).size(11.0).strong().color(amber_text)).wrap(),
+            );
+            ui.add_space(4.0);
+
+            let avail_w = ui.available_width();
+            let gap = 4.0_f32;
+            let stacked = avail_w < 176.0;
+            let btn_w = if stacked {
+                avail_w.max(60.0)
+            } else {
+                ((avail_w - gap) / 2.0).max(60.0)
+            };
+
+            let render_auto_btn = |ui: &mut egui::Ui, w: f32, actions: &mut UiActions| {
+                ui.scope(|ui| {
+                    ui.spacing_mut().button_padding = Vec2::new(4.0, 3.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(tr(lang, TextKey::RelinkAutoBtn))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(primary_btn_fill)
+                            .stroke(Stroke::new(1.0, amber_border))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(w, 22.0)),
+                        )
+                        .on_hover_text(tr(lang, TextKey::RelinkAutoTooltip))
+                        .clicked()
+                    {
+                        actions.relink_missing_from_library = true;
+                    }
+                });
+            };
+            let render_folder_btn = |ui: &mut egui::Ui, w: f32, actions: &mut UiActions| {
+                ui.scope(|ui| {
+                    ui.spacing_mut().button_padding = Vec2::new(4.0, 3.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(tr(lang, TextKey::RelinkLocateFolderBtn))
+                                    .size(10.5)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(theme::BG_ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(w, 22.0)),
+                        )
+                        .on_hover_text(tr(lang, TextKey::RelinkLocateFolderTooltip))
+                        .clicked()
+                    {
+                        actions.relink_missing_pick_folder = true;
+                    }
+                });
+            };
+
+            if stacked {
+                render_auto_btn(ui, btn_w, actions);
+                ui.add_space(3.0);
+                render_folder_btn(ui, btn_w, actions);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    render_auto_btn(ui, btn_w, actions);
+                    render_folder_btn(ui, btn_w, actions);
+                });
+            }
+        });
+}
+
 /// Renders the left Media Library panel.
 pub fn show(
     ui: &mut egui::Ui,
@@ -619,6 +720,13 @@ pub fn show(
     });
 
     ui.add_space(6.0);
+
+    // Amber missing-media banner with one-click Auto-Relink & Locate Folder… when any asset is offline
+    let missing_ids = state.missing_asset_ids().clone();
+    if !missing_ids.is_empty() {
+        show_missing_media_banner(ui, lang, missing_ids.len(), actions);
+        ui.add_space(6.0);
+    }
 
     // Dedicated full-width quick-create row (4 buttons wide, or 2×2 compact grid when narrow)
     // so "Aa 文字", "■ 纯色", "♪ 配音", and "● 录音" are always visible and unmistakable.
@@ -979,6 +1087,7 @@ pub fn show(
             ui.spacing_mut().item_spacing.y = 6.0;
             for asset in filtered {
                 let is_selected = state.selected_asset.as_ref() == Some(&asset.id);
+                let is_missing = missing_ids.contains(&asset.id);
                 let peaks = state.asset_cache.waveforms.get(&asset.id);
 
                 let card_frame = egui::Frame::new()
@@ -991,6 +1100,8 @@ pub fn show(
                         1.0,
                         if is_selected {
                             theme::ACCENT
+                        } else if is_missing {
+                            Color32::from_rgb(0xD9, 0x77, 0x06)
                         } else {
                             theme::BORDER
                         },
@@ -1077,6 +1188,15 @@ pub fn show(
                                         .size(10.5)
                                         .color(theme::TEXT_MUTED),
                                 );
+                                if is_missing {
+                                    ui.label(
+                                        RichText::new(tr(lang, TextKey::MediaOfflineBadge))
+                                            .size(9.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(0xFB, 0xBF, 0x24)),
+                                    )
+                                    .on_hover_text(&asset.path);
+                                }
                                 if state.proxy_ready_assets.contains(&asset.id) {
                                     ui.label(
                                         RichText::new(tr(lang, TextKey::ProxyReadyBadge))
@@ -1518,5 +1638,132 @@ mod tests {
             state.library_needs_reload,
             "transitioning from Project -> Library must mark library_needs_reload even when already loaded once"
         );
+    }
+
+    #[test]
+    fn missing_media_banner_fits_min_dock_width_and_emits_actions_bilingually() {
+        use crate::ui::review_panel::{LEFT_DOCK_INNER_MARGIN, LEFT_DOCK_MIN_WIDTH};
+
+        let min_inner_w = LEFT_DOCK_MIN_WIDTH - (LEFT_DOCK_INNER_MARGIN as f32) * 2.0;
+        let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(min_inner_w, 320.0)));
+
+        for lang in [Lang::ZhCn, Lang::En] {
+            let ctx = egui::Context::default();
+            theme::configure_fonts_and_style(&ctx);
+
+            let mut observed_max_x = 0.0_f32;
+            let mut banner_rect = Rect::NOTHING;
+            let mut actions = UiActions::default();
+
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let resp = ui.scope(|ui| {
+                                show_missing_media_banner(ui, lang, 3, &mut actions);
+                            });
+                            banner_rect = resp.response.rect;
+                            observed_max_x = banner_rect.max.x;
+                        });
+                },
+            );
+
+            assert!(
+                observed_max_x <= min_inner_w + 0.5,
+                "missing-media banner overflowed min inner dock width {min_inner_w}px in {lang:?}: max_x={observed_max_x}"
+            );
+
+            // Click left button (Auto-Relink)
+            let left_btn = pos2(banner_rect.left() + banner_rect.width() * 0.25, banner_rect.bottom() - 15.0);
+            for events in [
+                vec![egui::Event::PointerMoved(left_btn)],
+                vec![
+                    egui::Event::PointerMoved(left_btn),
+                    egui::Event::PointerButton {
+                        pos: left_btn,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![
+                    egui::Event::PointerMoved(left_btn),
+                    egui::Event::PointerButton {
+                        pos: left_btn,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: screen,
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                show_missing_media_banner(ui, lang, 3, &mut actions);
+                            });
+                    },
+                );
+            }
+            assert!(
+                actions.relink_missing_from_library,
+                "clicking Auto-Relink button should set actions.relink_missing_from_library in {lang:?}"
+            );
+
+            // Click right button (Locate Folder…)
+            actions = UiActions::default();
+            let right_btn = pos2(banner_rect.left() + banner_rect.width() * 0.75, banner_rect.bottom() - 15.0);
+            for events in [
+                vec![egui::Event::PointerMoved(right_btn)],
+                vec![
+                    egui::Event::PointerMoved(right_btn),
+                    egui::Event::PointerButton {
+                        pos: right_btn,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                vec![
+                    egui::Event::PointerMoved(right_btn),
+                    egui::Event::PointerButton {
+                        pos: right_btn,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: screen,
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                show_missing_media_banner(ui, lang, 3, &mut actions);
+                            });
+                    },
+                );
+            }
+            assert!(
+                actions.relink_missing_pick_folder,
+                "clicking Locate Folder button should set actions.relink_missing_pick_folder in {lang:?}"
+            );
+        }
     }
 }

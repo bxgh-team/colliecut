@@ -1353,3 +1353,171 @@ fn voiceover_recording_overlay_clips_to_vertical_scroll_viewport() {
     );
 }
 
+#[test]
+fn track_inline_rename_atomic_undo_and_state_hygiene() {
+    let mut state = EditorState::new();
+    let v1 = state.active_project().video_tracks[0].id.clone();
+    let a1 = state.active_project().audio_tracks[0].id.clone();
+    let t1 = state.commit_project_edit("Add Text Track", |p| p.add_track(TrackKind::Text));
+
+    // 1. Atomic rename sets, trims, avoids no-op undo entries, and undoes in 1 step.
+    let rev_before = state.history.current_revision();
+    assert!(!state.rename_track_atomic(&v1, Some("   ".to_string())));
+    assert_eq!(state.history.current_revision(), rev_before);
+
+    assert!(state.rename_track_atomic(&v1, Some("  Main Cam  ".to_string())));
+    assert_eq!(
+        state.active_project().track(&v1).unwrap().name.as_deref(),
+        Some("Main Cam")
+    );
+    let rev_after_rename = state.history.current_revision();
+    assert!(!state.rename_track_atomic(&v1, Some("Main Cam".to_string())));
+    assert_eq!(state.history.current_revision(), rev_after_rename);
+
+    assert!(state.undo());
+    assert_eq!(state.active_project().track(&v1).unwrap().name, None);
+    assert!(state.redo());
+    assert_eq!(
+        state.active_project().track(&v1).unwrap().name.as_deref(),
+        Some("Main Cam")
+    );
+
+    // 2. State hygiene: removing the track currently being renamed clears rename state via prune_selection.
+    state.renaming_track_id = Some(t1.clone());
+    state.renaming_track_buf = "Subtitles".to_string();
+    state.renaming_track_focus = true;
+    state.commit_edit("Remove Text Track", |p| {
+        p.remove_track(&t1);
+    });
+    assert_eq!(state.renaming_track_id, None);
+    assert!(state.renaming_track_buf.is_empty());
+    assert!(!state.renaming_track_focus);
+
+    // 3. State hygiene: voiceover recording clears active inline track rename state.
+    state.renaming_track_id = Some(a1.clone());
+    state.renaming_track_buf = "Voiceover".to_string();
+    state.renaming_track_focus = true;
+    state.voiceover.phase = VoiceoverBarPhase::Recording {
+        elapsed_us: 500_000,
+    };
+
+    let ctx = egui::Context::default();
+    app_egui::theme::configure_fonts_and_style(&ctx);
+    let mut interaction = TimelineInteraction::new();
+    let mut actions = UiActions::default();
+    let mut anchors = UiLayoutAnchors::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 320.0));
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+            });
+        },
+    );
+    assert_eq!(
+        state.renaming_track_id, None,
+        "voiceover recording must clear active inline track rename state"
+    );
+
+    // 4. Inline rename Escape cancels without mutating, Enter commits cleanly.
+    state.voiceover.phase = VoiceoverBarPhase::Idle;
+    state.renaming_track_id = Some(v1.clone());
+    state.renaming_track_buf = "Should Cancel".to_string();
+    state.renaming_track_focus = true;
+
+    // Pass 1: focus TextEdit
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+            });
+        },
+    );
+    assert_eq!(state.renaming_track_id.as_ref(), Some(&v1));
+    assert!(!state.renaming_track_focus);
+
+    // Pass 2: press Escape -> cancels without mutating track name
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+            });
+        },
+    );
+    assert_eq!(state.renaming_track_id, None);
+    assert_eq!(
+        state.active_project().track(&v1).unwrap().name.as_deref(),
+        Some("Main Cam"),
+        "Escape must cancel inline rename without mutating the project"
+    );
+
+    // Pass 3 + 4: open inline rename, press Enter -> commits new custom name atomically
+    state.renaming_track_id = Some(v1.clone());
+    state.renaming_track_buf = "B-Roll".to_string();
+    state.renaming_track_focus = true;
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+            });
+        },
+    );
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                timeline::show(ui, &mut state, &mut interaction, &mut actions, &mut anchors, None);
+            });
+        },
+    );
+    assert_eq!(state.renaming_track_id, None);
+    assert_eq!(
+        state.active_project().track(&v1).unwrap().name.as_deref(),
+        Some("B-Roll"),
+        "Enter must commit inline track rename"
+    );
+
+    // 5. State hygiene: new_project() clears inline track rename state.
+    state.renaming_track_id = Some(v1);
+    state.renaming_track_buf = "Temp".to_string();
+    state.renaming_track_focus = true;
+    state.new_project();
+    assert_eq!(state.renaming_track_id, None);
+    assert!(state.renaming_track_buf.is_empty());
+    assert!(!state.renaming_track_focus);
+}
+
+
