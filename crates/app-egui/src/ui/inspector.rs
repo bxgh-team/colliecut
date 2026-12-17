@@ -7,10 +7,11 @@ use gpu_compositor::{LookId, discover_system_fonts};
 use media_engine::svg_templates::TemplateParamType;
 use project_model::time::MICROS_PER_SEC;
 use project_model::{
-    CaptionFix, CaptionPreset, CaptionStyle, ClipEffects, ClipId, ClipKeyframes, ClipKind,
-    ClipTransform, ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, EasingKind, FadeCurve,
-    LogProfile, Project, Rgba, SpeedRamp, SvgTemplateBinding, TextAnimation, TrackId, Transition,
-    TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_srt,
+    AudioEnhance, AudioEqPreset, BlendMode, CaptionFix, CaptionPreset, CaptionStyle, ClipEffects,
+    ClipId, ClipKeyframes, ClipKind, ClipTransform, ColorGrade, ColorPipeline, DelogoMode,
+    DelogoRegion, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp, SvgTemplateBinding,
+    TextAnimation, TrackId, Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks,
+    export_ass, export_srt,
 };
 use speech_engine::{AsrBackendKind, detect_asr_backend};
 
@@ -451,6 +452,28 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                     lang,
                     actions,
                 );
+                if let Some(ref aid) = audio_clip_id {
+                    ui.separator();
+                    let enhance = state
+                        .active_project()
+                        .clip(aid)
+                        .map(|c| c.audio_enhance)
+                        .unwrap_or_default();
+                    let reset_eq = section_header(
+                        ui,
+                        tr(lang, TextKey::SectionVoiceEq),
+                        Some(tr(lang, TextKey::Reset)),
+                    );
+                    if reset_eq {
+                        let aid_reset = aid.clone();
+                        state.commit_edit("Reset Voice & EQ", |p| {
+                            if let Some(c) = p.clip_mut(&aid_reset) {
+                                c.audio_enhance = AudioEnhance::default();
+                            }
+                        });
+                    }
+                    render_voice_eq_section(ui, state, aid, enhance, lang);
+                }
                 if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
                     ui.separator();
                     section_header(ui, tr(lang, TextKey::SectionCaptions), None);
@@ -472,13 +495,19 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                         if let Some(c) = p.clip_mut(&cid)
                             && let Some(mut fx) = c.effects
                         {
-                            let (cl, cr, ct, cb) =
-                                (fx.crop_left, fx.crop_right, fx.crop_top, fx.crop_bottom);
+                            let (cl, cr, ct, cb, bm) = (
+                                fx.crop_left,
+                                fx.crop_right,
+                                fx.crop_top,
+                                fx.crop_bottom,
+                                fx.blend_mode,
+                            );
                             fx = ClipEffects {
                                 crop_left: cl,
                                 crop_right: cr,
                                 crop_top: ct,
                                 crop_bottom: cb,
+                                blend_mode: bm,
                                 ..ClipEffects::default()
                             };
                             c.effects = if fx.is_identity() { None } else { Some(fx) };
@@ -516,6 +545,11 @@ pub fn show_with_actions(ui: &mut egui::Ui, state: &mut EditorState, actions: &m
                     lang,
                     actions,
                 );
+                let current_blend = clip
+                    .effects
+                    .map(|e| e.blend_mode)
+                    .unwrap_or(BlendMode::Normal);
+                render_blend_mode_row(ui, state, &clip_id, current_blend, lang);
                 ui.separator();
             }
 
@@ -1736,6 +1770,283 @@ fn render_playback_section(
     }
 }
 
+fn eq_preset_label(lang: Lang, preset: AudioEqPreset) -> &'static str {
+    match preset {
+        AudioEqPreset::Off => tr(lang, TextKey::EqPresetOff),
+        AudioEqPreset::ClearVoice => tr(lang, TextKey::EqPresetClearVoice),
+        AudioEqPreset::WarmPodcast => tr(lang, TextKey::EqPresetWarmPodcast),
+        AudioEqPreset::BackgroundMusic => tr(lang, TextKey::EqPresetBackgroundMusic),
+    }
+}
+
+fn enhance_matches_preset(cur: AudioEnhance, preset: AudioEqPreset) -> bool {
+    let a = cur.sanitized();
+    let b = preset.to_enhance().sanitized();
+    (a.highpass_hz - b.highpass_hz).abs() < 0.5
+        && (a.noise_gate_db - b.noise_gate_db).abs() < 0.5
+        && (a.low_db - b.low_db).abs() < 0.05
+        && (a.mid_db - b.mid_db).abs() < 0.05
+        && (a.high_db - b.high_db).abs() < 0.05
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspector_formatted_slider(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    undo_label: &str,
+    formatter: impl Fn(f64, RangeInclusive<usize>) -> String + 'static,
+    parser: impl Fn(&str) -> Option<f64> + 'static,
+    apply: impl FnOnce(&mut Project, f32),
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.5).color(theme::TEXT_MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let slider = egui::Slider::new(value, range)
+                .clamping(SliderClamping::Edits)
+                .custom_formatter(formatter)
+                .custom_parser(parser);
+            let resp = ui.add(slider);
+            let event = CoalescedEvent::from_response(&resp);
+            let next_val = *value;
+            let owner = format!("inspector_slider:{undo_label}");
+            apply_coalesced_edit_for(state, &owner, event, undo_label, false, |p| {
+                apply(p, next_val);
+            });
+        });
+    });
+}
+
+fn render_voice_eq_section(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    audio_clip_id: &ClipId,
+    enhance: AudioEnhance,
+    lang: Lang,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for preset in AudioEqPreset::ALL {
+            let active = enhance_matches_preset(enhance, preset);
+            let btn = egui::Button::new(
+                RichText::new(eq_preset_label(lang, preset))
+                    .size(10.5)
+                    .color(if active {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+            )
+            .fill(if active {
+                theme::BG_ELEVATED
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if active { theme::ACCENT } else { theme::BORDER },
+            ))
+            .corner_radius(CornerRadius::same(4));
+            if ui.add(btn).clicked() && !active {
+                let aid = audio_clip_id.clone();
+                let next_enhance = preset.to_enhance();
+                state.commit_edit("Apply Voice & EQ Preset", |p| {
+                    if let Some(c) = p.clip_mut(&aid) {
+                        c.audio_enhance = next_enhance;
+                    }
+                });
+            }
+        }
+    });
+
+    let mut hp = if enhance.highpass_hz < 20.0 {
+        0.0
+    } else {
+        enhance.highpass_hz.clamp(20.0, 300.0)
+    };
+    let aid_hp = audio_clip_id.clone();
+    inspector_formatted_slider(
+        ui,
+        state,
+        tr(lang, TextKey::EqHighPass),
+        &mut hp,
+        0.0..=300.0,
+        "Adjust High-Pass",
+        |v, _| {
+            if v < 20.0 {
+                "Off".to_string()
+            } else {
+                format!("{v:.0} Hz")
+            }
+        },
+        |raw| {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("off") || trimmed == "关闭" {
+                return Some(0.0);
+            }
+            trimmed
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
+                .parse::<f64>()
+                .ok()
+        },
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&aid_hp) {
+                c.audio_enhance.highpass_hz = if v < 20.0 { 0.0 } else { v.clamp(20.0, 300.0) };
+            }
+        },
+    );
+
+    let mut gate = if enhance.noise_gate_db <= -79.5 {
+        -80.0
+    } else {
+        enhance.noise_gate_db.clamp(-79.5, -20.0)
+    };
+    let aid_gate = audio_clip_id.clone();
+    inspector_formatted_slider(
+        ui,
+        state,
+        tr(lang, TextKey::EqNoiseGate),
+        &mut gate,
+        -80.0..=-20.0,
+        "Adjust Noise Gate",
+        |v, _| {
+            if v <= -79.5 {
+                "Off".to_string()
+            } else {
+                format!("{v:.0} dB")
+            }
+        },
+        |raw| {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("off") || trimmed == "关闭" {
+                return Some(-80.0);
+            }
+            trimmed
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
+                .parse::<f64>()
+                .ok()
+        },
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&aid_gate) {
+                c.audio_enhance.noise_gate_db = if v <= -79.5 {
+                    -80.0
+                } else {
+                    v.clamp(-79.5, -20.0)
+                };
+            }
+        },
+    );
+
+    let mut low = enhance.low_db.clamp(-12.0, 12.0);
+    let aid_low = audio_clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::EqLow),
+        &mut low,
+        -12.0..=12.0,
+        " dB",
+        "Adjust EQ Low",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&aid_low) {
+                c.audio_enhance.low_db = v.clamp(-12.0, 12.0);
+            }
+        },
+    );
+
+    let mut mid = enhance.mid_db.clamp(-12.0, 12.0);
+    let aid_mid = audio_clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::EqMid),
+        &mut mid,
+        -12.0..=12.0,
+        " dB",
+        "Adjust EQ Mid",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&aid_mid) {
+                c.audio_enhance.mid_db = v.clamp(-12.0, 12.0);
+            }
+        },
+    );
+
+    let mut high = enhance.high_db.clamp(-12.0, 12.0);
+    let aid_high = audio_clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        tr(lang, TextKey::EqHigh),
+        &mut high,
+        -12.0..=12.0,
+        " dB",
+        "Adjust EQ High",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&aid_high) {
+                c.audio_enhance.high_db = v.clamp(-12.0, 12.0);
+            }
+        },
+    );
+}
+
+fn blend_mode_display_label(lang: Lang, mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => tr(lang, TextKey::BlendModeNormal),
+        BlendMode::Multiply => tr(lang, TextKey::BlendModeMultiply),
+        BlendMode::Screen => tr(lang, TextKey::BlendModeScreen),
+        BlendMode::Add => tr(lang, TextKey::BlendModeAdd),
+    }
+}
+
+fn render_blend_mode_row(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    current_mode: BlendMode,
+    lang: Lang,
+) {
+    let mut chosen_mode = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::BlendModeLabel))
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("inspector_blend_mode", clip_id.as_str()))
+                .selected_text(blend_mode_display_label(lang, current_mode))
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for mode in BlendMode::ALL {
+                        if ui
+                            .selectable_label(
+                                current_mode == mode,
+                                blend_mode_display_label(lang, mode),
+                            )
+                            .clicked()
+                            && mode != current_mode
+                        {
+                            chosen_mode = Some(mode);
+                        }
+                    }
+                });
+        });
+    });
+
+    if let Some(mode) = chosen_mode {
+        let cid = clip_id.clone();
+        state.commit_edit("Change Blend Mode", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let mut e = c.effects.unwrap_or_default();
+                e.blend_mode = mode;
+                c.effects = (!e.is_identity()).then_some(e);
+            }
+        });
+    }
+}
+
 fn render_transform_section(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -1887,6 +2198,14 @@ fn render_transform_section(
             }
         },
     );
+
+    let current_blend = state
+        .active_project()
+        .clip(clip_id)
+        .and_then(|c| c.effects)
+        .map(|e| e.blend_mode)
+        .unwrap_or(BlendMode::Normal);
+    render_blend_mode_row(ui, state, clip_id, current_blend, lang);
 
     // Phase 7: Full 6-Channel Bezier Keyframe controls + Easing Curve selector
     let kf_count = state
@@ -4144,6 +4463,137 @@ mod tests {
                 });
                 assert!(!out.shapes.is_empty());
                 assert!(actions.save_clip_delogo_to_library.is_none());
+            }
+        }
+    }
+
+    fn collect_inspector_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        let mut out = Vec::new();
+        fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in shapes {
+            visit(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn inspector_renders_voice_eq_presets_and_blend_mode_in_both_languages() {
+        for lang in [Lang::ZhCn, Lang::En] {
+            // 1. Audio clip renders Voice & EQ preset chips and sliders cleanly without Undo mutation.
+            {
+                let mut state = EditorState::new();
+                state.lang = lang;
+                let mut project = Project::new("EQ Test");
+                let a1 = project.audio_tracks[0].id.clone();
+                let audio_clip = Clip::new(a1, ClipKind::Audio, None, 0, 5_000_000);
+                let aid = audio_clip.id.clone();
+                project.clips.push(audio_clip);
+                state.history = project_model::ProjectHistory::new(project);
+                state.select_clip(&aid, false, false);
+
+                let ctx = egui::Context::default();
+                let mut actions = UiActions::default();
+                let mut out = egui::FullOutput::default();
+                for _ in 0..2 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(1280.0, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    out = ctx.run(raw, |ctx| {
+                        egui::SidePanel::right(egui::Id::new(("test_voice_eq", lang)))
+                            .default_width(300.0)
+                            .show(ctx, |ui| {
+                                show_with_actions(ui, &mut state, &mut actions);
+                            });
+                    });
+                }
+
+                assert!(!state.history.can_undo());
+                let texts = collect_inspector_texts(&out.shapes);
+                assert!(
+                    texts.iter().any(|t| t == tr(lang, TextKey::SectionVoiceEq)),
+                    "expected Voice & EQ section header for {lang:?}, got {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|t| t == tr(lang, TextKey::EqPresetClearVoice))
+                        && texts.iter().any(|t| t == tr(lang, TextKey::EqPresetWarmPodcast))
+                        && texts.iter().any(|t| t == tr(lang, TextKey::EqPresetBackgroundMusic)),
+                    "expected Voice & EQ preset chips for {lang:?}, got {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|t| t == tr(lang, TextKey::EqHighPass))
+                        && texts.iter().any(|t| t == tr(lang, TextKey::EqNoiseGate))
+                        && texts.iter().any(|t| t == tr(lang, TextKey::EqLow))
+                        && texts.iter().any(|t| t == tr(lang, TextKey::EqMid))
+                        && texts.iter().any(|t| t == tr(lang, TextKey::EqHigh)),
+                    "expected Voice & EQ slider labels for {lang:?}, got {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|t| t == "Off"),
+                    "expected 'Off' readout for bypassed High-Pass / Noise Gate, got {texts:?}"
+                );
+            }
+
+            // 2. Visual clips (Video, Image, Solid, Text) render Blend Mode selector without panic.
+            for kind in [ClipKind::Video, ClipKind::Image, ClipKind::Solid, ClipKind::Text] {
+                let mut state = EditorState::new();
+                state.lang = lang;
+                let mut project = Project::new("Blend Mode Test");
+                let track_id = if kind == ClipKind::Text {
+                    project.add_track(project_model::TrackKind::Text)
+                } else {
+                    project.video_tracks[0].id.clone()
+                };
+                let clip = Clip::new(track_id, kind, None, 0, 5_000_000);
+                let cid = clip.id.clone();
+                project.clips.push(clip);
+                state.history = project_model::ProjectHistory::new(project);
+                state.select_clip(&cid, false, false);
+                state.inspector_tab = InspectorTab::Basic;
+
+                let ctx = egui::Context::default();
+                let mut actions = UiActions::default();
+                let mut out = egui::FullOutput::default();
+                for _ in 0..2 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(1280.0, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    out = ctx.run(raw, |ctx| {
+                        egui::SidePanel::right(egui::Id::new(("test_blend_mode", kind as u8, lang)))
+                            .default_width(300.0)
+                            .show(ctx, |ui| {
+                                show_with_actions(ui, &mut state, &mut actions);
+                            });
+                    });
+                }
+
+                assert!(!state.history.can_undo());
+                let texts = collect_inspector_texts(&out.shapes);
+                assert!(
+                    texts.iter().any(|t| t == tr(lang, TextKey::BlendModeLabel)),
+                    "expected Blend Mode label for {kind:?} / {lang:?}, got {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|t| t == tr(lang, TextKey::BlendModeNormal)),
+                    "expected Normal blend mode selection for {kind:?} / {lang:?}, got {texts:?}"
+                );
             }
         }
     }

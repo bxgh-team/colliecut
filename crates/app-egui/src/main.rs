@@ -1833,6 +1833,16 @@ impl CollieCutApp {
         if actions.add_marker {
             self.state.add_marker_at_playhead();
         }
+        if actions.ripple_trim_start && self.state.ripple_trim_at_playhead(true) {
+            self.sync_project_to_playback();
+            self.playback.seek(self.state.playhead_us);
+            self.mark_preview_pending();
+        }
+        if actions.ripple_trim_end && self.state.ripple_trim_at_playhead(false) {
+            self.sync_project_to_playback();
+            self.playback.seek(self.state.playhead_us);
+            self.mark_preview_pending();
+        }
 
         if actions.open_export_modal {
             if self.export_job.is_none()
@@ -3267,6 +3277,7 @@ impl CollieCutApp {
                     record_start_us,
                     recorded.duration_us,
                     self.state.voiceover.auto_duck_bgm,
+                    self.state.voiceover.clear_voice_enhance,
                     recorded.all_silent,
                 ) {
                     Ok((_clip_id, _ducked)) => {

@@ -341,6 +341,12 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                             .size(11.0)
                             .color(theme::TEXT_PRIMARY),
                     );
+                    ui.checkbox(
+                        &mut state.voiceover.clear_voice_enhance,
+                        RichText::new(tr(lang, TextKey::VoiceoverClearVoice))
+                            .size(11.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
                 });
             });
 
@@ -584,6 +590,12 @@ mod tests {
                             && texts.iter().any(|t| t == "Ch1")
                             && texts.iter().any(|t| t == "Ch2"),
                         "expected Mix/Ch1/Ch2 channel selector for 2-channel mic, got texts={texts:?}"
+                    );
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|t| t == tr(lang, TextKey::VoiceoverClearVoice)),
+                        "expected Clear Voice toggle in Row 2, got texts={texts:?}"
                     );
                 }
                 if label == "recording_6_2s" {

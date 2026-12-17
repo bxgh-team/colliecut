@@ -20,8 +20,8 @@ use media_engine::{
 };
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, ClipId, ClipKind, DelogoRegion, EasingKind, FolderId, MarkerId,
-    MarkerTint, MediaAsset, MediaKind, Project, ProjectHistory, ProjectIoError, Rgba,
+    AspectPreset, AssetId, AudioEnhance, ClipId, ClipKind, DelogoRegion, EasingKind, FolderId,
+    MarkerId, MarkerTint, MediaAsset, MediaKind, Project, ProjectHistory, ProjectIoError, Rgba,
     SvgTemplateBinding, TrackId, TrackKind,
 };
 use speech_engine::{
@@ -78,6 +78,7 @@ pub struct VoiceoverUiState {
     pub countdown_enabled: bool,
     pub mute_timeline: bool,
     pub auto_duck_bgm: bool,
+    pub clear_voice_enhance: bool,
     pub error_message: Option<String>,
     pub silent_hint: bool,
     pub active_overlay: Option<RecordingTimelineOverlay>,
@@ -95,6 +96,7 @@ impl Default for VoiceoverUiState {
             countdown_enabled: true,
             mute_timeline: true,
             auto_duck_bgm: true,
+            clear_voice_enhance: true,
             error_message: None,
             silent_hint: false,
             active_overlay: None,
@@ -1230,6 +1232,7 @@ impl EditorState {
         start_us: Micros,
         fallback_duration_us: Micros,
         auto_duck_bgm: bool,
+        clear_voice_enhance: bool,
         all_silent: bool,
     ) -> Result<(ClipId, usize), String> {
         let info = probe_media(wav_path)
@@ -1281,6 +1284,13 @@ impl EditorState {
 
             let inserted = project.insert_asset_at(&asset_id, Some(&target_track), start_us);
             created_clip_id = inserted.first().cloned();
+
+            if clear_voice_enhance
+                && let Some(ref cid) = created_clip_id
+                && let Some(clip) = project.clip_mut(cid)
+            {
+                clip.audio_enhance = AudioEnhance::clear_voice();
+            }
 
             if auto_duck_bgm
                 && let Some(ref cid) = created_clip_id
@@ -2800,6 +2810,41 @@ impl EditorState {
             });
         }
         created
+    }
+
+    /// Performs a Premiere/Resolve-style `Q` (`trim_head = true`) or `W` (`trim_head = false`)
+    /// ripple trim to the current playhead as 1 atomic Undo step.
+    ///
+    /// Updates `self.playhead_us` and sets a concise bilingual status toast on success, and returns
+    /// `false` without pushing a no-op Undo entry when no clip can be validly ripple-trimmed.
+    pub fn ripple_trim_at_playhead(&mut self, trim_head: bool) -> bool {
+        let playhead_us = self.playhead_us;
+        let selected = self.selected_clips.clone();
+        let label = if trim_head {
+            "Ripple Trim Start"
+        } else {
+            "Ripple Trim End"
+        };
+        let new_pos = self.commit_project_edit(label, |p| {
+            p.ripple_trim_to_playhead(playhead_us, &selected, trim_head)
+        });
+        if let Some(pos_us) = new_pos {
+            self.playhead_us = pos_us;
+            self.status_message = Some(
+                tr(
+                    self.lang,
+                    if trim_head {
+                        TextKey::StatusRippleTrimStart
+                    } else {
+                        TextKey::StatusRippleTrimEnd
+                    },
+                )
+                .to_string(),
+            );
+            true
+        } else {
+            false
+        }
     }
 
     pub fn delete_selected(&mut self, ripple: bool) -> usize {
@@ -4450,7 +4495,7 @@ mod tests {
         state.playhead_us = 3_000_000;
 
         let (vo_clip_id, ducked) = state
-            .insert_recorded_voiceover(&vo_path, 0, 3_000_000, true, false)
+            .insert_recorded_voiceover(&vo_path, 0, 3_000_000, true, true, false)
             .expect("insert_recorded_voiceover should succeed");
         assert_eq!(ducked, 1);
         assert!(state.selected_clips.contains(&vo_clip_id));
@@ -4493,7 +4538,7 @@ mod tests {
             }
         });
         let (vo2_id, ducked2) = state
-            .insert_recorded_voiceover(&vo_path, 0, 3_000_000, false, true)
+            .insert_recorded_voiceover(&vo_path, 0, 3_000_000, false, false, true)
             .expect("insert_recorded_voiceover should create new track when existing tracks conflict/locked");
         assert_eq!(ducked2, 0);
         assert!(state.voiceover.silent_hint);
@@ -4553,5 +4598,133 @@ mod tests {
             compute_recording_playhead_us(0, 2_750_000, 0, false),
             2_750_000
         );
+    }
+
+    #[test]
+    fn insert_recorded_voiceover_applies_clear_voice_enhance_when_enabled() {
+        assert!(
+            VoiceoverUiState::default().clear_voice_enhance,
+            "VoiceoverUiState::default().clear_voice_enhance should default to true"
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "colliecut_rec_clear_voice_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let sample_rate = 48_000u32;
+        let vo_path = base.join("voiceover_clear_voice.wav");
+        {
+            let mut writer =
+                audio_engine::recorder::StreamingWavWriter::create(&vo_path, sample_rate)
+                    .unwrap();
+            let samples = vec![0.15_f32; sample_rate as usize * 2];
+            writer.write_samples(&samples).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut state = EditorState::new();
+        assert_eq!(state.history.undo_len(), 0);
+
+        // When clear_voice_enhance == true, recorded clip gets AudioEnhance::clear_voice() atomically.
+        let (vo_enhanced_id, _) = state
+            .insert_recorded_voiceover(&vo_path, 0, 2_000_000, false, true, false)
+            .expect("insert with clear_voice_enhance=true should succeed");
+        assert_eq!(state.history.undo_len(), 1);
+        assert_eq!(
+            state
+                .active_project()
+                .clip(&vo_enhanced_id)
+                .expect("recorded clip")
+                .audio_enhance,
+            project_model::AudioEnhance::clear_voice()
+        );
+
+        // Single Undo removes the clip + asset + enhance cleanly.
+        assert!(state.undo());
+        assert!(state.active_project().clip(&vo_enhanced_id).is_none());
+        assert_eq!(state.history.undo_len(), 0);
+
+        // When clear_voice_enhance == false, recorded clip gets AudioEnhance::default().
+        let (vo_raw_id, _) = state
+            .insert_recorded_voiceover(&vo_path, 0, 2_000_000, false, false, false)
+            .expect("insert with clear_voice_enhance=false should succeed");
+        assert_eq!(state.history.undo_len(), 1);
+        assert_eq!(
+            state
+                .active_project()
+                .clip(&vo_raw_id)
+                .expect("recorded clip")
+                .audio_enhance,
+            project_model::AudioEnhance::default()
+        );
+        assert!(state.undo());
+        assert!(state.active_project().clip(&vo_raw_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ripple_trim_at_playhead_commits_single_undo_and_updates_playhead() {
+        let mut state = EditorState::new();
+        let mut project = Project::new("Ripple Trim State Test");
+        let v1 = project.video_tracks[0].id.clone();
+
+        let mut clip1 = project_model::Clip::new(v1.clone(), ClipKind::Video, None, 1_000_000, 4_000_000);
+        clip1.source_start_us = 0;
+        let c1_id = clip1.id.clone();
+        let clip2 = project_model::Clip::new(v1, ClipKind::Video, None, 5_000_000, 3_000_000);
+        let c2_id = clip2.id.clone();
+        project.clips.push(clip1);
+        project.clips.push(clip2);
+        state.history = ProjectHistory::new(project);
+        state.select_clip(&c1_id, false, false);
+
+        // Playhead outside any clip: must return false and push zero Undo entries.
+        state.playhead_us = 0;
+        assert!(!state.ripple_trim_at_playhead(true));
+        assert_eq!(state.history.undo_len(), 0);
+        assert_eq!(state.playhead_us, 0);
+
+        // Q (trim_head = true) at 2.5s inside clip1 [1s..5s]: trims head by 1.5s, moves playhead to 1s.
+        state.playhead_us = 2_500_000;
+        assert!(state.ripple_trim_at_playhead(true));
+        assert_eq!(state.history.undo_len(), 1);
+        assert_eq!(state.playhead_us, 1_000_000);
+        assert!(state.status_message.is_some());
+        {
+            let p = state.active_project();
+            let c1 = p.clip(&c1_id).unwrap();
+            assert_eq!(c1.start_us, 1_000_000);
+            assert_eq!(c1.duration_us, 2_500_000);
+            assert_eq!(c1.source_start_us, 1_500_000);
+            assert_eq!(p.clip(&c2_id).unwrap().start_us, 3_500_000);
+        }
+
+        // Single Undo restores original clip1 + clip2.
+        assert!(state.undo());
+        {
+            let p = state.active_project();
+            assert_eq!(p.clip(&c1_id).unwrap().duration_us, 4_000_000);
+            assert_eq!(p.clip(&c1_id).unwrap().source_start_us, 0);
+            assert_eq!(p.clip(&c2_id).unwrap().start_us, 5_000_000);
+        }
+
+        // W (trim_head = false) at 3.0s inside clip1 [1s..5s]: trims tail to 3s, pulls clip2 to 3s.
+        state.playhead_us = 3_000_000;
+        assert!(state.ripple_trim_at_playhead(false));
+        assert_eq!(state.history.undo_len(), 1);
+        assert_eq!(state.playhead_us, 3_000_000);
+        {
+            let p = state.active_project();
+            assert_eq!(p.clip(&c1_id).unwrap().duration_us, 2_000_000);
+            assert_eq!(p.clip(&c2_id).unwrap().start_us, 3_000_000);
+        }
     }
 }

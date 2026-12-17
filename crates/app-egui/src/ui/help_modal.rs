@@ -115,6 +115,16 @@ pub fn shortcut_help_groups(lang: Lang) -> Vec<ShortcutGroup> {
                     accent_magic: false,
                 },
                 ShortcutEntry {
+                    keys: "Q".to_string(),
+                    description: tr(lang, TextKey::HelpRippleTrimStart),
+                    accent_magic: false,
+                },
+                ShortcutEntry {
+                    keys: "W".to_string(),
+                    description: tr(lang, TextKey::HelpRippleTrimEnd),
+                    accent_magic: false,
+                },
+                ShortcutEntry {
                     keys: format!("Del / {sh}Del"),
                     description: tr(lang, TextKey::HelpDeleteRipple),
                     accent_magic: false,
@@ -314,4 +324,34 @@ fn render_keycap_pill(ui: &mut egui::Ui, keys: &str, accent_magic: bool) {
                     .color(text_color),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_modal_editing_group_lists_q_and_w_ripple_trim_shortcuts() {
+        for lang in [Lang::ZhCn, Lang::En] {
+            let groups = shortcut_help_groups(lang);
+            let editing = groups
+                .iter()
+                .find(|g| g.title == tr(lang, TextKey::HelpGroupEditing))
+                .expect("editing shortcut group");
+            assert!(
+                editing
+                    .entries
+                    .iter()
+                    .any(|e| e.keys == "Q" && e.description == tr(lang, TextKey::HelpRippleTrimStart)),
+                "missing Q Ripple Trim Start entry for {lang:?}"
+            );
+            assert!(
+                editing
+                    .entries
+                    .iter()
+                    .any(|e| e.keys == "W" && e.description == tr(lang, TextKey::HelpRippleTrimEnd)),
+                "missing W Ripple Trim End entry for {lang:?}"
+            );
+        }
+    }
 }
