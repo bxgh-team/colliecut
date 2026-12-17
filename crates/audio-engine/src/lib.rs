@@ -481,6 +481,7 @@ fn write_interleaved_chunk<T: Sample + FromSample<f32>>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_typed_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,

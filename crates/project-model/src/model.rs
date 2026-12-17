@@ -1829,8 +1829,10 @@ mod tests {
         assert_eq!(legacy.blend_mode, BlendMode::Normal);
         assert!(legacy.is_identity());
 
-        let mut fx = ClipEffects::default();
-        fx.blend_mode = BlendMode::Screen;
+        let fx = ClipEffects {
+            blend_mode: BlendMode::Screen,
+            ..Default::default()
+        };
         assert!(!fx.is_identity());
         let screen_json = serde_json::to_string(&fx).expect("serialize screen effects");
         assert!(screen_json.contains("\"blend_mode\":\"screen\""));

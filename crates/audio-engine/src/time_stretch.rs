@@ -120,7 +120,7 @@ fn find_best_offset(mono: &[f32], ref_pos: usize, target_pos: usize, max_start: 
         cand = cand.saturating_add(COARSE_CAND_STEP);
     }
     // Ensure upper bound candidate is also evaluated when not aligned to step.
-    if (search_hi - search_lo) % COARSE_CAND_STEP != 0 {
+    if !(search_hi - search_lo).is_multiple_of(COARSE_CAND_STEP) {
         let score = ncc_score(
             mono,
             ref_pos,
@@ -255,9 +255,9 @@ pub fn time_stretch_wsola_48k_stereo(
         };
 
         let copy_len = WIN.min(out_frames - out_pos);
-        for j in 0..copy_len {
+        for (j, &hann_w) in hann.iter().enumerate().take(copy_len) {
             // Flat unity gain on the un-overlapped opening half of grain 0; exact COLA Hann everywhere else.
-            let w = if k == 0 && j < HS { 1.0 } else { hann[j] };
+            let w = if k == 0 && j < HS { 1.0 } else { hann_w };
             let s = (src_start + best_pos + j) * TARGET_CHANNELS;
             let d = (out_pos + j) * TARGET_CHANNELS;
             out[d] += sanitize(pcm_48k_stereo[s]) * w;

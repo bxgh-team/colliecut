@@ -609,12 +609,14 @@ mod tests {
     #[test]
     fn mid_recording_disconnect_ui_handles_commit_short_and_failure_outcomes() {
         // 1. Committed take preserves silent_hint (e.g. salvaged take was all-silent) and reports salvage.
-        let mut vo = VoiceoverUiState::default();
-        vo.silent_hint = true;
-        vo.input_levels = InputLevels {
-            rms_db: -12.0,
-            peak_db: -6.0,
-            peak_linear: 0.5,
+        let mut vo = VoiceoverUiState {
+            silent_hint: true,
+            input_levels: InputLevels {
+                rms_db: -12.0,
+                peak_db: -6.0,
+                peak_linear: 0.5,
+            },
+            ..Default::default()
         };
         apply_mid_recording_disconnect_ui(
             &mut vo,
@@ -633,8 +635,10 @@ mod tests {
         );
 
         // 2. DiscardedShort must NOT claim audio was salvaged and clears silent_hint.
-        let mut vo = VoiceoverUiState::default();
-        vo.silent_hint = true;
+        let mut vo = VoiceoverUiState {
+            silent_hint: true,
+            ..Default::default()
+        };
         apply_mid_recording_disconnect_ui(
             &mut vo,
             Lang::En,
@@ -649,9 +653,11 @@ mod tests {
         );
 
         // 3. Failed preserves a specific failure error without clobbering it or claiming salvage.
-        let mut vo = VoiceoverUiState::default();
-        vo.silent_hint = true;
-        vo.error_message = Some("Recording I/O error: disk full".to_string());
+        let mut vo = VoiceoverUiState {
+            silent_hint: true,
+            error_message: Some("Recording I/O error: disk full".to_string()),
+            ..Default::default()
+        };
         apply_mid_recording_disconnect_ui(
             &mut vo,
             Lang::En,
@@ -684,15 +690,17 @@ mod tests {
 
     #[test]
     fn finalize_missing_recorder_state_preserves_specific_error_and_falls_back_when_none() {
-        let mut vo = VoiceoverUiState::default();
-        vo.phase = VoiceoverBarPhase::Countdown { remaining_secs: 1 };
-        vo.active_overlay = Some(RecordingTimelineOverlay {
-            start_us: 0,
-            duration_us: 1_000_000,
-            target_track_id: None,
-            peaks: vec![0.5],
-        });
-        vo.error_message = Some("Failed to open input stream: device busy".to_string());
+        let mut vo = VoiceoverUiState {
+            phase: VoiceoverBarPhase::Countdown { remaining_secs: 1 },
+            active_overlay: Some(RecordingTimelineOverlay {
+                start_us: 0,
+                duration_us: 1_000_000,
+                target_track_id: None,
+                peaks: vec![0.5],
+            }),
+            error_message: Some("Failed to open input stream: device busy".to_string()),
+            ..Default::default()
+        };
 
         finalize_missing_recorder_state(&mut vo, Lang::En);
         assert_eq!(vo.phase, VoiceoverBarPhase::Idle);
@@ -702,8 +710,10 @@ mod tests {
             Some("Failed to open input stream: device busy")
         );
 
-        let mut vo_empty = VoiceoverUiState::default();
-        vo_empty.phase = VoiceoverBarPhase::Countdown { remaining_secs: 1 };
+        let mut vo_empty = VoiceoverUiState {
+            phase: VoiceoverBarPhase::Countdown { remaining_secs: 1 },
+            ..Default::default()
+        };
         finalize_missing_recorder_state(&mut vo_empty, Lang::En);
         assert_eq!(vo_empty.phase, VoiceoverBarPhase::Idle);
         assert_eq!(

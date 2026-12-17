@@ -951,10 +951,10 @@ fn voiceover_recording_locks_timeline_edits_and_scrubbing_while_rendering_crimso
                     *found_crimson_stroke = true;
                 }
             }
-            Shape::Text(text_shape) => {
-                if text_shape.galley.text().contains("● REC 00:01.5") {
-                    *found_rec_label = true;
-                }
+            Shape::Text(text_shape)
+                if text_shape.galley.text().contains("● REC 00:01.5") =>
+            {
+                *found_rec_label = true;
             }
             Shape::Vec(shapes) => {
                 for s in shapes {

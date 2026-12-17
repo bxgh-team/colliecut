@@ -87,7 +87,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
             let selected_channels = selected_device.as_ref().map_or(0, |d| d.channels);
             let selected_label = selected_device
                 .as_ref()
-                .map(|d| device_display_label(d))
+                .map(device_display_label)
                 .unwrap_or_else(|| tr(lang, TextKey::VoiceoverNoMic).to_string());
 
             // Row 1: Mic selector, Refresh, conditional Mix/Ch1/Ch2, 16-segment VU meter + dB, Close button
