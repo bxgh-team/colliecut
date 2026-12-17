@@ -987,6 +987,27 @@ impl EditorState {
         self.update_prefs = crate::update_check::load_update_prefs(
             &crate::update_check::default_update_prefs_path(),
         );
+        if let Some(lang) = crate::i18n::load_ui_lang(&Self::default_ui_lang_path()) {
+            self.lang = lang;
+        }
+    }
+
+    /// Persisted UI language, colocated with `recent_projects.json` and `update_state.json`.
+    pub fn default_ui_lang_path() -> PathBuf {
+        magic_agent::default_config_path().with_file_name("ui_lang.json")
+    }
+
+    /// Switches between Simplified Chinese and English and persists the choice.
+    pub fn toggle_lang(&mut self) {
+        self.lang = self.lang.toggle();
+        self.persist_ui_lang();
+    }
+
+    fn persist_ui_lang(&self) {
+        #[cfg(not(test))]
+        {
+            let _ = crate::i18n::save_ui_lang(&Self::default_ui_lang_path(), self.lang);
+        }
     }
 
     /// Opens the Settings modal populated with the current persisted `magic_config`.

@@ -178,8 +178,8 @@ impl MonitorRenderer {
         height: u32,
         scale: PreviewScale,
     ) {
-        let target_w = width.max(2);
-        let target_h = height.max(2);
+        let max_dimension = self.render_state.device.limits().max_texture_dimension_2d;
+        let (target_w, target_h) = clamp_preview_extent(max_dimension, width.max(2), height.max(2));
         self.last_effective_scale = scale;
 
         self.ensure_preview_texture(target_w, target_h);
@@ -381,6 +381,12 @@ fn rgba_frame_to_thumb_image(frame: &RgbaFrame, max_width: u32) -> Option<egui::
         [dst_w, dst_h],
         &downscaled,
     ))
+}
+
+/// Clamps a preview texture to the device's 2D limit so `create_texture` cannot panic.
+fn clamp_preview_extent(max_dimension: u32, width: u32, height: u32) -> (u32, u32) {
+    let max_dimension = max_dimension.max(2);
+    (width.clamp(2, max_dimension), height.clamp(2, max_dimension))
 }
 
 /// Computes target preview render dimensions from project canvas size and [`PreviewScale`].
@@ -2175,6 +2181,14 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
 mod tests {
     use super::*;
     use project_model::Marker;
+
+    #[test]
+    fn preview_extent_is_clamped_to_the_device_limit() {
+        assert_eq!(clamp_preview_extent(8192, 1920, 1080), (1920, 1080));
+        assert_eq!(clamp_preview_extent(8192, 1, 1), (2, 2));
+        assert_eq!(clamp_preview_extent(4096, 7680, 4320), (4096, 4096));
+        assert_eq!(clamp_preview_extent(0, 100, 80), (2, 2));
+    }
 
     fn run_transport_bar_frame(
         width: f32,

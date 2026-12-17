@@ -255,7 +255,7 @@ pub fn show(
             apply_aspect_preset(state, preset);
         }
 
-        // Right: Export pill, Settings, Magic, HUD toggle, Language toggle (right-to-left order)
+        // Right cluster, right-to-left: Export, language, settings, update, help, Magic, plugins.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let export_btn = egui::Button::new(
                 RichText::new(tr(lang, TextKey::ExportButton))
@@ -269,6 +269,27 @@ pub fn show(
             .min_size(Vec2::new(72.0, 26.0));
             if ui.add(export_btn).clicked() {
                 actions.open_export_modal = true;
+            }
+
+            // Kept immediately left of Export (this layout is right-to-left) so the
+            // language switch stays on screen when the bar is crowded. It was removed
+            // from the top bar in the v0.8 declutter; the settings copy alone was easy to miss.
+            let lang_label = state.lang.toggle_label();
+            let lang_btn = egui::Button::new(
+                RichText::new(lang_label)
+                    .size(11.5)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(13))
+            .min_size(Vec2::new(64.0, 26.0));
+            if ui
+                .add(lang_btn)
+                .on_hover_text(tr(lang, TextKey::LangToggle))
+                .clicked()
+            {
+                state.toggle_lang();
             }
 
             let settings_active = state.settings_modal_open;
@@ -463,4 +484,113 @@ fn subtle_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .fill(theme::BG_SURFACE)
             .stroke(Stroke::new(1.0, theme::BORDER)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        let mut out = Vec::new();
+        fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in shapes {
+            visit(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn find_painted_text_pos(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => Some(t.pos),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| visit(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+    }
+
+    #[test]
+    fn top_bar_language_toggle_is_visible_and_switches_immediately() {
+        let ctx = egui::Context::default();
+        let mut state = EditorState::new();
+        state.lang = Lang::En;
+        let mut actions = UiActions::default();
+        let mut anchors = crate::ui::magic_show::UiLayoutAnchors::default();
+        let raw_base = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1400.0, 80.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(raw_base(), |ctx| {
+                egui::TopBottomPanel::top("lang_toggle_top").show(ctx, |ui| {
+                    show(ui, &mut state, &mut actions, &mut anchors);
+                });
+            });
+        }
+        let texts = collect_painted_texts(&out.shapes);
+        assert!(
+            texts.iter().any(|t| t == Lang::En.toggle_label()),
+            "English UI must show the language toggle, texts={texts:?}"
+        );
+        let pos = find_painted_text_pos(&out.shapes, Lang::En.toggle_label())
+            .expect("language toggle label position");
+
+        let click = egui::pos2(pos.x + 8.0, pos.y + 4.0);
+        for pressed in [true, false] {
+            let mut raw = raw_base();
+            raw.events = vec![
+                egui::Event::PointerMoved(click),
+                egui::Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("lang_toggle_top").show(ctx, |ui| {
+                    show(ui, &mut state, &mut actions, &mut anchors);
+                });
+            });
+        }
+        assert_eq!(
+            state.lang,
+            Lang::ZhCn,
+            "click must switch to Chinese immediately"
+        );
+
+        let out = ctx.run(raw_base(), |ctx| {
+            egui::TopBottomPanel::top("lang_toggle_top").show(ctx, |ui| {
+                show(ui, &mut state, &mut actions, &mut anchors);
+            });
+        });
+        let texts = collect_painted_texts(&out.shapes);
+        assert!(
+            texts.iter().any(|t| t == Lang::ZhCn.toggle_label()),
+            "Chinese UI must show the toggled label, texts={texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains('新') || t.contains("新建")),
+            "top bar labels must redraw in Chinese on the next frame, texts={texts:?}"
+        );
+    }
 }

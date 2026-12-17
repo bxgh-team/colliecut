@@ -550,7 +550,7 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                     )
                     .clicked()
                 {
-                    state.lang = state.lang.toggle();
+                    state.toggle_lang();
                 }
                 ui.add_space(10.0);
                 ui.checkbox(
