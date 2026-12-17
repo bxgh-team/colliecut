@@ -992,6 +992,152 @@ pub struct SvgTemplateBinding {
     pub params: BTreeMap<String, serde_json::Value>,
 }
 
+/// Built-in Voice Cleanup & 3-band EQ presets for audio clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioEqPreset {
+    #[default]
+    Off,
+    ClearVoice,
+    WarmPodcast,
+    BackgroundMusic,
+}
+
+impl AudioEqPreset {
+    pub const ALL: [Self; 4] = [
+        Self::Off,
+        Self::ClearVoice,
+        Self::WarmPodcast,
+        Self::BackgroundMusic,
+    ];
+
+    /// Converts this preset into concrete [`AudioEnhance`] DSP parameters.
+    pub const fn to_enhance(self) -> AudioEnhance {
+        match self {
+            Self::Off => AudioEnhance {
+                highpass_hz: 0.0,
+                noise_gate_db: -80.0,
+                low_db: 0.0,
+                mid_db: 0.0,
+                high_db: 0.0,
+            },
+            Self::ClearVoice => AudioEnhance::clear_voice(),
+            Self::WarmPodcast => AudioEnhance::warm_podcast(),
+            Self::BackgroundMusic => AudioEnhance::background_music(),
+        }
+    }
+}
+
+fn default_noise_gate_off_db() -> f32 {
+    -80.0
+}
+
+/// Non-destructive per-clip Voice Cleanup (high-pass rumble filter + smooth RMS noise gate)
+/// and 3-band EQ parameters applied at 48 kHz in both live playback and export.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AudioEnhance {
+    /// 2nd-order Butterworth high-pass cutoff in Hz (`0.0` = off; active when `>= 20.0`, clamped `[20.0, 400.0]`).
+    #[serde(default)]
+    pub highpass_hz: f32,
+    /// Smooth RMS noise gate threshold in dBFS (`-80.0` = off; active when `> -79.5`, clamped `[-60.0, -20.0]`).
+    #[serde(default = "default_noise_gate_off_db")]
+    pub noise_gate_db: f32,
+    /// Low-shelf (120 Hz) EQ gain in dB, clamped `[-12.0, 12.0]`.
+    #[serde(default)]
+    pub low_db: f32,
+    /// Mid peaking (2500 Hz, Q=1.0) EQ gain in dB, clamped `[-12.0, 12.0]`.
+    #[serde(default)]
+    pub mid_db: f32,
+    /// High-shelf (8000 Hz) EQ gain in dB, clamped `[-12.0, 12.0]`.
+    #[serde(default)]
+    pub high_db: f32,
+}
+
+impl Default for AudioEnhance {
+    fn default() -> Self {
+        AudioEqPreset::Off.to_enhance()
+    }
+}
+
+impl AudioEnhance {
+    pub const fn clear_voice() -> Self {
+        Self {
+            highpass_hz: 85.0,
+            noise_gate_db: -42.0,
+            low_db: -2.0,
+            mid_db: 3.0,
+            high_db: 2.0,
+        }
+    }
+
+    pub const fn warm_podcast() -> Self {
+        Self {
+            highpass_hz: 70.0,
+            noise_gate_db: -45.0,
+            low_db: 2.5,
+            mid_db: 1.5,
+            high_db: 0.5,
+        }
+    }
+
+    pub const fn background_music() -> Self {
+        Self {
+            highpass_hz: 30.0,
+            noise_gate_db: -80.0,
+            low_db: -1.0,
+            mid_db: -3.5,
+            high_db: -1.5,
+        }
+    }
+
+    /// Returns a numerically safe copy with non-finite values reset and active parameters clamped
+    /// to stable DSP ranges.
+    pub fn sanitized(&self) -> Self {
+        let highpass_hz = if !self.highpass_hz.is_finite() || self.highpass_hz < 20.0 {
+            0.0
+        } else {
+            self.highpass_hz.clamp(20.0, 400.0)
+        };
+        let noise_gate_db = if !self.noise_gate_db.is_finite() || self.noise_gate_db <= -79.5 {
+            -80.0
+        } else {
+            self.noise_gate_db.clamp(-60.0, -20.0)
+        };
+        let low_db = if self.low_db.is_finite() {
+            self.low_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        let mid_db = if self.mid_db.is_finite() {
+            self.mid_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        let high_db = if self.high_db.is_finite() {
+            self.high_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        Self {
+            highpass_hz,
+            noise_gate_db,
+            low_db,
+            mid_db,
+            high_db,
+        }
+    }
+
+    /// Returns `true` when every voice-cleanup and EQ stage is bypassed/flat.
+    pub fn is_identity(&self) -> bool {
+        let s = self.sanitized();
+        s.highpass_hz < 20.0
+            && s.noise_gate_db <= -79.5
+            && s.low_db.abs() < 1e-4
+            && s.mid_db.abs() < 1e-4
+            && s.high_db.abs() < 1e-4
+    }
+}
+
 /// A single clip instance on a video or audio track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
@@ -1052,6 +1198,9 @@ pub struct Clip {
     /// Optional parameterized SVG template binding for regenerating overlay graphics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg_template: Option<SvgTemplateBinding>,
+    /// Non-destructive per-clip Voice Cleanup (high-pass, noise gate) & 3-band EQ.
+    #[serde(default, skip_serializing_if = "AudioEnhance::is_identity")]
+    pub audio_enhance: AudioEnhance,
 }
 
 impl Clip {
@@ -1094,6 +1243,7 @@ impl Clip {
             effects: None,
             color_pipeline: None,
             svg_template: None,
+            audio_enhance: AudioEnhance::default(),
         }
     }
 
@@ -1459,5 +1609,86 @@ mod tests {
         let legacy: Clip =
             serde_json::from_value(value).expect("deserialize legacy clip without svg_template");
         assert_eq!(legacy.svg_template, None);
+    }
+
+    #[test]
+    fn audio_enhance_serde_roundtrip_and_identity_skip() {
+        let default_enh = AudioEnhance::default();
+        assert!(default_enh.is_identity());
+        assert_eq!(default_enh, AudioEqPreset::Off.to_enhance());
+        assert_eq!(
+            AudioEqPreset::ALL,
+            [
+                AudioEqPreset::Off,
+                AudioEqPreset::ClearVoice,
+                AudioEqPreset::WarmPodcast,
+                AudioEqPreset::BackgroundMusic,
+            ]
+        );
+        assert_eq!(
+            AudioEqPreset::ClearVoice.to_enhance(),
+            AudioEnhance::clear_voice()
+        );
+        assert_eq!(
+            AudioEqPreset::WarmPodcast.to_enhance(),
+            AudioEnhance::warm_podcast()
+        );
+        assert_eq!(
+            AudioEqPreset::BackgroundMusic.to_enhance(),
+            AudioEnhance::background_music()
+        );
+        assert!(!AudioEqPreset::ClearVoice.to_enhance().is_identity());
+        assert!(!AudioEqPreset::WarmPodcast.to_enhance().is_identity());
+        assert!(!AudioEqPreset::BackgroundMusic.to_enhance().is_identity());
+
+        // Default Clip omits audio_enhance from JSON.
+        let mut clip = Clip::new(
+            TrackId::new(),
+            ClipKind::Audio,
+            Some(AssetId::new()),
+            0,
+            5_000_000,
+        );
+        let default_json = serde_json::to_string(&clip).expect("serialize default clip");
+        assert!(
+            !default_json.contains("audio_enhance"),
+            "default identity audio_enhance should be omitted from JSON: {default_json}"
+        );
+
+        // Legacy JSON without audio_enhance deserializes cleanly as identity.
+        let legacy: Clip =
+            serde_json::from_str(&default_json).expect("deserialize legacy clip without audio_enhance");
+        assert!(legacy.audio_enhance.is_identity());
+        assert_eq!(legacy.audio_enhance, AudioEnhance::default());
+
+        // Non-identity preset serializes and round-trips losslessly.
+        clip.audio_enhance = AudioEqPreset::ClearVoice.to_enhance();
+        let enhanced_json = serde_json::to_string(&clip).expect("serialize enhanced clip");
+        assert!(enhanced_json.contains("audio_enhance"));
+        let roundtrip: Clip =
+            serde_json::from_str(&enhanced_json).expect("deserialize enhanced clip");
+        assert_eq!(roundtrip.audio_enhance, AudioEqPreset::ClearVoice.to_enhance());
+        assert!(!roundtrip.audio_enhance.is_identity());
+
+        // Partial JSON without noise_gate_db defaults noise_gate_db to -80.0 (off), not 0.0.
+        let partial: AudioEnhance =
+            serde_json::from_str(r#"{"highpass_hz": 90.0}"#).expect("deserialize partial AudioEnhance");
+        assert_eq!(partial.highpass_hz, 90.0);
+        assert_eq!(partial.noise_gate_db, -80.0);
+
+        // sanitized() clamps extreme and non-finite parameters.
+        let extreme = AudioEnhance {
+            highpass_hz: 5000.0,
+            noise_gate_db: 10.0,
+            low_db: 50.0,
+            mid_db: -50.0,
+            high_db: f32::NAN,
+        };
+        let s = extreme.sanitized();
+        assert_eq!(s.highpass_hz, 400.0);
+        assert_eq!(s.noise_gate_db, -20.0);
+        assert_eq!(s.low_db, 12.0);
+        assert_eq!(s.mid_db, -12.0);
+        assert_eq!(s.high_db, 0.0);
     }
 }

@@ -5,7 +5,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use audio_engine::{
-    AudioEngine, AudioMeters, AudioTrackSource, MasterClock, StereoLevels, render_clip_pcm_48k,
+    AudioEngine, AudioMeters, AudioTrackSource, MasterClock, StereoLevels,
+    process_audio_enhance_48k_stereo, render_clip_pcm_48k,
 };
 use media_engine::DecodeBackend;
 use project_model::{AssetId, Project, time::Micros};
@@ -55,7 +56,9 @@ pub fn build_audio_tracks_from_project(
             .map(|k| &k.volume_db)
             .filter(|t| !t.is_empty());
 
-        if clip.reversed || clip.speed_ramp.is_some() || vol_kf.is_some() {
+        let has_enhance = !clip.audio_enhance.is_identity();
+
+        if clip.reversed || clip.speed_ramp.is_some() || vol_kf.is_some() || has_enhance {
             let mut warped = render_clip_pcm_48k(
                 pcm,
                 clip.source_start_us,
@@ -66,6 +69,9 @@ pub fn build_audio_tracks_from_project(
             );
             if warped.is_empty() {
                 continue;
+            }
+            if has_enhance {
+                process_audio_enhance_48k_stereo(&mut warped, &clip.audio_enhance);
             }
             if let Some(vkf) = vol_kf {
                 let total_frames = warped.len() / 2;
@@ -563,5 +569,90 @@ fn playback_worker_loop(
         out.telemetry.dropped_frames = dropped_frames;
         out.telemetry.av_drift_ms = (clock_now - target_t_us) as f64 / 1000.0;
         out.frame = Some(Arc::new(frame));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::f64::consts::TAU;
+    use std::sync::Arc;
+
+    use project_model::{AudioEnhance, Clip, ClipKind, MediaAsset, MediaKind, Project, time::FrameRate};
+
+    use super::build_audio_tracks_from_project;
+
+    fn sine_48k_stereo(freq_hz: f64, amplitude: f64, duration_secs: f64) -> Vec<f32> {
+        let frames = (48_000.0 * duration_secs).round() as usize;
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = (i as f64) / 48_000.0;
+            let s = (amplitude * (TAU * freq_hz * t).sin()) as f32;
+            out.push(s);
+            out.push(s);
+        }
+        out
+    }
+
+    fn rms_db(samples: &[f32], start_frame: usize, end_frame: usize) -> f64 {
+        let s0 = start_frame * 2;
+        let s1 = (end_frame * 2).min(samples.len());
+        let slice = &samples[s0..s1];
+        let sum_sq: f64 = slice.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let mean_sq = sum_sq / (slice.len().max(1) as f64);
+        10.0 * mean_sq.max(1e-24).log10()
+    }
+
+    #[test]
+    fn build_audio_tracks_applies_audio_enhance_without_altering_untouched_clips() {
+        let mut project = Project::new("AudioEnhanceTest");
+        let a1 = project.audio_tracks[0].id.clone();
+        let a2 = project.audio_tracks[1].id.clone();
+
+        let asset_id = project_model::AssetId::new();
+        project.add_asset(MediaAsset {
+            id: asset_id.clone(),
+            path: "/tmp/rumble.wav".to_string(),
+            relative_path: None,
+            name: "rumble.wav".to_string(),
+            kind: MediaKind::Audio,
+            duration_us: 1_000_000,
+            width: 0,
+            height: 0,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        });
+
+        let mut enhanced_clip = Clip::new(a1, ClipKind::Audio, Some(asset_id.clone()), 0, 1_000_000);
+        enhanced_clip.audio_enhance = AudioEnhance {
+            highpass_hz: 100.0,
+            ..AudioEnhance::default()
+        };
+        let untouched_clip = Clip::new(a2, ClipKind::Audio, Some(asset_id.clone()), 0, 1_000_000);
+        project.clips.push(enhanced_clip);
+        project.clips.push(untouched_clip);
+
+        let raw_pcm = Arc::new(sine_48k_stereo(40.0, 0.5, 1.0));
+        let raw_db = rms_db(&raw_pcm, 12_000, 48_000);
+        let mut pcm_map = HashMap::new();
+        pcm_map.insert(asset_id, Arc::clone(&raw_pcm));
+
+        let tracks = build_audio_tracks_from_project(&project, &pcm_map);
+        assert_eq!(tracks.len(), 2);
+
+        // Track 0 (A1) has HPF 100 Hz applied -> 40 Hz rumble attenuated > 10 dB.
+        let enhanced_db = rms_db(&tracks[0].samples_48k_stereo, 12_000, 48_000);
+        assert!(
+            raw_db - enhanced_db > 10.0,
+            "expected enhanced clip to attenuate 40 Hz rumble by > 10 dB, got {:.2} dB",
+            raw_db - enhanced_db
+        );
+
+        // Track 1 (A2) is untouched -> shares exact original buffer with zero modification.
+        assert!(
+            Arc::ptr_eq(&tracks[1].samples_48k_stereo, &raw_pcm),
+            "untouched clip should reuse original PCM Arc without alteration"
+        );
+        assert_eq!(*tracks[1].samples_48k_stereo, *raw_pcm);
     }
 }

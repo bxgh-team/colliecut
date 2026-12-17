@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::id::{AssetId, ClipId, FolderId, LinkId, MarkerId, TrackId};
 use crate::model::{
-    Clip, ClipKind, FadeCurve, Marker, MarkerTint, MediaAsset, MediaFolder, MediaKind, Project,
-    Rgba, Track, TrackKind, TransitionKind, db_to_linear,
+    AudioEnhance, Clip, ClipKind, FadeCurve, Marker, MarkerTint, MediaAsset, MediaFolder,
+    MediaKind, Project, Rgba, Track, TrackKind, TransitionKind, db_to_linear,
 };
 use crate::time::{MICROS_PER_SEC, Micros, snap_to_frame};
 
@@ -51,6 +51,7 @@ pub struct ActiveAudioClip {
     pub fade_out_curve: FadeCurve,
     pub speed_ramp: Option<crate::SpeedRamp>,
     pub reversed: bool,
+    pub audio_enhance: AudioEnhance,
 }
 
 impl Project {
@@ -1576,6 +1577,7 @@ impl Project {
                     fade_out_curve: clip.fade_out_curve,
                     speed_ramp: clip.speed_ramp,
                     reversed: clip.reversed,
+                    audio_enhance: clip.audio_enhance,
                 });
             }
         }

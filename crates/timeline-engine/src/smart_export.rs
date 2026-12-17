@@ -449,4 +449,39 @@ mod tests {
         let h2 = segment_content_hash(&p2, &cfg, 4 * MICROS_PER_SEC);
         assert_eq!(h1, h2, "fresh UUIDs on rebuild must still hit smart-render cache");
     }
+
+    #[test]
+    fn segment_content_hash_invalidates_when_audio_enhance_changes() {
+        let mut p = Project::new("AudioEnhanceHashTest");
+        let a1 = p.audio_tracks[0].id.clone();
+        let c1 = Clip::new(a1.clone(), ClipKind::Audio, None, 0, 4 * MICROS_PER_SEC);
+        let c2 = Clip::new(a1, ClipKind::Audio, None, 4 * MICROS_PER_SEC, 4 * MICROS_PER_SEC);
+        let c2_id = c2.id.clone();
+        p.clips.push(c1);
+        p.clips.push(c2);
+
+        let cfg = ProjectExportConfig {
+            output_path: PathBuf::from("/tmp/out.mp4"),
+            codec: ExportCodec::H264,
+            quality: ExportQuality::Web,
+            use_in_out: false,
+            backend: DecodeBackend::Auto,
+        };
+
+        let seg1_before = p.cropped_to_range(0, 4 * MICROS_PER_SEC);
+        let seg2_before = p.cropped_to_range(4 * MICROS_PER_SEC, 8 * MICROS_PER_SEC);
+        let h1_before = segment_content_hash(&seg1_before, &cfg, 4 * MICROS_PER_SEC);
+        let h2_before = segment_content_hash(&seg2_before, &cfg, 4 * MICROS_PER_SEC);
+
+        // Apply ClearVoice EQ preset to segment 2 only.
+        p.clip_mut(&c2_id).unwrap().audio_enhance = project_model::AudioEqPreset::ClearVoice.to_enhance();
+
+        let seg1_after = p.cropped_to_range(0, 4 * MICROS_PER_SEC);
+        let seg2_after = p.cropped_to_range(4 * MICROS_PER_SEC, 8 * MICROS_PER_SEC);
+        let h1_after = segment_content_hash(&seg1_after, &cfg, 4 * MICROS_PER_SEC);
+        let h2_after = segment_content_hash(&seg2_after, &cfg, 4 * MICROS_PER_SEC);
+
+        assert_eq!(h1_before, h1_after, "untouched segment 1 must retain exact cache hash");
+        assert_ne!(h2_before, h2_after, "audio_enhance change must invalidate segment 2 cache hash");
+    }
 }

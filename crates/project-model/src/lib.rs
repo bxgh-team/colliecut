@@ -23,10 +23,11 @@ pub use keyframes::{
     ClipKeyframes, EasingKind, Keyframe, KeyframeChannel, KeyframeTrack, cubic_bezier_y,
 };
 pub use model::{
-    AspectPreset, Clip, ClipEffects, ClipKind, ClipTransform, ColorGrade, ColorPipeline,
-    DelogoMode, DelogoRegion, FadeCurve, FitMode, LogProfile, Marker, MarkerTint, MediaAsset,
-    MediaFolder, MediaKind, PROJECT_SCHEMA_VERSION, Project, Rgba, SvgTemplateBinding,
-    TextAnimation, TextStyle, Track, TrackKind, Transition, TransitionKind, db_to_linear,
+    AspectPreset, AudioEnhance, AudioEqPreset, Clip, ClipEffects, ClipKind, ClipTransform,
+    ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, FadeCurve, FitMode, LogProfile, Marker,
+    MarkerTint, MediaAsset, MediaFolder, MediaKind, PROJECT_SCHEMA_VERSION, Project, Rgba,
+    SvgTemplateBinding, TextAnimation, TextStyle, Track, TrackKind, Transition, TransitionKind,
+    db_to_linear,
 };
 pub use motion::{SpeedRamp, ZoomMode, ZoomMove};
 pub use ops::{ActiveAudioClip, ActiveVideoLayer, TransitionSpan};
