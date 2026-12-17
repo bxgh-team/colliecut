@@ -1211,6 +1211,20 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
             read_only: false,
         },
+        // ---- Frame-by-Frame Review Pins ----
+        ToolDefinition {
+            name: "get_review_pins",
+            title: "Get frame-by-frame review pins",
+            description: "Returns all timeline review pins (markers) sorted chronologically with exact SMPTE timecode, frame_index, resolved status (tint == green), overlapping active_clips, and optional JPEG frame snapshots for AI Agent rework.",
+            input_schema: schema_obj(
+                json!({
+                    "include_resolved": { "type": "boolean", "description": "Include resolved (green) review pins in the returned pins list (default true)." },
+                    "render_snapshots": { "type": "boolean", "description": "When true, renders a JPEG snapshot for each returned pin into <project_dir>/review_pins/ (or temp cache if unsaved) and includes snapshot_path when available (default false)." }
+                }),
+                &[],
+            ),
+            read_only: true,
+        },
         // ---- Explicit Draft Session Tools (External MCP Clients) ----
         ToolDefinition {
             name: "begin_draft",

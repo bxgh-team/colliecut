@@ -16,7 +16,7 @@ use project_model::{
 use speech_engine::{AsrBackendKind, detect_asr_backend};
 
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::{EditorState, InspectorTab, TemplateEditorDraft};
+use crate::state::{EditorState, InspectorTab, LeftPanelTab, TemplateEditorDraft};
 use crate::theme;
 use crate::ui::{ApplyClipTemplateAction, UiActions};
 
@@ -1055,95 +1055,38 @@ fn render_bool_param(
 }
 
 fn render_review_pins_section(ui: &mut egui::Ui, state: &mut EditorState, lang: Lang) {
-    let fps = state.active_project().fps;
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut state.review_pin_draft)
-                .desired_width((ui.available_width() - 62.0).max(80.0))
-                .hint_text(tr(lang, TextKey::ReviewPinHint)),
-        );
-        if ui
-            .small_button(tr(lang, TextKey::ReviewPinAddBtn))
-            .clicked()
-        {
-            let note = state.review_pin_draft.clone();
-            state.add_review_pin_at_playhead(&note);
-            state.review_pin_draft.clear();
-        }
-    });
-
-    let mut markers = state.active_project().markers.clone();
-    markers.sort_by_key(|m| m.time_us);
-    if markers.is_empty() {
-        ui.label(
-            RichText::new(tr(lang, TextKey::ReviewPinEmptyHint))
-                .size(10.5)
-                .color(theme::TEXT_MUTED),
-        );
-        return;
-    }
-
-    ui.add_space(4.0);
-    for m in &markers {
-        let tc = EditorState::format_timecode(m.time_us, fps);
-        ui.horizontal(|ui| {
-            if ui
-                .small_button(RichText::new(&tc).monospace().size(10.0).color(Color32::from_rgb(255, 210, 64)))
-                .clicked()
-            {
-                state.playhead_us = m.time_us;
-            }
-            ui.label(
-                RichText::new(m.name.trim())
+    let total = state.active_project().markers.len();
+    let open = state.open_review_pin_count();
+    let btn_label = if total > 0 {
+        format!("{} ({open}/{total})", tr(lang, TextKey::OpenReviewPanelBtn))
+    } else {
+        format!("{} (0)", tr(lang, TextKey::OpenReviewPanelBtn))
+    };
+    if ui
+        .add(
+            egui::Button::new(
+                RichText::new(btn_label)
                     .size(11.0)
                     .color(theme::TEXT_PRIMARY),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("×").clicked() {
-                    let mid = m.id.clone();
-                    state.commit_edit("Delete Review Pin", |p| {
-                        p.remove_marker(&mid);
-                    });
-                }
-            });
-        });
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui
-            .small_button(tr(lang, TextKey::ReviewPinCopyBtn))
-            .clicked()
-        {
-            let proj_dir = state.project_path.as_deref().and_then(|p| p.parent());
-            let md = EditorState::export_review_pins_markdown_with_snapshots(
-                state.active_project(),
-                proj_dir,
-            );
-            ui.ctx().copy_text(md);
-            let n = markers.len();
-            state.set_status(if lang == Lang::ZhCn {
-                format!("已复制 {n} 条审片批注（含截图路径与镜头文件名），可直接粘贴给 AI 返工")
-            } else {
-                format!("Copied {n} review pins (with frame snapshots) for AI Agent")
-            });
-        }
-        if ui
-            .small_button(tr(lang, TextKey::ReviewPinExportJsonBtn))
-            .clicked()
-        {
-            let json_str = EditorState::export_review_pins_json(state.active_project());
-            let out_path = state.default_review_pins_path();
-            match std::fs::write(&out_path, json_str.as_bytes()) {
-                Ok(()) => state.set_status(if lang == Lang::ZhCn {
-                    format!("已导出审片批注：{}", out_path.display())
+            )
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(
+                1.0,
+                if open > 0 {
+                    theme::ACCENT
                 } else {
-                    format!("Exported review pins: {}", out_path.display())
-                }),
-                Err(err) => state.set_status(format!("Export review JSON failed: {err}")),
-            }
-        }
-    });
+                    theme::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(ui.available_width(), 26.0)),
+        )
+        .on_hover_text(tr(lang, TextKey::ReviewTabTooltip))
+        .clicked()
+    {
+        state.left_panel_tab = LeftPanelTab::Review;
+        state.review_focus_input = true;
+    }
 }
 
 fn render_captions_section(

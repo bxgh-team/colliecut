@@ -56,6 +56,7 @@ pub enum ShortcutEvent {
     SetOutPoint,
     ClearInOut,
     AddMarker,
+    QuickReviewPin,
     DeleteSelected { ripple: bool },
     Undo,
     Redo,
@@ -169,6 +170,7 @@ pub fn resolve_shortcut_key(
             }
             Key::Questionmark => return Some(ShortcutEvent::ToggleHelpModal),
             Key::Slash if modifiers.shift => return Some(ShortcutEvent::ToggleHelpModal),
+            Key::M if modifiers.shift => return Some(ShortcutEvent::QuickReviewPin),
             _ => {}
         }
     }
@@ -255,6 +257,7 @@ pub fn apply_shortcut(
         ShortcutEvent::SetOutPoint => actions.set_out_point = true,
         ShortcutEvent::ClearInOut => actions.clear_in_out = true,
         ShortcutEvent::AddMarker => actions.add_marker = true,
+        ShortcutEvent::QuickReviewPin => actions.quick_review_pin = true,
         ShortcutEvent::DeleteSelected { ripple } => {
             state.delete_selected(ripple);
         }
@@ -439,5 +442,47 @@ mod tests {
         );
         assert!(!actions_end.ripple_trim_start);
         assert!(actions_end.ripple_trim_end);
+    }
+
+    #[test]
+    fn shift_m_resolves_to_quick_review_pin_without_colliding_with_m() {
+        let none = ShortcutModifiers::default();
+        let shift = ShortcutModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let cmd_shift = ShortcutModifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_shortcut_key(Key::M, none, false, false),
+            Some(ShortcutEvent::AddMarker)
+        );
+        assert_eq!(
+            resolve_shortcut_key(Key::M, shift, false, false),
+            Some(ShortcutEvent::QuickReviewPin)
+        );
+        assert_eq!(
+            resolve_shortcut_key(Key::M, cmd_shift, false, false),
+            Some(ShortcutEvent::ToggleMagic)
+        );
+        // Suppressed when typing in a text input
+        assert_eq!(resolve_shortcut_key(Key::M, shift, true, false), None);
+        assert!(!ShortcutEvent::QuickReviewPin.allows_repeat());
+
+        let mut state = EditorState::default();
+        let mut timeline = TimelineInteraction::default();
+        let mut actions = UiActions::default();
+        apply_shortcut(
+            ShortcutEvent::QuickReviewPin,
+            &mut state,
+            &mut timeline,
+            &mut actions,
+        );
+        assert!(actions.quick_review_pin);
+        assert!(!actions.add_marker);
     }
 }

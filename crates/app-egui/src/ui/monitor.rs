@@ -14,7 +14,7 @@ use timeline_engine::{PlaybackTelemetry, ResolvedFrame, render_resolved_to_textu
 use tracing::error;
 
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::{AssetRuntimeCache, EditorState, ScaleMode, VoiceoverBarPhase};
+use crate::state::{AssetRuntimeCache, EditorState, LeftPanelTab, ScaleMode, VoiceoverBarPhase};
 use crate::theme;
 use crate::ui::UiActions;
 
@@ -825,7 +825,7 @@ fn render_transport_bar(
     let center_w = 28.0 * 4.0 + 30.0 + 6.0 * 4.0; // 4 icon buttons + 30px play button + 4 gaps = 166px
     let scale_w = (measure_single_line_width(ui, scale_label, FontId::proportional(11.5)) + 34.0)
         .max(76.0);
-    let mark_buttons_w = 24.0 * 4.0 + 4.0 * 4.0; // [, ], ×, M + 4 item spacings = 112px
+    let mark_buttons_w = 24.0 * 5.0 + 4.0 * 5.0; // [, ], ×, M, Pin + 5 item spacings = 140px
     let copy_pins_w = copy_lbl.as_ref().map_or(0.0, |lbl| {
         let text_w = measure_single_line_width(ui, lbl, FontId::proportional(10.5));
         (text_w + ui.spacing().button_padding.x * 2.0 + 4.0).max(66.0) + 4.0
@@ -953,6 +953,16 @@ fn render_transport_bar(
     }
 
     if layout.show_mark_buttons {
+        let review_active = state.left_panel_tab == LeftPanelTab::Review;
+        if quick_review_pin_btn(
+            &mut right_ui,
+            review_active,
+            tr(lang, TextKey::ReviewQuickPinTooltip),
+        )
+        .clicked()
+        {
+            actions.quick_review_pin = true;
+        }
         if compact_mark_btn(&mut right_ui, "M", false, tr(lang, TextKey::AddMarker)).clicked() {
             actions.add_marker = true;
         }
@@ -1110,6 +1120,53 @@ fn compact_mark_btn(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -> 
         .min_size(Vec2::new(24.0, 24.0)),
     )
     .on_hover_text(tip)
+}
+
+/// Crisp custom-painted pushpin icon button (24x24) immune to missing OS emoji glyphs.
+fn quick_review_pin_btn(ui: &mut egui::Ui, active: bool, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+    let fill = if active || resp.hovered() {
+        theme::BG_ELEVATED
+    } else {
+        theme::BG_SURFACE
+    };
+    let border = if active {
+        theme::ACCENT
+    } else if resp.hovered() {
+        Color32::from_rgb(0x42, 0x42, 0x4C)
+    } else {
+        theme::BORDER
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    // Draw a crisp geometric map/pushpin icon centered in `rect`
+    let c = rect.center();
+    let pin_col = if active || resp.hovered() {
+        theme::ACCENT
+    } else {
+        Color32::from_rgb(0xF0, 0x50, 0x3C)
+    };
+    // Pin head circle
+    let head_c = pos2(c.x, c.y - 3.0);
+    painter.circle_filled(head_c, 3.6, pin_col);
+    painter.circle_filled(head_c, 1.3, fill);
+    // Tapered pin needle pointing down
+    let tip_pts = vec![
+        pos2(c.x - 2.3, c.y - 0.5),
+        pos2(c.x + 2.3, c.y - 0.5),
+        pos2(c.x, c.y + 6.5),
+    ];
+    painter.add(egui::Shape::convex_polygon(tip_pts, pin_col, Stroke::NONE));
+
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip)
 }
 
 fn circular_play_button(ui: &mut egui::Ui, playing: bool, lang: Lang) -> egui::Response {

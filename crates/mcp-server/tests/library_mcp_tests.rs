@@ -128,8 +128,8 @@ fn call_json(host: &SharedProjectHost, name: &str, args: Value) -> Value {
 fn mcp_tool_catalog_registers_all_5_library_tools_and_add_clip_inherit_delogo() {
     let defs = tool_definitions();
     assert!(
-        defs.len() >= 73,
-        "expected >= 73 MCP tools, got {}",
+        defs.len() >= 74,
+        "expected >= 74 MCP tools, got {}",
         defs.len()
     );
 

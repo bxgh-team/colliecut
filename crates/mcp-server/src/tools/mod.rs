@@ -177,6 +177,7 @@ pub fn execute_tool(
         "library_scan" => tool_library_scan(args),
         "library_search" => tool_library_search(args),
         "library_remember" => tool_library_remember(args),
+        "get_review_pins" => tool_get_review_pins(host, draft_token, args),
         "begin_draft" => tool_begin_draft(host, args),
         "commit_draft" => tool_commit_draft(host, draft_token, args),
         "discard_draft" => tool_discard_draft(host, draft_token, args),

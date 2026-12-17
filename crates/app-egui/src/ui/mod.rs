@@ -8,6 +8,7 @@ pub mod magic_show;
 pub mod media_bin;
 pub mod monitor;
 pub mod plugins_modal;
+pub mod review_panel;
 pub mod settings_modal;
 pub mod subtitle_panel;
 pub mod timeline;
@@ -77,6 +78,7 @@ pub struct UiActions {
     pub set_out_point: bool,
     pub clear_in_out: bool,
     pub add_marker: bool,
+    pub quick_review_pin: bool,
     pub ripple_trim_start: bool,
     pub ripple_trim_end: bool,
     pub open_export_modal: bool,

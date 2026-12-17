@@ -2761,6 +2761,208 @@ pub(super) fn tool_library_remember(args: &Value) -> Result<ToolResult, McpToolE
     })))
 }
 
+fn format_review_timecode_and_frame(time_us: Micros, fps: FrameRate) -> (String, u64) {
+    let clamped_us = time_us.max(0) as i128;
+    let fps_num = fps.num.max(1) as i128;
+    let fps_den = fps.den.max(1) as i128;
+    let nominal_fps = ((fps_num as f64) / (fps_den as f64)).round().max(1.0) as u64;
+    let denom = (MICROS_PER_SEC as i128) * fps_den;
+    let frame_index = ((clamped_us * fps_num + denom / 2) / denom).max(0) as u64;
+
+    let ff = frame_index % nominal_fps;
+    let total_secs = frame_index / nominal_fps;
+    let ss = total_secs % 60;
+    let mm = (total_secs / 60) % 60;
+    let hh = total_secs / 3600;
+    (format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}"), frame_index)
+}
+
+fn render_review_pin_snapshot(
+    project: &Project,
+    time_us: Micros,
+    snap_path: &Path,
+    project_dir: Option<&Path>,
+    pool: &mut TimelineDecoderPool,
+    compositor: &mut Option<GpuCompositor>,
+) -> bool {
+    let src_w = project.width.max(2);
+    let src_h = project.height.max(2);
+    let longest = src_w.max(src_h);
+    let (render_w, render_h) = if longest <= FRAME_PREVIEW_MAX_SIDE {
+        (src_w, src_h)
+    } else {
+        let scale = f64::from(FRAME_PREVIEW_MAX_SIDE) / f64::from(longest);
+        (
+            (f64::from(src_w) * scale).round().max(2.0) as u32,
+            (f64::from(src_h) * scale).round().max(2.0) as u32,
+        )
+    };
+
+    if let Some(gpu) = compositor.as_mut()
+        && let Ok(resolved) = pool.resolve_frame_at(project, time_us, render_w, render_h, false)
+        && !resolved.layers.is_empty()
+        && let Ok(rgba) = render_resolved_offscreen_rgba(gpu, render_w, render_h, &resolved)
+    {
+        let mut rgb = Vec::with_capacity((render_w as usize) * (render_h as usize) * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        let mut jpeg = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, FRAME_JPEG_QUALITY);
+        if encoder
+            .encode(&rgb, render_w, render_h, ColorType::Rgb8.into())
+            .is_ok()
+            && std::fs::write(snap_path, &jpeg).is_ok()
+        {
+            return true;
+        }
+    }
+
+    // Fallback: software hero sampler if GPU compositor is unavailable (e.g. headless CI)
+    if let Some(proj_dir) = project_dir {
+        let t_s = (time_us.max(0) as f64) / (MICROS_PER_SEC as f64);
+        if let Some(frame) =
+            crate::publish_kit::sample_v1_landscape_hero(project, proj_dir, t_s)
+            && image::DynamicImage::ImageRgba8(frame)
+                .to_rgb8()
+                .save(snap_path)
+                .is_ok()
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub(super) fn tool_get_review_pins(
+    host: &SharedProjectHost,
+    draft_token: Option<&str>,
+    args: &Value,
+) -> Result<ToolResult, McpToolError> {
+    let include_resolved = opt_bool(args, "include_resolved")?.unwrap_or(true);
+    let render_snapshots = opt_bool(args, "render_snapshots")?.unwrap_or(false);
+
+    let ctx = snapshot_active(host, draft_token)?;
+    let project = &ctx.project;
+    let project_dir = host
+        .project_path()
+        .as_deref()
+        .and_then(resolve_project_dir_from_path);
+
+    let mut markers = project.markers.clone();
+    markers.sort_by(|a, b| a.time_us.cmp(&b.time_us).then_with(|| a.id.as_str().cmp(b.id.as_str())));
+
+    let resolved_count = markers
+        .iter()
+        .filter(|m| m.tint == MarkerTint::Green)
+        .count();
+    let open_count = markers.len().saturating_sub(resolved_count);
+
+    let snap_dir = if render_snapshots {
+        let dir = project_dir
+            .as_deref()
+            .map(|d| d.join("review_pins"))
+            .or_else(|| ctx.cache_dir.as_deref().map(|d| d.join("review_pins")))
+            .unwrap_or_else(|| std::env::temp_dir().join("colliecut_review_pins"));
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    } else {
+        None
+    };
+
+    let mut pool = if render_snapshots {
+        Some(TimelineDecoderPool::new(ctx.decode_backend))
+    } else {
+        None
+    };
+    let mut compositor = if render_snapshots {
+        GpuCompositor::new_headless().ok()
+    } else {
+        None
+    };
+
+    let dur_us = project.duration_us().max(0);
+    let mut pins = Vec::new();
+    for (idx, m) in markers.iter().enumerate() {
+        let resolved = m.tint == MarkerTint::Green;
+        if !include_resolved && resolved {
+            continue;
+        }
+
+        let (timecode, frame_index) = format_review_timecode_and_frame(m.time_us, project.fps);
+        let t_s = us_to_secs(m.time_us);
+
+        let active_clips: Vec<Value> = project
+            .clips
+            .iter()
+            .filter(|c| {
+                let end_us = c.end_us();
+                c.start_us <= m.time_us
+                    && (m.time_us < end_us
+                        || (m.time_us == dur_us && end_us == dur_us && c.duration_us > 0))
+            })
+            .map(|c| {
+                let track = project
+                    .track_label(&c.track_id)
+                    .unwrap_or_else(|| "?".to_string());
+                let kind = match c.kind {
+                    ClipKind::Video => "video",
+                    ClipKind::Audio => "audio",
+                    ClipKind::Image => "image",
+                    ClipKind::Solid => "solid",
+                    ClipKind::Text => "text",
+                };
+                json!({
+                    "track": track,
+                    "clip_id": c.id.as_str(),
+                    "clip_name": project.clip_name(c),
+                    "kind": kind,
+                })
+            })
+            .collect();
+
+        let mut pin_obj = serde_json::Map::new();
+        pin_obj.insert("id".into(), json!(m.id.as_str()));
+        pin_obj.insert("time_us".into(), json!(m.time_us));
+        pin_obj.insert("time_s".into(), json!(t_s));
+        pin_obj.insert("timecode".into(), json!(timecode));
+        pin_obj.insert("frame_index".into(), json!(frame_index));
+        pin_obj.insert("note".into(), json!(m.name.trim()));
+        pin_obj.insert("tint".into(), json!(marker_tint_str(m.tint)));
+        pin_obj.insert("resolved".into(), json!(resolved));
+        pin_obj.insert("active_clips".into(), Value::Array(active_clips));
+
+        if let (Some(sd), Some(decoder_pool)) = (snap_dir.as_ref(), pool.as_mut()) {
+            let snap_path = sd.join(format!("pin_{:02}_{:.2}s.jpg", idx + 1, t_s));
+            if render_review_pin_snapshot(
+                project,
+                m.time_us,
+                &snap_path,
+                project_dir.as_deref(),
+                decoder_pool,
+                &mut compositor,
+            ) {
+                pin_obj.insert(
+                    "snapshot_path".into(),
+                    json!(snap_path.to_string_lossy().to_string()),
+                );
+            }
+        }
+
+        pins.push(Value::Object(pin_obj));
+    }
+
+    Ok(ToolResult::json(&json!({
+        "count": pins.len(),
+        "open_count": open_count,
+        "resolved_count": resolved_count,
+        "pins": pins,
+    })))
+}
+
 #[cfg(test)]
 mod svg_template_handler_tests {
     use super::resolve_project_dir_from_path;

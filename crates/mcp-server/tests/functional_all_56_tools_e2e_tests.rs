@@ -324,8 +324,8 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         .as_array()
         .expect("tools array");
     assert!(
-        tools_arr.len() >= 73,
-        "expected >= 73 tools, got {}",
+        tools_arr.len() >= 74,
+        "expected >= 74 tools, got {}",
         tools_arr.len()
     );
     let mut catalog_names = HashSet::new();
@@ -1485,6 +1485,49 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         "library_search must find remembered clip_a: {lib_search_res}"
     );
 
+    // 74. Frame-by-frame Review Pins query (get_review_pins)
+    let _ = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "set_marker",
+        json!({ "action": "add", "time": 1.0, "name": "Tighten transition", "tint": "red" }),
+    );
+    let _ = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "set_marker",
+        json!({ "action": "add", "time": 2.0, "name": "Logo clean", "tint": "green" }),
+    );
+    let (pins_all, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "get_review_pins",
+        json!({ "include_resolved": true, "render_snapshots": false }),
+    );
+    assert!(
+        pins_all["open_count"].as_u64().unwrap_or(0) >= 1
+            && pins_all["resolved_count"].as_u64().unwrap_or(0) >= 1,
+        "get_review_pins should report open and resolved pins: {pins_all}"
+    );
+    let (pins_open, _) = call_tool(
+        &mcp_url,
+        &mut req_id,
+        &mut called_tools,
+        "get_review_pins",
+        json!({ "include_resolved": false }),
+    );
+    assert!(
+        pins_open["pins"]
+            .as_array()
+            .expect("open pins")
+            .iter()
+            .all(|p| p["resolved"] == false),
+        "include_resolved=false must omit green resolved pins: {pins_open}"
+    );
+
     // Final check: every single tool in tools/list was exercised cleanly!
     let missing: Vec<String> = catalog_names.difference(&called_tools).cloned().collect();
     assert!(
@@ -1495,8 +1538,8 @@ fn functional_all_56_mcp_tools_e2e_over_http_with_real_media() {
         missing
     );
     assert!(
-        called_tools.len() >= 73,
-        "expected >= 73 covered tools, got {}",
+        called_tools.len() >= 74,
+        "expected >= 74 covered tools, got {}",
         called_tools.len()
     );
 

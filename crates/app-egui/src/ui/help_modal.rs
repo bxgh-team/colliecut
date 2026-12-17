@@ -144,6 +144,11 @@ pub fn shortcut_help_groups(lang: Lang) -> Vec<ShortcutGroup> {
                     description: tr(lang, TextKey::HelpAddMarker),
                     accent_magic: false,
                 },
+                ShortcutEntry {
+                    keys: format!("{sh}M"),
+                    description: tr(lang, TextKey::HelpQuickReviewPin),
+                    accent_magic: false,
+                },
             ],
         },
         ShortcutGroup {

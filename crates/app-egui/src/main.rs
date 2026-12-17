@@ -1736,6 +1736,14 @@ impl CollieCutApp {
         if actions.add_marker {
             self.state.add_marker_at_playhead();
         }
+        if actions.quick_review_pin {
+            if self.state.playing {
+                self.pause_playback();
+            }
+            self.state.flush_pending_edits();
+            self.state.left_panel_tab = LeftPanelTab::Review;
+            self.state.review_focus_input = true;
+        }
         if actions.ripple_trim_start && self.state.ripple_trim_at_playhead(true) {
             self.sync_project_to_playback();
             self.playback.seek(self.state.playhead_us);
@@ -2962,11 +2970,11 @@ impl eframe::App for CollieCutApp {
             timeline_resp.response.rect,
         );
 
-        // 3. Left Dock: Media Library / Manual Subtitle Editor (~255px, resizable up to 440px)
+        // 3. Left Dock: Media Library / Effects / Subtitles / Frame Review (~268px, resizable up to 440px)
         let media_resp = egui::SidePanel::left("media_bin")
             .resizable(true)
-            .default_width(255.0)
-            .min_width(210.0)
+            .default_width(268.0)
+            .min_width(220.0)
             .max_width(440.0)
             .frame(
                 egui::Frame::new()
@@ -2985,19 +2993,23 @@ impl eframe::App for CollieCutApp {
                     .iter()
                     .filter(|c| c.kind == project_model::ClipKind::Text)
                     .count();
-                let zh = self.state.lang == Lang::ZhCn;
+                let open_pin_count = self.state.open_review_pin_count();
+                let lang = self.state.lang;
+                let zh = lang == Lang::ZhCn;
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let tab_w = ((ui.available_width() - 8.0) / 3.0).max(52.0);
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().button_padding = egui::Vec2::new(4.0, 3.0);
+                    let tab_w = ((ui.available_width() - 9.0) / 4.0).max(46.0);
                     let media_active = self.state.left_panel_tab == LeftPanelTab::Media;
                     let fx_active = self.state.left_panel_tab == LeftPanelTab::Effects;
                     let sub_active = self.state.left_panel_tab == LeftPanelTab::Subtitles;
+                    let review_active = self.state.left_panel_tab == LeftPanelTab::Review;
 
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new(if zh { "媒体库" } else { "Media" })
-                                    .size(11.0)
+                                egui::RichText::new(if zh { "素材" } else { "Media" })
+                                    .size(10.5)
                                     .color(if media_active {
                                         egui::Color32::WHITE
                                     } else {
@@ -3023,7 +3035,7 @@ impl eframe::App for CollieCutApp {
                         .add(
                             egui::Button::new(
                                 egui::RichText::new(if zh { "特效" } else { "FX" })
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if fx_active {
                                         egui::Color32::WHITE
                                     } else {
@@ -3060,7 +3072,7 @@ impl eframe::App for CollieCutApp {
                         .add(
                             egui::Button::new(
                                 egui::RichText::new(sub_label)
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if sub_active {
                                         egui::Color32::WHITE
                                     } else {
@@ -3078,7 +3090,55 @@ impl eframe::App for CollieCutApp {
                         )
                         .clicked()
                     {
+                        self.state.flush_pending_edits();
                         self.state.left_panel_tab = LeftPanelTab::Subtitles;
+                    }
+
+                    let review_label = if zh {
+                        if open_pin_count > 0 {
+                            format!("审片({open_pin_count})")
+                        } else {
+                            tr(lang, TextKey::ReviewTabLabel).to_string()
+                        }
+                    } else if open_pin_count > 0 {
+                        format!("Rev({open_pin_count})")
+                    } else {
+                        tr(lang, TextKey::ReviewTabLabel).to_string()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(review_label)
+                                    .size(10.5)
+                                    .color(if review_active {
+                                        egui::Color32::WHITE
+                                    } else if open_pin_count > 0 {
+                                        egui::Color32::from_rgb(255, 210, 64)
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            )
+                            .min_size(egui::Vec2::new(tab_w, 24.0))
+                            .fill(if review_active {
+                                theme::ACCENT
+                            } else {
+                                theme::BG_SURFACE
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if !review_active && open_pin_count > 0 {
+                                    egui::Color32::from_rgb(175, 138, 42)
+                                } else {
+                                    theme::BORDER
+                                },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(5)),
+                        )
+                        .on_hover_text(tr(lang, TextKey::ReviewTabTooltip))
+                        .clicked()
+                    {
+                        self.state.flush_pending_edits();
+                        self.state.left_panel_tab = LeftPanelTab::Review;
                     }
                 });
                 ui.add_space(6.0);
@@ -3098,6 +3158,9 @@ impl eframe::App for CollieCutApp {
                     }
                     LeftPanelTab::Subtitles => {
                         ui::subtitle_panel::show(ui, &mut self.state, &mut actions);
+                    }
+                    LeftPanelTab::Review => {
+                        ui::review_panel::show(ui, &mut self.state, &mut actions);
                     }
                 }
             });

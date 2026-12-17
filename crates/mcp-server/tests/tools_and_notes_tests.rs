@@ -301,6 +301,8 @@ fn tool_definitions_single_source_of_truth_mcp_and_openai() {
     assert!(mcp_names.contains(&"get_project"));
     assert!(mcp_names.contains(&"look_at_media"));
     assert!(mcp_names.contains(&"get_frame"));
+    assert!(mcp_names.contains(&"get_review_pins"));
+    assert_eq!(mcp_names.len(), 74, "expected 74 MCP tools");
     assert!(mcp_names.contains(&"begin_draft"));
     assert!(mcp_names.contains(&"commit_draft"));
     assert!(mcp_names.contains(&"discard_draft"));
@@ -1120,4 +1122,134 @@ fn rejects_negative_overflow_locked_track_noop_undo_and_stale_draft_tokens() {
     );
     assert_eq!(host.state().history.current_revision(), live_rev);
     assert_eq!(host.project_snapshot().clips.len(), live_clips);
+}
+
+#[test]
+fn mcp_get_review_pins_returns_sorted_pins_active_clips_and_filter() {
+    let mut proj = Project::new("Review Pins Test");
+    proj.fps = project_model::time::FrameRate { num: 30, den: 1 };
+    let host = SharedProjectHost::in_memory(proj).expect("host");
+
+    // Place a solid clip on V1 [0.0s, 4.0s] and a title clip on V2 [1.0s, 3.0s]
+    let solid = first_json(&execute_tool(
+        &host,
+        None,
+        "add_solid",
+        &json!({ "start": 0.0, "duration": 4.0, "track": "V1", "color": "#1E293B" }),
+    ));
+    let solid_id = solid["clip_id"].as_str().expect("solid clip_id").to_string();
+
+    let title = first_json(&execute_tool(
+        &host,
+        None,
+        "add_title",
+        &json!({ "text": "Hero Title", "start": 1.0, "duration": 2.0, "track": "V2" }),
+    ));
+    let title_id = title["clip_id"].as_str().expect("title clip_id").to_string();
+
+    // Add markers out of chronological order: Green (resolved) at 2.5s, Red (open) at 1.5s, Yellow (open) at 0.5s
+    let _m_green = first_json(&execute_tool(
+        &host,
+        None,
+        "set_marker",
+        &json!({ "action": "add", "time": 2.5, "name": "Already fixed", "tint": "green" }),
+    ));
+    let _m_red = first_json(&execute_tool(
+        &host,
+        None,
+        "set_marker",
+        &json!({ "action": "add", "time": 1.5, "name": "Tighten cut 0.5s", "tint": "red" }),
+    ));
+    let _m_yellow = first_json(&execute_tool(
+        &host,
+        None,
+        "set_marker",
+        &json!({ "action": "add", "time": 0.5, "name": "Check framing", "tint": "yellow" }),
+    ));
+
+    // Default call: include_resolved = true, render_snapshots = false
+    let all_res = execute_tool(&host, None, "get_review_pins", &json!({}));
+    assert!(!all_res.is_error, "get_review_pins failed: {:?}", all_res.content);
+    let all_json = first_json(&all_res);
+    assert_eq!(all_json["count"], 3);
+    assert_eq!(all_json["open_count"], 2);
+    assert_eq!(all_json["resolved_count"], 1);
+
+    let pins = all_json["pins"].as_array().expect("pins array");
+    assert_eq!(pins.len(), 3);
+    // Sorted chronologically: 0.5s (15), 1.5s (45), 2.5s (75)
+    assert_eq!(pins[0]["time_us"], 500_000);
+    assert_eq!(pins[0]["timecode"], "00:00:00:15");
+    assert_eq!(pins[0]["frame_index"], 15);
+    assert_eq!(pins[0]["note"], "Check framing");
+    assert_eq!(pins[0]["tint"], "yellow");
+    assert_eq!(pins[0]["resolved"], false);
+    assert!(pins[0].get("snapshot_path").is_none());
+
+    // At 1.5s, both V1 solid and V2 title overlap
+    assert_eq!(pins[1]["time_us"], 1_500_000);
+    assert_eq!(pins[1]["timecode"], "00:00:01:15");
+    assert_eq!(pins[1]["frame_index"], 45);
+    assert_eq!(pins[1]["note"], "Tighten cut 0.5s");
+    assert_eq!(pins[1]["tint"], "red");
+    assert_eq!(pins[1]["resolved"], false);
+    let active_15 = pins[1]["active_clips"].as_array().expect("active_clips");
+    assert_eq!(active_15.len(), 2);
+    assert!(
+        active_15
+            .iter()
+            .any(|c| c["clip_id"] == solid_id && c["track"] == "V1" && c["clip_name"].is_string()),
+        "expected V1 solid in active_clips: {active_15:?}"
+    );
+    assert!(
+        active_15
+            .iter()
+            .any(|c| c["clip_id"] == title_id && c["track"] == "V2" && c["clip_name"].is_string()),
+        "expected V2 title in active_clips: {active_15:?}"
+    );
+
+    // At 2.5s, green marker is marked resolved = true
+    assert_eq!(pins[2]["time_us"], 2_500_000);
+    assert_eq!(pins[2]["timecode"], "00:00:02:15");
+    assert_eq!(pins[2]["frame_index"], 75);
+    assert_eq!(pins[2]["tint"], "green");
+    assert_eq!(pins[2]["resolved"], true);
+
+    // Filter out resolved pins
+    let open_res = execute_tool(
+        &host,
+        None,
+        "get_review_pins",
+        &json!({ "include_resolved": false }),
+    );
+    assert!(!open_res.is_error, "get_review_pins open filter failed: {:?}", open_res.content);
+    let open_json = first_json(&open_res);
+    assert_eq!(open_json["count"], 2);
+    assert_eq!(open_json["open_count"], 2);
+    assert_eq!(open_json["resolved_count"], 1);
+    let open_pins = open_json["pins"].as_array().expect("open pins array");
+    assert_eq!(open_pins.len(), 2);
+    assert!(open_pins.iter().all(|p| p["resolved"] == false));
+
+    // render_snapshots: true must never error or mutate project even when project_path is unsaved
+    let snap_dir = TempDirGuard::new("review-pins-snaps");
+    host.set_cache_dir(Some(snap_dir.path.clone()));
+    let rev_before = host.state().history.current_revision();
+    let snap_res = execute_tool(
+        &host,
+        None,
+        "get_review_pins",
+        &json!({ "include_resolved": false, "render_snapshots": true }),
+    );
+    assert!(!snap_res.is_error, "get_review_pins with render_snapshots failed: {:?}", snap_res.content);
+    assert_eq!(host.state().history.current_revision(), rev_before);
+    let snap_json = first_json(&snap_res);
+    let snap_pins = snap_json["pins"].as_array().expect("snap pins array");
+    assert_eq!(snap_pins.len(), 2);
+    for p in snap_pins {
+        if let Some(sp) = p.get("snapshot_path").and_then(|v| v.as_str()) {
+            let bytes = std::fs::read(sp).expect("snapshot file readable");
+            assert!(bytes.len() > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8, "expected valid JPEG snapshot at {sp}");
+        }
+    }
 }

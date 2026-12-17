@@ -61,6 +61,16 @@ pub enum LeftPanelTab {
     Media,
     Effects,
     Subtitles,
+    Review,
+}
+
+/// Filter mode for the Left Dock frame-by-frame Review Pins panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReviewPinFilter {
+    #[default]
+    All,
+    Open,
+    Resolved,
 }
 
 /// Active category tab inside the right Inspector panel for visual clips.
@@ -669,6 +679,11 @@ pub struct EditorState {
     pub editing_marker_name: String,
     pub active_delogo_slot: usize,
     pub review_pin_draft: String,
+    pub review_pin_tint: MarkerTint,
+    pub review_filter: ReviewPinFilter,
+    pub review_focus_input: bool,
+    pub review_editing_pin_id: Option<MarkerId>,
+    pub review_editing_buf: String,
     pub bg_task_running: Option<String>,
     pub proxy_ready_assets: HashSet<AssetId>,
 
@@ -821,6 +836,11 @@ impl EditorState {
             editing_marker_name: String::new(),
             active_delogo_slot: 0,
             review_pin_draft: String::new(),
+            review_pin_tint: MarkerTint::Red,
+            review_filter: ReviewPinFilter::All,
+            review_focus_input: false,
+            review_editing_pin_id: None,
+            review_editing_buf: String::new(),
             bg_task_running: None,
             proxy_ready_assets: HashSet::new(),
             left_panel_tab: LeftPanelTab::Media,
@@ -2810,8 +2830,35 @@ impl EditorState {
         })
     }
 
-    /// Adds a timestamped Review Pin at the current playhead with reviewer `note`.
-    pub fn add_review_pin_at_playhead(&mut self, note: &str) -> MarkerId {
+    /// Returns `true` when `tint` represents a resolved review pin (`MarkerTint::Green`).
+    pub const fn is_marker_resolved(tint: MarkerTint) -> bool {
+        matches!(tint, MarkerTint::Green)
+    }
+
+    /// Toggles a marker tint between resolved (`Green`) and open (`Red`).
+    pub const fn toggled_review_tint(tint: MarkerTint) -> MarkerTint {
+        if Self::is_marker_resolved(tint) {
+            MarkerTint::Red
+        } else {
+            MarkerTint::Green
+        }
+    }
+
+    /// Number of unresolved (`tint != Green`) review pins in the active project.
+    pub fn open_review_pin_count(&self) -> usize {
+        self.active_project()
+            .markers
+            .iter()
+            .filter(|m| !Self::is_marker_resolved(m.tint))
+            .count()
+    }
+
+    /// Adds a timestamped Review Pin at the current playhead with reviewer `note` and `tint`.
+    pub fn add_review_pin_at_playhead_with_tint(
+        &mut self,
+        note: &str,
+        tint: MarkerTint,
+    ) -> MarkerId {
         let t = self.playhead_us.max(0);
         let label = {
             let trimmed = note.trim();
@@ -2821,9 +2868,69 @@ impl EditorState {
                 trimmed.to_string()
             }
         };
-        self.commit_project_edit("Add Review Pin", |p| {
-            p.add_marker(t, label, MarkerTint::Red)
+        self.commit_project_edit("Add Review Pin", |p| p.add_marker(t, label, tint))
+    }
+
+    /// Adds a timestamped Review Pin at the current playhead with reviewer `note`.
+    pub fn add_review_pin_at_playhead(&mut self, note: &str) -> MarkerId {
+        self.add_review_pin_at_playhead_with_tint(note, MarkerTint::Red)
+    }
+
+    /// Toggles a review pin between Resolved (`Green`) and Open (`Red`) as 1 atomic Undo step.
+    pub fn toggle_review_pin_resolved(&mut self, marker_id: &MarkerId) -> bool {
+        let mid = marker_id.clone();
+        let exists = self.active_project().markers.iter().any(|m| m.id == mid);
+        if !exists {
+            return false;
+        }
+        self.commit_project_edit("Toggle Review Pin Resolved", |p| {
+            if let Some(m) = p.markers.iter_mut().find(|m| m.id == mid) {
+                m.tint = Self::toggled_review_tint(m.tint);
+                true
+            } else {
+                false
+            }
         })
+    }
+
+    /// Updates a review pin's note text as 1 atomic Undo step.
+    pub fn update_review_pin_note(&mut self, marker_id: &MarkerId, note: &str) -> bool {
+        let trimmed = note.trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mid = marker_id.clone();
+        let unchanged = self
+            .active_project()
+            .markers
+            .iter()
+            .find(|m| m.id == mid)
+            .is_none_or(|m| m.name.trim() == trimmed);
+        if unchanged {
+            return false;
+        }
+        self.commit_project_edit("Edit Review Pin", |p| {
+            if let Some(m) = p.markers.iter_mut().find(|m| m.id == mid) {
+                m.name = trimmed;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Removes a review pin by ID as 1 atomic Undo step.
+    pub fn delete_review_pin(&mut self, marker_id: &MarkerId) -> bool {
+        let mid = marker_id.clone();
+        if self.review_editing_pin_id.as_ref() == Some(&mid) {
+            self.review_editing_pin_id = None;
+            self.review_editing_buf.clear();
+        }
+        if self.editing_marker_id.as_ref() == Some(&mid) {
+            self.editing_marker_id = None;
+            self.editing_marker_name.clear();
+        }
+        self.commit_project_edit("Delete Review Pin", |p| p.remove_marker(&mid))
     }
 
     /// Default destination path for exporting structured `.review.json` pins for an AI Agent.
@@ -2971,14 +3078,21 @@ impl EditorState {
         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Formats `us` as SMPTE-style `HH:MM:SS:FF` for `fps`.
-    pub fn format_timecode(us: Micros, fps: FrameRate) -> String {
+    /// Computes the rounded 0-based frame index for `us` at `fps`.
+    pub fn frame_index_at(us: Micros, fps: FrameRate) -> u64 {
         let clamped_us = us.max(0) as i128;
         let fps_num = fps.num.max(1) as i128;
         let fps_den = fps.den.max(1) as i128;
-        let nominal_fps = ((fps_num as f64) / (fps_den as f64)).round().max(1.0) as u64;
         let denom = (MICROS_PER_SEC as i128) * fps_den;
-        let total_frames = ((clamped_us * fps_num + denom / 2) / denom).max(0) as u64;
+        ((clamped_us * fps_num + denom / 2) / denom).max(0) as u64
+    }
+
+    /// Formats `us` as SMPTE-style `HH:MM:SS:FF` for `fps`.
+    pub fn format_timecode(us: Micros, fps: FrameRate) -> String {
+        let fps_num = fps.num.max(1) as i128;
+        let fps_den = fps.den.max(1) as i128;
+        let nominal_fps = ((fps_num as f64) / (fps_den as f64)).round().max(1.0) as u64;
+        let total_frames = Self::frame_index_at(us, fps);
 
         let ff = total_frames % nominal_fps;
         let total_secs = total_frames / nominal_fps;
