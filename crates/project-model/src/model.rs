@@ -1058,6 +1058,25 @@ impl AudioEqPreset {
         Self::BackgroundMusic,
     ];
 
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ClearVoice => "clear_voice",
+            Self::WarmPodcast => "warm_podcast",
+            Self::BackgroundMusic => "background_music",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "flat" => Some(Self::Off),
+            "clear_voice" | "voice_clarity" | "voice" => Some(Self::ClearVoice),
+            "warm_podcast" | "podcast_warm" | "podcast" => Some(Self::WarmPodcast),
+            "background_music" | "bgm" => Some(Self::BackgroundMusic),
+            _ => None,
+        }
+    }
+
     /// Converts this preset into concrete [`AudioEnhance`] DSP parameters.
     pub const fn to_enhance(self) -> AudioEnhance {
         match self {
@@ -1691,6 +1710,29 @@ mod tests {
         assert!(!AudioEqPreset::ClearVoice.to_enhance().is_identity());
         assert!(!AudioEqPreset::WarmPodcast.to_enhance().is_identity());
         assert!(!AudioEqPreset::BackgroundMusic.to_enhance().is_identity());
+
+        assert_eq!(AudioEqPreset::Off.as_str(), "off");
+        assert_eq!(AudioEqPreset::ClearVoice.as_str(), "clear_voice");
+        assert_eq!(AudioEqPreset::WarmPodcast.as_str(), "warm_podcast");
+        assert_eq!(AudioEqPreset::BackgroundMusic.as_str(), "background_music");
+        for &p in &AudioEqPreset::ALL {
+            assert_eq!(AudioEqPreset::from_str_loose(p.as_str()), Some(p));
+        }
+        assert_eq!(AudioEqPreset::from_str_loose("none"), Some(AudioEqPreset::Off));
+        assert_eq!(AudioEqPreset::from_str_loose("flat"), Some(AudioEqPreset::Off));
+        assert_eq!(
+            AudioEqPreset::from_str_loose("voice_clarity"),
+            Some(AudioEqPreset::ClearVoice)
+        );
+        assert_eq!(
+            AudioEqPreset::from_str_loose("podcast_warm"),
+            Some(AudioEqPreset::WarmPodcast)
+        );
+        assert_eq!(
+            AudioEqPreset::from_str_loose("bgm"),
+            Some(AudioEqPreset::BackgroundMusic)
+        );
+        assert_eq!(AudioEqPreset::from_str_loose("unknown_eq"), None);
 
         // Default Clip omits audio_enhance from JSON.
         let mut clip = Clip::new(

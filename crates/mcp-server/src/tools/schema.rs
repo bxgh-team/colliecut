@@ -265,13 +265,14 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "set_speed",
             title: "Set clip or group speed",
-            description: "Changes playback speed of a clip (video, audio, or image) in [0.25, 4.0], or scales an entire multi-clip segment via clip_ids + group_factor while preserving internal sync.",
+            description: "Changes playback speed of a clip (video, audio, or image) in [0.25, 4.0] with optional WSOLA pitch preservation (preserve_pitch, default true), or scales an entire multi-clip segment via clip_ids + group_factor while preserving internal sync.",
             input_schema: schema_obj(
                 json!({
                     "clip_id": { "type": "string", "description": "Single clip ID (for single-clip speed)." },
                     "clip_ids": { "type": "array", "items": { "type": "string" }, "description": "Multiple clip IDs for segment group speed." },
                     "speed": { "type": "number", "description": "Absolute playback speed multiplier 0.25..4.0 (1.0 is normal)." },
-                    "group_factor": { "type": "number", "description": "Relative group speed multiplier for clip_ids (e.g. 2.0 = twice as fast, 0.5 = half speed)." }
+                    "group_factor": { "type": "number", "description": "Relative group speed multiplier for clip_ids (e.g. 2.0 = twice as fast, 0.5 = half speed)." },
+                    "preserve_pitch": { "type": "boolean", "description": "When true (default), constant-speed time-stretching preserves original pitch via pure-Rust WSOLA." }
                 }),
                 &[],
             ),
@@ -373,14 +374,33 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "set_audio",
-            title: "Set audio and fades",
-            description: "Sets a clip's gain in dB (-60..12) and fade-in / fade-out durations in seconds. For a video clip with linked audio, gain_db also updates the linked audio clip.",
+            title: "Set audio, cleanup EQ, pitch preservation, and fades",
+            description: "Sets a clip's gain in dB (-60..12), fade-in / fade-out durations in seconds, pure-Rust Voice Cleanup & 3-band EQ (audio_enhance), and WSOLA pitch preservation (preserve_pitch). For a video clip with linked audio, audio properties also update the linked audio clip.",
             input_schema: schema_obj(
                 json!({
                     "clip_id": { "type": "string", "description": "Clip ID." },
                     "gain_db": { "type": "number", "description": "Audio gain in dB (-60..12)." },
                     "fade_in": { "type": "number", "description": "Fade-in duration in seconds." },
-                    "fade_out": { "type": "number", "description": "Fade-out duration in seconds." }
+                    "fade_out": { "type": "number", "description": "Fade-out duration in seconds." },
+                    "audio_enhance": {
+                        "description": "Pure-Rust Voice Cleanup (high-pass rumble filter + RMS noise gate) & 3-band EQ. Accepts either a preset name ('off', 'clear_voice', 'warm_podcast', 'background_music') or an object { enabled?, preset?, highpass_hz?, noise_gate_db?, low_db?, mid_db?, high_db? }.",
+                        "oneOf": [
+                            { "type": "string", "enum": ["off", "clear_voice", "warm_podcast", "background_music"] },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "enabled": { "type": "boolean", "description": "Set false to disable/reset all audio cleanup and EQ stages." },
+                                    "preset": { "type": "string", "enum": ["off", "clear_voice", "warm_podcast", "background_music"], "description": "Optional base EQ & voice cleanup preset." },
+                                    "highpass_hz": { "type": "number", "description": "High-pass cutoff in Hz (0 = off; active 20..400)." },
+                                    "noise_gate_db": { "type": "number", "description": "RMS noise gate threshold in dBFS (-80 = off; active -60..-20)." },
+                                    "low_db": { "type": "number", "description": "Low-shelf (120 Hz) EQ gain in dB (-12..12)." },
+                                    "mid_db": { "type": "number", "description": "Mid peaking (2500 Hz) EQ gain in dB (-12..12)." },
+                                    "high_db": { "type": "number", "description": "High-shelf (8000 Hz) EQ gain in dB (-12..12)." }
+                                }
+                            }
+                        ]
+                    },
+                    "preserve_pitch": { "type": "boolean", "description": "When true (default), constant-speed time-stretching preserves original pitch via pure-Rust WSOLA." }
                 }),
                 &["clip_id"],
             ),
@@ -721,11 +741,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "set_effects",
-            title: "Configure WGSL GPU effects & Delogo",
-            description: "Configures creative WGSL GPU effects on a visual clip: rotation_deg, vignette, film_grain, corner_radius (rounded PiP), Chroma Key green/blue screen matting, and real-time GPU watermark/logo removal (delogo).",
+            title: "Configure WGSL GPU effects, Blend Mode & Delogo",
+            description: "Configures creative WGSL GPU effects on a visual clip: blend_mode (normal/multiply/screen/add), rotation_deg, vignette, film_grain, atmosphere FX, corner_radius (rounded PiP), Chroma Key green/blue screen matting, and real-time GPU watermark/logo removal (delogo).",
             input_schema: schema_obj(
                 json!({
                     "clip_id": { "type": "string", "description": "Target visual clip ID." },
+                    "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "add"], "description": "Hardware GPU compositing blend mode (normal, multiply, screen, or add)." },
                     "rotation_deg": { "type": "number", "description": "Rotation angle in degrees." },
                     "vignette": { "type": "number", "description": "Vignette strength (0..1)." },
                     "film_grain": { "type": "number", "description": "Film grain strength (0..1)." },
@@ -948,6 +969,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "y": { "type": "number" },
                     "zoom": { "type": "string", "enum": ["in", "out", "in_out", "none"] },
                     "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"] },
+                    "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "add"] },
                     "blur_radius": { "type": "number" },
                     "corner_radius": { "type": "number" },
                     "vignette": { "type": "number" },
@@ -957,7 +979,26 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "start_s": { "type": "number" },
                     "duration_s": { "type": "number" },
                     "speed": { "type": "number" },
+                    "preserve_pitch": { "type": "boolean" },
                     "gain_db": { "type": "number" },
+                    "audio_enhance": {
+                        "description": "Pure-Rust Voice Cleanup & 3-band EQ: preset name ('off', 'clear_voice', 'warm_podcast', 'background_music') or object { enabled?, preset?, highpass_hz?, noise_gate_db?, low_db?, mid_db?, high_db? }.",
+                        "oneOf": [
+                            { "type": "string", "enum": ["off", "clear_voice", "warm_podcast", "background_music"] },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "enabled": { "type": "boolean" },
+                                    "preset": { "type": "string", "enum": ["off", "clear_voice", "warm_podcast", "background_music"] },
+                                    "highpass_hz": { "type": "number" },
+                                    "noise_gate_db": { "type": "number" },
+                                    "low_db": { "type": "number" },
+                                    "mid_db": { "type": "number" },
+                                    "high_db": { "type": "number" }
+                                }
+                            }
+                        ]
+                    },
                     "fade_in_s": { "type": "number" },
                     "fade_out_s": { "type": "number" },
                     "captioned": { "type": "boolean" },

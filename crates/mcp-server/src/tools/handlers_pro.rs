@@ -989,6 +989,17 @@ pub(super) fn tool_set_effects(
 ) -> Result<ToolResult, McpToolError> {
     let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
     let clear = opt_bool(args, "clear")?.unwrap_or(false);
+    let blend_mode = match opt_str(args, "blend_mode")? {
+        Some(raw) => Some(BlendMode::from_str_loose(raw).ok_or_else(|| {
+            McpToolError::InvalidArg {
+                name: "blend_mode",
+                message: format!(
+                    "unknown blend_mode '{raw}' (use normal, multiply, screen, or add)"
+                ),
+            }
+        })?),
+        None => None,
+    };
     let rotation_deg = opt_f64(args, "rotation_deg")?.map(|v| v as f32);
     let vignette = opt_f64(args, "vignette")?.map(|v| (v as f32).clamp(0.0, 1.0));
     let film_grain = opt_f64(args, "film_grain")?.map(|v| (v as f32).clamp(0.0, 1.0));
@@ -1052,18 +1063,22 @@ pub(super) fn tool_set_effects(
         || delogo_feather.is_some()
         || delogo_mode.is_some();
 
-    let delogo_count = mutate_active(host, draft_token, "Set GPU effects", |project, _| {
-        let Some(clip) = project.clip_mut(&clip_id) else {
-            return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
-        };
-        if clear {
-            clip.effects = None;
-            return Ok((true, 0usize));
-        }
-        let fx = clip.effects.get_or_insert_with(ClipEffects::default);
-        if let Some(v) = rotation_deg {
-            fx.rotation_deg = v;
-        }
+    let (delogo_count, final_blend_mode) =
+        mutate_active(host, draft_token, "Set GPU effects", |project, _| {
+            let Some(clip) = project.clip_mut(&clip_id) else {
+                return Err(McpToolError::ClipNotFound(clip_id.as_str().to_string()));
+            };
+            if clear {
+                clip.effects = None;
+                return Ok((true, (0usize, BlendMode::Normal)));
+            }
+            let fx = clip.effects.get_or_insert_with(ClipEffects::default);
+            if let Some(bm) = blend_mode {
+                fx.blend_mode = bm;
+            }
+            if let Some(v) = rotation_deg {
+                fx.rotation_deg = v;
+            }
         if let Some(v) = vignette {
             fx.vignette = v;
         }
@@ -1132,16 +1147,18 @@ pub(super) fn tool_set_effects(
             }
         }
         let count = fx.all_delogos().len();
+        let active_blend = fx.blend_mode;
         if fx.is_identity() {
             clip.effects = None;
         }
-        Ok((true, count))
+        Ok((true, (count, active_blend)))
     })?;
 
     Ok(ToolResult::json(&json!({
         "clip_id": clip_id.as_str(),
         "updated": true,
         "delogo_count": delogo_count,
+        "blend_mode": final_blend_mode.as_str(),
     })))
 }
 

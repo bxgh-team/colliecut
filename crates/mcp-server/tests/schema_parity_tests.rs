@@ -3,9 +3,11 @@
 
 use std::path::PathBuf;
 
-use mcp_server::tools::tool_definitions;
-use project_model::{TextAnimation, TransitionKind};
-use serde_json::Value;
+use mcp_server::storyboard::{StoryboardSpec, compile_storyboard_into_project};
+use mcp_server::surgical::{ClipPatchSpec, apply_clip_patch, inspect_project_at};
+use mcp_server::tools::{SharedProjectHost, execute_tool, tool_definitions};
+use project_model::{AudioEnhance, AudioEqPreset, BlendMode, Project, TextAnimation, TransitionKind};
+use serde_json::{Value, json};
 
 fn load_storyboard_schema() -> Value {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -125,4 +127,520 @@ fn text_animations_and_atmosphere_fx_stay_in_sync_across_schema_and_mcp() {
             "MCP set_effects schema missing FX '{field}'"
         );
     }
+}
+
+#[test]
+fn blend_modes_and_audio_eq_presets_stay_in_sync_across_model_schema_and_mcp() {
+    let schema = load_storyboard_schema();
+    let defs = tool_definitions();
+    assert_eq!(defs.len(), 74, "MCP tool catalog must remain 74 tools");
+
+    // 1. BlendMode parity across project-model, storyboard.schema.json, set_effects, and patch_clip
+    let sb_blend_enum: Vec<&str> = schema["definitions"]["blendMode"]["enum"]
+        .as_array()
+        .expect("storyboard definitions.blendMode.enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let fx_tool = defs
+        .iter()
+        .find(|d| d.name == "set_effects")
+        .expect("set_effects MCP tool");
+    let mcp_fx_blend_enum: Vec<&str> = fx_tool.input_schema["properties"]["blend_mode"]["enum"]
+        .as_array()
+        .expect("MCP set_effects blend_mode enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let patch_tool = defs
+        .iter()
+        .find(|d| d.name == "patch_clip")
+        .expect("patch_clip MCP tool");
+    let mcp_patch_blend_enum: Vec<&str> =
+        patch_tool.input_schema["properties"]["blend_mode"]["enum"]
+            .as_array()
+            .expect("MCP patch_clip blend_mode enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+
+    assert_eq!(sb_blend_enum.len(), BlendMode::ALL.len());
+    assert_eq!(mcp_fx_blend_enum.len(), BlendMode::ALL.len());
+    assert_eq!(mcp_patch_blend_enum.len(), BlendMode::ALL.len());
+
+    for &mode in &BlendMode::ALL {
+        let slug = mode.as_str();
+        let serde_name = serde_json::to_value(mode)
+            .expect("serialize BlendMode")
+            .as_str()
+            .expect("BlendMode serde string")
+            .to_string();
+        assert_eq!(slug, serde_name);
+        assert_eq!(BlendMode::from_str_loose(slug), Some(mode));
+        assert!(
+            sb_blend_enum.contains(&slug),
+            "storyboard.schema.json missing blendMode '{slug}'"
+        );
+        assert!(
+            mcp_fx_blend_enum.contains(&slug),
+            "MCP set_effects missing blend_mode '{slug}'"
+        );
+        assert!(
+            mcp_patch_blend_enum.contains(&slug),
+            "MCP patch_clip missing blend_mode '{slug}'"
+        );
+    }
+
+    for layer_def in ["shot", "overlay", "title", "titleCard", "brandFrame"] {
+        let props = schema["definitions"][layer_def]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("storyboard definition '{layer_def}' properties"));
+        assert!(
+            props.contains_key("blend_mode"),
+            "storyboard.schema.json definitions.{layer_def} missing blend_mode"
+        );
+    }
+
+    // 2. AudioEqPreset & preserve_pitch parity across project-model, storyboard.schema.json,
+    //    set_audio, set_speed, and patch_clip
+    let sb_eq_enum: Vec<&str> = schema["definitions"]["audioEqPreset"]["enum"]
+        .as_array()
+        .expect("storyboard definitions.audioEqPreset.enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let audio_tool = defs
+        .iter()
+        .find(|d| d.name == "set_audio")
+        .expect("set_audio MCP tool");
+    let audio_props = audio_tool.input_schema["properties"]
+        .as_object()
+        .expect("set_audio properties");
+    assert!(
+        audio_props.contains_key("preserve_pitch"),
+        "MCP set_audio missing preserve_pitch"
+    );
+    let mcp_audio_eq_enum: Vec<&str> = audio_props["audio_enhance"]["oneOf"][0]["enum"]
+        .as_array()
+        .expect("MCP set_audio audio_enhance string preset enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mcp_audio_obj_eq_enum: Vec<&str> =
+        audio_props["audio_enhance"]["oneOf"][1]["properties"]["preset"]["enum"]
+            .as_array()
+            .expect("MCP set_audio audio_enhance object preset enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+
+    let speed_tool = defs
+        .iter()
+        .find(|d| d.name == "set_speed")
+        .expect("set_speed MCP tool");
+    assert!(
+        speed_tool.input_schema["properties"]
+            .as_object()
+            .expect("set_speed properties")
+            .contains_key("preserve_pitch"),
+        "MCP set_speed missing preserve_pitch"
+    );
+
+    let patch_props = patch_tool.input_schema["properties"]
+        .as_object()
+        .expect("patch_clip properties");
+    assert!(
+        patch_props.contains_key("preserve_pitch"),
+        "MCP patch_clip missing preserve_pitch"
+    );
+    let mcp_patch_eq_enum: Vec<&str> = patch_props["audio_enhance"]["oneOf"][0]["enum"]
+        .as_array()
+        .expect("MCP patch_clip audio_enhance string preset enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    assert_eq!(sb_eq_enum.len(), AudioEqPreset::ALL.len());
+    assert_eq!(mcp_audio_eq_enum.len(), AudioEqPreset::ALL.len());
+    assert_eq!(mcp_audio_obj_eq_enum.len(), AudioEqPreset::ALL.len());
+    assert_eq!(mcp_patch_eq_enum.len(), AudioEqPreset::ALL.len());
+
+    for &preset in &AudioEqPreset::ALL {
+        let slug = preset.as_str();
+        let serde_name = serde_json::to_value(preset)
+            .expect("serialize AudioEqPreset")
+            .as_str()
+            .expect("AudioEqPreset serde string")
+            .to_string();
+        assert_eq!(slug, serde_name);
+        assert_eq!(AudioEqPreset::from_str_loose(slug), Some(preset));
+        assert!(
+            sb_eq_enum.contains(&slug),
+            "storyboard.schema.json missing audioEqPreset '{slug}'"
+        );
+        assert!(
+            mcp_audio_eq_enum.contains(&slug),
+            "MCP set_audio missing audio_enhance preset '{slug}'"
+        );
+        assert!(
+            mcp_audio_obj_eq_enum.contains(&slug),
+            "MCP set_audio object missing audio_enhance.preset '{slug}'"
+        );
+        assert!(
+            mcp_patch_eq_enum.contains(&slug),
+            "MCP patch_clip missing audio_enhance preset '{slug}'"
+        );
+    }
+
+    for audio_def in ["shot", "bgm", "sfx", "ttsConfig", "beat"] {
+        let props = schema["definitions"][audio_def]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("storyboard definition '{audio_def}' properties"));
+        assert!(
+            props.contains_key("audio_enhance"),
+            "storyboard.schema.json definitions.{audio_def} missing audio_enhance"
+        );
+        assert!(
+            props.contains_key("preserve_pitch"),
+            "storyboard.schema.json definitions.{audio_def} missing preserve_pitch"
+        );
+    }
+    let vo_obj_props = schema["definitions"]["beat"]["properties"]["voiceover"]["oneOf"][1]
+        ["properties"]
+        .as_object()
+        .expect("beat.voiceover object properties");
+    assert!(vo_obj_props.contains_key("audio_enhance"));
+    assert!(vo_obj_props.contains_key("preserve_pitch"));
+}
+
+#[test]
+fn storyboard_and_patch_clip_apply_blend_mode_audio_enhance_and_preserve_pitch() {
+    let dir = std::env::temp_dir().join(format!(
+        "colliecut_parity_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Generate a 1.5s 48kHz stereo WAV for BGM testing
+    let bgm_path = dir.join("bgm.wav");
+    let pcm = vec![0.05_f32; 48_000 * 2 * 2];
+    speech_engine::write_canonical_wav_48k_stereo(&bgm_path, &pcm).unwrap();
+
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#223344"/></svg>"##;
+
+    let sb_json = json!({
+        "name": "Parity Test",
+        "aspect": "16:9",
+        "fps": 30,
+        "normalize_lufs": null,
+        "bgm": {
+            "path": "bgm.wav",
+            "audio_enhance": "background_music",
+            "preserve_pitch": false
+        },
+        "title_cards": [
+            {
+                "start": 0.0,
+                "end": 1.5,
+                "text": "Blend Title",
+                "blend_mode": "add"
+            }
+        ],
+        "beats": [
+            {
+                "duration": 2.0,
+                "overlays": [
+                    {
+                        "svg": svg,
+                        "blend_mode": "multiply"
+                    }
+                ],
+                "shots": [
+                    {
+                        "svg": svg,
+                        "speed": 1.5,
+                        "blend_mode": "screen",
+                        "preserve_pitch": false,
+                        "audio_enhance": "clear_voice"
+                    },
+                    {
+                        "svg": svg,
+                        "audio_enhance": {
+                            "highpass_hz": 95.0,
+                            "noise_gate_db": -38.0,
+                            "low_db": 2.0,
+                            "mid_db": 1.5,
+                            "high_db": -1.0
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+
+    let spec: StoryboardSpec = serde_json::from_value(sb_json).expect("deserialize StoryboardSpec");
+    let mut project = Project::default();
+    let report = compile_storyboard_into_project(&mut project, &spec, Some(&dir), Some(&dir))
+        .expect("compile storyboard");
+
+    let shot1_id = project_model::ClipId::from(report.beats[0].shot_clip_ids[0].as_str());
+    let shot2_id = project_model::ClipId::from(report.beats[0].shot_clip_ids[1].as_str());
+
+    let shot1 = project.clip(&shot1_id).expect("shot 1");
+    assert_eq!(
+        shot1.effects.expect("shot 1 effects").blend_mode,
+        BlendMode::Screen
+    );
+    assert!(!shot1.preserve_pitch, "shot 1 preserve_pitch=false");
+    assert_eq!(shot1.audio_enhance, AudioEqPreset::ClearVoice.to_enhance());
+
+    let shot2 = project.clip(&shot2_id).expect("shot 2");
+    assert!(shot2.preserve_pitch, "shot 2 preserve_pitch defaults true");
+    assert_eq!(
+        shot2.audio_enhance,
+        AudioEnhance {
+            highpass_hz: 95.0,
+            noise_gate_db: -38.0,
+            low_db: 2.0,
+            mid_db: 1.5,
+            high_db: -1.0,
+        }
+    );
+
+    let overlay = project
+        .clips
+        .iter()
+        .find(|c| c.effects.is_some_and(|e| e.blend_mode == BlendMode::Multiply))
+        .expect("overlay clip with Multiply blend mode");
+    assert_eq!(overlay.effects.unwrap().blend_mode, BlendMode::Multiply);
+
+    let title_card = project
+        .clips
+        .iter()
+        .find(|c| c.kind == project_model::ClipKind::Text && c.text.text == "Blend Title")
+        .expect("title card clip");
+    assert_eq!(
+        title_card.effects.expect("title card effects").blend_mode,
+        BlendMode::Add
+    );
+
+    let bgm_clip = project
+        .clips
+        .iter()
+        .find(|c| c.kind == project_model::ClipKind::Audio)
+        .expect("BGM audio clip");
+    assert_eq!(
+        bgm_clip.audio_enhance,
+        AudioEqPreset::BackgroundMusic.to_enhance()
+    );
+    assert!(!bgm_clip.preserve_pitch, "BGM preserve_pitch=false");
+
+    // Invalid blend_mode in storyboard must fail cleanly (no silent fallback)
+    let bad_blend_sb: StoryboardSpec = serde_json::from_value(json!({
+        "normalize_lufs": null,
+        "beats": [{
+            "duration": 1.0,
+            "shots": [{ "svg": svg, "blend_mode": "hard_light_typo" }]
+        }]
+    }))
+    .unwrap();
+    let mut bad_proj = Project::default();
+    assert!(
+        compile_storyboard_into_project(&mut bad_proj, &bad_blend_sb, Some(&dir), Some(&dir))
+            .is_err(),
+        "unknown storyboard blend_mode must error"
+    );
+
+    // Invalid audio_enhance preset in storyboard must fail cleanly
+    let bad_ae_sb: StoryboardSpec = serde_json::from_value(json!({
+        "normalize_lufs": null,
+        "beats": [{
+            "duration": 1.0,
+            "shots": [{ "svg": svg, "audio_enhance": "nonexistent_preset" }]
+        }]
+    }))
+    .unwrap();
+    assert!(
+        compile_storyboard_into_project(&mut bad_proj, &bad_ae_sb, Some(&dir), Some(&dir)).is_err(),
+        "unknown storyboard audio_enhance preset must error"
+    );
+
+    // Surgical patch_clip + inspect_project_at
+    let patch: ClipPatchSpec = serde_json::from_value(json!({
+        "clip_id": shot2_id.as_str(),
+        "blend_mode": "multiply",
+        "preserve_pitch": false,
+        "audio_enhance": "warm_podcast"
+    }))
+    .expect("deserialize ClipPatchSpec");
+    let res = apply_clip_patch(&mut project, &patch).expect("apply_clip_patch");
+    assert!(res.updated_fields.contains(&"blend_mode".to_string()));
+    assert!(res.updated_fields.contains(&"preserve_pitch".to_string()));
+    assert!(res.updated_fields.contains(&"audio_enhance".to_string()));
+
+    let patched = project.clip(&shot2_id).unwrap();
+    assert_eq!(patched.effects.unwrap().blend_mode, BlendMode::Multiply);
+    assert!(!patched.preserve_pitch);
+    assert_eq!(patched.audio_enhance, AudioEqPreset::WarmPodcast.to_enhance());
+
+    // Patch custom clamping + enabled: false reset
+    let clamp_patch: ClipPatchSpec = serde_json::from_value(json!({
+        "clip_id": shot2_id.as_str(),
+        "audio_enhance": { "highpass_hz": 900.0, "low_db": 40.0 }
+    }))
+    .unwrap();
+    apply_clip_patch(&mut project, &clamp_patch).unwrap();
+    let clamped = project.clip(&shot2_id).unwrap().audio_enhance;
+    assert_eq!(clamped.highpass_hz, 400.0);
+    assert_eq!(clamped.low_db, 12.0);
+    // Unspecified fields preserved from WarmPodcast
+    assert_eq!(clamped.noise_gate_db, -45.0);
+
+    let disable_patch: ClipPatchSpec = serde_json::from_value(json!({
+        "clip_id": shot2_id.as_str(),
+        "audio_enhance": { "enabled": false }
+    }))
+    .unwrap();
+    apply_clip_patch(&mut project, &disable_patch).unwrap();
+    assert!(project.clip(&shot2_id).unwrap().audio_enhance.is_identity());
+
+    // Invalid patch values must error
+    let bad_patch: ClipPatchSpec = serde_json::from_value(json!({
+        "clip_id": shot2_id.as_str(),
+        "blend_mode": "not_a_mode"
+    }))
+    .unwrap();
+    assert!(apply_clip_patch(&mut project, &bad_patch).is_err());
+
+    // inspect_project_at returns blend_mode, preserve_pitch, audio_enhance
+    let inspected = inspect_project_at(&project, 0.2);
+    let clips = inspected["clips"].as_array().expect("inspected clips");
+    let inspected_shot1 = clips
+        .iter()
+        .find(|c| c["clip_id"].as_str() == Some(shot1_id.as_str()))
+        .expect("shot1 in inspect_project_at");
+    assert_eq!(inspected_shot1["effects"]["blend_mode"].as_str(), Some("screen"));
+    assert_eq!(inspected_shot1["preserve_pitch"].as_bool(), Some(false));
+    assert_eq!(
+        inspected_shot1["audio_enhance"]["highpass_hz"].as_f64(),
+        Some(85.0)
+    );
+
+    // MCP tools: set_effects, set_audio, set_speed, get_project
+    let host = SharedProjectHost::in_memory(project).expect("in-memory host");
+
+    let fx_res = execute_tool(
+        &host,
+        None,
+        "set_effects",
+        &json!({ "clip_id": shot1_id.as_str(), "blend_mode": "add" }),
+    );
+    assert!(!fx_res.is_error, "set_effects blend_mode failed: {:?}", fx_res);
+
+    let bad_fx = execute_tool(
+        &host,
+        None,
+        "set_effects",
+        &json!({ "clip_id": shot1_id.as_str(), "blend_mode": "invalid" }),
+    );
+    assert!(bad_fx.is_error, "set_effects must reject unknown blend_mode");
+
+    let audio_res = execute_tool(
+        &host,
+        None,
+        "set_audio",
+        &json!({
+            "clip_id": shot2_id.as_str(),
+            "audio_enhance": { "preset": "clear_voice", "low_db": 1.0 },
+            "preserve_pitch": true
+        }),
+    );
+    assert!(!audio_res.is_error, "set_audio failed: {:?}", audio_res);
+
+    let bad_audio = execute_tool(
+        &host,
+        None,
+        "set_audio",
+        &json!({
+            "clip_id": shot2_id.as_str(),
+            "audio_enhance": "bogus_preset"
+        }),
+    );
+    assert!(bad_audio.is_error, "set_audio must reject unknown audio_enhance preset");
+
+    let speed_res = execute_tool(
+        &host,
+        None,
+        "set_speed",
+        &json!({
+            "clip_id": shot2_id.as_str(),
+            "speed": 1.25,
+            "preserve_pitch": false
+        }),
+    );
+    assert!(!speed_res.is_error, "set_speed failed: {:?}", speed_res);
+
+    let proj_res = execute_tool(&host, None, "get_project", &json!({}));
+    assert!(!proj_res.is_error);
+    let proj_text = match &proj_res.content[0] {
+        mcp_server::tools::ToolContent::Text(s) => s,
+        _ => panic!("expected text"),
+    };
+    let proj_val: Value = serde_json::from_str(proj_text).unwrap();
+    let clips_arr = proj_val["clips"].as_array().unwrap();
+    let s1 = clips_arr
+        .iter()
+        .find(|c| c["clip_id"].as_str() == Some(shot1_id.as_str()))
+        .unwrap();
+    assert_eq!(s1["effects"]["blend_mode"].as_str(), Some("add"));
+    let s2 = clips_arr
+        .iter()
+        .find(|c| c["clip_id"].as_str() == Some(shot2_id.as_str()))
+        .unwrap();
+    assert_eq!(s2["preserve_pitch"].as_bool(), Some(false));
+    assert_eq!(s2["audio_enhance"]["highpass_hz"].as_f64(), Some(85.0));
+    assert_eq!(s2["audio_enhance"]["low_db"].as_f64(), Some(1.0));
+
+    // Verify eq_preset alias + enabled:false reset via MCP set_audio
+    let alias_res = execute_tool(
+        &host,
+        None,
+        "set_audio",
+        &json!({
+            "clip_id": shot2_id.as_str(),
+            "audio_enhance": { "eq_preset": "warm_podcast" }
+        }),
+    );
+    assert!(!alias_res.is_error, "eq_preset alias failed: {:?}", alias_res);
+    assert_eq!(
+        host.project_snapshot().clip(&shot2_id).unwrap().audio_enhance,
+        AudioEqPreset::WarmPodcast.to_enhance()
+    );
+
+    let reset_ae_res = execute_tool(
+        &host,
+        None,
+        "set_audio",
+        &json!({
+            "clip_id": shot2_id.as_str(),
+            "audio_enhance": { "enabled": false }
+        }),
+    );
+    assert!(!reset_ae_res.is_error);
+    assert!(
+        host.project_snapshot()
+            .clip(&shot2_id)
+            .unwrap()
+            .audio_enhance
+            .is_identity()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

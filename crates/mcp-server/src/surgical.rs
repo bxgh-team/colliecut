@@ -12,9 +12,9 @@ use media_engine::svg_templates::materialize_template_svg;
 use project_model::keyframes::{ClipKeyframes, EasingKind};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AssetId, ClipId, ClipKind, DelogoMode, DelogoRegion, FitMode, MediaAsset, MediaKind, Project,
-    TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove, active_caption_at,
-    join_spoken_tokens,
+    AssetId, AudioEnhance, AudioEqPreset, BlendMode, ClipId, ClipKind, DelogoMode, DelogoRegion,
+    FitMode, MediaAsset, MediaKind, Project, TrackKind, Transition, TransitionKind, ZoomMode,
+    ZoomMove, active_caption_at, join_spoken_tokens,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -79,6 +79,14 @@ pub fn track_label_for_id(project: &Project, track_id: &project_model::TrackId) 
         .find(|(_, t)| t.id == *track_id)
     {
         return Some((format!("V{}", idx + 1), t.muted, t.hidden));
+    }
+    if let Some((idx, t)) = project
+        .text_tracks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.id == *track_id)
+    {
+        return Some((format!("T{}", idx + 1), t.muted, t.hidden));
     }
     if let Some((idx, t)) = project
         .audio_tracks
@@ -169,7 +177,9 @@ pub fn inspect_project_at(project: &Project, time_s: f64) -> Value {
             "source_start_s": us_to_s(clip.source_start_us),
             "source_time_s": us_to_s(src_time_us),
             "speed": clip.speed,
+            "preserve_pitch": clip.preserve_pitch,
             "gain_db": clip.gain_db,
+            "audio_enhance": clip.audio_enhance,
             "captioned": clip.captioned,
             "transform": {
                 "scale": tr.scale,
@@ -179,6 +189,7 @@ pub fn inspect_project_at(project: &Project, time_s: f64) -> Value {
             },
             "effects": {
                 "fit_mode": fx.fit_mode.as_str(),
+                "blend_mode": fx.blend_mode.as_str(),
                 "blur_radius": fx.blur_radius,
                 "corner_radius": fx.corner_radius,
                 "vignette": fx.vignette,
@@ -208,6 +219,105 @@ pub fn inspect_project_at(project: &Project, time_s: f64) -> Value {
         "active_caption": active_caption,
         "clips": clips_json,
     })
+}
+
+/// Declarative Voice Cleanup & 3-band EQ specification shared by Storyboard, Surgical Patch,
+/// and MCP tools. Accepts either a preset string (`"off"`, `"clear_voice"`, `"warm_podcast"`,
+/// `"background_music"`) or a structured object `{ enabled?, preset?, highpass_hz?, noise_gate_db?,
+/// low_db?, mid_db?, high_db? }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AudioEnhanceSpec {
+    Preset(String),
+    Custom {
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default, alias = "eq_preset")]
+        preset: Option<String>,
+        #[serde(default)]
+        highpass_hz: Option<f32>,
+        #[serde(default)]
+        noise_gate_db: Option<f32>,
+        #[serde(default)]
+        low_db: Option<f32>,
+        #[serde(default)]
+        mid_db: Option<f32>,
+        #[serde(default)]
+        high_db: Option<f32>,
+    },
+}
+
+impl AudioEnhanceSpec {
+    /// Resolves this spec against `base` (either `AudioEnhance::default()` for new clips or the
+    /// clip's existing `AudioEnhance` for surgical patches), validating preset names and clamping
+    /// numeric DSP parameters to safe model bounds.
+    pub fn resolve(&self, base: AudioEnhance) -> Result<AudioEnhance, String> {
+        match self {
+            Self::Preset(raw) => {
+                let preset = AudioEqPreset::from_str_loose(raw).ok_or_else(|| {
+                    format!(
+                        "unknown audio_enhance preset '{raw}' (use off, clear_voice, warm_podcast, or background_music)"
+                    )
+                })?;
+                Ok(preset.to_enhance().sanitized())
+            }
+            Self::Custom {
+                enabled,
+                preset,
+                highpass_hz,
+                noise_gate_db,
+                low_db,
+                mid_db,
+                high_db,
+            } => {
+                if *enabled == Some(false) {
+                    return Ok(AudioEnhance::default());
+                }
+                let mut out = if let Some(p) = preset {
+                    AudioEqPreset::from_str_loose(p)
+                        .ok_or_else(|| {
+                            format!(
+                                "unknown audio_enhance preset '{p}' (use off, clear_voice, warm_podcast, or background_music)"
+                            )
+                        })?
+                        .to_enhance()
+                } else {
+                    base
+                };
+                if let Some(v) = highpass_hz {
+                    if !v.is_finite() {
+                        return Err("audio_enhance.highpass_hz must be finite".to_string());
+                    }
+                    out.highpass_hz = *v;
+                }
+                if let Some(v) = noise_gate_db {
+                    if !v.is_finite() {
+                        return Err("audio_enhance.noise_gate_db must be finite".to_string());
+                    }
+                    out.noise_gate_db = *v;
+                }
+                if let Some(v) = low_db {
+                    if !v.is_finite() {
+                        return Err("audio_enhance.low_db must be finite".to_string());
+                    }
+                    out.low_db = *v;
+                }
+                if let Some(v) = mid_db {
+                    if !v.is_finite() {
+                        return Err("audio_enhance.mid_db must be finite".to_string());
+                    }
+                    out.mid_db = *v;
+                }
+                if let Some(v) = high_db {
+                    if !v.is_finite() {
+                        return Err("audio_enhance.high_db must be finite".to_string());
+                    }
+                    out.high_db = *v;
+                }
+                Ok(out.sanitized())
+            }
+        }
+    }
 }
 
 /// Optional Delogo box inside a [`ClipPatchSpec`].
@@ -249,6 +359,9 @@ pub struct ClipPatchSpec {
     /// `"fit"`, `"fill"`, or `"contain_blurred_bg"`.
     #[serde(default)]
     pub fit_mode: Option<String>,
+    /// `"normal"`, `"multiply"`, `"screen"`, or `"add"`.
+    #[serde(default)]
+    pub blend_mode: Option<String>,
     #[serde(default)]
     pub blur_radius: Option<f32>,
     #[serde(default)]
@@ -282,7 +395,11 @@ pub struct ClipPatchSpec {
     #[serde(default)]
     pub speed: Option<f32>,
     #[serde(default)]
+    pub preserve_pitch: Option<bool>,
+    #[serde(default)]
     pub gain_db: Option<f32>,
+    #[serde(default)]
+    pub audio_enhance: Option<AudioEnhanceSpec>,
     #[serde(default)]
     pub fade_in_s: Option<f64>,
     #[serde(default)]
@@ -539,7 +656,7 @@ pub fn apply_clip_patch_with_context(
     }
     let mut updated = Vec::new();
 
-    let (track_id, start_us, end_us) = {
+    let (track_id, start_us, end_us, mirror_audio) = {
         let clip = project
             .clip_mut(&cid)
             .ok_or_else(|| format!("clip '{}' disappeared", cid.as_str()))?;
@@ -560,9 +677,20 @@ pub fn apply_clip_patch_with_context(
             clip.speed = f64::from(sp).clamp(0.1, 8.0);
             updated.push("speed".to_string());
         }
+        if let Some(pp) = patch.preserve_pitch {
+            clip.preserve_pitch = pp;
+            updated.push("preserve_pitch".to_string());
+        }
         if let Some(g) = patch.gain_db {
             clip.gain_db = g.clamp(-60.0, 12.0);
             updated.push("gain_db".to_string());
+        }
+        let mut resolved_audio_enhance = None;
+        if let Some(ref ae_spec) = patch.audio_enhance {
+            let resolved = ae_spec.resolve(clip.audio_enhance)?;
+            clip.audio_enhance = resolved;
+            resolved_audio_enhance = Some(resolved);
+            updated.push("audio_enhance".to_string());
         }
         if let Some(fi) = patch.fade_in_s {
             clip.fade_in_us = s_to_us(fi);
@@ -635,6 +763,7 @@ pub fn apply_clip_patch_with_context(
         }
 
         if patch.fit_mode.is_some()
+            || patch.blend_mode.is_some()
             || patch.blur_radius.is_some()
             || patch.corner_radius.is_some()
             || patch.vignette.is_some()
@@ -657,6 +786,15 @@ pub fn apply_clip_patch_with_context(
                 })?;
                 fx.fit_mode = parsed;
                 updated.push("fit_mode".to_string());
+            }
+            if let Some(ref bm) = patch.blend_mode {
+                let parsed = BlendMode::from_str_loose(bm).ok_or_else(|| {
+                    format!(
+                        "unknown blend_mode '{bm}' (use normal, multiply, screen, or add)"
+                    )
+                })?;
+                fx.blend_mode = parsed;
+                updated.push("blend_mode".to_string());
             }
             if let Some(br) = patch.blur_radius {
                 fx.blur_radius = br.clamp(0.0, 1.0);
@@ -756,8 +894,38 @@ pub fn apply_clip_patch_with_context(
             updated.push("transition_in".to_string());
         }
 
-        (clip.track_id.clone(), clip.start_us, clip.end_us())
+        let mirror = (clip.kind == ClipKind::Video)
+            .then(|| clip.link_id.clone())
+            .flatten()
+            .map(|link| (link, patch.preserve_pitch, resolved_audio_enhance));
+        (clip.track_id.clone(), clip.start_us, clip.end_us(), mirror)
     };
+
+    if let Some((link, mirror_pp, mirror_ae)) = mirror_audio
+        && (mirror_pp.is_some() || mirror_ae.is_some())
+    {
+        let linked_audio_ids: Vec<ClipId> = project
+            .clips
+            .iter()
+            .filter(|c| {
+                c.id != cid
+                    && c.kind == ClipKind::Audio
+                    && c.link_id.as_ref() == Some(&link)
+                    && !project.is_track_locked(&c.track_id)
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        for aid in linked_audio_ids {
+            if let Some(ac) = project.clip_mut(&aid) {
+                if let Some(pp) = mirror_pp {
+                    ac.preserve_pitch = pp;
+                }
+                if let Some(ae) = mirror_ae {
+                    ac.audio_enhance = ae;
+                }
+            }
+        }
+    }
 
     if has_template_patch {
         let existing_asset_parent = project

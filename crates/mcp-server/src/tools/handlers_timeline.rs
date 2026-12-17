@@ -601,6 +601,8 @@ pub(super) fn tool_set_speed(
     draft_token: Option<&str>,
     args: &Value,
 ) -> Result<ToolResult, McpToolError> {
+    let preserve_pitch = opt_bool(args, "preserve_pitch")?;
+
     // Support multi-clip group segment speed scaling via `clip_ids` + `group_factor` (or `speed`).
     if let Some(arr) = args.get("clip_ids").and_then(Value::as_array)
         && !arr.is_empty()
@@ -614,7 +616,7 @@ pub(super) fn tool_set_speed(
         let group_factor = opt_f64(args, "group_factor")?;
         let abs_speed = opt_f64(args, "speed")?;
         let out = mutate_active(host, draft_token, "Set group speed", |project, _| {
-            let changed = if let Some(factor) = group_factor {
+            let mut changed = if let Some(factor) = group_factor {
                 if factor <= 0.0 {
                     return Err(McpToolError::InvalidArg {
                         name: "group_factor",
@@ -630,14 +632,28 @@ pub(super) fn tool_set_speed(
                     });
                 }
                 project.set_clips_speed(&ids, spd)
+            } else if preserve_pitch.is_some() {
+                false
             } else {
                 return Err(McpToolError::MissingArg("speed or group_factor"));
             };
+            if let Some(pp) = preserve_pitch {
+                let linked = project.linked_clip_ids(&ids);
+                for cid in &linked {
+                    if let Some(c) = project.clip_mut(cid)
+                        && c.preserve_pitch != pp
+                    {
+                        c.preserve_pitch = pp;
+                        changed = true;
+                    }
+                }
+            }
             Ok((
                 changed,
                 json!({
                     "clip_count": ids.len(),
                     "changed": changed,
+                    "preserve_pitch": preserve_pitch,
                 }),
             ))
         })?;
@@ -645,8 +661,13 @@ pub(super) fn tool_set_speed(
     }
 
     let clip_id = ClipId::from_string(req_str(args, "clip_id")?);
-    let speed = req_f64(args, "speed")?;
-    if speed <= 0.0 {
+    let speed = opt_f64(args, "speed")?;
+    if speed.is_none() && preserve_pitch.is_none() {
+        return Err(McpToolError::MissingArg("speed"));
+    }
+    if let Some(sp) = speed
+        && sp <= 0.0
+    {
         return Err(McpToolError::InvalidArg {
             name: "speed",
             message: "speed must be positive".to_string(),
@@ -669,7 +690,21 @@ pub(super) fn tool_set_speed(
             )));
         }
         let linked = project.linked_clip_ids(&HashSet::from([clip_id.clone()]));
-        let changed = project.set_clips_speed(&linked, speed);
+        let mut changed = if let Some(sp) = speed {
+            project.set_clips_speed(&linked, sp)
+        } else {
+            false
+        };
+        if let Some(pp) = preserve_pitch {
+            for cid in &linked {
+                if let Some(c) = project.clip_mut(cid)
+                    && c.preserve_pitch != pp
+                {
+                    c.preserve_pitch = pp;
+                    changed = true;
+                }
+            }
+        }
         let updated = project
             .clip(&clip_id)
             .ok_or_else(|| McpToolError::ClipNotFound(clip_id.to_string()))?;
@@ -678,6 +713,7 @@ pub(super) fn tool_set_speed(
             json!({
                 "clip_id": updated.id.as_str(),
                 "speed": updated.clamped_speed(),
+                "preserve_pitch": updated.preserve_pitch,
                 "start": us_to_secs(updated.start_us),
                 "end": us_to_secs(updated.end_us()),
                 "duration": us_to_secs(updated.duration_us),
@@ -1093,20 +1129,42 @@ pub(super) fn tool_set_audio(
     let fade_out_us = opt_f64(args, "fade_out")?
         .map(|s| non_neg_secs_to_us("fade_out", s))
         .transpose()?;
+    let preserve_pitch = opt_bool(args, "preserve_pitch")?;
+    let audio_enhance_spec: Option<AudioEnhanceSpec> = match args.get("audio_enhance") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+            McpToolError::InvalidArg {
+                name: "audio_enhance",
+                message: format!(
+                    "invalid audio_enhance (expected preset string or object): {e}"
+                ),
+            }
+        })?),
+    };
 
-    if gain_db.is_none() && fade_in_us.is_none() && fade_out_us.is_none() {
+    if gain_db.is_none()
+        && fade_in_us.is_none()
+        && fade_out_us.is_none()
+        && preserve_pitch.is_none()
+        && audio_enhance_spec.is_none()
+    {
         return Err(McpToolError::InvalidArg {
             name: "gain_db",
-            message: "provide at least one of gain_db, fade_in, or fade_out".to_string(),
+            message: "provide at least one of gain_db, fade_in, fade_out, audio_enhance, or preserve_pitch".to_string(),
         });
     }
 
     let out = mutate_active(host, draft_token, "Set audio", |project, _| {
-        let (track_id, link_id, kind) = {
+        let (track_id, link_id, kind, existing_enhance) = {
             let clip = project
                 .clip(&clip_id)
                 .ok_or_else(|| McpToolError::ClipNotFound(clip_id.to_string()))?;
-            (clip.track_id.clone(), clip.link_id.clone(), clip.kind)
+            (
+                clip.track_id.clone(),
+                clip.link_id.clone(),
+                clip.kind,
+                clip.audio_enhance,
+            )
         };
         if project.is_track_locked(&track_id) {
             return Err(McpToolError::OperationFailed(format!(
@@ -1114,6 +1172,16 @@ pub(super) fn tool_set_audio(
                 track_label(project, &track_id)
             )));
         }
+
+        let resolved_enhance = match audio_enhance_spec {
+            Some(ref spec) => Some(spec.resolve(existing_enhance).map_err(|msg| {
+                McpToolError::InvalidArg {
+                    name: "audio_enhance",
+                    message: msg,
+                }
+            })?),
+            None => None,
+        };
 
         if let Some(clip) = project.clip_mut(&clip_id) {
             if let Some(db) = gain_db {
@@ -1125,26 +1193,40 @@ pub(super) fn tool_set_audio(
             if let Some(fo) = fade_out_us {
                 clip.fade_out_us = fo;
             }
+            if let Some(pp) = preserve_pitch {
+                clip.preserve_pitch = pp;
+            }
+            if let Some(ae) = resolved_enhance {
+                clip.audio_enhance = ae;
+            }
             clip.clamp_fades();
         }
 
-        // If adjusting gain on a linked video clip, mirror gain onto its unlocked linked audio clip.
-        if kind == ClipKind::Video
-            && let (Some(db), Some(link)) = (gain_db, link_id)
-        {
-            let linked_audio_ids: Vec<ClipId> = project
+        // Mirror audio settings onto unlocked linked partner(s) so A/V pairs stay in sync.
+        if let Some(link) = link_id {
+            let linked_partner_ids: Vec<(ClipId, ClipKind)> = project
                 .clips
                 .iter()
                 .filter(|c| {
-                    c.kind == ClipKind::Audio
+                    c.id != clip_id
                         && c.link_id.as_ref() == Some(&link)
                         && !project.is_track_locked(&c.track_id)
                 })
-                .map(|c| c.id.clone())
+                .map(|c| (c.id.clone(), c.kind))
                 .collect();
-            for aid in linked_audio_ids {
-                if let Some(ac) = project.clip_mut(&aid) {
-                    ac.gain_db = db;
+            for (pid, pkind) in linked_partner_ids {
+                if let Some(pc) = project.clip_mut(&pid) {
+                    if kind == ClipKind::Video && pkind == ClipKind::Audio {
+                        if let Some(db) = gain_db {
+                            pc.gain_db = db;
+                        }
+                        if let Some(ae) = resolved_enhance {
+                            pc.audio_enhance = ae;
+                        }
+                    }
+                    if let Some(pp) = preserve_pitch {
+                        pc.preserve_pitch = pp;
+                    }
                 }
             }
         }
@@ -1157,6 +1239,8 @@ pub(super) fn tool_set_audio(
                 "gain_db": updated.gain_db,
                 "fade_in": us_to_secs(updated.fade_in_us),
                 "fade_out": us_to_secs(updated.fade_out_us),
+                "preserve_pitch": updated.preserve_pitch,
+                "audio_enhance": updated.audio_enhance,
             }),
         ))
     })?;

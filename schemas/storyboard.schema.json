@@ -147,6 +147,64 @@
     }
   },
   "definitions": {
+    "blendMode": {
+      "type": "string",
+      "enum": ["normal", "multiply", "screen", "add"],
+      "default": "normal",
+      "description": "Hardware GPU compositing blend mode for visual layers."
+    },
+    "audioEqPreset": {
+      "type": "string",
+      "enum": ["off", "clear_voice", "warm_podcast", "background_music"],
+      "description": "Built-in pure-Rust Voice Cleanup & 3-band EQ preset."
+    },
+    "audioEnhance": {
+      "description": "Non-destructive pure-Rust per-clip Voice Cleanup (high-pass rumble filter + smooth RMS noise gate) and 3-band EQ. Accepts either a preset name string or a structured parameter object.",
+      "oneOf": [
+        { "$ref": "#/definitions/audioEqPreset" },
+        {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": true,
+              "description": "Set false to disable/reset all audio cleanup and EQ stages."
+            },
+            "preset": { "$ref": "#/definitions/audioEqPreset" },
+            "highpass_hz": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 400.0,
+              "description": "2nd-order Butterworth high-pass rumble filter cutoff in Hz (0 = off; active [20..400])."
+            },
+            "noise_gate_db": {
+              "type": "number",
+              "minimum": -80.0,
+              "maximum": -20.0,
+              "description": "Smooth RMS noise gate threshold in dBFS (-80 = off; active [-60..-20])."
+            },
+            "low_db": {
+              "type": "number",
+              "minimum": -12.0,
+              "maximum": 12.0,
+              "description": "Low-shelf (120 Hz) EQ gain in dB."
+            },
+            "mid_db": {
+              "type": "number",
+              "minimum": -12.0,
+              "maximum": 12.0,
+              "description": "Mid peaking (2500 Hz) EQ gain in dB."
+            },
+            "high_db": {
+              "type": "number",
+              "minimum": -12.0,
+              "maximum": 12.0,
+              "description": "High-shelf (8000 Hz) EQ gain in dB."
+            }
+          }
+        }
+      ]
+    },
     "ttsConfig": {
       "type": "object",
       "description": "Shared TTS engine defaults across beats.",
@@ -175,7 +233,13 @@
         "reference_audio": { "type": "string" },
         "base_url": { "type": "string" },
         "api_key": { "type": "string" },
-        "model": { "type": "string" }
+        "model": { "type": "string" },
+        "audio_enhance": { "$ref": "#/definitions/audioEnhance" },
+        "preserve_pitch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Preserve original voiceover pitch via pure-Rust WSOLA when speed != 1.0 (default true)."
+        }
       }
     },
     "bgm": {
@@ -190,7 +254,13 @@
         "gain_db": { "type": "number", "minimum": -48.0, "maximum": 12.0, "default": -11.0 },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.35 },
         "fade_out": { "type": "number", "minimum": 0.0, "default": 1.2 },
-        "tail_pad": { "type": "number", "minimum": 0.0, "default": 0.0 }
+        "tail_pad": { "type": "number", "minimum": 0.0, "default": 0.0 },
+        "audio_enhance": { "$ref": "#/definitions/audioEnhance" },
+        "preserve_pitch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Preserve original audio pitch via pure-Rust WSOLA when speed != 1.0 (default true)."
+        }
       }
     },
     "captions": {
@@ -269,7 +339,8 @@
         "y": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
         "bold": { "type": "boolean" },
         "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
-        "animation": { "$ref": "#/definitions/textAnimation" }
+        "animation": { "$ref": "#/definitions/textAnimation" },
+        "blend_mode": { "$ref": "#/definitions/blendMode" }
       }
     },
     "subtitles": {
@@ -284,6 +355,7 @@
         "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
         "bold": { "type": "boolean" },
         "animation": { "$ref": "#/definitions/textAnimation" },
+        "blend_mode": { "$ref": "#/definitions/blendMode" },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.18 },
         "fade_out": { "type": "number", "minimum": 0.0, "default": 0.18 }
       }
@@ -318,7 +390,8 @@
           "type": "boolean",
           "default": false,
           "description": "When true, --critique-fix preserves explicit font size and placement (ideal for oversized hero titles)."
-        }
+        },
+        "blend_mode": { "$ref": "#/definitions/blendMode" }
       }
     },
     "cover": {
@@ -395,7 +468,8 @@
           "type": "string",
           "default": "V2",
           "description": "Target video track name (default 'V2')."
-        }
+        },
+        "blend_mode": { "$ref": "#/definitions/blendMode" }
       }
     },
     "chromaKey": {
@@ -438,6 +512,7 @@
         "crop_top": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive top crop fraction in source UV space." },
         "crop_bottom": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive bottom crop fraction in source UV space." },
         "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"], "default": "fit", "description": "Canvas framing mode; use contain_blurred_bg for uncropped horizontal footage on 9:16 vertical canvases." },
+        "blend_mode": { "$ref": "#/definitions/blendMode" },
         "rotation_deg": { "type": "number" },
         "chroma_key": { "$ref": "#/definitions/chromaKey" },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.2 },
@@ -457,7 +532,13 @@
         },
         "offset": { "type": "number", "default": 0.0 },
         "gain_db": { "type": "number", "minimum": -48.0, "maximum": 12.0, "default": -6.0 },
-        "duration": { "type": "number", "minimum": 0.06, "maximum": 6.0 }
+        "duration": { "type": "number", "minimum": 0.06, "maximum": 6.0 },
+        "audio_enhance": { "$ref": "#/definitions/audioEnhance" },
+        "preserve_pitch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Preserve original audio pitch via pure-Rust WSOLA when speed != 1.0 (default true)."
+        }
       }
     },
     "shot": {
@@ -492,6 +573,12 @@
         },
         "fraction": { "type": "number", "exclusiveMinimum": 0.0 },
         "speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
+        "preserve_pitch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Preserve original audio pitch via pure-Rust WSOLA when speed != 1.0 (default true)."
+        },
+        "audio_enhance": { "$ref": "#/definitions/audioEnhance" },
         "scale": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
         "x": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
         "y": { "type": "number", "minimum": -2.0, "maximum": 2.0 },
@@ -528,6 +615,7 @@
         "crop_top": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive top crop fraction in source UV space." },
         "crop_bottom": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Non-destructive bottom crop fraction in source UV space." },
         "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"], "default": "fit", "description": "Canvas framing mode; use contain_blurred_bg for uncropped horizontal footage on 9:16 vertical canvases." },
+        "blend_mode": { "$ref": "#/definitions/blendMode" },
         "rotation_deg": { "type": "number" },
         "delogo": { "$ref": "#/definitions/delogo" },
         "delogos": {
@@ -559,7 +647,13 @@
                 "text": { "type": "string" },
                 "voice": { "type": "string" },
                 "instruct": { "type": "string" },
-                "speed": { "type": "number", "minimum": 0.5, "maximum": 2.0 }
+                "speed": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+                "audio_enhance": { "$ref": "#/definitions/audioEnhance" },
+                "preserve_pitch": {
+                  "type": "boolean",
+                  "default": true,
+                  "description": "Preserve original voiceover pitch via pure-Rust WSOLA when speed != 1.0 (default true)."
+                }
               }
             }
           ]
@@ -567,6 +661,12 @@
         "voice": { "type": "string" },
         "instruct": { "type": "string" },
         "speed": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+        "audio_enhance": { "$ref": "#/definitions/audioEnhance" },
+        "preserve_pitch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Beat-level default for voiceover pitch preservation (default true)."
+        },
         "lead_pad": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.18 },
         "tail_breath": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.35 },
         "duration": { "type": "number", "minimum": 0.25 },

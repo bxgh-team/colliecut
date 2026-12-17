@@ -1,7 +1,7 @@
-# CollieCut v2.0 Complete User Guide
+# CollieCut Complete User Guide
 
 > Minimalist, cross-platform Rust AI Video Editor (macOS / Windows / Linux) · MIT License + strict LGPL-2.1+ FFmpeg  
-> See also: [中文使用手册](USER_GUIDE.zh-CN.md) · [AI Agent Integration & 58-Tool MCP Guide](AI_AGENT_GUIDE.md) · [Film Editor Skill](../skills/colliecut-video-editor/SKILL.md)
+> See also: [中文使用手册](USER_GUIDE.zh-CN.md) · [AI Agent Integration & 74-Tool MCP Guide](AI_AGENT_GUIDE.md) · [Film Editor Skill](../skills/colliecut-video-editor/SKILL.md)
 
 ---
 
@@ -25,10 +25,14 @@
 ## 2. Workspace Overview
 
 - **Top Bar**: Project New / Open / Save, Undo / Redo, Canvas Aspect Presets (`16:9 1080p`, `16:9 4K`, `9:16 Vertical`, `1:1 Square`, `4:5 Portrait`), Language Toggle (`ZH` / `EN`), Telemetry HUD, **`Voice` (Pluggable TTS)**, **`Delogo` (One-Click GPU Watermark Removal)**, **`Plugins (N)` (Visual Plugin Center)**, `✦ Magic` Drawer, Shortcut Help (`?`), Settings (`⚙`), and `Export`.
-- **Media Bin (Left)**: `+ Import`, **`720p Proxy`** batch generator, quick-create buttons (**`Aa Text`** / **`■ Solid`** / **`♪ Voice` TTS**), full-text search (filenames + visual tags/manual notes + spoken transcripts), **`/`** paste bar for local paths or `http(s)://` URL downloads, Media Folders, and hover Source Preview.
-- **Monitor (Center)**: Real-time `wgpu` GPU preview (Metal / DirectX 12 / Vulkan), transport controls (`J/K/L`, frame step, In/Out `I/O`, Marker `M`), preview scale (`Auto` / `Half` / `Full`), live **Stereo L/R VU Meters**, and Telemetry HUD.
-- **Inspector (Right)**: Auto-opens for the selected clip — Playback (Speed, Hero Speed Ramp, Reverse, 2s Freeze Frame), Audio (`-14 LUFS` Normalize, Auto-Duck BGM), Transform (Scale, Pan, Zoom Move, **Opacity**, **6-Channel Bezier Keyframes** with easing curve selector), Color (8 built-in 3D Film LUTs, **Apple Log / S-Log3 / D-Log M IDT**, custom `.cube` 3D LUTs), Creative FX (Rotation, Vignette, Film Grain, Rounded PiP, Chroma Key), Transitions (`Dissolve`, `Whip Pan`, `Zoom Blur`), and Captions (ASR Transcribe, Import SRT, Whisper Model Download, CaptionFix Typo Editor, Export SRT / ASS).
-- **Magnetic Timeline (Bottom)**: Multi-track Video (`V1..Vn`) & Audio (`A1..An`), Select (`V`) / Blade (`B`), magnetic snapping, ripple delete, Detach Audio, Caption Track toggle, **`♪ Beat Marks`** (BPM auto-markers), Marker Editor & Clear Marks, track controls (Mute / Solo / Lock / Hide / Gain dB / Remove Empty Track), and golden **`◆`** keyframe diamonds on animated clips.
+- **Left Dock (4 Tabs)**:
+  - **Media Bin**: `+ Import`, **`720p Proxy`** batch generator, quick-create buttons (**`Aa Text`** / **`■ Solid`** / **`♪ Voice` TTS**), full-text search (filenames + visual tags/manual notes + spoken transcripts), **`/`** paste bar for local paths or `http(s)://` URL downloads, Media Folders, and hover Source Preview.
+  - **Global Asset Library**: Zero-copy cross-project mood & clip library with content-hash memory (mood tags, notes, Delogo regions, favorite subclip ranges).
+  - **Templates & FX**: Built-in parametric SVG templates (`cinema_frame`, `story_card`) and visual effect presets.
+  - **Review (`审片`)**: Dedicated **Frame-by-Frame Review Panel** with pending badge counter, `All` / `Open` / `Resolved` filters, click-to-seek, resolve toggle, and **Copy Markdown (with frame snapshots)** for instant AI Agent rework.
+- **Monitor (Center)**: Real-time `wgpu` GPU preview (Metal / DirectX 12 / Vulkan), transport controls (`J/K/L`, frame step, In/Out `I/O`, Marker `M`, **Quick Review Pin `📌` / `Shift+M`**), preview scale (`Auto` / `Half` / `Full`), live **Stereo L/R VU Meters**, and Telemetry HUD.
+- **Inspector (Right)**: Auto-opens for the selected clip — Playback (Speed, **Preserve Pitch (WSOLA)**, Hero Speed Ramp, Reverse, 2s Freeze Frame), Audio (**Voice Cleanup & 3-Band EQ** presets/sliders, `-14 LUFS` Normalize, Auto-Duck BGM), Transform (Scale, Pan, Zoom Move, Opacity, **6-Channel Bezier Keyframes**), Color (8 built-in 3D Film LUTs, **Apple Log / S-Log3 / D-Log M IDT**, custom `.cube` 3D LUTs), Creative FX (**GPU Blend Modes `Normal`/`Multiply`/`Screen`/`Add`**, Rotation, Vignette, Film Grain, Atmosphere Shaders, Rounded PiP, Chroma Key, Multi-Region Delogo), Transitions (10 GPU shaders), and Captions (ASR Transcribe, Import SRT, CaptionFix, Export SRT / ASS).
+- **Magnetic Timeline (Bottom)**: Multi-track Text (`T1..Tn`), Video (`V1..Vn`) & Audio (`A1..An`), Select (`V`) / Blade (`B`), **`Q`/`W` Ripple Trim**, **Timeline Voiceover Recording (Mic)** with BGM auto-ducking, magnetic snapping, ripple delete, Detach Audio, Caption Track toggle, **`♪ Beat Marks`**, Marker Editor & Clear Marks, track controls (Mute / Solo / Lock / Hide / Gain dB / Remove Empty Track), and golden **`◆`** keyframe diamonds.
 
 ---
 
@@ -41,53 +45,74 @@
 
 ---
 
-## 4. Plugin Center, Open-Source TTS Voiceover & 60fps GPU Delogo
+## 4. Frame-by-Frame Review Panel & Agent-Assisted Rework
 
-### 4.1 Visual Plugin Center
-- Click **`Plugins (16)`** in the Top Bar to open the **Plugin Center**, categorized into **All**, **Voice (TTS)**, and **Delogo**.
-- Each card shows live availability (**`● Ready`** / **`○ Setup`**), capability pills (`Local GPU (MLX)`, `Emotion Instruct`, `Voice Clone`, `Cloud API`), and a one-click **`Use Voice`** or **`Apply Delogo`** action.
+1. **Drop a Review Pin at Any Frame**: Press **`Shift+M`** or click the **`📌`** quick-pin button beside `M` on the Monitor transport bar. CollieCut opens the Left Dock **Review** tab and focuses the note field at the exact playhead frame.
+2. **Triage & Navigate**:
+   - Filter pins by **All**, **Open**, or **Resolved**; the tab badge shows the live count of open pins.
+   - Click any pin to jump the playhead directly to that exact frame.
+   - Toggle a pin's checkmark to mark it **Resolved** (turns its timeline marker green).
+3. **Hand Off to an AI Agent**:
+   - Click **Copy Markdown (with frame snapshots)** to copy a structured list of pins (SMPTE timecode, frame index, active clips, note, and exported snapshot paths) into any AI coding chat.
+   - Or connect an MCP Agent directly: the Agent calls **`get_review_pins(include_resolved=false, render_snapshots=true)`**, applies surgical fixes via `patch_clip`, and verifies each frame with `get_frame`.
+
+---
+
+## 5. Plugin Center, Open-Source TTS Voiceover & 60fps GPU Delogo
+
+### 5.1 Visual Plugin Center
+- Click **`Plugins`** in the Top Bar to open the **Plugin Center**, categorized by plugin type (`TTS`, `Delogo`, `Publish`, etc.).
+- Each card shows live availability (**`● Ready`** / **`○ Setup`**), capability pills (`Local GPU (MLX)`, `Emotion Instruct`, `Voice Clone`, `Cloud API`), and one-click actions.
 - Use **`+ Import Plugin (.json)`**, **`Open Folder`**, or **`Refresh`** to manage custom CLI/HTTP plugins in `~/Library/Application Support/CollieCut/plugins/` (macOS) or `%LOCALAPPDATA%\CollieCut\plugins\` (Windows).
 
-### 4.2 Pluggable Open-Source & Cloud Text-to-Speech (Voiceover / TTS)
-1. Click **`Voice`** in the Top Bar (or **`♪ Voice`** in the Media Bin) to open the **Voiceover (TTS)** modal.
-2. Choose from **6 pre-bundled open-source SOTA TTS plugins** plus built-in engines:
-   - ★ **Qwen3-TTS 1.7B CustomVoice (Apache 2.0 · Local Apple Silicon MLX)**: 9 expressive speakers (`Uncle_Fu`, `Dylan`, `Eric`, `Vivian`, `Serena`, `Ryan`, etc.) + **Style/Tone (`instruct`)** prompt with 4 one-click presets (`Commercial`, `Documentary`, `Upbeat Tech`, `Warm Story`).
-   - ★ **Kokoro-82M (Apache 2.0 · Local MLX)** & **Chatterbox Turbo (MIT · Local MLX)**.
-   - **CosyVoice 2/3**, **IndexTTS2** (Bilibili video dubbing), and **Fish Speech 1.5** local HTTP server plugins.
-   - Built-in **Edge Free Neural**, **Aliyun Bailian CosyVoice**, **OpenAI-Compatible API**, and **System Offline** voices.
-3. For voice-cloning plugins (`supports_voice_clone`), click **`Browse Audio...`** to attach a 3–10s reference voice clip.
-4. Click **`▶ Preview`** to audition, then **`Generate & Insert`** to emit canonical 48 kHz WAV + speech-aligned karaoke captions + `-9 dB` BGM ducking in 1 atomic Undo step.
+### 5.2 Pluggable Open-Source & Cloud TTS + Direct Timeline Mic Recording
+1. **TTS Modal**: Click **`Voice`** in the Top Bar (or **`♪ Voice`** in the Media Bin) to synthesize 48 kHz WAV voiceovers with **Qwen3-TTS 1.7B MLX**, **Kokoro-82M**, **Chatterbox Turbo**, **CosyVoice 2/3**, **IndexTTS2**, **Fish Speech 1.5**, **Edge Neural**, **Aliyun Bailian**, **OpenAI-Compatible API**, or offline system voices — with karaoke caption alignment and `-9 dB` BGM ducking in 1 atomic Undo step.
+2. **Direct Timeline Voiceover Recording**: Click the microphone **`Rec`** button on the timeline toolbar to record live commentary straight onto an audio track at the playhead with automatic BGM ducking during playback and clean 48 kHz WAV capture.
 
-### 4.3 60fps GPU Watermark Removal (Delogo)
-- Click **`Delogo`** in the Top Bar (or open **Inspector → Effects → Watermark Removal (Delogo)**) to erase watermarks on videos or images in real time using **`GPU Edge Inpaint`** (Coons-patch), **`GPU Soft Blur`**, or **`GPU Mosaic`**, with 4-corner presets and `X / Y / W / H / Feather` sliders.
+### 5.3 60fps GPU Watermark Removal (Delogo)
+- Click **`Delogo`** in the Top Bar (or open **Inspector → Effects → Watermark Removal (Delogo)**) to erase up to **4 simultaneous watermark regions** in real time using **`GPU Edge Inpaint`** (Coons-patch), **`GPU Soft Blur`**, or **`GPU Mosaic`**, with 4-corner presets and `X / Y / W / H / Feather` sliders.
 
 ---
 
-## 5. Speech-to-Text (ASR), CaptionFix & SRT/ASS Export
+## 6. Editing, Color, Blend Modes, Audio Cleanup & Pitch-True Speed
+
+### 6.1 Pitch-Preserving Time Stretch (Pure-Rust WSOLA) & `Q`/`W` Ripple Trim
+- **Preserve Pitch (WSOLA)**: In **Inspector → Playback / Speed**, **`Preserve Pitch`** is enabled by default so sped-up (`1.25×`–`4.0×`) or slowed-down (`0.25×`–`0.75×`) dialogue and music keep their natural pitch in both live playback and export. Uncheck it for classic varispeed pitch shift.
+- **`Q` / `W` Ripple Trim**: Position the playhead inside a clip and press **`Q`** to ripple-trim the clip start to the playhead (closing the upstream gap automatically), or **`W`** to ripple-trim the clip end to the playhead (pulling trailing clips cleanly forward).
+- **Speed Ramp, Reverse & Freeze Frame**: Apply smooth log-eased speed ramps (`hero_slowmo`, `ramp_in`), reverse playback, or 2-second freeze-frame holds.
+
+### 6.2 Pure-Rust Audio Cleanup & 3-Band EQ (`audio_enhance`)
+- In **Inspector → Audio**, apply one-click presets (**`Off`**, **`Clear Voice`**, **`Warm Podcast`**, **`Background Music`**) or fine-tune every stage non-destructively at 48 kHz:
+  - **High-Pass Rumble Filter** (`20–400 Hz`, `0` = off) to remove desk thumps and AC hum.
+  - **Smooth RMS Noise Gate** (`-60` to `-20 dBFS`, `-80` = off) to silence room hiss between spoken phrases.
+  - **3-Band EQ** (`Low` 120 Hz / `Mid` 2500 Hz / `High` 8000 Hz, `±12 dB`).
+- Pair with **`-14 LUFS` Normalize** and **Auto-Duck BGM** for broadcast-ready mixes.
+
+### 6.3 Hardware GPU Blend Modes, Color, Keyframes & Transitions
+- **GPU Blend Modes (`blend_mode`)**: In **Inspector → Effects**, choose **`Normal`**, **`Multiply`** (ideal for paper textures and ink stamps), **`Screen`** (light leaks, flares, glowing titles), or **`Add`** (additive particles and highlights) — rendered at 60fps in preview and export.
+- **6-Channel Bezier Keyframes**: Keyframe Scale, X, Y, Rotation, Opacity, and Volume dB with easing curves; golden **`◆`** diamonds render directly on clips.
+- **Color & Log IDT**: 8 built-in 3D film LUTs, Apple Log / Sony S-Log3 / DJI D-Log M conversion, and custom `.cube` 3D LUTs.
+- **10 GPU Transitions**: `Cross Dissolve`, `Whip Pan`, `Zoom Blur`, `Flash White`, `Dip to Black`, `Slide Left`, `Slide Up`, `Glitch Cut`, `Light Leak`, and `Circle Reveal`.
+
+---
+
+## 7. Speech-to-Text (ASR), CaptionFix & SRT/ASS Export
 
 Select any video or audio clip and open **Captions** in the Inspector:
-- **`Transcribe`**: Loads cached/sidecar `.srt` or runs local `whisper-cli` / macOS `whisperkit-cli` off the UI thread. Click **`Get Whisper Model`** if you need the GGML Base model downloaded.
-- **`Import SRT`**: Pick any external `.srt` file and bind it to the asset so timeline cuts automatically stay synced.
-- **`Fix Word` (`CaptionFix`)**: Pick any misheard word in the dropdown, enter the replacement (leave blank to delete), and click **`Apply`** without disturbing timing.
-- **`Export SRT` / `Export ASS`**: Export plain SubRip `.srt` or styled karaoke `.ass` preserving font size, safe zone, and highlight colors.
+- **`Transcribe`**: Loads cached/sidecar `.srt` or runs local `whisper-cli` / macOS `whisperkit-cli` off the UI thread.
+- **`Import SRT`**: Bind any external `.srt` file so timeline cuts stay synced.
+- **`Fix Word` (`CaptionFix`)**: Replace or delete misheard words without shifting timing.
+- **`Export SRT` / `Export ASS`**: Export plain SubRip `.srt` or styled karaoke `.ass`.
 
 ---
 
-## 6. Keyframes, Color, Audio & Beat Markers
-
-- **6-Channel Keyframes**: Choose an easing curve (`Linear`, `Hold`, `EaseIn`, `EaseOut`, `EaseInOut`, `Bezier`) and click **`◆ Keyframe`** at any playhead position to keyframe Scale, X, Y, Rotation, Opacity, and Volume dB. Golden **`◆`** markers appear directly on timeline clips.
-- **Pluggable TTS & 60fps GPU Watermark Removal (Delogo)**: In the **Voiceover (TTS)** modal, switch between **Edge Free Neural (recommended)**, **Aliyun Bailian CosyVoice**, **Local Open-Source Neural (Kokoro/Sherpa/Piper)**, **OpenAI-Compatible API**, **System Offline**, or click **`+ Import Plugin (.json)`** to load custom manifests. In the Inspector **Effects** section, enable **Watermark Removal (Delogo)** (`GPU Edge Inpaint`, `GPU Soft Blur`, `GPU Mosaic` with 4-corner presets and X/Y/W/H/Feather sliders) for both video and images.
-- **BPM Beat Markers**: Click **`♪ Beat Marks`** on the timeline toolbar to detect audio BPM and place Purple beat markers along the music clip. Double-click any marker flag on the ruler to rename it or change its 6-color tint; click **`Clear Marks`** to wipe all markers.
-
----
-
-## 7. Magic AI Studio, Cut Silences & Headless Batch CLI
+## 8. Magic AI Studio, Cut Silences & Headless Batch CLI
 
 Inside the **`✦ Magic`** drawer:
-- **Aspect Selector (`9:16` / `1:1` / `4:5` / `16:9`) + `Auto-Reframe`**: Smart motion/subject tracking reframe with smooth pan keyframes.
+- **Aspect Selector (`9:16` / `1:1` / `4:5` / `16:9`) + `Auto-Reframe`**: Smart subject-tracking reframe with smooth pan keyframes.
 - **`✂ Cut Silences`**: Local VAD silence & filler-word remover (`um`, `uh`, `嗯`, `呃`, etc.) with locked V/A & captions.
 - **`Visual Self-Critique`**: GPU offscreen audit + automatic repair (gaps, black frames, exposure, title overflow, caption safe zone, `-14 LUFS`).
-- **`✦ Multi-Agent Studio`**: 5 specialist roles (**Director → Colorist → Captionist → Mixer → Critic**) operating sequentially with visual scoring.
+- **`✦ Multi-Agent Studio`**: 5 specialist roles (**Director → Colorist → Captionist → Mixer → Critic**) with visual scoring.
 
 ### Headless Batch CLI
 ```bash
@@ -104,7 +129,7 @@ colliecut \
 
 ---
 
-## 8. Essential Keyboard Shortcuts
+## 9. Essential Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -113,11 +138,13 @@ colliecut \
 | `←` / `→` | Step 1 frame (`Shift` = 10 frames) |
 | `↑` / `↓` | Jump Previous / Next Edit Point |
 | `V` / `B` | Select Tool / Blade Tool |
+| `Q` / `W` | Ripple Trim Clip Start / End to Playhead |
 | `Cmd/Ctrl + K` | Split at Playhead |
 | `Delete` / `Shift + Delete` | Delete / Ripple Delete |
 | `Cmd/Ctrl + D` | Duplicate Selected |
 | `I` / `O` / `Alt + X` | Set In / Out / Clear In-Out Range |
 | `M` | Add Marker (double-click flag to rename/recolor) |
+| `Shift + M` | Quick Frame-by-Frame Review Pin (opens Review Panel & focuses note) |
 | `Cmd/Ctrl + Z` / `Cmd/Ctrl + Shift + Z` | Undo / Redo |
 | `Cmd/Ctrl + S` / `Cmd/Ctrl + E` | Save / Export |
 | `?` | Keyboard Shortcuts Help |

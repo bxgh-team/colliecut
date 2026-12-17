@@ -17,14 +17,22 @@ use media_engine::svg_templates::materialize_template_svg;
 use project_model::keyframes::{ClipKeyframes, EasingKind};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, CaptionPreset, CaptionStyle, Clip, ClipEffects, ClipId, ClipKind,
-    ClipTransform, ColorGrade, DelogoMode, DelogoRegion, MarkerTint, MediaAsset, MediaKind,
-    Project, Rgba, SvgTemplateBinding, TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove,
+    AspectPreset, AssetId, AudioEnhance, BlendMode, CaptionPreset, CaptionStyle, Clip, ClipEffects,
+    ClipId, ClipKind, ClipTransform, ColorGrade, DelogoMode, DelogoRegion, MarkerTint, MediaAsset,
+    MediaKind, Project, Rgba, SvgTemplateBinding, TrackKind, Transition, TransitionKind, ZoomMode,
+    ZoomMove,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use speech_engine::{TtsProvider, TtsRequest, synthesize_tts, write_canonical_wav_48k_stereo};
 
 use crate::library::{AssetLibraryStore, default_library_db_path};
+use crate::surgical::AudioEnhanceSpec;
+
+fn parse_storyboard_blend_mode(raw: &str, ctx: &str) -> Result<BlendMode, String> {
+    BlendMode::from_str_loose(raw).ok_or_else(|| {
+        format!("{ctx}: unknown blend_mode '{raw}' (use normal, multiply, screen, or add)")
+    })
+}
 
 /// Top-level declarative storyboard document compiled into a CollieCut [`Project`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +150,10 @@ pub struct StoryboardTtsConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub audio_enhance: Option<AudioEnhanceSpec>,
+    #[serde(default)]
+    pub preserve_pitch: Option<bool>,
 }
 
 /// Background music bed specification.
@@ -159,6 +171,10 @@ pub struct StoryboardBgm {
     /// Extra BGM tail past the final visual shot in seconds (default `0.0`).
     #[serde(default)]
     pub tail_pad: f64,
+    #[serde(default)]
+    pub audio_enhance: Option<AudioEnhanceSpec>,
+    #[serde(default)]
+    pub preserve_pitch: Option<bool>,
 }
 
 fn default_bgm_gain() -> f32 {
@@ -216,6 +232,10 @@ pub enum StoryboardVoiceover {
         instruct: Option<String>,
         #[serde(default)]
         speed: Option<f32>,
+        #[serde(default)]
+        audio_enhance: Option<AudioEnhanceSpec>,
+        #[serde(default)]
+        preserve_pitch: Option<bool>,
     },
 }
 
@@ -247,6 +267,20 @@ impl StoryboardVoiceover {
             Self::Detailed { speed, .. } => *speed,
         }
     }
+
+    pub fn audio_enhance(&self) -> Option<&AudioEnhanceSpec> {
+        match self {
+            Self::Text(_) => None,
+            Self::Detailed { audio_enhance, .. } => audio_enhance.as_ref(),
+        }
+    }
+
+    pub fn preserve_pitch(&self) -> Option<bool> {
+        match self {
+            Self::Text(_) => None,
+            Self::Detailed { preserve_pitch, .. } => *preserve_pitch,
+        }
+    }
 }
 
 /// One narrative beat containing an optional voiceover line and one or more visual shots.
@@ -260,6 +294,10 @@ pub struct StoryboardBeat {
     pub instruct: Option<String>,
     #[serde(default)]
     pub speed: Option<f32>,
+    #[serde(default)]
+    pub audio_enhance: Option<AudioEnhanceSpec>,
+    #[serde(default)]
+    pub preserve_pitch: Option<bool>,
     /// Silence before voiceover begins inside this beat (seconds, default `0.18`).
     #[serde(default = "default_lead_pad")]
     pub lead_pad: f64,
@@ -330,6 +368,10 @@ pub struct StoryboardShot {
     #[serde(default)]
     pub speed: Option<f32>,
     #[serde(default)]
+    pub preserve_pitch: Option<bool>,
+    #[serde(default)]
+    pub audio_enhance: Option<AudioEnhanceSpec>,
+    #[serde(default)]
     pub scale: Option<f32>,
     #[serde(default)]
     pub x: Option<f32>,
@@ -378,6 +420,9 @@ pub struct StoryboardShot {
     /// Canvas framing mode: `"fit"`, `"fill"`, or `"contain_blurred_bg"`.
     #[serde(default)]
     pub fit_mode: Option<String>,
+    /// Hardware GPU layer blend mode: `"normal"`, `"multiply"`, `"screen"`, or `"add"`.
+    #[serde(default)]
+    pub blend_mode: Option<String>,
     #[serde(default)]
     pub rotation_deg: Option<f32>,
     #[serde(default)]
@@ -462,6 +507,9 @@ pub struct StoryboardOverlay {
     /// Canvas framing mode: `"fit"`, `"fill"`, or `"contain_blurred_bg"`.
     #[serde(default)]
     pub fit_mode: Option<String>,
+    /// Hardware GPU layer blend mode: `"normal"`, `"multiply"`, `"screen"`, or `"add"`.
+    #[serde(default)]
+    pub blend_mode: Option<String>,
     #[serde(default)]
     pub rotation_deg: Option<f32>,
     #[serde(default)]
@@ -496,6 +544,10 @@ pub struct StoryboardSfx {
     /// Optional explicit duration in seconds (for presets or trimming external SFX).
     #[serde(default)]
     pub duration: Option<f64>,
+    #[serde(default)]
+    pub audio_enhance: Option<AudioEnhanceSpec>,
+    #[serde(default)]
+    pub preserve_pitch: Option<bool>,
 }
 
 fn default_sfx_gain() -> f32 {
@@ -550,6 +602,8 @@ pub struct StoryboardTitle {
     pub color: Option<String>,
     #[serde(default)]
     pub animation: Option<String>,
+    #[serde(default)]
+    pub blend_mode: Option<String>,
 }
 
 /// Independent timed subtitle/lyric track loaded from `.srt` or `.lrc`.
@@ -568,6 +622,8 @@ pub struct StoryboardSubtitles {
     pub bold: Option<bool>,
     #[serde(default)]
     pub animation: Option<String>,
+    #[serde(default)]
+    pub blend_mode: Option<String>,
     #[serde(default = "default_sub_fade")]
     pub fade_in: f64,
     #[serde(default = "default_sub_fade")]
@@ -616,6 +672,8 @@ pub struct StoryboardTitleCard {
     /// oversized hero titles or impact stamps).
     #[serde(default)]
     pub locked: bool,
+    #[serde(default)]
+    pub blend_mode: Option<String>,
 }
 
 fn default_title_card_fade() -> f64 {
@@ -821,6 +879,8 @@ pub struct StoryboardBrandFrame {
     /// Target video track name (default `"V2"`).
     #[serde(default)]
     pub track: Option<String>,
+    #[serde(default)]
+    pub blend_mode: Option<String>,
 }
 
 /// Timing summary for one compiled beat.
@@ -1521,12 +1581,26 @@ fn place_storyboard_sfx(
     }
     let target_track_id = target_track_id.unwrap_or_else(|| project.add_track(TrackKind::Audio));
 
+    let resolved_sfx_enhance = match sfx.audio_enhance {
+        Some(ref ae) => Some(
+            ae.resolve(AudioEnhance::default())
+                .map_err(|e| format!("{tag}: {e}"))?,
+        ),
+        None => None,
+    };
+
     let inserted = project.insert_asset_at(&asset_id, Some(&target_track_id), start_us);
     let Some(sfx_cid) = inserted.first() else {
         return Err(format!("{tag}: failed to insert SFX clip onto SFX track"));
     };
     if let Some(sc) = project.clip_mut(sfx_cid) {
         sc.gain_db = sfx.gain_db.clamp(-48.0, 12.0);
+        if let Some(pp) = sfx.preserve_pitch {
+            sc.preserve_pitch = pp;
+        }
+        if let Some(ae) = resolved_sfx_enhance {
+            sc.audio_enhance = ae;
+        }
         if let Some(dur_s) = sfx.duration {
             sc.duration_us = sc.duration_us.min(secs_to_us(dur_s.max(0.05))).max(50_000);
         }
@@ -1869,6 +1943,22 @@ fn compile_storyboard_into_project_inner(
             let vo_asset_id = vo_asset.id.clone();
             project.assets.push(vo_asset);
             project.set_asset_transcript(vo_asset_id.clone(), transcript);
+            let vo_audio_enhance = match vo_spec
+                .audio_enhance()
+                .or(beat.audio_enhance.as_ref())
+                .or(spec.tts.audio_enhance.as_ref())
+            {
+                Some(ae) => Some(
+                    ae.resolve(AudioEnhance::default())
+                        .map_err(|e| format!("beat #{} voiceover: {e}", idx + 1))?,
+                ),
+                None => None,
+            };
+            let vo_preserve_pitch = vo_spec
+                .preserve_pitch()
+                .or(beat.preserve_pitch)
+                .or(spec.tts.preserve_pitch);
+
             let inserted = project.insert_asset_at(&vo_asset_id, Some(&a2_id), vo_start_us);
             if inserted.is_empty() {
                 return Err(format!("beat #{} failed to place TTS clip on A2", idx + 1));
@@ -1877,6 +1967,12 @@ fn compile_storyboard_into_project_inner(
                 && let Some(vc) = project.clip_mut(vo_cid)
             {
                 vc.captioned = true;
+                if let Some(pp) = vo_preserve_pitch {
+                    vc.preserve_pitch = pp;
+                }
+                if let Some(ae) = vo_audio_enhance {
+                    vc.audio_enhance = ae;
+                }
             }
             voiceover_count += 1;
 
@@ -2113,12 +2209,31 @@ fn compile_storyboard_into_project_inner(
                 }
             }
 
+            let shot_tag = format!("beat #{} shot #{}", idx + 1, s_idx + 1);
+            let shot_blend_mode = match shot.blend_mode {
+                Some(ref bm) => Some(parse_storyboard_blend_mode(bm, &shot_tag)?),
+                None => None,
+            };
+            let shot_audio_enhance = match shot.audio_enhance {
+                Some(ref ae) => Some(
+                    ae.resolve(AudioEnhance::default())
+                        .map_err(|e| format!("{shot_tag}: {e}"))?,
+                ),
+                None => None,
+            };
+
             let linked_audio_id = project.clip(&cid).and_then(|c| c.link_id.clone());
 
             if let Some(c) = project.clip_mut(&cid) {
                 c.source_start_us = src_start_us;
                 c.duration_us = s_dur_us;
                 c.speed = speed;
+                if let Some(pp) = shot.preserve_pitch {
+                    c.preserve_pitch = pp;
+                }
+                if let Some(ae) = shot_audio_enhance {
+                    c.audio_enhance = ae;
+                }
                 if let Some(binding) = shot_template_binding {
                     c.svg_template = Some(binding);
                 }
@@ -2214,6 +2329,9 @@ fn compile_storyboard_into_project_inner(
                         ));
                     }
                 }
+                if let Some(bm) = shot_blend_mode {
+                    fx.blend_mode = bm;
+                }
                 if let Some(v) = shot.rotation_deg {
                     fx.rotation_deg = v;
                 }
@@ -2290,6 +2408,12 @@ fn compile_storyboard_into_project_inner(
                         ac.source_start_us = src_start_us;
                         ac.duration_us = s_dur_us;
                         ac.speed = speed;
+                        if let Some(pp) = shot.preserve_pitch {
+                            ac.preserve_pitch = pp;
+                        }
+                        if let Some(ae) = shot_audio_enhance {
+                            ac.audio_enhance = ae;
+                        }
                     }
                 }
             }
@@ -2351,6 +2475,13 @@ fn compile_storyboard_into_project_inner(
             } else {
                 v2_id.clone()
             };
+            let title_blend_mode = match title.blend_mode {
+                Some(ref bm) => Some(parse_storyboard_blend_mode(
+                    bm,
+                    &format!("beat #{} title", idx + 1),
+                )?),
+                None => None,
+            };
             if let Some(tid) = project.insert_text_clip(
                 title.text.trim().to_string(),
                 Some(&title_track_id),
@@ -2384,6 +2515,13 @@ fn compile_storyboard_into_project_inner(
                         && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
                     {
                         tc.text.animation = anim;
+                    }
+                    if let Some(bm) = title_blend_mode
+                        && !bm.is_default()
+                    {
+                        tc.effects
+                            .get_or_insert_with(ClipEffects::default)
+                            .blend_mode = bm;
                     }
                     tc.fade_in_us = 200_000.min(beat_dur_us / 4);
                     tc.fade_out_us = 200_000.min(beat_dur_us / 4);
@@ -2501,6 +2639,14 @@ fn compile_storyboard_into_project_inner(
                 }
             }
 
+            let ov_blend_mode = match ov.blend_mode {
+                Some(ref bm) => Some(parse_storyboard_blend_mode(
+                    bm,
+                    &format!("beat #{} overlay #{}", idx + 1, o_idx + 1),
+                )?),
+                None => None,
+            };
+
             if let Some(oc) = project.clip_mut(&ov_cid) {
                 oc.source_start_us = secs_to_us(ov.source_start);
                 oc.duration_us = ov_dur_us;
@@ -2538,6 +2684,9 @@ fn compile_storyboard_into_project_inner(
                 }
                 if let Some(rot) = ov.rotation_deg {
                     fx.rotation_deg = rot;
+                }
+                if let Some(bm) = ov_blend_mode {
+                    fx.blend_mode = bm;
                 }
                 if let Some(ref ck) = ov.chroma_key {
                     fx.chroma_key_enabled = true;
@@ -2615,6 +2764,13 @@ fn compile_storyboard_into_project_inner(
     // 4c. Optional BGM bed on A3 (placed before brand_frame so total_timeline_us includes BGM tail_pad)
     let mut bgm_end_us: Micros = 0;
     if let Some(ref bgm) = spec.bgm {
+        let bgm_audio_enhance = match bgm.audio_enhance {
+            Some(ref ae) => Some(
+                ae.resolve(AudioEnhance::default())
+                    .map_err(|e| format!("storyboard.bgm: {e}"))?,
+            ),
+            None => None,
+        };
         let bgm_path =
             resolve_storyboard_media_path(&bgm.path, base_dir, &mut library, "storyboard.bgm")?;
         let bgm_asset_id = ensure_imported_asset(project, &bgm_path, &mut asset_cache)?;
@@ -2626,6 +2782,12 @@ fn compile_storyboard_into_project_inner(
             bc.source_start_us = secs_to_us(bgm.source_start);
             bc.duration_us = bgm_dur_us.max(100_000);
             bc.gain_db = bgm.gain_db.clamp(-48.0, 12.0);
+            if let Some(pp) = bgm.preserve_pitch {
+                bc.preserve_pitch = pp;
+            }
+            if let Some(ae) = bgm_audio_enhance {
+                bc.audio_enhance = ae;
+            }
             bc.fade_in_us = secs_to_us(bgm.fade_in);
             bc.fade_out_us = secs_to_us(bgm.fade_out);
             bc.clamp_fades();
@@ -2723,6 +2885,10 @@ fn compile_storyboard_into_project_inner(
             project.clips[clip_idx].track_id = dest_track_id;
         }
 
+        let bf_blend_mode = match bf.blend_mode {
+            Some(ref bm) => Some(parse_storyboard_blend_mode(bm, "brand_frame")?),
+            None => None,
+        };
         let mut bf_clip = Clip::new(
             target_track_id,
             ClipKind::Image,
@@ -2733,6 +2899,14 @@ fn compile_storyboard_into_project_inner(
         bf_clip.fade_in_us = secs_to_us(bf.fade_in.max(0.0));
         bf_clip.fade_out_us = secs_to_us(bf.fade_out.max(0.0));
         bf_clip.clamp_fades();
+        if let Some(bm) = bf_blend_mode
+            && !bm.is_default()
+        {
+            bf_clip
+                .effects
+                .get_or_insert_with(ClipEffects::default)
+                .blend_mode = bm;
+        }
         bf_clip.svg_template = Some(binding);
         project.clips.push(bf_clip);
         overlay_count += 1;
@@ -2786,6 +2960,10 @@ fn compile_storyboard_into_project_inner(
             let sub_font = sub_cfg.font.clone().unwrap_or_default();
             let sub_fade_in = secs_to_us(sub_cfg.fade_in.max(0.0));
             let sub_fade_out = secs_to_us(sub_cfg.fade_out.max(0.0));
+            let sub_blend_mode = match sub_cfg.blend_mode {
+                Some(ref bm) => Some(parse_storyboard_blend_mode(bm, "subtitles")?),
+                None => None,
+            };
 
             for cue in cues {
                 let dur_us = cue.end_us.saturating_sub(cue.start_us).max(100_000);
@@ -2806,6 +2984,13 @@ fn compile_storyboard_into_project_inner(
                     {
                         tc.text.animation = anim;
                     }
+                    if let Some(bm) = sub_blend_mode
+                        && !bm.is_default()
+                    {
+                        tc.effects
+                            .get_or_insert_with(ClipEffects::default)
+                            .blend_mode = bm;
+                    }
                     tc.fade_in_us = sub_fade_in.min(dur_us / 3);
                     tc.fade_out_us = sub_fade_out.min(dur_us / 3);
                     tc.clamp_fades();
@@ -2821,7 +3006,14 @@ fn compile_storyboard_into_project_inner(
             std::collections::HashMap::new();
         let mut default_title_track: Option<project_model::TrackId> = None;
         let mut title_sub_track = None;
-        for card in &spec.title_cards {
+        for (card_idx, card) in spec.title_cards.iter().enumerate() {
+            let card_blend_mode = match card.blend_mode {
+                Some(ref bm) => Some(parse_storyboard_blend_mode(
+                    bm,
+                    &format!("title_cards[{}]", card_idx),
+                )?),
+                None => None,
+            };
             let title_main_track = if let Some(ref group) = card.track
                 && !group.trim().is_empty()
             {
@@ -2878,6 +3070,13 @@ fn compile_storyboard_into_project_inner(
                 {
                     tc.text.animation = anim;
                 }
+                if let Some(bm) = card_blend_mode
+                    && !bm.is_default()
+                {
+                    tc.effects
+                        .get_or_insert_with(ClipEffects::default)
+                        .blend_mode = bm;
+                }
                 tc.fade_in_us = fi;
                 tc.fade_out_us = fo;
                 tc.clamp_fades();
@@ -2914,6 +3113,13 @@ fn compile_storyboard_into_project_inner(
                             b: 0.71,
                             a: 0.88,
                         });
+                    if let Some(bm) = card_blend_mode
+                        && !bm.is_default()
+                    {
+                        sc.effects
+                            .get_or_insert_with(ClipEffects::default)
+                            .blend_mode = bm;
+                    }
                     sc.fade_in_us = fi;
                     sc.fade_out_us = fo;
                     sc.clamp_fades();
@@ -3206,6 +3412,8 @@ mod tests {
                     voice: None,
                     instruct: None,
                     speed: Some(1.2),
+                    audio_enhance: None,
+                    preserve_pitch: None,
                     lead_pad: 0.15,
                     tail_breath: 0.30,
                     duration: None,
@@ -3219,6 +3427,7 @@ mod tests {
                         bold: Some(true),
                         color: Some("#FFFFFF".to_string()),
                         animation: Some("fade_up".to_string()),
+                        blend_mode: None,
                     }),
                     overlays: vec![],
                     sfx: None,
@@ -3233,6 +3442,8 @@ mod tests {
                         duration: None,
                         fraction: None,
                         speed: None,
+                        preserve_pitch: None,
+                        audio_enhance: None,
                         scale: Some(1.15),
                         x: Some(0.0),
                         y: Some(0.0),
@@ -3256,6 +3467,7 @@ mod tests {
                         crop_top: None,
                         crop_bottom: None,
                         fit_mode: None,
+                        blend_mode: None,
                         rotation_deg: None,
                         delogo: Some(StoryboardDelogo {
                             x: 0.6,
@@ -3278,6 +3490,8 @@ mod tests {
                     voice: None,
                     instruct: None,
                     speed: Some(1.2),
+                    audio_enhance: None,
+                    preserve_pitch: None,
                     lead_pad: 0.15,
                     tail_breath: 0.30,
                     duration: None,
@@ -3296,6 +3510,8 @@ mod tests {
                         duration: None,
                         fraction: None,
                         speed: None,
+                        preserve_pitch: None,
+                        audio_enhance: None,
                         scale: None,
                         x: None,
                         y: None,
@@ -3319,6 +3535,7 @@ mod tests {
                         crop_top: None,
                         crop_bottom: None,
                         fit_mode: None,
+                        blend_mode: None,
                         rotation_deg: None,
                         delogo: None,
                         delogos: vec![],

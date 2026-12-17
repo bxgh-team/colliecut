@@ -100,6 +100,27 @@ pub(super) fn tool_get_project(
                 })
             });
 
+            let effects = c.effects.as_ref().map(|fx| {
+                json!({
+                    "blend_mode": fx.blend_mode.as_str(),
+                    "fit_mode": fx.fit_mode.as_str(),
+                    "rotation_deg": fx.rotation_deg,
+                    "vignette": fx.vignette,
+                    "film_grain": fx.film_grain,
+                    "blur_radius": fx.blur_radius,
+                    "corner_radius": fx.corner_radius,
+                    "bloom": fx.bloom,
+                    "chromatic_aberration": fx.chromatic_aberration,
+                    "glitch": fx.glitch,
+                    "light_leak": fx.light_leak,
+                    "camera_shake": fx.camera_shake,
+                    "vhs": fx.vhs,
+                    "chroma_key_enabled": fx.chroma_key_enabled,
+                    "delogo_count": fx.all_delogos().len(),
+                })
+            });
+            let audio_enhance = (!c.audio_enhance.is_identity()).then_some(c.audio_enhance);
+
             json!({
                 "clip_id": c.id.as_str(),
                 "name": p.clip_name(c),
@@ -113,11 +134,14 @@ pub(super) fn tool_get_project(
                 "duration": us_to_secs(c.duration_us),
                 "source_start": us_to_secs(c.source_start_us),
                 "speed": c.clamped_speed(),
+                "preserve_pitch": c.preserve_pitch,
                 "gain_db": c.gain_db,
+                "audio_enhance": audio_enhance,
                 "fade_in": us_to_secs(c.fade_in_us),
                 "fade_out": us_to_secs(c.fade_out_us),
                 "grade": grade,
                 "transform": transform,
+                "effects": effects,
                 "transition_in": transition_in,
                 "text": text,
                 "color": color,

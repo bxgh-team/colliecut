@@ -27,12 +27,12 @@ use media_engine::{
 };
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, CaptionFix, CaptionPreset, CaptionStyle, Clip, ClipEffects, ClipId,
-    ClipKeyframes, ClipKind, ColorPipeline, DelogoMode, DelogoRegion, EasingKind, KeyframeChannel,
-    LinkId, LogProfile, MarkerId, MarkerTint, MediaAsset, MediaKind, Project, ProjectHistory, Rgba,
-    SpeedRamp, TrackId, TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove,
-    derive_caption_blocks, export_ass, export_edl, export_fcpxml, export_srt, parse_srt,
-    save_project as save_project_file,
+    AspectPreset, AssetId, AudioEnhance, AudioEqPreset, BlendMode, CaptionFix, CaptionPreset,
+    CaptionStyle, Clip, ClipEffects, ClipId, ClipKeyframes, ClipKind, ColorPipeline, DelogoMode,
+    DelogoRegion, EasingKind, KeyframeChannel, LinkId, LogProfile, MarkerId, MarkerTint,
+    MediaAsset, MediaKind, Project, ProjectHistory, Rgba, SpeedRamp, TrackId, TrackKind,
+    Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks, export_ass, export_edl,
+    export_fcpxml, export_srt, parse_srt, save_project as save_project_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,6 +56,7 @@ use crate::library::{
 };
 use crate::notes::{MediaNotesStore, NotesError};
 use crate::storyboard::{StoryboardSpec, compile_storyboard_into_project};
+use crate::surgical::AudioEnhanceSpec;
 
 const DEFAULT_IMAGE_DURATION_US: Micros = 5 * MICROS_PER_SEC;
 const DEFAULT_TITLE_DURATION_US: Micros = 3 * MICROS_PER_SEC;
