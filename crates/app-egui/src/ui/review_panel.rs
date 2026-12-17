@@ -8,7 +8,7 @@ use crate::ui::UiActions;
 
 /// Default & minimum outer width (px) of the Left Dock (`Media / FX / Sub / Review`).
 pub const LEFT_DOCK_DEFAULT_WIDTH: f32 = 272.0;
-pub const LEFT_DOCK_MIN_WIDTH: f32 = 244.0;
+pub const LEFT_DOCK_MIN_WIDTH: f32 = 256.0;
 pub const LEFT_DOCK_INNER_MARGIN: i8 = 10;
 
 /// Renders the compact 4-tab Left Dock header (`Media` / `FX` / `Sub(N)` / `Review(N)`)
