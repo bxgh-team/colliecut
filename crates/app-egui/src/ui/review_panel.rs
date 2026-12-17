@@ -2,9 +2,170 @@ use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke, Vec2};
 use project_model::{ClipKind, MarkerTint};
 
 use crate::i18n::{Lang, TextKey, tr};
-use crate::state::{EditorState, ReviewPinFilter};
+use crate::state::{EditorState, LeftPanelTab, ReviewPinFilter};
 use crate::theme;
 use crate::ui::UiActions;
+
+/// Default & minimum outer width (px) of the Left Dock (`Media / FX / Sub / Review`).
+pub const LEFT_DOCK_DEFAULT_WIDTH: f32 = 272.0;
+pub const LEFT_DOCK_MIN_WIDTH: f32 = 244.0;
+pub const LEFT_DOCK_INNER_MARGIN: i8 = 10;
+
+/// Renders the compact 4-tab Left Dock header (`Media` / `FX` / `Sub(N)` / `Review(N)`)
+/// using tight horizontal padding so all 4 tabs fit strictly within [`LEFT_DOCK_MIN_WIDTH`]
+/// even with double/triple-digit badge counts.
+pub fn show_left_dock_tabs(ui: &mut egui::Ui, state: &mut EditorState) {
+    let sub_count = state
+        .active_project()
+        .clips
+        .iter()
+        .filter(|c| c.kind == ClipKind::Text)
+        .count();
+    let open_pin_count = state.open_review_pin_count();
+    let lang = state.lang;
+    let zh = lang == Lang::ZhCn;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().button_padding = Vec2::new(2.0, 3.0);
+        let avail = ui.available_width();
+        let tab_w = ((avail - 6.0) / 4.0).max(36.0);
+        let media_active = state.left_panel_tab == LeftPanelTab::Media;
+        let fx_active = state.left_panel_tab == LeftPanelTab::Effects;
+        let sub_active = state.left_panel_tab == LeftPanelTab::Subtitles;
+        let review_active = state.left_panel_tab == LeftPanelTab::Review;
+
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(if zh { "素材" } else { "Media" })
+                        .size(10.0)
+                        .color(if media_active {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                )
+                .min_size(Vec2::new(tab_w, 24.0))
+                .fill(if media_active {
+                    theme::ACCENT
+                } else {
+                    theme::BG_SURFACE
+                })
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(5)),
+            )
+            .clicked()
+        {
+            state.flush_pending_edits();
+            state.left_panel_tab = LeftPanelTab::Media;
+        }
+
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(if zh { "特效" } else { "FX" })
+                        .size(10.0)
+                        .color(if fx_active {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                )
+                .min_size(Vec2::new(tab_w, 24.0))
+                .fill(if fx_active {
+                    theme::ACCENT
+                } else {
+                    theme::BG_SURFACE
+                })
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(5)),
+            )
+            .clicked()
+        {
+            state.flush_pending_edits();
+            state.left_panel_tab = LeftPanelTab::Effects;
+        }
+
+        let sub_label = if zh {
+            if sub_count > 0 {
+                format!("字幕({sub_count})")
+            } else {
+                "字幕".to_string()
+            }
+        } else if sub_count > 0 {
+            format!("Sub({sub_count})")
+        } else {
+            "Sub".to_string()
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(sub_label).size(10.0).color(if sub_active {
+                    Color32::WHITE
+                } else {
+                    theme::TEXT_MUTED
+                }))
+                .min_size(Vec2::new(tab_w, 24.0))
+                .fill(if sub_active {
+                    theme::ACCENT
+                } else {
+                    theme::BG_SURFACE
+                })
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(5)),
+            )
+            .clicked()
+        {
+            state.flush_pending_edits();
+            state.left_panel_tab = LeftPanelTab::Subtitles;
+        }
+
+        let review_label = if zh {
+            if open_pin_count > 0 {
+                format!("审片({open_pin_count})")
+            } else {
+                tr(lang, TextKey::ReviewTabLabel).to_string()
+            }
+        } else if open_pin_count > 0 {
+            format!("Rev({open_pin_count})")
+        } else {
+            tr(lang, TextKey::ReviewTabLabel).to_string()
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(review_label).size(10.0).color(
+                    if review_active {
+                        Color32::WHITE
+                    } else if open_pin_count > 0 {
+                        Color32::from_rgb(255, 210, 64)
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                ))
+                .min_size(Vec2::new(tab_w, 24.0))
+                .fill(if review_active {
+                    theme::ACCENT
+                } else {
+                    theme::BG_SURFACE
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if !review_active && open_pin_count > 0 {
+                        Color32::from_rgb(175, 138, 42)
+                    } else {
+                        theme::BORDER
+                    },
+                ))
+                .corner_radius(CornerRadius::same(5)),
+            )
+            .on_hover_text(tr(lang, TextKey::ReviewTabTooltip))
+            .clicked()
+        {
+            state.flush_pending_edits();
+            state.left_panel_tab = LeftPanelTab::Review;
+        }
+    });
+}
 
 fn tint_color(tint: MarkerTint) -> Color32 {
     let rgb = tint.hex();
@@ -40,30 +201,31 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
         .fill(theme::BG_SURFACE)
         .stroke(Stroke::new(1.0, theme::BORDER))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             // Header: current playhead TC + frame badge + severity tint dots
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(
                     RichText::new(&cur_tc)
                         .monospace()
                         .strong()
-                        .size(11.5)
+                        .size(11.0)
                         .color(Color32::from_rgb(255, 210, 64)),
                 );
                 ui.label(
                     RichText::new(format!("#{cur_frame}"))
                         .monospace()
-                        .size(10.0)
+                        .size(9.5)
                         .color(theme::TEXT_MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().button_padding = Vec2::new(2.0, 1.0);
                     for tint in [MarkerTint::Green, MarkerTint::Yellow, MarkerTint::Red] {
                         let active = state.review_pin_tint == tint;
                         let col = tint_color(tint);
-                        let btn = egui::Button::new(RichText::new("●").size(11.5).color(col))
+                        let btn = egui::Button::new(RichText::new("●").size(10.5).color(col))
                             .fill(if active {
                                 theme::BG_ELEVATED
                             } else {
@@ -75,7 +237,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                                 Stroke::new(1.0, theme::BORDER)
                             })
                             .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(22.0, 20.0));
+                            .min_size(Vec2::new(18.0, 18.0));
                         if ui
                             .add(btn)
                             .on_hover_text(tint_label(lang, tint))
@@ -93,7 +255,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
             let mut submit_pin = false;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let input_w = (ui.available_width() - 62.0).max(90.0);
+                ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+                let btn_w = 50.0;
+                let input_w = (ui.available_width() - btn_w - 14.0).max(60.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.review_pin_draft)
                         .id(egui::Id::new("review_panel_composer_input"))
@@ -111,12 +275,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                     .add(
                         egui::Button::new(
                             RichText::new(tr(lang, TextKey::ReviewPinAddBtn))
-                                .size(11.0)
+                                .size(10.5)
                                 .color(Color32::WHITE),
                         )
                         .fill(theme::ACCENT)
                         .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::new(56.0, 22.0)),
+                        .min_size(Vec2::new(btn_w, 22.0)),
                     )
                     .clicked()
                 {
@@ -151,8 +315,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
 
     // 3. Filter bar: All / Open / Resolved
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let pill_w = ((ui.available_width() - 8.0) / 3.0).max(54.0);
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().button_padding = Vec2::new(3.0, 2.0);
+        let pill_w = ((ui.available_width() - 6.0) / 3.0).max(48.0);
         for (filter, label, count) in [
             (
                 ReviewPinFilter::All,
@@ -171,10 +336,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
             ),
         ] {
             let active = state.review_filter == filter;
-            let text = format!("{label} ({count})");
+            let text = format!("{label}({count})");
             if ui
                 .add(
-                    egui::Button::new(RichText::new(text).size(10.5).color(if active {
+                    egui::Button::new(RichText::new(text).size(10.0).color(if active {
                         Color32::WHITE
                     } else {
                         theme::TEXT_PRIMARY
@@ -200,14 +365,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
     // 4. Export bar (Copy Markdown with JPEG snapshots + Export .review.json)
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let btn_w = ((ui.available_width() - 4.0) * 0.5).max(80.0);
+        ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+        let btn_w = ((ui.available_width() - 4.0) * 0.5).max(76.0);
         let has_pins = total_count > 0;
         if ui
             .add_enabled(
                 has_pins,
                 egui::Button::new(
                     RichText::new(tr(lang, TextKey::ReviewPinCopyBtn))
-                        .size(11.0)
+                        .size(10.5)
                         .color(if has_pins {
                             Color32::from_rgb(255, 210, 64)
                         } else {
@@ -250,7 +416,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                 has_pins,
                 egui::Button::new(
                     RichText::new(tr(lang, TextKey::ReviewPinExportJsonBtn))
-                        .size(11.0)
+                        .size(10.5)
                         .color(if has_pins {
                             theme::TEXT_PRIMARY
                         } else {
@@ -370,12 +536,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                     })
                     .stroke(Stroke::new(1.0, border_col))
                     .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .inner_margin(egui::Margin::symmetric(6, 5))
                     .show(ui, |ui| {
                         // Top row: tint dot, clickable timecode + frame, right-aligned resolve / edit / delete
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(RichText::new("●").size(11.0).color(col));
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+                            ui.label(RichText::new("●").size(10.0).color(col));
 
                             let tc_text = format!("{tc} #{frame_idx}");
                             if ui
@@ -383,7 +550,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                                     egui::Button::new(
                                         RichText::new(tc_text)
                                             .monospace()
-                                            .size(10.5)
+                                            .size(10.0)
                                             .color(if resolved {
                                                 theme::TEXT_MUTED
                                             } else {
@@ -393,7 +560,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER))
                                     .corner_radius(CornerRadius::same(4))
-                                    .min_size(Vec2::new(0.0, 20.0)),
+                                    .min_size(Vec2::new(0.0, 19.0)),
                                 )
                                 .on_hover_text(tr(lang, TextKey::ReviewPinSeekTooltip))
                                 .clicked()
@@ -403,18 +570,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.spacing_mut().item_spacing.x = 1.0;
+                                ui.spacing_mut().button_padding = Vec2::new(2.0, 1.0);
                                 // Delete button
                                 if ui
                                     .add(
                                         egui::Button::new(
                                             RichText::new("×")
-                                                .size(11.5)
+                                                .size(11.0)
                                                 .color(theme::TEXT_MUTED),
                                         )
                                         .fill(Color32::TRANSPARENT)
                                         .stroke(Stroke::NONE)
-                                        .min_size(Vec2::new(20.0, 20.0)),
+                                        .min_size(Vec2::new(18.0, 18.0)),
                                     )
                                     .on_hover_text(tr(lang, TextKey::ReviewPinDeleteTooltip))
                                     .clicked()
@@ -427,12 +595,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                                     .add(
                                         egui::Button::new(
                                             RichText::new("✎")
-                                                .size(10.5)
+                                                .size(10.0)
                                                 .color(theme::TEXT_MUTED),
                                         )
                                         .fill(Color32::TRANSPARENT)
                                         .stroke(Stroke::NONE)
-                                        .min_size(Vec2::new(20.0, 20.0)),
+                                        .min_size(Vec2::new(18.0, 18.0)),
                                     )
                                     .on_hover_text(tr(lang, TextKey::ReviewPinEditTooltip))
                                     .clicked()
@@ -458,11 +626,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(res_glyph).size(11.0).color(res_col),
+                                            RichText::new(res_glyph).size(10.5).color(res_col),
                                         )
                                         .fill(Color32::TRANSPARENT)
                                         .stroke(Stroke::NONE)
-                                        .min_size(Vec2::new(20.0, 20.0)),
+                                        .min_size(Vec2::new(18.0, 18.0)),
                                     )
                                     .on_hover_text(res_tip)
                                     .clicked()
@@ -482,7 +650,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                             let edit_resp = ui.add(
                                 egui::TextEdit::singleline(&mut state.review_editing_buf)
                                     .id(egui::Id::new(("review_pin_edit", m.id.as_str())))
-                                    .desired_width(ui.available_width()),
+                                    .desired_width((ui.available_width() - 8.0).max(60.0)),
                             );
                             if edit_resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -564,10 +732,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                             && !ctx_str.is_empty()
                         {
                             ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(ctx_str)
-                                    .size(9.5)
-                                    .color(theme::TEXT_MUTED),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(ctx_str)
+                                        .size(9.5)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .wrap(),
                             );
                         }
                     });
@@ -665,6 +836,85 @@ mod tests {
             assert_eq!(state.active_project().markers.len(), 2);
             assert!(state.undo());
             assert_eq!(state.active_project().markers.len(), 3);
+        }
+    }
+
+    #[test]
+    fn left_dock_tabs_and_review_panel_never_overflow_at_min_width_bilingually() {
+        let min_inner_w = LEFT_DOCK_MIN_WIDTH - (LEFT_DOCK_INNER_MARGIN as f32) * 2.0;
+        let panel_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(min_inner_w, 640.0));
+
+        for lang in [Lang::ZhCn, Lang::En] {
+            let mut proj = Project::new("Narrow Dock Overflow Test");
+            proj.fps = FrameRate { num: 30, den: 1 };
+            let t1 = proj.add_track(project_model::TrackKind::Text);
+            // Seed 120 subtitle clips so `Sub(120)` / `字幕(120)` tests triple-digit tab badge
+            for i in 0..120 {
+                let mut tc = project_model::Clip::new(
+                    t1.clone(),
+                    ClipKind::Text,
+                    None,
+                    (i as i64) * 500_000,
+                    400_000,
+                );
+                tc.text.text = format!("Sub {i}");
+                proj.clips.push(tc);
+            }
+            // Seed 12 open + 12 resolved pins with 5-digit frame indices (#12345..#22649)
+            for i in 0..12 {
+                // 411.5s * 30fps = 12345 frames; 754.967s * 30fps = 22649 frames
+                let t_open = 411_500_000 + (i as i64) * 1_000_000;
+                let t_res = 754_966_667 + (i as i64) * 1_000_000;
+                proj.add_marker(t_open, format!("Tighten pacing #{i}"), MarkerTint::Red);
+                proj.add_marker(t_res, format!("Fixed framing #{i}"), MarkerTint::Green);
+            }
+
+            let mut state = EditorState::new();
+            state.history = ProjectHistory::new(proj);
+            state.lang = lang;
+            state.left_panel_tab = LeftPanelTab::Review;
+            state.playhead_us = 754_966_667; // 00:12:34:29 #22649
+            assert_eq!(EditorState::frame_index_at(state.playhead_us, FrameRate { num: 30, den: 1 }), 22649);
+            assert_eq!(state.open_review_pin_count(), 12);
+            // Also exercise inline note editor on the first pin to ensure edit mode fits too
+            state.review_editing_pin_id = Some(state.active_project().markers[0].id.clone());
+            state.review_editing_buf = "Inline edit check".to_string();
+
+            let ctx = egui::Context::default();
+            // Use real production Editroom theme (`button_padding = (8, 4)`, OS CJK font)
+            theme::configure_fonts_and_style(&ctx);
+
+            let mut actions = UiActions::default();
+            let mut observed_tabs_max_x = 0.0_f32;
+            let mut observed_panel_max_x = 0.0_f32;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(min_inner_w, 640.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let tabs_resp = ui.scope(|ui| {
+                            show_left_dock_tabs(ui, &mut state);
+                        });
+                        observed_tabs_max_x = tabs_resp.response.rect.max.x;
+                        ui.add_space(6.0);
+                        show(ui, &mut state, &mut actions);
+                        observed_panel_max_x = ui.min_rect().max.x;
+                    });
+            });
+
+            assert!(
+                observed_tabs_max_x <= panel_rect.max.x + 1.0,
+                "4-tab Left Dock header overflowed min inner width ({min_inner_w}px) in {lang:?}: max_x={observed_tabs_max_x:.2} > {:.2}",
+                panel_rect.max.x + 1.0
+            );
+            assert!(
+                observed_panel_max_x <= panel_rect.max.x + 1.0,
+                "Review Panel overflowed min inner width ({min_inner_w}px) in {lang:?}: max_x={observed_panel_max_x:.2} > {:.2}",
+                panel_rect.max.x + 1.0
+            );
         }
     }
 }

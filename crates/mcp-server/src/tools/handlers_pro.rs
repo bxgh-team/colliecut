@@ -2777,14 +2777,110 @@ fn format_review_timecode_and_frame(time_us: Micros, fps: FrameRate) -> (String,
     (format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}"), frame_index)
 }
 
+fn effective_review_snapshot_time_us(project: &Project, time_us: Micros, dur_us: Micros) -> Micros {
+    let clamped = time_us.max(0);
+    if clamped == dur_us
+        && dur_us > 0
+        && project
+            .clips
+            .iter()
+            .any(|c| c.start_us <= clamped && c.end_us() == dur_us && c.duration_us > 0)
+    {
+        (clamped - 1).max(0)
+    } else {
+        clamped
+    }
+}
+
+fn resolve_review_asset_path(asset: &MediaAsset, project_dir: Option<&Path>) -> Option<PathBuf> {
+    let p = PathBuf::from(&asset.path);
+    if p.is_absolute() {
+        if p.is_file() {
+            return Some(p);
+        }
+    } else {
+        if let Some(dir) = project_dir {
+            let joined = dir.join(&p);
+            if joined.is_file() {
+                return Some(joined);
+            }
+        }
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(ref rel) = asset.relative_path
+        && let Some(dir) = project_dir
+    {
+        let joined = dir.join(rel);
+        if joined.is_file() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+fn sample_exact_review_frame_software(
+    project: &Project,
+    sample_time_us: Micros,
+    project_dir: Option<&Path>,
+) -> Option<image::RgbaImage> {
+    for layer in project
+        .active_video_layers_at(sample_time_us)
+        .into_iter()
+        .rev()
+    {
+        if !matches!(layer.kind, ClipKind::Video | ClipKind::Image) {
+            continue;
+        }
+        let Some(clip) = project.clip(&layer.clip_id) else {
+            continue;
+        };
+        let Some(asset) = clip.asset_id.as_ref().and_then(|aid| project.asset(aid)) else {
+            continue;
+        };
+        let Some(asset_path) = resolve_review_asset_path(asset, project_dir) else {
+            continue;
+        };
+        let sampled = if clip.kind == ClipKind::Image || asset.kind == MediaKind::Image {
+            image::open(&asset_path).ok().map(|img| img.to_rgba8())
+        } else {
+            let src_sec = (layer.source_time_us.max(0) as f64) / (MICROS_PER_SEC as f64);
+            crate::publish_kit::decode_video_frame_rgba(&asset_path, src_sec).ok()
+        };
+        if let Some(img) = sampled {
+            return Some(img);
+        }
+    }
+    None
+}
+
+fn write_rgba_jpeg_snapshot(rgba: &[u8], width: u32, height: u32, snap_path: &Path) -> bool {
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut jpeg = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, FRAME_JPEG_QUALITY);
+    encoder
+        .encode(&rgb, width, height, ColorType::Rgb8.into())
+        .is_ok()
+        && std::fs::write(snap_path, &jpeg).is_ok()
+}
+
 fn render_review_pin_snapshot(
     project: &Project,
     time_us: Micros,
+    dur_us: Micros,
     snap_path: &Path,
     project_dir: Option<&Path>,
     pool: &mut TimelineDecoderPool,
     compositor: &mut Option<GpuCompositor>,
 ) -> bool {
+    let sample_time_us = effective_review_snapshot_time_us(project, time_us, dur_us);
+
     let src_w = project.width.max(2);
     let src_h = project.height.max(2);
     let longest = src_w.max(src_h);
@@ -2799,39 +2895,33 @@ fn render_review_pin_snapshot(
     };
 
     if let Some(gpu) = compositor.as_mut()
-        && let Ok(resolved) = pool.resolve_frame_at(project, time_us, render_w, render_h, false)
-        && !resolved.layers.is_empty()
+        && let Ok(resolved) =
+            pool.resolve_frame_at(project, sample_time_us, render_w, render_h, false)
         && let Ok(rgba) = render_resolved_offscreen_rgba(gpu, render_w, render_h, &resolved)
     {
-        let mut rgb = Vec::with_capacity((render_w as usize) * (render_h as usize) * 3);
-        for px in rgba.chunks_exact(4) {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
-        }
-        let mut jpeg = Vec::new();
-        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, FRAME_JPEG_QUALITY);
-        if encoder
-            .encode(&rgb, render_w, render_h, ColorType::Rgb8.into())
-            .is_ok()
-            && std::fs::write(snap_path, &jpeg).is_ok()
-        {
-            return true;
-        }
+        return write_rgba_jpeg_snapshot(&rgba, render_w, render_h, snap_path);
     }
 
-    // Fallback: software hero sampler if GPU compositor is unavailable (e.g. headless CI)
-    if let Some(proj_dir) = project_dir {
-        let t_s = (time_us.max(0) as f64) / (MICROS_PER_SEC as f64);
-        if let Some(frame) =
-            crate::publish_kit::sample_v1_landscape_hero(project, proj_dir, t_s)
-            && image::DynamicImage::ImageRgba8(frame)
-                .to_rgb8()
-                .save(snap_path)
-                .is_ok()
-        {
-            return true;
-        }
+    // Strict software fallback when GPU compositor is unavailable (e.g. headless CI):
+    // ONLY decode a visible Video/Image clip strictly covering `sample_time_us` (any aspect ratio).
+    // Never fall back to unrelated clips on black gaps.
+    if let Some(frame) = sample_exact_review_frame_software(project, sample_time_us, project_dir) {
+        let (fw, fh) = frame.dimensions();
+        let max_side = fw.max(fh);
+        let resized = if max_side <= FRAME_PREVIEW_MAX_SIDE {
+            frame
+        } else {
+            let scale = f64::from(FRAME_PREVIEW_MAX_SIDE) / f64::from(max_side);
+            let out_w = (f64::from(fw) * scale).round().max(2.0) as u32;
+            let out_h = (f64::from(fh) * scale).round().max(2.0) as u32;
+            image::imageops::resize(&frame, out_w, out_h, image::imageops::FilterType::Triangle)
+        };
+        return write_rgba_jpeg_snapshot(
+            resized.as_raw(),
+            resized.width(),
+            resized.height(),
+            snap_path,
+        );
     }
 
     false
@@ -2940,6 +3030,7 @@ pub(super) fn tool_get_review_pins(
             if render_review_pin_snapshot(
                 project,
                 m.time_us,
+                dur_us,
                 &snap_path,
                 project_dir.as_deref(),
                 decoder_pool,
@@ -2965,8 +3056,17 @@ pub(super) fn tool_get_review_pins(
 
 #[cfg(test)]
 mod svg_template_handler_tests {
-    use super::resolve_project_dir_from_path;
+    use super::{
+        effective_review_snapshot_time_us, render_review_pin_snapshot,
+        resolve_project_dir_from_path,
+    };
+    use media_engine::DecodeBackend;
+    use project_model::{
+        AssetId, Clip, ClipKind, MediaAsset, MediaKind, Project,
+        time::{FrameRate, MICROS_PER_SEC},
+    };
     use std::path::{Path, PathBuf};
+    use timeline_engine::TimelineDecoderPool;
 
     #[test]
     fn resolve_project_dir_handles_bare_relative_filename() {
@@ -2979,5 +3079,159 @@ mod svg_template_handler_tests {
             Some(PathBuf::from("nested"))
         );
         assert_eq!(resolve_project_dir_from_path(Path::new("")), None);
+    }
+
+    #[test]
+    fn review_pin_snapshot_software_fallback_is_strict_on_gaps_portrait_and_end_of_timeline() {
+        let unique = format!(
+            "colliecut-review-snap-strict-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let red_path = dir.join("red_landscape.png");
+        let red_img = image::RgbImage::from_pixel(128, 72, image::Rgb([240, 10, 10]));
+        red_img.save(&red_path).expect("save red png");
+
+        let green_path = dir.join("green_portrait.png");
+        let green_img = image::RgbImage::from_pixel(72, 128, image::Rgb([10, 240, 10]));
+        green_img.save(&green_path).expect("save green png");
+
+        let mut proj = Project::new("Strict Snapshot Fallback");
+        let v1_id = proj.video_tracks[0].id.clone();
+
+        let red_aid = AssetId::from("asset-red".to_string());
+        proj.assets.push(MediaAsset {
+            id: red_aid.clone(),
+            path: red_path.to_string_lossy().to_string(),
+            relative_path: None,
+            name: "red_landscape.png".to_string(),
+            kind: MediaKind::Image,
+            duration_us: MICROS_PER_SEC,
+            width: 128,
+            height: 72,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: false,
+        });
+
+        let green_aid = AssetId::from("asset-green".to_string());
+        proj.assets.push(MediaAsset {
+            id: green_aid.clone(),
+            path: green_path.to_string_lossy().to_string(),
+            relative_path: None,
+            name: "green_portrait.png".to_string(),
+            kind: MediaKind::Image,
+            duration_us: MICROS_PER_SEC,
+            width: 72,
+            height: 128,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: false,
+        });
+
+        // Red landscape on [0s, 1s], black gap on [1s, 3s], green portrait on [3s, 4s]
+        proj.clips.push(Clip::new(
+            v1_id.clone(),
+            ClipKind::Image,
+            Some(red_aid),
+            0,
+            MICROS_PER_SEC,
+        ));
+        proj.clips.push(Clip::new(
+            v1_id,
+            ClipKind::Image,
+            Some(green_aid),
+            3 * MICROS_PER_SEC,
+            MICROS_PER_SEC,
+        ));
+
+        let dur_us = proj.duration_us();
+        assert_eq!(dur_us, 4 * MICROS_PER_SEC);
+        assert_eq!(
+            effective_review_snapshot_time_us(&proj, dur_us, dur_us),
+            dur_us - 1
+        );
+        assert_eq!(
+            effective_review_snapshot_time_us(&proj, 2 * MICROS_PER_SEC, dur_us),
+            2 * MICROS_PER_SEC
+        );
+
+        let mut pool = TimelineDecoderPool::new(DecodeBackend::Auto);
+        let mut no_gpu = None;
+
+        // 1. Gap at 2.0s: software fallback must NOT attach red_landscape.png or green_portrait.png
+        let gap_snap = dir.join("gap.jpg");
+        assert!(
+            !render_review_pin_snapshot(
+                &proj,
+                2 * MICROS_PER_SEC,
+                dur_us,
+                &gap_snap,
+                Some(&dir),
+                &mut pool,
+                &mut no_gpu,
+            ),
+            "software fallback must return false on black gap instead of attaching unrelated clip"
+        );
+        assert!(!gap_snap.exists(), "gap snapshot file must not be written");
+
+        // 2. Portrait clip at 3.5s: software fallback must decode the portrait clip (never reject portrait)
+        let portrait_snap = dir.join("portrait.jpg");
+        assert!(
+            render_review_pin_snapshot(
+                &proj,
+                3_500_000,
+                dur_us,
+                &portrait_snap,
+                Some(&dir),
+                &mut pool,
+                &mut no_gpu,
+            ),
+            "software fallback should decode covering portrait image clip"
+        );
+        let decoded_portrait = image::open(&portrait_snap)
+            .expect("decode portrait snapshot")
+            .to_rgb8();
+        assert!(
+            decoded_portrait.height() > decoded_portrait.width(),
+            "portrait aspect should be preserved: {}x{}",
+            decoded_portrait.width(),
+            decoded_portrait.height()
+        );
+        let p = decoded_portrait.get_pixel(decoded_portrait.width() / 2, decoded_portrait.height() / 2);
+        assert!(
+            p[1] > 180 && p[0] < 60 && p[2] < 60,
+            "expected green portrait pixel, got {:?}",
+            p.0
+        );
+
+        // 3. Exact end of timeline (4.0s == dur_us): resolves to dur_us - 1 and decodes ending green clip
+        let end_snap = dir.join("end.jpg");
+        assert!(
+            render_review_pin_snapshot(
+                &proj,
+                dur_us,
+                dur_us,
+                &end_snap,
+                Some(&dir),
+                &mut pool,
+                &mut no_gpu,
+            ),
+            "end-of-timeline pin should resolve to dur_us - 1 and capture ending clip"
+        );
+        let decoded_end = image::open(&end_snap)
+            .expect("decode end snapshot")
+            .to_rgb8();
+        let pe = decoded_end.get_pixel(decoded_end.width() / 2, decoded_end.height() / 2);
+        assert!(
+            pe[1] > 180 && pe[0] < 60 && pe[2] < 60,
+            "expected ending green clip pixel, got {:?}",
+            pe.0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

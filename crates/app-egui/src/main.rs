@@ -2970,177 +2970,23 @@ impl eframe::App for CollieCutApp {
             timeline_resp.response.rect,
         );
 
-        // 3. Left Dock: Media Library / Effects / Subtitles / Frame Review (~268px, resizable up to 440px)
+        // 3. Left Dock: Media Library / Effects / Subtitles / Frame Review (~272px, resizable up to 440px)
         let media_resp = egui::SidePanel::left("media_bin")
             .resizable(true)
-            .default_width(268.0)
-            .min_width(220.0)
+            .default_width(ui::review_panel::LEFT_DOCK_DEFAULT_WIDTH)
+            .min_width(ui::review_panel::LEFT_DOCK_MIN_WIDTH)
             .max_width(440.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::same(10))
+                    .inner_margin(egui::Margin::same(ui::review_panel::LEFT_DOCK_INNER_MARGIN))
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
                 if voiceover_active {
                     ui.disable();
                 }
-                let sub_count = self
-                    .state
-                    .active_project()
-                    .clips
-                    .iter()
-                    .filter(|c| c.kind == project_model::ClipKind::Text)
-                    .count();
-                let open_pin_count = self.state.open_review_pin_count();
-                let lang = self.state.lang;
-                let zh = lang == Lang::ZhCn;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.spacing_mut().button_padding = egui::Vec2::new(4.0, 3.0);
-                    let tab_w = ((ui.available_width() - 9.0) / 4.0).max(46.0);
-                    let media_active = self.state.left_panel_tab == LeftPanelTab::Media;
-                    let fx_active = self.state.left_panel_tab == LeftPanelTab::Effects;
-                    let sub_active = self.state.left_panel_tab == LeftPanelTab::Subtitles;
-                    let review_active = self.state.left_panel_tab == LeftPanelTab::Review;
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(if zh { "素材" } else { "Media" })
-                                    .size(10.5)
-                                    .color(if media_active {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                            )
-                            .min_size(egui::Vec2::new(tab_w, 24.0))
-                            .fill(if media_active {
-                                theme::ACCENT
-                            } else {
-                                theme::BG_SURFACE
-                            })
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(egui::CornerRadius::same(5)),
-                        )
-                        .clicked()
-                    {
-                        self.state.flush_pending_edits();
-                        self.state.left_panel_tab = LeftPanelTab::Media;
-                    }
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(if zh { "特效" } else { "FX" })
-                                    .size(10.5)
-                                    .color(if fx_active {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                            )
-                            .min_size(egui::Vec2::new(tab_w, 24.0))
-                            .fill(if fx_active {
-                                theme::ACCENT
-                            } else {
-                                theme::BG_SURFACE
-                            })
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(egui::CornerRadius::same(5)),
-                        )
-                        .clicked()
-                    {
-                        self.state.flush_pending_edits();
-                        self.state.left_panel_tab = LeftPanelTab::Effects;
-                    }
-
-                    let sub_label = if zh {
-                        if sub_count > 0 {
-                            format!("字幕({sub_count})")
-                        } else {
-                            "字幕".to_string()
-                        }
-                    } else if sub_count > 0 {
-                        format!("Sub({sub_count})")
-                    } else {
-                        "Sub".to_string()
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(sub_label)
-                                    .size(10.5)
-                                    .color(if sub_active {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                            )
-                            .min_size(egui::Vec2::new(tab_w, 24.0))
-                            .fill(if sub_active {
-                                theme::ACCENT
-                            } else {
-                                theme::BG_SURFACE
-                            })
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(egui::CornerRadius::same(5)),
-                        )
-                        .clicked()
-                    {
-                        self.state.flush_pending_edits();
-                        self.state.left_panel_tab = LeftPanelTab::Subtitles;
-                    }
-
-                    let review_label = if zh {
-                        if open_pin_count > 0 {
-                            format!("审片({open_pin_count})")
-                        } else {
-                            tr(lang, TextKey::ReviewTabLabel).to_string()
-                        }
-                    } else if open_pin_count > 0 {
-                        format!("Rev({open_pin_count})")
-                    } else {
-                        tr(lang, TextKey::ReviewTabLabel).to_string()
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(review_label)
-                                    .size(10.5)
-                                    .color(if review_active {
-                                        egui::Color32::WHITE
-                                    } else if open_pin_count > 0 {
-                                        egui::Color32::from_rgb(255, 210, 64)
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                            )
-                            .min_size(egui::Vec2::new(tab_w, 24.0))
-                            .fill(if review_active {
-                                theme::ACCENT
-                            } else {
-                                theme::BG_SURFACE
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if !review_active && open_pin_count > 0 {
-                                    egui::Color32::from_rgb(175, 138, 42)
-                                } else {
-                                    theme::BORDER
-                                },
-                            ))
-                            .corner_radius(egui::CornerRadius::same(5)),
-                        )
-                        .on_hover_text(tr(lang, TextKey::ReviewTabTooltip))
-                        .clicked()
-                    {
-                        self.state.flush_pending_edits();
-                        self.state.left_panel_tab = LeftPanelTab::Review;
-                    }
-                });
+                ui::review_panel::show_left_dock_tabs(ui, &mut self.state);
                 ui.add_space(6.0);
 
                 match self.state.left_panel_tab {

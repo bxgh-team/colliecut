@@ -263,6 +263,9 @@ impl CollieCutApp {
         self.timeline_interaction.cancel_drag(&mut self.state);
         self.state.is_scrubbing = false;
         self.state.editing_marker_id = None;
+        self.state.editing_marker_name.clear();
+        self.state.review_editing_pin_id = None;
+        self.state.review_editing_buf.clear();
         self.confirm_new_project_open = false;
         self.pause_playback();
 
@@ -288,6 +291,9 @@ impl CollieCutApp {
         self.timeline_interaction.cancel_drag(&mut self.state);
         self.state.is_scrubbing = false;
         self.state.editing_marker_id = None;
+        self.state.editing_marker_name.clear();
+        self.state.review_editing_pin_id = None;
+        self.state.review_editing_buf.clear();
 
         if self.voiceover_recorder.is_none() {
             self.reopen_voiceover_recorder();

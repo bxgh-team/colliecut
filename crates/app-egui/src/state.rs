@@ -1424,10 +1424,22 @@ impl EditorState {
         }
     }
 
+    /// Clears transient review pin / marker editing state so drafts or inline editors never
+    /// leak across project switches, storyboards, or modal interrupts.
+    pub fn clear_review_edit_state(&mut self) {
+        self.review_pin_draft.clear();
+        self.review_editing_pin_id = None;
+        self.review_editing_buf.clear();
+        self.review_focus_input = false;
+        self.editing_marker_id = None;
+        self.editing_marker_name.clear();
+    }
+
     pub fn new_project(&mut self) {
         self.cancel_drag_edit();
         self.subtitle_editing_clip = None;
         self.subtitle_editing_buf.clear();
+        self.clear_review_edit_state();
         self.history = ProjectHistory::new(Project::default());
         self.project_path = None;
         self.selected_clips.clear();
@@ -1453,6 +1465,7 @@ impl EditorState {
         self.cancel_drag_edit();
         self.subtitle_editing_clip = None;
         self.subtitle_editing_buf.clear();
+        self.clear_review_edit_state();
         self.history = ProjectHistory::new(loaded.project);
         self.project_path = Some(path.to_path_buf());
         self.selected_clips.clear();
@@ -1508,6 +1521,7 @@ impl EditorState {
         self.cancel_drag_edit();
         self.subtitle_editing_clip = None;
         self.subtitle_editing_buf.clear();
+        self.clear_review_edit_state();
         self.history = ProjectHistory::new(project);
         self.project_path = None;
         self.selected_clips.clear();
@@ -2309,6 +2323,18 @@ impl EditorState {
             && current.asset(aid).is_none()
         {
             self.selected_asset = None;
+        }
+        if let Some(ref mid) = self.review_editing_pin_id
+            && !current.markers.iter().any(|m| &m.id == mid)
+        {
+            self.review_editing_pin_id = None;
+            self.review_editing_buf.clear();
+        }
+        if let Some(ref mid) = self.editing_marker_id
+            && !current.markers.iter().any(|m| &m.id == mid)
+        {
+            self.editing_marker_id = None;
+            self.editing_marker_name.clear();
         }
         self.prune_template_editor_draft();
     }
@@ -3916,5 +3942,66 @@ mod tests {
             assert_eq!(p.clip(&c1_id).unwrap().duration_us, 2_000_000);
             assert_eq!(p.clip(&c2_id).unwrap().start_us, 3_000_000);
         }
+    }
+
+    #[test]
+    fn new_project_clears_review_draft_and_inline_marker_edit_state() {
+        let mut state = EditorState::new();
+        let mid = state.add_review_pin_at_playhead("Check lighting");
+        state.review_pin_draft = "Unsent draft note".to_string();
+        state.review_editing_pin_id = Some(mid.clone());
+        state.review_editing_buf = "Half-edited pin".to_string();
+        state.review_focus_input = true;
+        state.editing_marker_id = Some(mid);
+        state.editing_marker_name = "Half-edited marker".to_string();
+
+        state.new_project();
+
+        assert!(state.review_pin_draft.is_empty());
+        assert!(state.review_editing_pin_id.is_none());
+        assert!(state.review_editing_buf.is_empty());
+        assert!(!state.review_focus_input);
+        assert!(state.editing_marker_id.is_none());
+        assert!(state.editing_marker_name.is_empty());
+    }
+
+    #[test]
+    fn undo_and_prune_selection_clear_stale_review_and_marker_edit_state() {
+        let mut state = EditorState::new();
+        let mid = state.add_review_pin_at_playhead("Tighten cut");
+        state.review_editing_pin_id = Some(mid.clone());
+        state.review_editing_buf = "Tighten cut 0.5s".to_string();
+        state.editing_marker_id = Some(mid.clone());
+        state.editing_marker_name = "Ruler rename".to_string();
+
+        // Undo removes the newly added marker -> prune_selection must clear both edit states
+        assert!(state.undo());
+        assert!(
+            state.review_editing_pin_id.is_none(),
+            "undoing pin creation must clear review_editing_pin_id"
+        );
+        assert!(
+            state.review_editing_buf.is_empty(),
+            "undoing pin creation must clear review_editing_buf"
+        );
+        assert!(
+            state.editing_marker_id.is_none(),
+            "undoing pin creation must clear editing_marker_id"
+        );
+        assert!(
+            state.editing_marker_name.is_empty(),
+            "undoing pin creation must clear editing_marker_name"
+        );
+
+        // Redo brings marker back; simulate editing it, then deleting via commit_edit (e.g. ruler delete)
+        assert!(state.redo());
+        assert!(state.active_project().markers.iter().any(|m| m.id == mid));
+        state.review_editing_pin_id = Some(mid.clone());
+        state.review_editing_buf = "Stale inline edit".to_string();
+        state.commit_edit("Remove Marker", |p| {
+            p.remove_marker(&mid);
+        });
+        assert!(state.review_editing_pin_id.is_none());
+        assert!(state.review_editing_buf.is_empty());
     }
 }

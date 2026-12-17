@@ -331,6 +331,9 @@ pub(super) fn render_toolbar(
                     .clicked()
                 {
                     state.editing_marker_id = None;
+                    state.editing_marker_name.clear();
+                    state.review_editing_pin_id = None;
+                    state.review_editing_buf.clear();
                     state.commit_edit("Clear All Markers", |p| {
                         p.markers.clear();
                     });

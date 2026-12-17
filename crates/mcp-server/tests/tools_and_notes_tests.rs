@@ -1253,3 +1253,141 @@ fn mcp_get_review_pins_returns_sorted_pins_active_clips_and_filter() {
         }
     }
 }
+
+#[test]
+fn mcp_get_review_pins_black_gap_never_attaches_unrelated_clip_snapshot() {
+    let dir = TempDirGuard::new("review-pins-gap-snapshot");
+    let red_path = dir.path.join("red_clip.png");
+    image::RgbImage::from_pixel(160, 90, image::Rgb([240, 10, 10]))
+        .save(&red_path)
+        .expect("save red png");
+    let blue_path = dir.path.join("blue_clip.png");
+    image::RgbImage::from_pixel(160, 90, image::Rgb([10, 10, 240]))
+        .save(&blue_path)
+        .expect("save blue png");
+
+    let mut proj = Project::new("Black Gap Pin Test");
+    proj.width = 320;
+    proj.height = 180;
+    proj.fps = project_model::time::FrameRate { num: 30, den: 1 };
+    let v1_id = proj.video_tracks[0].id.clone();
+
+    let red_aid = project_model::AssetId::from("asset-red-gap".to_string());
+    proj.assets.push(project_model::MediaAsset {
+        id: red_aid.clone(),
+        path: red_path.to_string_lossy().to_string(),
+        relative_path: None,
+        name: "red_clip.png".to_string(),
+        kind: project_model::MediaKind::Image,
+        duration_us: project_model::time::MICROS_PER_SEC,
+        width: 160,
+        height: 90,
+        fps: project_model::time::FrameRate { num: 30, den: 1 },
+        has_audio: false,
+    });
+
+    let blue_aid = project_model::AssetId::from("asset-blue-gap".to_string());
+    proj.assets.push(project_model::MediaAsset {
+        id: blue_aid.clone(),
+        path: blue_path.to_string_lossy().to_string(),
+        relative_path: None,
+        name: "blue_clip.png".to_string(),
+        kind: project_model::MediaKind::Image,
+        duration_us: project_model::time::MICROS_PER_SEC,
+        width: 160,
+        height: 90,
+        fps: project_model::time::FrameRate { num: 30, den: 1 },
+        has_audio: false,
+    });
+
+    // Clip 1: red [0s, 1s], black gap [1s, 3s], Clip 2: blue [3s, 4s]
+    proj.clips.push(project_model::Clip::new(
+        v1_id.clone(),
+        project_model::ClipKind::Image,
+        Some(red_aid),
+        0,
+        project_model::time::MICROS_PER_SEC,
+    ));
+
+    proj.clips.push(project_model::Clip::new(
+        v1_id,
+        project_model::ClipKind::Image,
+        Some(blue_aid),
+        3 * project_model::time::MICROS_PER_SEC,
+        project_model::time::MICROS_PER_SEC,
+    ));
+
+    let host = SharedProjectHost::in_memory(proj).expect("host");
+    host.set_cache_dir(Some(dir.path.clone()));
+
+    // Pin in the black gap at 2.0s and at exact timeline end at 4.0s
+    let _ = execute_tool(
+        &host,
+        None,
+        "set_marker",
+        &json!({ "action": "add", "time": 2.0, "name": "Black gap check", "tint": "red" }),
+    );
+    let _ = execute_tool(
+        &host,
+        None,
+        "set_marker",
+        &json!({ "action": "add", "time": 4.0, "name": "Final frame check", "tint": "yellow" }),
+    );
+
+    let res = execute_tool(
+        &host,
+        None,
+        "get_review_pins",
+        &json!({ "render_snapshots": true }),
+    );
+    assert!(!res.is_error, "get_review_pins failed: {:?}", res.content);
+    let payload = first_json(&res);
+    let pins = payload["pins"].as_array().expect("pins array");
+    assert_eq!(pins.len(), 2);
+
+    // Pin 0: 2.0s black gap -> active_clips must be empty, and if a snapshot was rendered via GPU
+    // it MUST be pure black (never red or blue from unrelated clips).
+    let gap_pin = &pins[0];
+    assert_eq!(gap_pin["time_us"], 2_000_000);
+    assert!(
+        gap_pin["active_clips"]
+            .as_array()
+            .expect("active_clips")
+            .is_empty()
+    );
+    if let Some(sp) = gap_pin.get("snapshot_path").and_then(|v| v.as_str()) {
+        let img = image::open(sp).expect("decode gap snapshot").to_rgb8();
+        let center = img.get_pixel(img.width() / 2, img.height() / 2);
+        let corner = img.get_pixel(4, 4);
+        assert!(
+            center[0] <= 16 && center[1] <= 16 && center[2] <= 16,
+            "black gap pin snapshot must be black, never an unrelated clip (center={:?})",
+            center.0
+        );
+        assert!(
+            corner[0] <= 16 && corner[1] <= 16 && corner[2] <= 16,
+            "black gap pin snapshot must be black at corner too (corner={:?})",
+            corner.0
+        );
+    }
+
+    // Pin 1: 4.0s exact timeline end -> active_clips contains blue clip, and rendered snapshot must be blue
+    let end_pin = &pins[1];
+    assert_eq!(end_pin["time_us"], 4_000_000);
+    assert_eq!(
+        end_pin["active_clips"]
+            .as_array()
+            .expect("active_clips")
+            .len(),
+        1
+    );
+    if let Some(sp) = end_pin.get("snapshot_path").and_then(|v| v.as_str()) {
+        let img = image::open(sp).expect("decode end snapshot").to_rgb8();
+        let center = img.get_pixel(img.width() / 2, img.height() / 2);
+        assert!(
+            center[2] > 180 && center[0] < 50 && center[1] < 50,
+            "end-of-timeline pin snapshot should capture ending blue clip (center={:?})",
+            center.0
+        );
+    }
+}

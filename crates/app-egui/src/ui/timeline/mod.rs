@@ -393,6 +393,11 @@ pub fn show(
     if !voiceover_locked && let Some(mid) = remove_marker_id {
         if state.editing_marker_id.as_ref() == Some(&mid) {
             state.editing_marker_id = None;
+            state.editing_marker_name.clear();
+        }
+        if state.review_editing_pin_id.as_ref() == Some(&mid) {
+            state.review_editing_pin_id = None;
+            state.review_editing_buf.clear();
         }
         state.commit_edit("Remove Marker", |p| {
             p.remove_marker(&mid);
@@ -476,10 +481,15 @@ pub fn show(
                             .clicked()
                         {
                             let mid_c = edit_mid.clone();
+                            if state.review_editing_pin_id.as_ref() == Some(&mid_c) {
+                                state.review_editing_pin_id = None;
+                                state.review_editing_buf.clear();
+                            }
                             state.commit_edit("Remove Marker", |p| {
                                 p.remove_marker(&mid_c);
                             });
                             state.editing_marker_id = None;
+                            state.editing_marker_name.clear();
                         }
                     });
                 });
