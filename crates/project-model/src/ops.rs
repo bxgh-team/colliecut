@@ -774,10 +774,18 @@ impl Project {
         false
     }
 
-    /// Performs an NLE Q/W ripple trim at `playhead_us` on selected straddling clip(s) (or the
-    /// topmost unlocked clip straddling `playhead_us` when no selected clip straddles it), along
+    /// Performs an NLE Q/W ripple trim at `playhead_us` on selected straddling clip(s), along
     /// with any linked audio/video partner, closing the trimmed gap by pulling downstream clips
-    /// on each affected track leftward.
+    /// (and their linked partners) leftward.
+    ///
+    /// Target resolution:
+    /// - When any clip in `selected_clips` strictly straddles `playhead_us`, trims those selected
+    ///   straddling clips (and their linked partners).
+    /// - When `selected_clips` is non-empty but none of them straddles `playhead_us`, restricts
+    ///   fallback to the topmost unlocked straddling clip on the track(s) of `selected_clips`
+    ///   (matching `split_at_playhead` so unrelated tracks are never silently trimmed).
+    /// - Only when `selected_clips` is empty does it fall back across all unlocked tracks
+    ///   (`video_tracks` top-down, then `audio_tracks`, then `text_tracks`).
     ///
     /// - `trim_head == true` (`Q`): trims head `[clip.start_us .. playhead_us)`, keeping the clip
     ///   anchored at its original `start_us` and advancing `source_start_us` for source-backed
@@ -786,8 +794,10 @@ impl Project {
     ///   downstream clips left to `playhead_us`; returns `Some(playhead_us)`.
     ///
     /// Returns `None` without mutating the project if no clip strictly straddles `playhead_us`,
-    /// if any target clip or linked partner resides on a locked track, or if trimming would leave
-    /// a clip shorter than [`Project::min_clip_duration_us`].
+    /// if any target clip, linked partner, or downstream linked partner resides on a locked track,
+    /// if trimming would leave a clip shorter than [`Project::min_clip_duration_us`], or if
+    /// shifting downstream clips (and their linked partners) would collide with an earlier clip
+    /// or shift past `0`.
     pub fn ripple_trim_to_playhead(
         &mut self,
         playhead_us: Micros,
@@ -819,13 +829,28 @@ impl Project {
                 })?;
             (selected_straddling, primary)
         } else {
+            // When selection is non-empty, only fall back onto tracks of selected_clips so
+            // unrelated tracks (e.g. BGM on A1) are never silently trimmed.
+            let selected_tracks: Option<HashSet<&TrackId>> = (!selected_clips.is_empty()).then(
+                || {
+                    selected_clips
+                        .iter()
+                        .filter_map(|cid| self.clip(cid).map(|c| &c.track_id))
+                        .collect()
+                },
+            );
             let fallback = self
                 .video_tracks
                 .iter()
                 .rev()
                 .chain(self.audio_tracks.iter())
                 .chain(self.text_tracks.iter().rev())
-                .filter(|t| !t.locked)
+                .filter(|t| {
+                    !t.locked
+                        && selected_tracks
+                            .as_ref()
+                            .is_none_or(|tracks| tracks.contains(&t.id))
+                })
                 .find_map(|t| {
                     self.clips
                         .iter()
@@ -835,7 +860,7 @@ impl Project {
             (HashSet::from([fallback.clone()]), fallback)
         };
 
-        // 2. Expand linked partners and validate all targets atomically before mutating.
+        // 2. Expand linked partners and validate all trim targets atomically before mutating.
         let expanded = self.linked_clip_ids(&seeds);
         let min_dur = self.min_clip_duration_us();
         let mut trim_ids: HashSet<ClipId> = HashSet::new();
@@ -866,48 +891,96 @@ impl Project {
 
         let primary_start_us = self.clip(&primary_id)?.start_us;
 
-        // 3. Apply trim to each target clip and record downstream ripple shifts per track.
+        // 3. Stage trimmed clips and record downstream ripple shifts per affected track.
+        let mut proposed: HashMap<ClipId, Clip> = HashMap::new();
         let mut track_shifts: Vec<(TrackId, Micros, Micros)> = Vec::with_capacity(trim_ids.len());
-        for clip in &mut self.clips {
+        for clip in &self.clips {
             if !trim_ids.contains(&clip.id) {
                 continue;
             }
-            let old_start = clip.start_us;
-            let old_end = clip.end_us();
+            let mut updated = clip.clone();
+            let old_start = updated.start_us;
+            let old_end = updated.end_us();
             let delta = if trim_head {
                 let d = playhead_us.saturating_sub(old_start);
-                if let Some(ref kf) = clip.keyframes {
+                if let Some(ref kf) = updated.keyframes {
                     let (_, right_kf) = kf.split_at(d);
-                    clip.keyframes = (!right_kf.is_empty()).then_some(right_kf);
+                    updated.keyframes = (!right_kf.is_empty()).then_some(right_kf);
                 }
-                clip.trim_head_unchecked(playhead_us);
-                clip.start_us = old_start;
+                updated.trim_head_unchecked(playhead_us);
+                updated.start_us = old_start;
                 d
             } else {
                 let d = old_end.saturating_sub(playhead_us);
                 let new_dur = playhead_us.saturating_sub(old_start);
-                if let Some(ref kf) = clip.keyframes {
+                if let Some(ref kf) = updated.keyframes {
                     let (left_kf, _) = kf.split_at(new_dur);
-                    clip.keyframes = (!left_kf.is_empty()).then_some(left_kf);
+                    updated.keyframes = (!left_kf.is_empty()).then_some(left_kf);
                 }
-                clip.trim_tail_unchecked(playhead_us);
+                updated.trim_tail_unchecked(playhead_us);
                 d
             };
-            track_shifts.push((clip.track_id.clone(), old_end, delta));
+            track_shifts.push((updated.track_id.clone(), old_end, delta));
+            proposed.insert(updated.id.clone(), updated);
         }
 
-        // 4. Shift downstream clips on each affected unlocked track leftward by delta.
+        // 4. Collect downstream clips on each affected track and expand their linked partners
+        //    so downstream A/V pairs stay in sync, deduplicating shifts across tracks and
+        //    rejecting cleanly on locked partner tracks or conflicting deltas.
+        let mut downstream_shifts: HashMap<ClipId, Micros> = HashMap::new();
         for (track_id, old_end, delta) in track_shifts {
             if delta <= 0 || self.is_track_locked(&track_id) {
                 continue;
             }
-            for other in &mut self.clips {
-                if !trim_ids.contains(&other.id)
-                    && other.track_id == track_id
-                    && other.start_us >= old_end
-                {
-                    other.start_us = other.start_us.saturating_sub(delta).max(0);
+            let downstream_seeds: HashSet<ClipId> = self
+                .clips
+                .iter()
+                .filter(|other| {
+                    !trim_ids.contains(&other.id)
+                        && other.track_id == track_id
+                        && other.start_us >= old_end
+                })
+                .map(|other| other.id.clone())
+                .collect();
+            if downstream_seeds.is_empty() {
+                continue;
+            }
+            for cid in self.linked_clip_ids(&downstream_seeds) {
+                if trim_ids.contains(&cid) {
+                    continue;
                 }
+                let clip = self.clip(&cid)?;
+                if self.is_track_locked(&clip.track_id) {
+                    return None;
+                }
+                if let Some(&prev_delta) = downstream_shifts.get(&cid) {
+                    if prev_delta != delta {
+                        return None;
+                    }
+                } else {
+                    downstream_shifts.insert(cid, delta);
+                }
+            }
+        }
+
+        for (cid, delta) in downstream_shifts {
+            let mut moved = self.clip(&cid)?.clone();
+            moved.start_us = moved.start_us.checked_sub(delta)?;
+            if moved.start_us < 0 {
+                return None;
+            }
+            proposed.insert(cid, moved);
+        }
+
+        // 5. Verify no collisions or negative positions across all tracks before mutating.
+        if !self.fits(&proposed) {
+            return None;
+        }
+
+        // 6. Commit all staged changes atomically.
+        for clip in &mut self.clips {
+            if let Some(updated) = proposed.remove(&clip.id) {
+                *clip = updated;
             }
         }
 
@@ -2346,5 +2419,148 @@ mod tests {
         assert_eq!(text_clip.start_us, 0);
         assert_eq!(text_clip.duration_us, 4 * MICROS_PER_SEC);
         assert_eq!(text_clip.source_start_us, 0);
+    }
+
+    #[test]
+    fn ripple_trim_selection_fallback_stays_on_selected_tracks_and_spares_unrelated_bgm() {
+        let mut p = Project::new("RippleTrimSelectionScope");
+        let v1_track = p.video_tracks[0].id.clone();
+        let a1_track = p.audio_tracks[0].id.clone();
+
+        // V1: [0..4s], A1: unselected BGM [0..20s]
+        let v_clip = p
+            .insert_solid_clip(Rgba::BLACK, Some(&v1_track), 0, 4 * MICROS_PER_SEC)
+            .expect("v1 clip");
+        let bgm_asset = p.add_asset(MediaAsset {
+            id: AssetId::new(),
+            path: "/tmp/bgm.mp3".to_string(),
+            relative_path: None,
+            name: "bgm.mp3".to_string(),
+            kind: MediaKind::Audio,
+            duration_us: 20 * MICROS_PER_SEC,
+            width: 0,
+            height: 0,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        });
+        let bgm_clip = p.insert_asset_at(&bgm_asset, Some(&a1_track), 0)[0].clone();
+
+        let selected = HashSet::from([v_clip.clone()]);
+        let snapshot = p.clone();
+
+        // Playhead at 8s (past V1, over A1 BGM): Q and W must return None and leave A1 untouched.
+        assert_eq!(
+            p.ripple_trim_to_playhead(8 * MICROS_PER_SEC, &selected, true),
+            None
+        );
+        assert_eq!(
+            p.ripple_trim_to_playhead(8 * MICROS_PER_SEC, &selected, false),
+            None
+        );
+        assert_eq!(p, snapshot);
+        assert_eq!(p.clip(&bgm_clip).unwrap().start_us, 0);
+        assert_eq!(p.clip(&bgm_clip).unwrap().duration_us, 20 * MICROS_PER_SEC);
+
+        // Another clip on the SAME selected track (V1 [4..10s]) is still reachable via fallback,
+        // without touching A1 BGM.
+        let v_clip2 = p
+            .insert_solid_clip(
+                Rgba::WHITE,
+                Some(&v1_track),
+                4 * MICROS_PER_SEC,
+                6 * MICROS_PER_SEC,
+            )
+            .expect("v1 clip 2");
+        assert_eq!(
+            p.ripple_trim_to_playhead(6 * MICROS_PER_SEC, &selected, false),
+            Some(6 * MICROS_PER_SEC)
+        );
+        assert_eq!(p.clip(&v_clip2).unwrap().duration_us, 2 * MICROS_PER_SEC);
+        assert_eq!(p.clip(&bgm_clip).unwrap().start_us, 0);
+        assert_eq!(p.clip(&bgm_clip).unwrap().duration_us, 20 * MICROS_PER_SEC);
+
+        // Empty selection falls back across all unlocked tracks and can trim A1 BGM at 12s.
+        assert_eq!(
+            p.ripple_trim_to_playhead(12 * MICROS_PER_SEC, &HashSet::new(), false),
+            Some(12 * MICROS_PER_SEC)
+        );
+        assert_eq!(p.clip(&bgm_clip).unwrap().duration_us, 12 * MICROS_PER_SEC);
+    }
+
+    #[test]
+    fn ripple_trim_unlinked_clip_keeps_downstream_linked_av_pair_in_sync() {
+        let mut base = Project::new("RippleTrimDownstreamLinked");
+        let v1_track = base.video_tracks[0].id.clone();
+        let a1_track = base.audio_tracks[0].id.clone();
+
+        // Unlinked V1 clip [0..4s] preceding a linked V1+A1 pair [4s..10s].
+        let v_only_asset = base.add_asset(make_video_asset("intro.mp4", 4 * MICROS_PER_SEC, false));
+        let av_asset = base.add_asset(make_video_asset("main.mp4", 6 * MICROS_PER_SEC, true));
+
+        let c1_ids = base.insert_asset_at(&v_only_asset, Some(&v1_track), 0);
+        assert_eq!(c1_ids.len(), 1);
+        let c1 = c1_ids[0].clone();
+
+        let c2_ids = base.insert_asset_at(&av_asset, Some(&v1_track), 4 * MICROS_PER_SEC);
+        assert_eq!(c2_ids.len(), 2);
+        let c2_v = c2_ids[0].clone();
+        let c2_a = c2_ids[1].clone();
+        assert_eq!(base.clip(&c2_v).unwrap().start_us, 4 * MICROS_PER_SEC);
+        assert_eq!(base.clip(&c2_a).unwrap().start_us, 4 * MICROS_PER_SEC);
+        assert_eq!(base.clip(&c2_a).unwrap().track_id, a1_track);
+
+        let selected = HashSet::from([c1.clone()]);
+
+        // 1. Head trim (Q) at 2s pulls BOTH downstream V1 clip and its linked A1 partner to [2s..8s].
+        let mut head_proj = base.clone();
+        assert_eq!(
+            head_proj.ripple_trim_to_playhead(2 * MICROS_PER_SEC, &selected, true),
+            Some(0)
+        );
+        assert_eq!(head_proj.clip(&c1).unwrap().start_us, 0);
+        assert_eq!(head_proj.clip(&c1).unwrap().duration_us, 2 * MICROS_PER_SEC);
+        assert_eq!(
+            head_proj.clip(&c1).unwrap().source_start_us,
+            2 * MICROS_PER_SEC
+        );
+        assert_eq!(head_proj.clip(&c2_v).unwrap().start_us, 2 * MICROS_PER_SEC);
+        assert_eq!(head_proj.clip(&c2_a).unwrap().start_us, 2 * MICROS_PER_SEC);
+
+        // 2. Tail trim (W) at 2s also pulls BOTH downstream V1 clip and its linked A1 partner to [2s..8s].
+        let mut tail_proj = base.clone();
+        assert_eq!(
+            tail_proj.ripple_trim_to_playhead(2 * MICROS_PER_SEC, &selected, false),
+            Some(2 * MICROS_PER_SEC)
+        );
+        assert_eq!(tail_proj.clip(&c1).unwrap().duration_us, 2 * MICROS_PER_SEC);
+        assert_eq!(tail_proj.clip(&c2_v).unwrap().start_us, 2 * MICROS_PER_SEC);
+        assert_eq!(tail_proj.clip(&c2_a).unwrap().start_us, 2 * MICROS_PER_SEC);
+
+        // 3. Locked downstream partner track (A1) rejects cleanly without desync or partial edit.
+        let mut locked_proj = base.clone();
+        locked_proj.track_mut(&a1_track).unwrap().locked = true;
+        let locked_snap = locked_proj.clone();
+        assert_eq!(
+            locked_proj.ripple_trim_to_playhead(2 * MICROS_PER_SEC, &selected, true),
+            None
+        );
+        assert_eq!(locked_proj, locked_snap);
+
+        // 4. Earlier clip on A1 blocking linked partner shift rejects cleanly without overlap/desync.
+        let mut blocked_proj = base.clone();
+        let sfx = Clip::new(
+            a1_track.clone(),
+            ClipKind::Audio,
+            None,
+            0,
+            3 * MICROS_PER_SEC,
+        );
+        blocked_proj.clips.push(sfx);
+        let blocked_snap = blocked_proj.clone();
+        assert_eq!(
+            blocked_proj.ripple_trim_to_playhead(2 * MICROS_PER_SEC, &selected, false),
+            None
+        );
+        assert_eq!(blocked_proj, blocked_snap);
     }
 }
