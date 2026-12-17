@@ -244,7 +244,20 @@ pub fn segment_content_hash(
         feed(body.as_bytes());
     }
 
+    if segment_uses_wsola(cropped) {
+        feed(b"wsola_stretch_v1");
+    }
+
     format!("{h1:016x}{h2:016x}")
+}
+
+fn segment_uses_wsola(project: &Project) -> bool {
+    project.audible_audio_clips().iter().any(|clip| {
+        clip.preserve_pitch
+            && !clip.reversed
+            && clip.speed_ramp.is_none()
+            && (clip.speed - 1.0).abs() > 1e-3
+    })
 }
 
 /// Exports `project` using Beat/GOP-aligned Smart Segment Render caching.
@@ -559,5 +572,85 @@ mod tests {
             h2_before, h2_after,
             "preserve_pitch toggle must invalidate segment 2 cache hash"
         );
+    }
+
+    #[test]
+    fn segment_content_hash_gates_wsola_discriminator_to_audible_stretched_clips() {
+        let mut p = Project::new("WsolaDiscriminatorTest");
+        let a1 = p.audio_tracks[0].id.clone();
+        let asset_id = AssetId::new();
+        p.add_asset(project_model::MediaAsset {
+            id: asset_id.clone(),
+            path: "/tmp/nonexistent_wsola_hash_test.wav".to_string(),
+            relative_path: None,
+            name: "test.wav".to_string(),
+            kind: project_model::MediaKind::Audio,
+            duration_us: 10 * MICROS_PER_SEC,
+            width: 0,
+            height: 0,
+            fps: FrameRate { num: 30, den: 1 },
+            has_audio: true,
+        });
+
+        let c_unity = Clip::new(
+            a1.clone(),
+            ClipKind::Audio,
+            Some(asset_id.clone()),
+            0,
+            4 * MICROS_PER_SEC,
+        );
+        let mut c_fast = Clip::new(
+            a1,
+            ClipKind::Audio,
+            Some(asset_id),
+            4 * MICROS_PER_SEC,
+            4 * MICROS_PER_SEC,
+        );
+        c_fast.speed = 1.5;
+        let c_fast_id = c_fast.id.clone();
+        p.clips.push(c_unity);
+        p.clips.push(c_fast);
+
+        let cfg = ProjectExportConfig {
+            output_path: PathBuf::from("/tmp/out.mp4"),
+            codec: ExportCodec::H264,
+            quality: ExportQuality::Web,
+            use_in_out: false,
+            backend: DecodeBackend::Auto,
+        };
+
+        let seg1 = p.cropped_to_range(0, 4 * MICROS_PER_SEC);
+        let seg2 = p.cropped_to_range(4 * MICROS_PER_SEC, 8 * MICROS_PER_SEC);
+        assert!(
+            !segment_uses_wsola(&seg1),
+            "1.0x clip must not activate WSOLA discriminator (preserves v2 compatibility)"
+        );
+        assert!(
+            segment_uses_wsola(&seg2),
+            "audible 1.5x preserve_pitch clip must activate WSOLA discriminator"
+        );
+
+        let h1_before = segment_content_hash(&seg1, &cfg, 4 * MICROS_PER_SEC);
+        let h2_wsola = segment_content_hash(&seg2, &cfg, 4 * MICROS_PER_SEC);
+
+        // Reversed, speed-ramped, muted, or preserve_pitch=false clips do not use WSOLA.
+        p.clip_mut(&c_fast_id).unwrap().reversed = true;
+        assert!(!segment_uses_wsola(&p.cropped_to_range(4 * MICROS_PER_SEC, 8 * MICROS_PER_SEC)));
+        p.clip_mut(&c_fast_id).unwrap().reversed = false;
+
+        p.clip_mut(&c_fast_id).unwrap().speed_ramp = Some(project_model::SpeedRamp::hero_slowmo(0.0, 6.0));
+        assert!(!segment_uses_wsola(&p.cropped_to_range(4 * MICROS_PER_SEC, 8 * MICROS_PER_SEC)));
+        p.clip_mut(&c_fast_id).unwrap().speed_ramp = None;
+
+        p.audio_tracks[0].muted = true;
+        assert!(!segment_uses_wsola(&p.cropped_to_range(4 * MICROS_PER_SEC, 8 * MICROS_PER_SEC)));
+        p.audio_tracks[0].muted = false;
+
+        p.clip_mut(&c_fast_id).unwrap().preserve_pitch = false;
+        let seg1_after = p.cropped_to_range(0, 4 * MICROS_PER_SEC);
+        let seg2_after = p.cropped_to_range(4 * MICROS_PER_SEC, 8 * MICROS_PER_SEC);
+        assert!(!segment_uses_wsola(&seg2_after));
+        assert_eq!(h1_before, segment_content_hash(&seg1_after, &cfg, 4 * MICROS_PER_SEC));
+        assert_ne!(h2_wsola, segment_content_hash(&seg2_after, &cfg, 4 * MICROS_PER_SEC));
     }
 }

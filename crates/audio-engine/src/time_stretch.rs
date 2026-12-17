@@ -49,13 +49,13 @@ fn periodic_hann_window() -> [f32; WIN] {
 
 /// Computes normalized cross-correlation between `mono[ref_pos..ref_pos + HS]` and
 /// `mono[cand..cand + HS]` with optional sample subsampling, plus a tiny distance tie-breaker
-/// toward `nom_pos` so periodic waveforms prefer the nearest phase-locked peak.
+/// toward `target_pos` so periodic waveforms prefer the nearest phase-locked peak.
 #[inline]
 fn ncc_score(
     mono: &[f32],
     ref_pos: usize,
     cand: usize,
-    nom_pos: usize,
+    target_pos: usize,
     inv_ref_norm: f32,
     sample_step: usize,
 ) -> f32 {
@@ -74,8 +74,85 @@ fn ncc_score(
     } else {
         0.0
     };
-    let dist_penalty = 1e-4 * (cand.abs_diff(nom_pos) as f32) / (DELTA as f32);
+    let dist_penalty = 1e-4 * (cand.abs_diff(target_pos) as f32) / (DELTA as f32);
     corr - dist_penalty
+}
+
+/// Finds the phase-coherent grain offset in `[target_pos - DELTA, target_pos + DELTA]`
+/// (clamped to `[0, max_start]`) maximizing normalized cross-correlation against `ref_pos`.
+fn find_best_offset(mono: &[f32], ref_pos: usize, target_pos: usize, max_start: usize) -> usize {
+    let search_lo = target_pos.saturating_sub(DELTA);
+    let search_hi = target_pos.saturating_add(DELTA).min(max_start);
+
+    if search_lo >= search_hi {
+        return search_lo;
+    }
+
+    let mut e_ref_coarse = 0.0_f32;
+    let mut j = 0;
+    while j < HS {
+        let r = mono[ref_pos + j];
+        e_ref_coarse += r * r;
+        j += COARSE_SAMPLE_STEP;
+    }
+    if e_ref_coarse <= 1e-12 {
+        return target_pos;
+    }
+
+    let inv_ref_coarse = e_ref_coarse.sqrt().recip();
+    let mut coarse_best = target_pos.clamp(search_lo, search_hi);
+    let mut coarse_score = f32::NEG_INFINITY;
+
+    let mut cand = search_lo;
+    while cand <= search_hi {
+        let score = ncc_score(
+            mono,
+            ref_pos,
+            cand,
+            target_pos,
+            inv_ref_coarse,
+            COARSE_SAMPLE_STEP,
+        );
+        if score > coarse_score {
+            coarse_score = score;
+            coarse_best = cand;
+        }
+        cand = cand.saturating_add(COARSE_CAND_STEP);
+    }
+    // Ensure upper bound candidate is also evaluated when not aligned to step.
+    if (search_hi - search_lo) % COARSE_CAND_STEP != 0 {
+        let score = ncc_score(
+            mono,
+            ref_pos,
+            search_hi,
+            target_pos,
+            inv_ref_coarse,
+            COARSE_SAMPLE_STEP,
+        );
+        if score > coarse_score {
+            coarse_best = search_hi;
+        }
+    }
+
+    // Fine search around coarse peak at full sample resolution.
+    let mut e_ref_full = 0.0_f32;
+    for j in 0..HS {
+        let r = mono[ref_pos + j];
+        e_ref_full += r * r;
+    }
+    let inv_ref_full = e_ref_full.max(1e-12).sqrt().recip();
+    let fine_lo = coarse_best.saturating_sub(COARSE_CAND_STEP).max(search_lo);
+    let fine_hi = coarse_best.saturating_add(COARSE_CAND_STEP).min(search_hi);
+    let mut best = coarse_best;
+    let mut best_score = f32::NEG_INFINITY;
+    for cand in fine_lo..=fine_hi {
+        let score = ncc_score(mono, ref_pos, cand, target_pos, inv_ref_full, 1);
+        if score > best_score {
+            best_score = score;
+            best = cand;
+        }
+    }
+    best
 }
 
 /// Pitch-preserving stereo time-stretch at 48 kHz using WSOLA (Waveform Similarity Overlap-Add).
@@ -173,79 +250,8 @@ pub fn time_stretch_wsola_48k_stereo(
             0
         } else {
             let ref_pos = prev_pos + HS;
-            let search_lo = nom_pos.saturating_sub(DELTA).min(max_start);
-            let search_hi = nom_pos.saturating_add(DELTA).min(max_start);
-
-            if search_lo >= search_hi {
-                search_lo
-            } else {
-                let mut e_ref_coarse = 0.0_f32;
-                let mut j = 0;
-                while j < HS {
-                    let r = mono[ref_pos + j];
-                    e_ref_coarse += r * r;
-                    j += COARSE_SAMPLE_STEP;
-                }
-
-                if e_ref_coarse <= 1e-12 {
-                    nom_pos.min(max_start)
-                } else {
-                    let inv_ref_coarse = e_ref_coarse.sqrt().recip();
-                    let mut coarse_best = nom_pos.clamp(search_lo, search_hi);
-                    let mut coarse_score = f32::NEG_INFINITY;
-
-                    let mut cand = search_lo;
-                    while cand <= search_hi {
-                        let score = ncc_score(
-                            &mono,
-                            ref_pos,
-                            cand,
-                            nom_pos,
-                            inv_ref_coarse,
-                            COARSE_SAMPLE_STEP,
-                        );
-                        if score > coarse_score {
-                            coarse_score = score;
-                            coarse_best = cand;
-                        }
-                        cand = cand.saturating_add(COARSE_CAND_STEP);
-                    }
-                    // Ensure upper bound candidate is also evaluated when not aligned to step.
-                    if (search_hi - search_lo) % COARSE_CAND_STEP != 0 {
-                        let score = ncc_score(
-                            &mono,
-                            ref_pos,
-                            search_hi,
-                            nom_pos,
-                            inv_ref_coarse,
-                            COARSE_SAMPLE_STEP,
-                        );
-                        if score > coarse_score {
-                            coarse_best = search_hi;
-                        }
-                    }
-
-                    // Fine search around coarse peak at full sample resolution.
-                    let mut e_ref_full = 0.0_f32;
-                    for j in 0..HS {
-                        let r = mono[ref_pos + j];
-                        e_ref_full += r * r;
-                    }
-                    let inv_ref_full = e_ref_full.max(1e-12).sqrt().recip();
-                    let fine_lo = coarse_best.saturating_sub(COARSE_CAND_STEP).max(search_lo);
-                    let fine_hi = coarse_best.saturating_add(COARSE_CAND_STEP).min(search_hi);
-                    let mut best = coarse_best;
-                    let mut best_score = f32::NEG_INFINITY;
-                    for cand in fine_lo..=fine_hi {
-                        let score = ncc_score(&mono, ref_pos, cand, nom_pos, inv_ref_full, 1);
-                        if score > best_score {
-                            best_score = score;
-                            best = cand;
-                        }
-                    }
-                    best
-                }
-            }
+            let target_pos = nom_pos.min(max_start);
+            find_best_offset(&mono, ref_pos, target_pos, max_start)
         };
 
         let copy_len = WIN.min(out_frames - out_pos);
@@ -368,5 +374,47 @@ mod tests {
         let clean_out = time_stretch_wsola_48k_stereo(&dirty, 0, 150_000, 1.5);
         assert_eq!(clean_out.len(), 7_200 * 2);
         assert!(clean_out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn wsola_slow_mo_tail_is_phase_coherent_without_energy_drop_or_spike() {
+        let src = sine_48k_stereo(440.0, 1.0);
+        for speed in [0.5, 0.75] {
+            let duration_us = (MICROS_PER_SEC as f64 / speed).round() as Micros;
+            let out = time_stretch_wsola_48k_stereo(&src, 0, duration_us, speed);
+            let out_frames = out.len() / 2;
+            let tail_frames = 7_200; // final 150 ms @ 48 kHz
+            let tail_start = out_frames - tail_frames;
+
+            assert!(
+                out[tail_start * 2..].iter().all(|s| s.is_finite()),
+                "speed {speed} tail must be finite"
+            );
+
+            // Check 20 ms (960-frame) RMS windows across the final 150 ms:
+            // 0.7 peak sine has theoretical RMS = 0.7 / sqrt(2) ~= 0.495.
+            for win_start in (tail_start..out_frames).step_by(HS) {
+                let win_end = (win_start + HS).min(out_frames);
+                if win_end - win_start < HS / 2 {
+                    continue;
+                }
+                let mut sum_sq = 0.0_f64;
+                for f in win_start..win_end {
+                    let s = f64::from(out[f * 2]);
+                    sum_sq += s * s;
+                }
+                let rms = (sum_sq / ((win_end - win_start) as f64)).sqrt();
+                assert!(
+                    (0.42..=0.57).contains(&rms),
+                    "speed {speed} tail window {win_start}..{win_end} RMS={rms:.4} out of [0.42, 0.57]"
+                );
+            }
+
+            let tail_freq = measure_zero_crossing_freq_hz(&out, tail_start, out_frames);
+            assert!(
+                (425.0..=455.0).contains(&tail_freq),
+                "expected {speed}x WSOLA tail pitch within [425, 455] Hz, got {tail_freq:.2} Hz"
+            );
+        }
     }
 }

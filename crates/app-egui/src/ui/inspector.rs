@@ -1619,7 +1619,12 @@ fn render_playback_section(
     }
 
     // Pitch-preserving WSOLA toggle (always discoverable in Speed section for Video/Audio clips)
-    let pitch_source_id = audio_clip_id.unwrap_or(clip_id);
+    let pitch_source_id = audio_clip_id
+        .filter(|aid| {
+            let p = state.active_project();
+            p.clip(aid).is_some_and(|c| !p.is_track_locked(&c.track_id))
+        })
+        .unwrap_or(clip_id);
     let mut preserve_pitch = state
         .active_project()
         .clip(pitch_source_id)
@@ -1636,14 +1641,23 @@ fn render_playback_section(
     {
         let cid_pitch = clip_id.clone();
         let target_val = preserve_pitch;
-        state.commit_edit("Toggle Preserve Pitch", |p| {
-            let targets = p.linked_clip_ids(&HashSet::from([cid_pitch]));
-            for tid in targets {
-                if let Some(c) = p.clip_mut(&tid) {
-                    c.preserve_pitch = target_val;
+        let has_unlocked_change = {
+            let p = state.active_project();
+            let linked = p.linked_clip_ids(&HashSet::from([cid_pitch.clone()]));
+            p.unlocked_clip_ids(&linked)
+                .into_iter()
+                .any(|tid| p.clip(&tid).is_some_and(|c| c.preserve_pitch != target_val))
+        };
+        if has_unlocked_change {
+            state.commit_edit("Toggle Preserve Pitch", |p| {
+                let targets = p.unlocked_clip_ids(&p.linked_clip_ids(&HashSet::from([cid_pitch])));
+                for tid in targets {
+                    if let Some(c) = p.clip_mut(&tid) {
+                        c.preserve_pitch = target_val;
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     ui.horizontal(|ui| {
@@ -4822,5 +4836,193 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| visit(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+    }
+
+    fn run_inspector_frame(
+        ctx: &egui::Context,
+        id_salt: &str,
+        state: &mut EditorState,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut actions = UiActions::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            egui::SidePanel::right(egui::Id::new(id_salt))
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    show_with_actions(ui, state, &mut actions);
+                });
+        })
+    }
+
+    #[test]
+    fn preserve_pitch_toggle_skips_locked_linked_tracks_and_commits_nothing_when_all_locked() {
+        let link = project_model::LinkId::new();
+        let mut project = Project::new("LockedTrackPreservePitchTest");
+        let v_track = project.video_tracks[0].id.clone();
+        let a_track = project.audio_tracks[0].id.clone();
+        project.audio_tracks[0].locked = true;
+
+        let mut v_clip = Clip::new(v_track, ClipKind::Video, None, 0, 5_000_000);
+        v_clip.speed = 1.5;
+        v_clip.link_id = Some(link.clone());
+        let v_id = v_clip.id.clone();
+
+        let mut a_clip = Clip::new(a_track, ClipKind::Audio, None, 0, 5_000_000);
+        a_clip.speed = 1.5;
+        a_clip.link_id = Some(link);
+        let a_id = a_clip.id.clone();
+
+        project.clips.push(v_clip);
+        project.clips.push(a_clip);
+
+        let mut state = EditorState::new();
+        state.lang = Lang::En;
+        state.history = project_model::ProjectHistory::new(project);
+        state.select_clip(&v_id, false, false);
+        state.inspector_tab = InspectorTab::Audio;
+
+        let ctx = egui::Context::default();
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = run_inspector_frame(&ctx, "test_locked_pitch_1", &mut state, Vec::new());
+        }
+        let click_pos = find_text_center(&out.shapes, tr(Lang::En, TextKey::PreservePitch))
+            .expect("Preserve Pitch checkbox label must be rendered");
+
+        // Hover, press, and release on the Preserve Pitch checkbox.
+        let _ = run_inspector_frame(
+            &ctx,
+            "test_locked_pitch_1",
+            &mut state,
+            vec![egui::Event::PointerMoved(click_pos)],
+        );
+        let _ = run_inspector_frame(
+            &ctx,
+            "test_locked_pitch_1",
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_inspector_frame(
+            &ctx,
+            "test_locked_pitch_1",
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        let p = state.active_project();
+        assert!(
+            !p.clip(&v_id).unwrap().preserve_pitch,
+            "unlocked video clip must update preserve_pitch"
+        );
+        assert!(
+            p.clip(&a_id).unwrap().preserve_pitch,
+            "locked linked audio clip must remain unchanged"
+        );
+        assert!(state.history.can_undo());
+
+        // Case 2: both tracks locked -> neither clip changes and no undo entry is pushed.
+        let mut both_locked_project = Project::new("BothLockedPreservePitchTest");
+        both_locked_project.video_tracks[0].locked = true;
+        both_locked_project.audio_tracks[0].locked = true;
+        let link2 = project_model::LinkId::new();
+        let mut v2 = Clip::new(
+            both_locked_project.video_tracks[0].id.clone(),
+            ClipKind::Video,
+            None,
+            0,
+            5_000_000,
+        );
+        v2.link_id = Some(link2.clone());
+        let v2_id = v2.id.clone();
+        let mut a2 = Clip::new(
+            both_locked_project.audio_tracks[0].id.clone(),
+            ClipKind::Audio,
+            None,
+            0,
+            5_000_000,
+        );
+        a2.link_id = Some(link2);
+        let a2_id = a2.id.clone();
+        both_locked_project.clips.push(v2);
+        both_locked_project.clips.push(a2);
+
+        let mut state2 = EditorState::new();
+        state2.lang = Lang::En;
+        state2.history = project_model::ProjectHistory::new(both_locked_project);
+        state2.select_clip(&v2_id, false, false);
+        state2.inspector_tab = InspectorTab::Audio;
+
+        let ctx2 = egui::Context::default();
+        let mut out2 = egui::FullOutput::default();
+        for _ in 0..2 {
+            out2 = run_inspector_frame(&ctx2, "test_locked_pitch_2", &mut state2, Vec::new());
+        }
+        let click_pos2 = find_text_center(&out2.shapes, tr(Lang::En, TextKey::PreservePitch))
+            .expect("Preserve Pitch checkbox label must be rendered");
+        for events in [
+            vec![egui::Event::PointerMoved(click_pos2)],
+            vec![
+                egui::Event::PointerMoved(click_pos2),
+                egui::Event::PointerButton {
+                    pos: click_pos2,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(click_pos2),
+                egui::Event::PointerButton {
+                    pos: click_pos2,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            let _ = run_inspector_frame(&ctx2, "test_locked_pitch_2", &mut state2, events);
+        }
+
+        let p2 = state2.active_project();
+        assert!(p2.clip(&v2_id).unwrap().preserve_pitch);
+        assert!(p2.clip(&a2_id).unwrap().preserve_pitch);
+        assert!(!state2.history.can_undo());
     }
 }
