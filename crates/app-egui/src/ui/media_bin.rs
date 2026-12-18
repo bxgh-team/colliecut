@@ -1514,6 +1514,7 @@ mod tests {
                 h: 0.08,
                 mode: DelogoMode::EdgeInpaint,
                 feather: 0.01,
+                ..DelogoRegion::default()
             }],
             ranges: vec![LibraryClipRange {
                 start: 2.0,

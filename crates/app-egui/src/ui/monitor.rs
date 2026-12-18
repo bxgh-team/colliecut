@@ -9,7 +9,9 @@ use egui::{
 use gpu_compositor::{GpuCompositor, wgpu};
 use media_engine::{PreviewScale, RgbaFrame};
 use project_model::time::{FrameRate, Micros};
-use project_model::{AssetId, ClipKind, MediaAsset, MediaKind, Project};
+use project_model::{
+    AssetId, ClipKind, DelogoRegion, DelogoTarget, MediaAsset, MediaKind, Project,
+};
 use timeline_engine::{PlaybackTelemetry, ResolvedFrame, render_resolved_to_texture};
 use tracing::error;
 
@@ -1538,9 +1540,206 @@ fn paint_dashed_rounded_rect(
     }
 }
 
+fn norm_in_fitted(p: Pos2, fitted: Rect) -> (f32, f32) {
+    let w = fitted.width().max(1.0);
+    let h = fitted.height().max(1.0);
+    (
+        ((p.x - fitted.min.x) / w).clamp(0.0, 1.0),
+        ((p.y - fitted.min.y) / h).clamp(0.0, 1.0),
+    )
+}
+
+fn clear_monitor_delogo_draw(state: &mut EditorState) {
+    state.delogo_draw_target = None;
+    state.delogo_draw_origin = None;
+    state.delogo_draw_current = None;
+}
+
+/// Captures a rubber-band erase box on the program monitor.
+/// Returns `true` while draw mode owns the canvas, including the frame that commits the box.
+fn capture_delogo_draw(ui: &mut egui::Ui, fitted: Rect, state: &mut EditorState) -> bool {
+    let Some(target) = state.delogo_draw_target else {
+        return false;
+    };
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        clear_monitor_delogo_draw(state);
+        return true;
+    }
+    if fitted.width() < 40.0 || fitted.height() < 40.0 {
+        return true;
+    }
+    let playhead = state.playhead_us;
+    let Some(clip_id) = state.selected_clips.iter().next().cloned() else {
+        return true;
+    };
+    let visual = {
+        let proj = state.active_project();
+        proj.clip(&clip_id).is_some_and(|clip| {
+            matches!(clip.kind, ClipKind::Video | ClipKind::Image)
+                && playhead >= clip.start_us
+                && playhead < clip.end_us()
+        })
+    };
+    if !visual {
+        return true;
+    }
+
+    if let Some(clip) = state.active_project().clip(&clip_id)
+        && let Some(fx) = clip.effects
+    {
+        let painter = ui.painter();
+        for region in fx.all_delogos() {
+            let rect = Rect::from_min_size(
+                pos2(
+                    fitted.min.x + region.x * fitted.width(),
+                    fitted.min.y + region.y * fitted.height(),
+                ),
+                vec2(
+                    (region.w * fitted.width()).max(8.0),
+                    (region.h * fitted.height()).max(8.0),
+                ),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0, Color32::from_rgb(160, 160, 170)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    let resp = ui.interact(
+        fitted,
+        ui.id().with(("monitor_delogo_draw", &clip_id)),
+        Sense::drag(),
+    );
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+    }
+    if resp.drag_started()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let origin = norm_in_fitted(p, fitted);
+        state.delogo_draw_origin = Some(origin);
+        state.delogo_draw_current = Some(origin);
+    }
+    if resp.dragged()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        state.delogo_draw_current = Some(norm_in_fitted(p, fitted));
+    }
+    if resp.drag_stopped() {
+        let committed = if let (Some((x0, y0)), Some((x1, y1))) =
+            (state.delogo_draw_origin, state.delogo_draw_current)
+        {
+            DelogoRegion::from_normalized_drag(x0, y0, x1, y1, target)
+        } else {
+            None
+        };
+        if let Some(region) = committed {
+            let prefer = state.active_delogo_slot;
+            let cid = clip_id.clone();
+            let slot = state
+                .active_project()
+                .clip(&cid)
+                .and_then(|c| c.effects)
+                .map(|fx| {
+                    (0..4)
+                        .find(|&s| fx.delogo_at_slot(s).is_none())
+                        .unwrap_or(prefer.min(3))
+                })
+                .unwrap_or(0);
+            state.commit_edit("Draw Delogo Region", move |p| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let mut e = c.effects.unwrap_or_default();
+                    e.set_delogo_at_slot(slot, Some(region));
+                    c.effects = Some(e);
+                }
+            });
+            state.active_delogo_slot = slot;
+            state.show_inspector = true;
+            state.inspector_tab = crate::state::InspectorTab::Effects;
+            state.status_message = Some(
+                if state.lang == Lang::ZhCn {
+                    "已写入框选擦除区域"
+                } else {
+                    "Boxed erase region applied"
+                }
+                .to_string(),
+            );
+        } else if state.delogo_draw_origin.is_some() {
+            state.status_message = Some(
+                if state.lang == Lang::ZhCn {
+                    "框选区域太小，已取消"
+                } else {
+                    "Erase box was too small and was discarded"
+                }
+                .to_string(),
+            );
+        }
+        clear_monitor_delogo_draw(state);
+    }
+
+    if let (Some((x0, y0)), Some((x1, y1))) = (state.delogo_draw_origin, state.delogo_draw_current)
+    {
+        let rect = Rect::from_min_max(
+            pos2(
+                fitted.min.x + x0.min(x1) * fitted.width(),
+                fitted.min.y + y0.min(y1) * fitted.height(),
+            ),
+            pos2(
+                fitted.min.x + x0.max(x1) * fitted.width(),
+                fitted.min.y + y0.max(y1) * fitted.height(),
+            ),
+        );
+        let (stroke, fill) = if target == DelogoTarget::Subtitle {
+            (
+                Color32::from_rgb(186, 140, 255),
+                Color32::from_rgba_unmultiplied(186, 140, 255, 48),
+            )
+        } else {
+            (
+                Color32::from_rgb(255, 210, 64),
+                Color32::from_rgba_unmultiplied(255, 210, 64, 48),
+            )
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(2), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(1.5, stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let hint = tr(state.lang, TextKey::DelogoDrawHint);
+    let painter = ui.painter();
+    let pill = Rect::from_min_size(
+        pos2(fitted.min.x + 8.0, fitted.min.y + 8.0),
+        vec2((fitted.width() - 16.0).clamp(40.0, 420.0), 18.0),
+    );
+    painter.rect_filled(
+        pill,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(15, 15, 18, 220),
+    );
+    painter.text(
+        pill.left_center() + vec2(6.0, 0.0),
+        Align2::LEFT_CENTER,
+        hint,
+        FontId::proportional(11.0),
+        Color32::WHITE,
+    );
+    true
+}
+
 /// Interactive Monitor Canvas Gizmo for directly dragging & resizing GPU Delogo boxes
 /// or repositioning Text Title clips right on top of the live 60fps preview.
 fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut EditorState) {
+    if capture_delogo_draw(ui, fitted, state) {
+        return;
+    }
     if fitted.width() < 40.0 || fitted.height() < 40.0 {
         return;
     }
@@ -1551,7 +1750,7 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
     };
 
     enum GizmoTarget {
-        Delogos(Vec<(usize, f32, f32, f32, f32)>),
+        Delogos(Vec<(usize, f32, f32, f32, f32, DelogoTarget, bool)>),
         Title {
             x: f32,
             y: f32,
@@ -1585,13 +1784,30 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
             })
         } else {
             let delogo_slots = clip.effects.as_ref().and_then(|fx| {
+                let local_us = playhead.saturating_sub(clip.start_us);
                 let mut slots = Vec::with_capacity(4);
                 if let Some(d) = fx.delogo {
-                    slots.push((0usize, d.x, d.y, d.w, d.h));
+                    slots.push((
+                        0usize,
+                        d.x,
+                        d.y,
+                        d.w,
+                        d.h,
+                        d.target,
+                        d.active_at_local_us(local_us),
+                    ));
                 }
                 for (i, opt) in fx.extra_delogos.iter().enumerate() {
                     if let Some(d) = opt {
-                        slots.push((i + 1, d.x, d.y, d.w, d.h));
+                        slots.push((
+                            i + 1,
+                            d.x,
+                            d.y,
+                            d.w,
+                            d.h,
+                            d.target,
+                            d.active_at_local_us(local_us),
+                        ));
                     }
                 }
                 (!slots.is_empty()).then_some(GizmoTarget::Delogos(slots))
@@ -1652,7 +1868,7 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
     match target {
         GizmoTarget::Delogos(slots) => {
             let active_slot = state.active_delogo_slot.min(3);
-            for (slot, x, y, w, h) in slots {
+            for (slot, x, y, w, h, target, live) in slots {
                 let is_active = slot == active_slot;
                 let box_rect = Rect::from_min_size(
                     pos2(
@@ -1748,15 +1964,26 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
                 }
 
                 // Paint amber (active) or cyan (secondary) Delogo box + knob + UV readout
-                let stroke_col = if is_active {
-                    Color32::from_rgb(255, 210, 64)
+                let (stroke_col, fill_col) = if !live {
+                    (
+                        Color32::from_rgb(150, 150, 158),
+                        Color32::from_rgba_unmultiplied(150, 150, 158, 16),
+                    )
+                } else if target == DelogoTarget::Subtitle {
+                    (
+                        Color32::from_rgb(186, 140, 255),
+                        Color32::from_rgba_unmultiplied(186, 140, 255, 28),
+                    )
+                } else if is_active {
+                    (
+                        Color32::from_rgb(255, 210, 64),
+                        Color32::from_rgba_unmultiplied(255, 210, 64, 28),
+                    )
                 } else {
-                    Color32::from_rgb(92, 225, 230)
-                };
-                let fill_col = if is_active {
-                    Color32::from_rgba_unmultiplied(255, 210, 64, 28)
-                } else {
-                    Color32::from_rgba_unmultiplied(92, 225, 230, 18)
+                    (
+                        Color32::from_rgb(92, 225, 230),
+                        Color32::from_rgba_unmultiplied(92, 225, 230, 18),
+                    )
                 };
                 let painter = ui.painter();
                 painter.rect_filled(box_rect, CornerRadius::same(2), fill_col);
@@ -1776,12 +2003,28 @@ fn paint_and_interact_canvas_gizmo(ui: &mut egui::Ui, fitted: Rect, state: &mut 
                     egui::StrokeKind::Inside,
                 );
 
-                let label = format!("Delogo #{} ({x:.2}, {y:.2}) {w:.2}×{h:.2}", slot + 1);
+                let kind = if target == DelogoTarget::Subtitle {
+                    tr(state.lang, TextKey::DelogoTargetSubtitle)
+                } else {
+                    tr(state.lang, TextKey::DelogoTargetWatermark)
+                };
+                let label = if live {
+                    format!("{kind} #{} ({x:.2}, {y:.2})", slot + 1)
+                } else {
+                    format!(
+                        "{kind} #{} {}",
+                        slot + 1,
+                        tr(state.lang, TextKey::DelogoInactiveBadge)
+                    )
+                };
                 let pill_pos = pos2(
-                    box_rect.min.x.clamp(fitted.min.x + 4.0, fitted.max.x - 180.0),
+                    box_rect
+                        .min
+                        .x
+                        .clamp(fitted.min.x + 4.0, fitted.max.x - 210.0),
                     (box_rect.min.y - 18.0).max(fitted.min.y + 4.0),
                 );
-                let pill_rect = Rect::from_min_size(pill_pos, vec2(176.0, 15.0));
+                let pill_rect = Rect::from_min_size(pill_pos, vec2(204.0, 15.0));
                 painter.rect_filled(
                     pill_rect,
                     CornerRadius::same(3),

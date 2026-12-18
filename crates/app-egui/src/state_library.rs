@@ -766,6 +766,7 @@ mod tests {
             h: 0.08,
             mode: project_model::DelogoMode::EdgeInpaint,
             feather: 0.01,
+            ..project_model::DelogoRegion::default()
         };
         let r2 = project_model::DelogoRegion {
             x: 0.02,
@@ -774,6 +775,7 @@ mod tests {
             h: 0.07,
             mode: project_model::DelogoMode::SoftBlur,
             feather: 0.015,
+            ..project_model::DelogoRegion::default()
         };
 
         let store = mcp_server::AssetLibraryStore::open_default().unwrap();
@@ -860,6 +862,7 @@ mod tests {
             h: 0.10,
             mode: project_model::DelogoMode::Mosaic,
             feather: 0.02,
+            ..project_model::DelogoRegion::default()
         };
         state.commit_edit("Update Delogo", |p| {
             if let Some(c) = p.clip_mut(&vid_clip_id) {

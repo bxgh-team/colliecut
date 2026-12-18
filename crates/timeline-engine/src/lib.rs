@@ -704,7 +704,7 @@ fn resolve_clip_effects_and_pipeline(
         ];
         fx.chroma_key_tolerance = e.chroma_key_tolerance;
         fx.chroma_key_softness = e.chroma_key_softness;
-        let regions = e.all_delogos();
+        let regions = e.active_delogos_at(local_us);
         if let Some(d) = regions.first() {
             fx.delogo_mode = d.mode.shader_id();
             fx.delogo_rect = [d.x, d.y, d.w, d.h];
@@ -905,5 +905,39 @@ mod tests {
         assert!(!video_job_stays_on_owner_thread(Some(
             DecodeBackend::Software
         )));
+    }
+
+    #[test]
+    fn delogo_window_gates_gpu_slots_without_detecting_pixels() {
+        use project_model::{ClipKind, DelogoMode, DelogoRegion};
+
+        let project = Project::new("DelogoWindow");
+        let track = project.video_tracks[0].id.clone();
+        let mut clip = Clip::new(track, ClipKind::Video, None, 1_000_000, 5_000_000);
+        let mut subtitle = DelogoRegion::subtitle_band();
+        subtitle.set_window_secs(0.0, 1.0);
+        let mut watermark = DelogoRegion::default();
+        watermark.set_window_secs(2.0, 4.0);
+        let mut fx = ClipEffects::default();
+        fx.set_delogos(&[subtitle, watermark]);
+        clip.effects = Some(fx);
+
+        let (early, _, _) = resolve_clip_effects_and_pipeline(&clip, 1_500_000, None);
+        assert_eq!(early.delogo_mode, DelogoMode::EdgeInpaint.shader_id());
+        assert!((early.delogo_rect[1] - subtitle.y).abs() < 1e-4);
+        assert_eq!(early.extra_delogo_params[0][0], 0.0);
+
+        let (late, _, _) = resolve_clip_effects_and_pipeline(&clip, 4_000_000, None);
+        assert!((late.delogo_rect[0] - watermark.x).abs() < 1e-4);
+        assert_eq!(late.extra_delogo_params[0][0], 0.0);
+
+        let (gap, _, _) = resolve_clip_effects_and_pipeline(&clip, 2_500_000, None);
+        assert_eq!(gap.delogo_mode, 0);
+        assert_eq!(gap.extra_delogo_params[0][0], 0.0);
+
+        fx.set_delogos(&[DelogoRegion::default()]);
+        clip.effects = Some(fx);
+        let (full, _, _) = resolve_clip_effects_and_pipeline(&clip, 5_000_000, None);
+        assert_eq!(full.delogo_mode, DelogoMode::EdgeInpaint.shader_id());
     }
 }

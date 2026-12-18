@@ -2407,6 +2407,26 @@ pub fn parse_cli_library_delogos(raw: &str) -> Result<Vec<DelogoRegion>, String>
                 .ok_or_else(|| format!("--delogos[{idx}].mode must be a string"))?;
             reg.mode = DelogoMode::from_name(m);
         }
+        let target = match obj.get("target") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| format!("--delogos[{idx}].target must be a string"))?,
+            ),
+        };
+        let start_s = match obj.get("start_s") {
+            None => None,
+            Some(v) => Some(v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                format!("--delogos[{idx}].start_s must be a finite number")
+            })?),
+        };
+        let end_s = match obj.get("end_s") {
+            None => None,
+            Some(v) => Some(v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                format!("--delogos[{idx}].end_s must be a finite number")
+            })?),
+        };
+        reg = reg.with_optional_custom(target, start_s, end_s);
         regions.push(reg);
     }
     Ok(regions)
@@ -3984,6 +4004,15 @@ mod tests {
         .expect("valid delogos JSON");
         assert_eq!(delogos.len(), 1);
         assert_eq!(delogos[0].mode, project_model::DelogoMode::SoftBlur);
+        assert!(delogos[0].is_full_clip_window());
+
+        let subtitled = parse_cli_library_delogos(
+            r#"[{"x":0.08,"y":0.78,"w":0.84,"h":0.16,"target":"subtitle","start_s":1.0,"end_s":2.0}]"#,
+        )
+        .expect("subtitle window");
+        assert_eq!(subtitled[0].target, project_model::DelogoTarget::Subtitle);
+        assert!(subtitled[0].active_at_local_us(1_000_000));
+        assert!(!subtitled[0].active_at_local_us(2_000_000));
 
         assert!(parse_cli_library_delogos("not json").is_err());
         assert!(parse_cli_library_delogos(r#"{"x":0.1}"#).is_err());

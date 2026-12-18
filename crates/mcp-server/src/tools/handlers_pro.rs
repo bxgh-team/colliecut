@@ -1056,12 +1056,24 @@ pub(super) fn tool_set_effects(
         .and_then(|o| o.get("mode").and_then(Value::as_str))
         .or(opt_str(args, "delogo_mode")?)
         .map(DelogoMode::from_name);
+    let delogo_target = delogo_obj
+        .and_then(|o| o.get("target").and_then(Value::as_str))
+        .or(opt_str(args, "delogo_target")?);
+    let delogo_start_s = delogo_obj
+        .and_then(|o| o.get("start_s").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_start_s")?);
+    let delogo_end_s = delogo_obj
+        .and_then(|o| o.get("end_s").and_then(Value::as_f64))
+        .or(opt_f64(args, "delogo_end_s")?);
     let has_delogo_geom = delogo_x.is_some()
         || delogo_y.is_some()
         || delogo_w.is_some()
         || delogo_h.is_some()
         || delogo_feather.is_some()
-        || delogo_mode.is_some();
+        || delogo_mode.is_some()
+        || delogo_target.is_some()
+        || delogo_start_s.is_some()
+        || delogo_end_s.is_some();
 
     let (delogo_count, final_blend_mode) =
         mutate_active(host, draft_token, "Set GPU effects", |project, _| {
@@ -1145,6 +1157,9 @@ pub(super) fn tool_set_effects(
             if let Some(m) = delogo_mode {
                 region.mode = m;
             }
+            let updated =
+                (*region).with_optional_custom(delogo_target, delogo_start_s, delogo_end_s);
+            *region = updated;
         }
         let count = fx.all_delogos().len();
         let active_blend = fx.blend_mode;
@@ -2481,6 +2496,11 @@ fn parse_delogos_arg(
                 if let Some(m) = obj.get("mode").and_then(Value::as_str) {
                     reg.mode = DelogoMode::from_name(m);
                 }
+                reg = reg.with_optional_custom(
+                    obj.get("target").and_then(Value::as_str),
+                    obj.get("start_s").and_then(Value::as_f64),
+                    obj.get("end_s").and_then(Value::as_f64),
+                );
                 regions.push(reg);
             }
             Ok(Some(regions))

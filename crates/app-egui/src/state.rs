@@ -16,7 +16,8 @@ use media_engine::{
 };
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
-    AspectPreset, AssetId, ClipId, ClipKind, EasingKind, FolderId, MarkerId, MarkerTint,
+    AspectPreset, AssetId, ClipId, ClipKind, DelogoTarget, EasingKind, FolderId, MarkerId,
+    MarkerTint,
     MediaAsset, MediaKind, Project, ProjectHistory, ProjectIoError, Rgba, SvgTemplateBinding,
     TrackId, TrackKind,
 };
@@ -679,6 +680,12 @@ pub struct EditorState {
     pub editing_marker_id: Option<MarkerId>,
     pub editing_marker_name: String,
     pub active_delogo_slot: usize,
+    /// When set, the next drag on the program monitor draws a delogo rectangle.
+    pub delogo_draw_target: Option<DelogoTarget>,
+    /// Normalized UV origin of an in-progress monitor delogo drag.
+    pub delogo_draw_origin: Option<(f32, f32)>,
+    /// Normalized UV corner of an in-progress monitor delogo drag.
+    pub delogo_draw_current: Option<(f32, f32)>,
     pub review_pin_draft: String,
     pub review_pin_tint: MarkerTint,
     pub review_filter: ReviewPinFilter,
@@ -848,6 +855,9 @@ impl EditorState {
             editing_marker_id: None,
             editing_marker_name: String::new(),
             active_delogo_slot: 0,
+            delogo_draw_target: None,
+            delogo_draw_origin: None,
+            delogo_draw_current: None,
             review_pin_draft: String::new(),
             review_pin_tint: MarkerTint::Red,
             review_filter: ReviewPinFilter::All,
