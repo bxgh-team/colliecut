@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -536,7 +537,23 @@ where
         .build_input_stream(
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
-                process_input_buffer(data, channels, &mut frame_scratch, &data_shared, &mut prod);
+                // cpal aborts the process if the input callback panics.
+                if panic::catch_unwind(AssertUnwindSafe(|| {
+                    process_input_buffer(
+                        data,
+                        channels,
+                        &mut frame_scratch,
+                        &data_shared,
+                        &mut prod,
+                    );
+                }))
+                .is_err()
+                {
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        warn!("audio input callback panicked; dropping buffer to avoid abort");
+                    }
+                }
             },
             move |err| {
                 let msg = err.to_string();

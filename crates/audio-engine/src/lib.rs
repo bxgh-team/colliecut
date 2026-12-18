@@ -29,6 +29,7 @@ pub use recorder::{
 };
 pub use time_stretch::time_stretch_wsola_48k_stereo;
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -399,7 +400,9 @@ impl CallbackState {
 
                 let base_48k = self.sample_48k_int + (first_num / dev_rate) as usize;
                 let last_idx1 = self.sample_48k_int + (last_num / dev_rate) as usize + 1;
-                let needed_48k = (last_idx1 - base_48k + 1).min(SCRATCH_48K_FRAMES);
+                // saturating_sub: a wrapped cursor must not underflow into a panic on the
+                // real-time thread. cpal aborts the process if this callback panics.
+                let needed_48k = resample_source_frames(base_48k, last_idx1);
 
                 let scratch_slice = &mut self.scratch[..needed_48k * TARGET_CHANNELS];
                 mix_window(&self.tracks, base_48k, needed_48k, scratch_slice);
@@ -441,6 +444,17 @@ impl CallbackState {
         self.clock_rem_num = total_num % (self.device_rate as u128);
         let _ = self.clock.advance_if_playing(delta_us, seek_epoch);
     }
+}
+
+/// Number of 48 kHz source frames needed to resample the device chunk that starts at
+/// `base_48k` and whose last source index is `last_idx1` (exclusive upper neighbor).
+///
+/// Always in `1..=SCRATCH_48K_FRAMES` so the callback scratch slice cannot panic.
+fn resample_source_frames(base_48k: usize, last_idx1: usize) -> usize {
+    last_idx1
+        .saturating_sub(base_48k)
+        .saturating_add(1)
+        .clamp(1, SCRATCH_48K_FRAMES)
 }
 
 #[inline]
@@ -509,7 +523,21 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                state.render(data);
+                // A panic inside a cpal callback aborts the process. Silence this buffer and
+                // keep the stream alive so a bad mix cannot flash-quit the editor.
+                let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+                    state.render(data);
+                }))
+                .is_err();
+                if panicked {
+                    for sample in data.iter_mut() {
+                        *sample = T::EQUILIBRIUM;
+                    }
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        warn!("audio output callback panicked; output silenced to avoid abort");
+                    }
+                }
             },
             move |err| {
                 warn!("cpal output stream error: {err}");
@@ -742,6 +770,18 @@ fn run_wall_clock_fallback(clock: &MasterClock, stop_flag: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resample_source_frames_never_exceeds_scratch_or_underflows() {
+        assert_eq!(resample_source_frames(0, 10), 11);
+        assert_eq!(resample_source_frames(100, 100), 1);
+        assert_eq!(resample_source_frames(50, 10), 1);
+        assert_eq!(
+            resample_source_frames(0, SCRATCH_48K_FRAMES + 100),
+            SCRATCH_48K_FRAMES
+        );
+        assert!(resample_source_frames(usize::MAX - 2, 1) <= SCRATCH_48K_FRAMES);
+    }
 
     fn make_ramp_slot(frame_count: usize) -> Arc<TracksSlot> {
         let mut samples = Vec::with_capacity(frame_count * 2);

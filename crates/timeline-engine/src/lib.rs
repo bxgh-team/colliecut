@@ -318,53 +318,62 @@ impl TimelineDecoderPool {
         let mut decoded_video: HashMap<usize, (Arc<DecodedFrame>, DecodeBackend)> =
             HashMap::with_capacity(video_jobs.len());
 
-        if video_jobs.len() >= 2 {
-            let results: Vec<_> = thread::scope(|s| {
-                let handles: Vec<_> = video_jobs
+        let mut owner_jobs = Vec::new();
+        let mut parallel_jobs = Vec::new();
+        for job in video_jobs {
+            let backend = job.existing.as_ref().map(|entry| entry.decoder.active_backend());
+            if video_job_stays_on_owner_thread(backend) {
+                owner_jobs.push(job);
+            } else {
+                parallel_jobs.push(job);
+            }
+        }
+        // A single clip stays on this thread. Parallelism is only for already-open software
+        // decoders; hardware and first-open jobs stay here so their FFmpeg contexts are never
+        // created, used, or destroyed on another thread.
+        let results = if parallel_jobs.is_empty() || owner_jobs.len() + parallel_jobs.len() < 2 {
+            owner_jobs
+                .into_iter()
+                .chain(parallel_jobs)
+                .map(decode_job)
+                .collect()
+        } else {
+            thread::scope(|s| {
+                let handles: Vec<_> = parallel_jobs
                     .into_iter()
                     .map(|job| s.spawn(move || decode_job(job)))
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(MediaError::DecodeFailed(
-                                "parallel video decode thread panicked".to_string(),
-                            ))
-                        })
-                    })
-                    .collect()
-            });
-
-            let mut first_err: Option<MediaError> = None;
-            for res in results {
-                match res {
-                    Ok(mut item) => {
-                        item.entry.last_used = self.next_seq();
-                        self.decoders.insert(item.key, item.entry);
-                        if let Some(frame) = item.frame {
-                            decoded_video.insert(item.layer_idx, (frame, item.backend));
-                        }
+                let mut combined: Vec<_> = owner_jobs.into_iter().map(decode_job).collect();
+                for handle in handles {
+                    combined.push(handle.join().unwrap_or_else(|_| {
+                        Err(MediaError::DecodeFailed(
+                            "parallel video decode thread panicked".to_string(),
+                        ))
+                    }));
+                }
+                combined
+            })
+        };
+        let mut first_err: Option<MediaError> = None;
+        for res in results {
+            match res {
+                Ok(mut item) => {
+                    item.entry.last_used = self.next_seq();
+                    self.decoders.insert(item.key, item.entry);
+                    if let Some(frame) = item.frame {
+                        decoded_video.insert(item.layer_idx, (frame, item.backend));
                     }
-                    Err(err) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
                     }
                 }
             }
-            self.evict_lru_decoders();
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-        } else if let Some(job) = video_jobs.into_iter().next() {
-            let mut item = decode_job(job)?;
-            item.entry.last_used = self.next_seq();
-            self.decoders.insert(item.key, item.entry);
-            if let Some(frame) = item.frame {
-                decoded_video.insert(item.layer_idx, (frame, item.backend));
-            }
-            self.evict_lru_decoders();
+        }
+        self.evict_lru_decoders();
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         let mut layers = Vec::with_capacity(active_layers.len());
@@ -625,6 +634,16 @@ impl TimelineDecoderPool {
     }
 }
 
+/// Hardware and not-yet-opened decoders must stay on the playback thread.
+///
+/// VideoToolbox, D3D11VA, VAAPI, QSV, and CUDA contexts crash intermittently when they are
+/// created, used, or destroyed on a different thread. That happens as soon as two video layers
+/// overlap (cross-dissolve, PiP, stacked tracks) because those jobs used to be `thread::scope`'d
+/// unconditionally. Already-open software decoders are safe to run in parallel.
+pub(crate) fn video_job_stays_on_owner_thread(existing_backend: Option<DecodeBackend>) -> bool {
+    !matches!(existing_backend, Some(DecodeBackend::Software))
+}
+
 fn resolve_clip_color(clip: &Clip) -> (LookId, BasicGrade) {
     match clip.grade.as_ref() {
         Some(g) => (LookId::from_name(&g.look), BasicGrade::from(g)),
@@ -872,5 +891,19 @@ mod tests {
         let render_layers = to_render_layers(&frame);
         assert_eq!(render_layers[0].blend_mode, BlendMode::Normal);
         assert_eq!(render_layers[1].blend_mode, BlendMode::Add);
+    }
+
+    #[test]
+    fn overlapping_hardware_decoders_stay_on_the_owner_thread() {
+        assert!(video_job_stays_on_owner_thread(None));
+        assert!(video_job_stays_on_owner_thread(Some(DecodeBackend::VideoToolbox)));
+        assert!(video_job_stays_on_owner_thread(Some(DecodeBackend::D3d11va)));
+        assert!(video_job_stays_on_owner_thread(Some(DecodeBackend::Vaapi)));
+        assert!(video_job_stays_on_owner_thread(Some(DecodeBackend::Cuda)));
+        assert!(video_job_stays_on_owner_thread(Some(DecodeBackend::Qsv)));
+        assert!(video_job_stays_on_owner_thread(Some(DecodeBackend::Auto)));
+        assert!(!video_job_stays_on_owner_thread(Some(
+            DecodeBackend::Software
+        )));
     }
 }
