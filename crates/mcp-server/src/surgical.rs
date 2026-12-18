@@ -331,6 +331,15 @@ pub struct PatchDelogoSpec {
     pub feather: f32,
     #[serde(default)]
     pub mode: Option<DelogoMode>,
+    /// `"watermark"` (default) or `"subtitle"`. A label only; it does not detect pixels.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Clip-local window start in seconds. Applied with `end_s` when `end_s > start_s >= 0`.
+    #[serde(default)]
+    pub start_s: Option<f64>,
+    /// Clip-local window end in seconds.
+    #[serde(default)]
+    pub end_s: Option<f64>,
 }
 
 fn default_feather() -> f32 {
@@ -969,13 +978,17 @@ pub fn apply_clip_patch_with_context(
                 let regions: Vec<DelogoRegion> = dls
                     .iter()
                     .take(4)
-                    .map(|d| DelogoRegion {
-                        x: d.x.clamp(0.0, 0.99),
-                        y: d.y.clamp(0.0, 0.99),
-                        w: d.w.clamp(0.01, 1.0),
-                        h: d.h.clamp(0.01, 1.0),
-                        feather: d.feather.clamp(0.0, 0.1),
-                        mode: d.mode.unwrap_or(DelogoMode::EdgeInpaint),
+                    .map(|d| {
+                        DelogoRegion {
+                            x: d.x.clamp(0.0, 0.99),
+                            y: d.y.clamp(0.0, 0.99),
+                            w: d.w.clamp(0.01, 1.0),
+                            h: d.h.clamp(0.01, 1.0),
+                            feather: d.feather.clamp(0.0, 0.1),
+                            mode: d.mode.unwrap_or(DelogoMode::EdgeInpaint),
+                            ..DelogoRegion::default()
+                        }
+                        .with_optional_custom(d.target.as_deref(), d.start_s, d.end_s)
                     })
                     .collect();
                 fx.set_delogos(&regions);

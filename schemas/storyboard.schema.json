@@ -297,6 +297,22 @@
           "type": "string",
           "enum": ["edge_inpaint", "soft_blur", "mosaic"],
           "default": "edge_inpaint"
+        },
+        "target": {
+          "type": "string",
+          "enum": ["watermark", "subtitle"],
+          "default": "watermark",
+          "description": "Label for a user-placed box. subtitle marks a hard-subtitle band. Neither value runs text or logo detection."
+        },
+        "start_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "description": "Clip-local window start in seconds. Applied with end_s when end_s > start_s. Omit both to cover the whole clip."
+        },
+        "end_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "description": "Clip-local window end in seconds (exclusive). Omit with start_s to cover the whole clip."
         }
       }
     },

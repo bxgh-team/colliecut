@@ -738,6 +738,14 @@ pub fn enable_delogo_on_best_visual_clip(state: &mut EditorState, mode: DelogoMo
             c.effects = Some(e);
         }
     });
+    state.status_message = Some(
+        if state.lang == Lang::ZhCn {
+            "已启用区域擦除。可在预览框选水印或字幕；当前引擎不会自动识别。"
+        } else {
+            "Region erase is on. Box a watermark or subtitle on the preview. This engine does not auto-detect."
+        }
+        .to_string(),
+    );
     true
 }
 

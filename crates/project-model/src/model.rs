@@ -647,7 +647,46 @@ impl DelogoMode {
     }
 }
 
-/// Normalized `[0.0, 1.0]` source-space rectangle for real-time GPU watermark / logo removal.
+/// What a user-placed delogo rectangle is meant to cover.
+///
+/// This is a label for the box the user drew. It does not detect pixels: the GPU
+/// shader has no text or logo detector, so watermark and hard-subtitle erases
+/// share the same inpaint / blur / mosaic path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelogoTarget {
+    #[default]
+    Watermark,
+    Subtitle,
+}
+
+impl DelogoTarget {
+    pub fn from_name(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "subtitle" | "caption" | "hardsub" | "hard_subtitle" => Self::Subtitle,
+            _ => Self::Watermark,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Watermark => "watermark",
+            Self::Subtitle => "subtitle",
+        }
+    }
+
+    fn is_watermark(&self) -> bool {
+        matches!(self, Self::Watermark)
+    }
+}
+
+/// Normalized source-space rectangle erased by the built-in GPU delogo shader.
+///
+/// The shader only inpaints, blurs, or mosaics this rectangle. CollieCut does not
+/// ship a text detector, OCR model, or watermark detector, so a region exists only
+/// when the user (or a project/plugin payload) supplies one. `start_us == 0` and
+/// `end_us == 0` together mean the whole clip; any other pair is a clip-local
+/// window `[start_us, end_us)` in microseconds from the clip's timeline start.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DelogoRegion {
     /// Left edge in normalized source UV space `[0.0, 1.0]`.
@@ -668,6 +707,15 @@ pub struct DelogoRegion {
     /// Removal algorithm mode (`edge_inpaint`, `soft_blur`, `mosaic`).
     #[serde(default)]
     pub mode: DelogoMode,
+    /// Watermark corner versus a hard-subtitle band. Does not change the shader.
+    #[serde(default, skip_serializing_if = "DelogoTarget::is_watermark")]
+    pub target: DelogoTarget,
+    /// Clip-local window start. With [`Self::end_us`] `== 0`, the region covers the whole clip.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub start_us: i64,
+    /// Clip-local window end (exclusive). `0` with [`Self::start_us`] `== 0` means the whole clip.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub end_us: i64,
 }
 
 impl Default for DelogoRegion {
@@ -679,7 +727,122 @@ impl Default for DelogoRegion {
             h: 0.08,
             feather: default_delogo_feather(),
             mode: DelogoMode::EdgeInpaint,
+            target: DelogoTarget::Watermark,
+            start_us: 0,
+            end_us: 0,
         }
+    }
+}
+
+impl DelogoRegion {
+    /// Wide bottom band used as the starting box for a manually placed hard subtitle.
+    pub fn subtitle_band() -> Self {
+        Self {
+            x: 0.06,
+            y: 0.78,
+            w: 0.88,
+            h: 0.16,
+            target: DelogoTarget::Subtitle,
+            ..Self::default()
+        }
+    }
+
+    /// Builds a rectangle from a preview drag. Returns `None` when the box is too small to erase.
+    pub fn from_normalized_drag(
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        target: DelogoTarget,
+    ) -> Option<Self> {
+        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let left = x0.min(x1).clamp(0.0, 0.99);
+        let top = y0.min(y1).clamp(0.0, 0.99);
+        let right = x0.max(x1).clamp(left, 1.0);
+        let bottom = y0.max(y1).clamp(top, 1.0);
+        let w = (right - left).clamp(0.0, 1.0 - left);
+        let h = (bottom - top).clamp(0.0, 1.0 - top);
+        if w < 0.012 || h < 0.012 {
+            return None;
+        }
+        Some(Self {
+            x: left,
+            y: top,
+            w,
+            h,
+            target,
+            ..Self::default()
+        })
+    }
+
+    /// `true` when no clip-local window is stored and the erase runs for the entire clip.
+    pub fn is_full_clip_window(self) -> bool {
+        self.start_us == 0 && self.end_us == 0
+    }
+
+    /// Whether this rectangle should be sent to the GPU at `local_us` (microseconds from clip start).
+    pub fn active_at_local_us(self, local_us: i64) -> bool {
+        if self.is_full_clip_window() {
+            return true;
+        }
+        let start = self.start_us.max(0);
+        local_us >= start && local_us < self.end_us
+    }
+
+    pub fn clear_window(&mut self) {
+        self.start_us = 0;
+        self.end_us = 0;
+    }
+
+    /// Stores a clip-local window in seconds. An empty or inverted range becomes a 1µs window
+    /// so it cannot collapse back into the whole-clip sentinel `(0, 0)`.
+    pub fn set_window_secs(&mut self, start_s: f32, end_s: f32) {
+        if !start_s.is_finite() || !end_s.is_finite() {
+            return;
+        }
+        let start_us = (start_s.max(0.0) * 1_000_000.0).round() as i64;
+        let mut end_us = (end_s.max(0.0) * 1_000_000.0).round() as i64;
+        if end_us <= start_us {
+            end_us = start_us.saturating_add(1);
+        }
+        self.start_us = start_us;
+        self.end_us = end_us;
+    }
+
+    /// Clip-local window in seconds. `(0.0, 0.0)` is the whole-clip sentinel.
+    pub fn window_secs(self) -> (f32, f32) {
+        if self.is_full_clip_window() {
+            (0.0, 0.0)
+        } else {
+            (
+                self.start_us as f32 / 1_000_000.0,
+                self.end_us as f32 / 1_000_000.0,
+            )
+        }
+    }
+
+    /// Applies an optional target name and a clip-local window in seconds.
+    /// The window is stored only when both ends are finite and `end_s > start_s >= 0`.
+    pub fn with_optional_custom(
+        mut self,
+        target: Option<&str>,
+        start_s: Option<f64>,
+        end_s: Option<f64>,
+    ) -> Self {
+        if let Some(name) = target {
+            self.target = DelogoTarget::from_name(name);
+        }
+        if let (Some(start), Some(end)) = (start_s, end_s)
+            && start.is_finite()
+            && end.is_finite()
+            && start >= 0.0
+            && end > start
+        {
+            self.set_window_secs(start as f32, end as f32);
+        }
+        self
     }
 }
 
@@ -935,6 +1098,41 @@ impl ClipEffects {
         }
     }
 
+    /// Returns the region in slot `0..4` (`0` is the primary `delogo` field).
+    pub fn delogo_at_slot(&self, slot: usize) -> Option<DelogoRegion> {
+        if slot == 0 {
+            self.delogo
+        } else {
+            self.extra_delogos.get(slot - 1).copied().flatten()
+        }
+    }
+
+    /// Writes one of the four delogo slots. Slots outside `0..4` are ignored.
+    pub fn set_delogo_at_slot(&mut self, slot: usize, region: Option<DelogoRegion>) {
+        if slot == 0 {
+            self.delogo = region;
+        } else if let Some(entry) = self.extra_delogos.get_mut(slot - 1) {
+            *entry = region;
+        }
+    }
+
+    /// Puts `region` in the first empty slot, or replaces `prefer_slot` when all four are full.
+    pub fn insert_delogo(&mut self, prefer_slot: usize, region: DelogoRegion) -> usize {
+        let slot = (0..4)
+            .find(|&s| self.delogo_at_slot(s).is_none())
+            .unwrap_or(prefer_slot.min(3));
+        self.set_delogo_at_slot(slot, Some(region));
+        slot
+    }
+
+    /// Regions whose clip-local window includes `local_us`. Whole-clip regions are always included.
+    pub fn active_delogos_at(&self, local_us: i64) -> Vec<DelogoRegion> {
+        self.all_delogos()
+            .into_iter()
+            .filter(|region| region.active_at_local_us(local_us))
+            .collect()
+    }
+
     /// Returns sanitized source-UV visible crop bounds `[left, top, right, bottom]` guaranteed
     /// to preserve at least a `0.02` visible span on both axes.
     pub fn sanitized_crop_rect(&self) -> [f32; 4] {
@@ -997,6 +1195,10 @@ impl ClipEffects {
 
 fn is_zero_f32(v: &f32) -> bool {
     v.abs() <= 1e-6
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 fn default_chroma_green() -> Rgba {

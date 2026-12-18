@@ -24,7 +24,8 @@ pub use keyframes::{
 };
 pub use model::{
     AspectPreset, AudioEnhance, AudioEqPreset, BlendMode, Clip, ClipEffects, ClipKind,
-    ClipTransform, ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, FadeCurve, FitMode,
+    ClipTransform, ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, DelogoTarget, FadeCurve,
+    FitMode,
     LogProfile, Marker, MarkerTint, MediaAsset, MediaFolder, MediaKind, PROJECT_SCHEMA_VERSION,
     Project, Rgba, SvgTemplateBinding, TextAnimation, TextStyle, Track, TrackKind, Transition,
     TransitionKind, db_to_linear,
