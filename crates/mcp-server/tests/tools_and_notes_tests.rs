@@ -275,6 +275,17 @@ fn draft_store_isolates_edits_and_commits_as_single_undo_step() {
     assert_eq!(live.current().clips.len(), 0);
     assert!(!live.can_undo());
 
+    // A draft opened before a newer live edit must not overwrite that edit.
+    let token_stale = drafts.begin_draft(None, live.current(), live.current_revision());
+    let mut newer = (**live.current()).clone();
+    newer.name = "Edited while draft was open".to_string();
+    live.commit(newer, "Concurrent edit");
+    let stale = drafts.commit_draft(&token_stale, &mut live, "Stale draft");
+    assert!(stale.is_err(), "stale draft commit must be refused");
+    assert_eq!(live.current().name, "Edited while draft was open");
+    assert!(drafts.contains(&token_stale));
+    drafts.discard_draft(&token_stale);
+
     // Discard draft never touches live
     let token2 = drafts.begin_draft(Some("discard-me".into()), live.current(), live.current_revision());
     {
@@ -319,6 +330,9 @@ fn tool_definitions_single_source_of_truth_mcp_and_openai() {
     assert!(!vision_names.contains(&"begin_draft"));
     assert!(!vision_names.contains(&"commit_draft"));
     assert!(!vision_names.contains(&"discard_draft"));
+    assert!(!vision_names.contains(&"publish_video"));
+    assert!(!vision_names.contains(&"save_project"));
+    assert!(!vision_names.contains(&"download_media"));
 
     let text_names: Vec<&str> = openai_text
         .iter()

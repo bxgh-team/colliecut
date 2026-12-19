@@ -305,7 +305,7 @@ fn publish_video_blocks_forbidden_short_drama_token_and_persists_manifest() {
 }
 
 #[test]
-fn publish_video_rejects_unknown_platforms_before_writing_and_supports_skip_check() {
+fn publish_video_rejects_unknown_platforms_before_writing_and_rejects_skip_check() {
     let dir = TempDirGuard::new("publish_unknown_and_skip");
     let video_path = dir.path.join("clip_MV.mp4");
     fs::write(&video_path, b"dummy mp4").unwrap();
@@ -383,7 +383,7 @@ fn publish_video_rejects_unknown_platforms_before_writing_and_supports_skip_chec
         );
     }
 
-    // 2. skip_check: true bypasses compliance failure and proceeds to plugin dispatch
+    // 2. skip_check is rejected over MCP so an agent cannot bypass compliance.
     let skip_res = execute_tool(
         &host,
         None,
@@ -400,14 +400,12 @@ fn publish_video_rejects_unknown_platforms_before_writing_and_supports_skip_chec
     );
     let skip_err = error_text(&skip_res);
     assert!(
-        skip_err.contains("nonexistent_skip_check_probe_plugin")
-            && !skip_err.contains("publish compliance check failed"),
-        "expected skip_check=true to bypass compliance block and reach plugin lookup, got: {skip_err}"
+        skip_err.contains("skip_check"),
+        "expected skip_check=true to be rejected, got: {skip_err}"
     );
-
-    // Compliance result must still be persisted in publish.json even when skip_check=true
-    let updated: PublishManifest =
-        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    assert!(!updated.compliance.passed);
-    assert!(updated.compliance.errors.iter().any(|e| e.contains("第一幕")));
+    assert_eq!(
+        fs::read_to_string(&manifest_path).unwrap(),
+        original_json,
+        "publish.json must remain untouched when skip_check is rejected"
+    );
 }

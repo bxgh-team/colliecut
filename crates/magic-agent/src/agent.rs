@@ -370,6 +370,17 @@ fn run_ai_agent(
 
             let parsed_args = parse_tool_arguments(&call.arguments_json);
             let tool_res = match parsed_args {
+                Ok(_)
+                    if matches!(
+                        call.name.as_str(),
+                        "publish_video" | "save_project" | "download_media"
+                    ) =>
+                {
+                    ToolResult::error(format!(
+                        "tool '{}' is blocked for the Magic agent; publishing, saving, and downloads require an explicit user action",
+                        call.name
+                    ))
+                }
                 Ok(args_val) => execute_tool(&host, Some(&draft_token), &call.name, &args_val),
                 Err(err_msg) => ToolResult::error(err_msg),
             };

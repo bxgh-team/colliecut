@@ -470,6 +470,19 @@ fn resolve_default_download_dir() -> PathBuf {
     effective_library_dir_readonly().join("downloads")
 }
 
+fn download_targets_plugin_dir(dest: &Path) -> bool {
+    let parent = dest.parent().unwrap_or(dest);
+    let parent_canon = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let mut roots = plugin_search_dirs();
+    roots.push(default_plugins_dir());
+    roots.into_iter().any(|root| {
+        let root_canon = root.canonicalize().unwrap_or(root);
+        parent_canon.starts_with(&root_canon) || dest.starts_with(&root_canon)
+    })
+}
+
 pub(super) fn tool_download_media(
     host: &SharedProjectHost,
     draft_token: Option<&str>,
@@ -548,6 +561,12 @@ pub(super) fn tool_download_media(
             return Err(McpToolError::OperationFailed(
                 "downloaded file exceeds 250 MiB limit".to_string(),
             ));
+        }
+        if download_targets_plugin_dir(&dest) {
+            return Err(McpToolError::InvalidArg {
+                name: "output_dir",
+                message: "downloads cannot be written into a plugin directory".to_string(),
+            });
         }
         std::fs::write(&dest, &bytes)
             .map_err(|e| McpToolError::OperationFailed(format!("failed to save download: {e}")))?;
@@ -2070,7 +2089,13 @@ pub(super) fn tool_publish_video(args: &Value) -> Result<ToolResult, McpToolErro
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let skip_check = opt_bool(args, "skip_check")?.unwrap_or(false);
+    if opt_bool(args, "skip_check")?.unwrap_or(false) {
+        return Err(McpToolError::InvalidArg {
+            name: "skip_check",
+            message: "skip_check is not available over MCP; compliance failures must be resolved or confirmed in the GUI".to_string(),
+        });
+    }
+    let skip_check = false;
 
     let result = execute_publish(&ExecutePublishOptions {
         manifest_path,
