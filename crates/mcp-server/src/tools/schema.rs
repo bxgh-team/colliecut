@@ -1068,7 +1068,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "plugin_id": { "type": "string", "description": "Optional publish plugin ID from list_plugins(category='publish')." },
                     "chrome_profile": { "type": "string", "description": "Optional Chrome profile name/directory passed to the publish plugin." },
-                    "skip_check": { "type": "boolean", "description": "Bypass compliance blocking on errors (not recommended; default false)." }
+                    "skip_check": { "type": "boolean", "description": "Rejected over MCP. Compliance failures cannot be bypassed by an agent; confirm publishing in the GUI." }
                 }),
                 &["manifest_path"],
             ),
@@ -1337,6 +1337,7 @@ pub fn tool_definitions_openai(include_vision_tools: bool) -> Vec<Value> {
         .into_iter()
         .filter(|def| {
             !matches!(def.name, "begin_draft" | "commit_draft" | "discard_draft")
+                && !matches!(def.name, "publish_video" | "save_project" | "download_media")
                 && (include_vision_tools || !matches!(def.name, "look_at_media" | "get_frame"))
         })
         .map(|def| {

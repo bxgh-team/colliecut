@@ -199,12 +199,8 @@ pub fn plugin_search_dirs() -> Vec<PathBuf> {
             dirs.push(sibling);
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let repo_plugins = cwd.join("plugins");
-        if repo_plugins.is_dir() && !dirs.contains(&repo_plugins) {
-            dirs.push(repo_plugins);
-        }
-    }
+    // Do not load `./plugins` from the process working directory. A cloned repository
+    // could ship manifests whose CLI transport would then run as a trusted plugin.
     dirs
 }
 
@@ -1255,6 +1251,16 @@ fn run_publish_plugin_with_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_search_dirs_ignore_the_process_working_directory() {
+        let cwd_plugins = std::env::current_dir().unwrap().join("plugins");
+        let dirs = plugin_search_dirs();
+        assert!(
+            !dirs.iter().any(|dir| dir == &cwd_plugins),
+            "cwd plugins must not be trusted automatically: {dirs:?}"
+        );
+    }
 
     #[test]
     fn builtin_catalog_exposes_tts_and_delogo_plugins() {

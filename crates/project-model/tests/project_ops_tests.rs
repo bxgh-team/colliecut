@@ -743,7 +743,7 @@ fn project_history_cow_undo_redo_dirty_and_draft_session() {
         contrast: 1.1,
         saturation: 1.05,
     });
-    hist.commit_draft(draft);
+    assert!(hist.commit_draft(draft).is_some());
     assert_eq!(hist.current().name, "Graded");
     assert_eq!(hist.undo_label(), Some("Magic Grade"));
     assert!(!hist.can_redo());

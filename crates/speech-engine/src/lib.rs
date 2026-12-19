@@ -24,7 +24,8 @@ pub use plugins::{
     PublishPluginReport, SeparatedAudioStems, SyncedPluginBundle, all_plugins,
     builtin_plugin_catalog, default_plugins_dir, detect_local_neural_binary,
     discover_user_plugins, find_user_plugin, install_plugin_manifest, is_edge_neural_available,
-    plugin_base_dir, plugins_by_category, resolve_tool_binary, run_audio_separate_plugin,
+    plugin_base_dir, plugin_search_dirs, plugins_by_category, resolve_tool_binary,
+    run_audio_separate_plugin,
     run_audio_separate_stems_plugin, run_motion_render_plugin, run_publish_plugin,
     sync_publish_plugin_bundle,
 };
