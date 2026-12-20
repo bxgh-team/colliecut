@@ -54,17 +54,25 @@ jobs:
       - name: Run unit and non-GPU tests
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # Hosted Windows runners have no hardware GPU. Exercise the full
-          # compositor on Chrome's software Vulkan adapter instead of WARP.
-          $chrome = "$env:ProgramFiles\Google\Chrome\Application"
-          $icd = Get-ChildItem "$chrome\*\vk_swiftshader_icd.json" |
-            Where-Object { Test-Path (Join-Path $_.DirectoryName "vulkan-1.dll") } |
+          # Use the same software Vulkan backend as Linux on the GPU-less runner.
+          $mesa = Join-Path $env:RUNNER_TEMP "mesa"
+          $archive = "$mesa.7z"
+          curl.exe -fLsS --retry 3 -o $archive https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z
+          if ((Get-FileHash $archive).Hash -ne "c84f03ab5732298821e9d72c9d459f5301a1f1a98ce9a195f0e5fabfc8056d08") {
+            throw "Unexpected Mesa archive checksum"
+          }
+          7z x $archive "-o$mesa" "x64\vulkan_lvp.dll" "x64\lvp_icd.x86_64.json"
+          $icd = Resolve-Path "$mesa\x64\lvp_icd.x86_64.json"
+          $loader = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vulkan-1.dll" |
             Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $icd) { throw "Chrome SwiftShader Vulkan driver not found" }
-          $env:PATH = "$($icd.DirectoryName);$env:PATH"
-          $env:VK_ICD_FILENAMES = $icd.FullName
-          $env:VK_DRIVER_FILES = $icd.FullName
+          if (-not $loader) { throw "Vulkan loader not found" }
+          $env:PATH = "$($loader.DirectoryName);$env:PATH"
+          # Elevated Vulkan loaders may ignore VK_DRIVER_FILES. Register only
+          # inside this disposable Windows VM, never in the release installer.
+          reg.exe add "HKLM\SOFTWARE\Khronos\Vulkan\Drivers" /v $icd.Path /t REG_DWORD /d 0 /f
+          $env:VK_DRIVER_FILES = $icd.Path
           $env:WGPU_BACKEND = "vulkan"
+          $env:VK_LOADER_DEBUG = "error,warn"
           $env:RUST_TEST_THREADS = "1"
           $env:RUST_MIN_STACK = "16777216"
           cargo test -p project-model -p auto-planner -p media-analyzer -p app-egui
