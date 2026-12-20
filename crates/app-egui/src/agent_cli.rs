@@ -3365,7 +3365,7 @@ mod tests {
                     "-i",
                     &format!("color=c={color}:s=360x640:r=15:d=0.6"),
                     "-c:v",
-                    "libx264",
+                    "mpeg4",
                     "-pix_fmt",
                     "yuv420p",
                 ])
@@ -4019,7 +4019,7 @@ mod tests {
                 "-i",
                 "color=c=#224433:s=320x180:r=15:d=1.0",
                 "-c:v",
-                "libx264",
+                "mpeg4",
                 "-pix_fmt",
                 "yuv420p",
             ])

@@ -73,7 +73,8 @@ const PREVIEW_SETTLE_TIMEOUT: Duration = Duration::from_millis(350);
 const THUMB_POLL_TIMEOUT: Duration = Duration::from_secs(6);
 
 enum PendingDialogResult {
-    OpenProject(Option<PathBuf>),
+    DialogFailed,
+    OpenProject(Result<Option<PathBuf>, String>),
     SaveProject(Option<PathBuf>),
     ImportMedia(Vec<PathBuf>),
     BrowseExport(Option<PathBuf>),
@@ -153,6 +154,7 @@ impl PendingFileDialog {
             .spawn(move || {
                 let _ = tx.send(f());
             })
+            .inspect_err(|err| warn!(%err, "Failed to start file dialog worker"))
             .ok()?;
         Some(Self {
             rx,
@@ -173,7 +175,7 @@ impl PendingFileDialog {
                 if let Some(h) = self.handle.take() {
                     let _ = h.join();
                 }
-                Some(PendingDialogResult::OpenProject(None))
+                Some(PendingDialogResult::DialogFailed)
             }
         }
     }
@@ -1105,11 +1107,23 @@ impl CollieCutApp {
         self.mark_preview_pending();
 
         match result {
-            PendingDialogResult::OpenProject(Some(path)) => {
+            PendingDialogResult::OpenProject(Ok(Some(path))) => {
                 self.open_project_in_gui(&path);
             }
-            PendingDialogResult::OpenProject(None) => {
-                // User canceled Open dialog: preserve current project and edits completely untouched.
+            PendingDialogResult::OpenProject(Ok(None)) => {}
+            PendingDialogResult::OpenProject(Err(err)) => {
+                warn!(%err, "Open project dialog failed");
+                self.state.status_message = Some(format!(
+                    "{}: {err}",
+                    tr(self.state.lang, TextKey::StatusProjectOpenFailed)
+                ));
+            }
+            PendingDialogResult::DialogFailed => {
+                warn!("File dialog worker disconnected");
+                self.state.status_message = Some(match self.state.lang {
+                    Lang::ZhCn => "文件对话框异常退出".to_string(),
+                    Lang::En => "File dialog closed unexpectedly".to_string(),
+                });
             }
             PendingDialogResult::SaveProject(Some(path)) => {
                 let had_dirty_tpl = self
@@ -1301,9 +1315,9 @@ impl CollieCutApp {
         let is_zh = self.state.lang == Lang::ZhCn;
         let title = if is_zh { "确认新建项目" } else { "New Project" };
         let body = if is_zh {
-            "当前项目有未保存的编辑内容，确定要新建空白项目吗？"
+            "新建空白项目将清除编辑历史并丢弃未保存的更改。确定继续吗？"
         } else {
-            "Current project has unsaved edits. Discard and create a blank project?"
+            "Create a blank project and discard unsaved changes and edit history?"
         };
         let cancel_label = tr(self.state.lang, TextKey::Cancel);
         let confirm_label = if is_zh { "确定新建" } else { "Create New" };
@@ -1409,10 +1423,7 @@ impl CollieCutApp {
         }
 
         if actions.new_project {
-            let has_unsaved_or_content = self.state.has_unsaved_changes()
-                || !self.state.active_project().clips.is_empty()
-                || !self.state.active_project().assets.is_empty();
-            if has_unsaved_or_content {
+            if self.state.needs_new_project_confirmation() {
                 self.confirm_new_project_open = true;
             } else {
                 self.execute_new_project();
@@ -1428,10 +1439,14 @@ impl CollieCutApp {
             self.state.flush_pending_edits();
             let initial_dir = file_dialog::default_projects_dir(self.state.project_path.as_deref());
             self.pending_dialog = PendingFileDialog::spawn(move || {
-                PendingDialogResult::OpenProject(file_dialog::pick_open_project_in(
+                PendingDialogResult::OpenProject(file_dialog::try_pick_open_project_in(
                     initial_dir.as_deref(),
                 ))
             });
+            if self.pending_dialog.is_none() {
+                self.state.status_message =
+                    Some(tr(self.state.lang, TextKey::StatusProjectOpenFailed).to_string());
+            }
         }
 
         if actions.save_project {

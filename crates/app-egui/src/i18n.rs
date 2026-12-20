@@ -1,3 +1,5 @@
+use std::path::Path;
+
 /// Supported UI languages in CollieCut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lang {
@@ -53,6 +55,39 @@ impl Lang {
             Lang::En => "EN / 中",
         }
     }
+}
+
+/// Reads a persisted UI language from `{"lang":"zh-CN"}` / `{"lang":"en"}`.
+///
+/// Unknown or unreadable files return `None` so startup keeps the system locale instead of
+/// forcing English.
+pub fn load_ui_lang(path: &Path) -> Option<Lang> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let code = value.get("lang")?.as_str()?.trim();
+    if code.is_empty() {
+        return None;
+    }
+    if code.len() >= 2 && code[..2].eq_ignore_ascii_case("zh") {
+        Some(Lang::ZhCn)
+    } else if code.len() >= 2 && code[..2].eq_ignore_ascii_case("en") {
+        Some(Lang::En)
+    } else {
+        None
+    }
+}
+
+/// Atomically writes the UI language preference as JSON.
+pub fn save_ui_lang(path: &Path, lang: Lang) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = format!("{{\n  \"lang\": \"{}\"\n}}\n", lang.code());
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Strongly typed UI string keys covering all Phase 1 panels and dialogs.
@@ -2077,5 +2112,34 @@ mod tests {
 
         assert_eq!(Lang::ZhCn.toggle(), Lang::En);
         assert_eq!(Lang::En.toggle(), Lang::ZhCn);
+        assert_eq!(Lang::ZhCn.toggle_label(), "中 / EN");
+        assert_eq!(Lang::En.toggle_label(), "EN / 中");
+    }
+
+    #[test]
+    fn ui_lang_preference_roundtrips_and_ignores_unknown_tags() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_ui_lang_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("ui_lang.json");
+
+        save_ui_lang(&path, Lang::ZhCn).expect("save zh");
+        assert_eq!(load_ui_lang(&path), Some(Lang::ZhCn));
+        save_ui_lang(&path, Lang::En).expect("save en");
+        assert_eq!(load_ui_lang(&path), Some(Lang::En));
+
+        std::fs::write(&path, "{\"lang\":\"fr\"}\n").unwrap();
+        assert_eq!(load_ui_lang(&path), None);
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_ui_lang(&path), None);
+        assert_eq!(load_ui_lang(dir.join("missing.json").as_path()), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

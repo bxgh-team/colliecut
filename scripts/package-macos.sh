@@ -117,10 +117,6 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <string>CollieCut</string>
     <key>CFBundleIdentifier</key>
     <string>dev.colliecut.app</string>
-    <key>CFBundleVersion</key>
-    <string>0.1.0</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -179,6 +175,16 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
+
+# Use the packaged CLI version for both Finder and macOS bundle metadata.
+APP_VERSION="$("${BIN_PATH}" --version | awk '{print $2}')"
+if [[ ! "${APP_VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+    echo "Invalid CollieCut release version: ${APP_VERSION}" >&2
+    exit 1
+fi
+for key in CFBundleVersion CFBundleShortVersionString; do
+    plutil -insert "${key}" -string "${APP_VERSION}" "${CONTENTS_DIR}/Info.plist"
+done
 
 # 3. Recursively bundle non-system dylibs & rewrite install names
 TMP_WORK="$(mktemp -d)"

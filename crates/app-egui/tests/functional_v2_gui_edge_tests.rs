@@ -78,7 +78,7 @@ fn generate_ffmpeg_video_audio(path: &Path, duration_secs: u32, width: u32, heig
             "-ac",
             "2",
             "-c:v",
-            "libx264",
+            "mpeg4",
             "-pix_fmt",
             "yuv420p",
             "-c:a",

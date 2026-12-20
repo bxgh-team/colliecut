@@ -987,6 +987,27 @@ impl EditorState {
         self.update_prefs = crate::update_check::load_update_prefs(
             &crate::update_check::default_update_prefs_path(),
         );
+        if let Some(lang) = crate::i18n::load_ui_lang(&Self::default_ui_lang_path()) {
+            self.lang = lang;
+        }
+    }
+
+    /// Persisted UI language, colocated with `recent_projects.json` and `update_state.json`.
+    pub fn default_ui_lang_path() -> PathBuf {
+        magic_agent::default_config_path().with_file_name("ui_lang.json")
+    }
+
+    /// Switches between Simplified Chinese and English and persists the choice.
+    pub fn toggle_lang(&mut self) {
+        self.lang = self.lang.toggle();
+        self.persist_ui_lang();
+    }
+
+    fn persist_ui_lang(&self) {
+        #[cfg(not(test))]
+        {
+            let _ = crate::i18n::save_ui_lang(&Self::default_ui_lang_path(), self.lang);
+        }
     }
 
     /// Opens the Settings modal populated with the current persisted `magic_config`.
@@ -1262,6 +1283,13 @@ impl EditorState {
                 .template_editor_draft
                 .as_ref()
                 .is_some_and(|d| d.dirty)
+    }
+
+    pub fn needs_new_project_confirmation(&self) -> bool {
+        self.has_unsaved_changes()
+            || self.history.can_redo()
+            || !self.active_project().clips.is_empty()
+            || !self.active_project().assets.is_empty()
     }
 
     /// Commits any pending inline subtitle buffer or active coalesced drag preview to history.
@@ -3596,6 +3624,29 @@ mod tests {
             3
         );
         let _ = (v_cid, a1_cid);
+    }
+
+    #[test]
+    fn new_project_after_import_undo_requires_confirmation_before_losing_redo() {
+        let dir = std::env::temp_dir().join(format!("colliecut_new_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("still.png");
+        std::fs::write(&path, TINY_PNG).unwrap();
+        let mut state = EditorState::new();
+        assert!(!state.needs_new_project_confirmation());
+        assert_eq!(state.import_media_paths(&[path]), 1);
+        assert!(state.needs_new_project_confirmation());
+        assert!(state.undo());
+        assert!(state.active_project().assets.is_empty());
+        assert!(!state.has_unsaved_changes());
+        assert!(state.history.can_redo());
+        assert!(state.needs_new_project_confirmation());
+        assert!(state.redo());
+        assert_eq!(state.active_project().assets.len(), 1);
+        state.new_project();
+        assert!(!state.history.can_redo());
+        assert!(!state.needs_new_project_confirmation());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

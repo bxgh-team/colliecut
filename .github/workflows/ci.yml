@@ -53,6 +53,7 @@ jobs:
 
       - name: Run unit and non-GPU tests
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test -p project-model -p auto-planner -p media-analyzer -p app-egui
           cargo test -p spike-app -p gpu-compositor --lib
           cargo test -p magic-agent --test magic_agent_tests

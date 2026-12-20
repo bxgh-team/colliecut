@@ -59,6 +59,21 @@ pub enum CompositorError {
 
     #[error("failed to map GPU readback buffer: {0}")]
     BufferMapFailed(String),
+
+    #[error("texture {width}x{height} exceeds device limit {max_dimension}")]
+    TextureExceedsDeviceLimit {
+        width: u32,
+        height: u32,
+        max_dimension: u32,
+    },
+}
+
+/// Returns whether a 2D texture of `width`×`height` can be created under `max_dimension`.
+///
+/// `wgpu` validates `create_texture` by panicking when a dimension is 0 or larger than
+/// `Limits::max_texture_dimension_2d`. Oversized phone/RAW/corrupt frames must be rejected first.
+pub fn texture_extent_supported(max_dimension: u32, width: u32, height: u32) -> bool {
+    max_dimension > 0 && width > 0 && height > 0 && width <= max_dimension && height <= max_dimension
 }
 
 /// Basic exposure/contrast/saturation adjustment applied right before the 3D LUT pass.
@@ -870,6 +885,7 @@ impl GpuCompositor {
         if width == 0 || height == 0 {
             return Err(CompositorError::InvalidDimensions { width, height });
         }
+        self.ensure_texture_extent(width, height)?;
 
         let target_is_srgb = self.surface_format.is_srgb();
         let prepared_layers = self.prepare_render_layers(layers, width, height, target_is_srgb)?;
@@ -895,6 +911,7 @@ impl GpuCompositor {
         if width == 0 || height == 0 {
             return Err(CompositorError::InvalidDimensions { width, height });
         }
+        self.ensure_texture_extent(width, height)?;
 
         let recreate = self
             .offscreen
@@ -976,12 +993,33 @@ impl GpuCompositor {
         Ok(rgba)
     }
 
-    fn ensure_slot(&mut self, slot_idx: usize, layout: SlotLayout) {
+    fn ensure_texture_extent(&self, width: u32, height: u32) -> Result<(), CompositorError> {
+        let max_dimension = self.device.limits().max_texture_dimension_2d;
+        if texture_extent_supported(max_dimension, width, height) {
+            Ok(())
+        } else {
+            Err(CompositorError::TextureExceedsDeviceLimit {
+                width,
+                height,
+                max_dimension,
+            })
+        }
+    }
+
+    fn ensure_slot(&mut self, slot_idx: usize, layout: SlotLayout) -> Result<(), CompositorError> {
+        self.ensure_texture_extent(layout.width, layout.height)?;
+        self.ensure_texture_extent(layout.uv_width, layout.uv_height)?;
         if slot_idx == self.layer_slots.len() {
             self.layer_slots.push(LayerGpuSlot::new(&self.device, layout));
-        } else if !self.layer_slots[slot_idx].matches(layout) {
+        } else if slot_idx < self.layer_slots.len() && !self.layer_slots[slot_idx].matches(layout) {
             self.layer_slots[slot_idx] = LayerGpuSlot::new(&self.device, layout);
+        } else if slot_idx > self.layer_slots.len() {
+            return Err(CompositorError::InvalidDimensions {
+                width: layout.width,
+                height: layout.height,
+            });
         }
+        Ok(())
     }
 
     fn prepare_render_layers(
@@ -1068,7 +1106,7 @@ impl GpuCompositor {
                             y_format,
                             uv_format,
                         },
-                    );
+                    )?;
 
                     let slot = &self.layer_slots[slot_idx];
                     self.queue.write_texture(
@@ -1144,7 +1182,7 @@ impl GpuCompositor {
                             y_format: wgpu::TextureFormat::Rgba8Unorm,
                             uv_format: wgpu::TextureFormat::R8Unorm,
                         },
-                    );
+                    )?;
                     let slot = &self.layer_slots[slot_idx];
                     self.queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
@@ -1184,7 +1222,7 @@ impl GpuCompositor {
                             y_format: wgpu::TextureFormat::Rgba8Unorm,
                             uv_format: wgpu::TextureFormat::R8Unorm,
                         },
-                    );
+                    )?;
                     let slot = &self.layer_slots[slot_idx];
                     self.queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
@@ -1609,6 +1647,16 @@ fn record_composite_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_extent_rejects_zero_and_over_device_limit() {
+        assert!(texture_extent_supported(8192, 1920, 1080));
+        assert!(texture_extent_supported(8192, 8192, 4320));
+        assert!(!texture_extent_supported(8192, 0, 1080));
+        assert!(!texture_extent_supported(8192, 1920, 0));
+        assert!(!texture_extent_supported(8192, 16384, 4320));
+        assert!(!texture_extent_supported(0, 16, 16));
+    }
 
     #[test]
     fn layer_uniforms_matches_wgsl_16_byte_alignment() {

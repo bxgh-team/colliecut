@@ -366,28 +366,67 @@ pub fn pick_open_project() -> Option<PathBuf> {
     pick_open_project_in(initial.as_deref())
 }
 
-/// Opens a native file picker starting in `initial_dir` (when provided and existing).
+/// Preserve the optional-path API for callers that do not display errors.
+#[cfg(target_os = "macos")]
 pub fn pick_open_project_in(initial_dir: Option<&Path>) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
-            let dir_str = dir.to_string_lossy().into_owned();
-            let script = r#"
-set defLoc to POSIX file (system attribute "COLLIECUT_DEFAULT_DIR")
-return POSIX path of (choose file with prompt "Open CollieCut Project" of type {"public.json", "json"} default location defLoc)
-"#;
-            run_dialog_command_with_env(
-                "osascript",
-                &["-e", script],
-                &[("COLLIECUT_DEFAULT_DIR", dir_str.as_str())],
-            )
-            .map(PathBuf::from)
-        } else {
-            let script = r#"return POSIX path of (choose file with prompt "Open CollieCut Project" of type {"public.json", "json"})"#;
-            run_dialog_command("osascript", &["-e", script]).map(PathBuf::from)
-        }
-    }
+    try_pick_open_project_in(initial_dir).ok().flatten()
+}
 
+#[cfg(not(target_os = "macos"))]
+pub fn try_pick_open_project_in(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    Ok(pick_open_project_in(initial_dir))
+}
+
+#[cfg(target_os = "macos")]
+pub fn try_pick_open_project_in(initial_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let dir = initial_dir.filter(|p| p.is_dir());
+    open_with_default_fallback(dir, |dir| {
+        let script = r#"
+try
+    set folderPath to system attribute "COLLIECUT_DEFAULT_DIR"
+    if folderPath is "" then
+        return POSIX path of (choose file with prompt "Open CollieCut Project" of type {"public.json", "json"})
+    end if
+    set defLoc to (POSIX file folderPath) as alias
+    return POSIX path of (choose file with prompt "Open CollieCut Project" of type {"public.json", "json"} default location defLoc)
+on error number -128
+    return "cancelled"
+end try
+"#;
+        let output = Command::new("/usr/bin/osascript")
+            .args(["-e", script])
+            .env("COLLIECUT_DEFAULT_DIR", dir.unwrap_or(Path::new("")))
+            .output()
+            .map_err(|err| err.to_string())?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("{} ({})", detail.trim(), output.status));
+        }
+        let stdout = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+        match stdout.trim_end_matches(['\r', '\n']) {
+            "cancelled" => Ok(None),
+            path if Path::new(path).is_absolute() => Ok(Some(PathBuf::from(path))),
+            _ => Err("osascript returned no valid project path".to_string()),
+        }
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn open_with_default_fallback(
+    dir: Option<&Path>,
+    mut pick: impl FnMut(Option<&Path>) -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    match pick(dir) {
+        Err(err) if dir.is_some() => {
+            tracing::warn!(%err, "Retrying project picker without a default directory");
+            pick(None)
+        }
+        result => result,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pick_open_project_in(initial_dir: Option<&Path>) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let init_dir = initial_dir
@@ -958,6 +997,36 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_picker_retries_errors_once_but_never_cancellation() {
+        let dir = Some(Path::new("projects"));
+        let mut calls = Vec::new();
+        let result = open_with_default_fallback(dir, |initial| {
+            calls.push(initial.is_some());
+            if initial.is_some() {
+                Err("default unavailable".into())
+            } else {
+                Ok(Some(PathBuf::from("测试.ccut.json")))
+            }
+        });
+        assert_eq!(calls, [true, false]);
+        assert_eq!(result, Ok(Some(PathBuf::from("测试.ccut.json"))));
+        assert_eq!(
+            open_with_default_fallback(dir, |initial| {
+                assert_eq!(initial, dir);
+                Ok(None)
+            }),
+            Ok(None)
+        );
+        let mut attempts = 0;
+        let failure = open_with_default_fallback(dir, |_| {
+            attempts += 1;
+            Err("dialog failed".into())
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(failure, Err("dialog failed".into()));
+    }
 
     #[test]
     fn parse_user_path_handles_quotes_escapes_file_urls_and_home() {

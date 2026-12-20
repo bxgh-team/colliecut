@@ -2,6 +2,15 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.10.1] - 2026-12-20
+
+### Fixed
+- New now asks before clearing redo history after an import is undone.
+- On macOS, Open distinguishes cancellation from picker errors. If opening with a starting folder fails, it retries once without that folder and reports any remaining error.
+- Fixed playback crashes with overlapping hardware-decoded layers and oversized images. Restored the persistent Chinese/English switch in the top bar.
+- Fixed Windows shader compilation in the delogo and bloom sampling loops. Updated the Windows FFmpeg download fallback and test fixtures.
+- The macOS bundle now reports the same version as the executable.
+
 ## [0.10.0] - 2026-12-17
 
 ### Added

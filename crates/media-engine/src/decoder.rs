@@ -17,6 +17,22 @@ const MAX_SEEK_PREROLL_FRAMES: usize = 600;
 /// Maximum non-monotonic PTS occurrences tolerated during `seek_exact` before breaking safely.
 const MAX_NON_MONOTONIC_PTS: usize = 16;
 
+/// Hard cap on a decoded frame's width or height.
+///
+/// A corrupt container (or a decoder reporting a nonsense `AVFrame` size) used to allocate
+/// `width * height` bytes and then hand the buffer to `wgpu::Device::create_texture`, which
+/// panics past the device limit. 16384 covers DCI 8K while rejecting multi-gigabyte allocations
+/// that abort the process.
+pub const MAX_DECODED_FRAME_DIMENSION: u32 = 16_384;
+
+/// Returns `true` when `width`×`height` is non-zero and within [`MAX_DECODED_FRAME_DIMENSION`].
+pub fn decoded_frame_dimensions_supported(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_DECODED_FRAME_DIMENSION
+        && height <= MAX_DECODED_FRAME_DIMENSION
+}
+
 /// Requested or active video decoding backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecodeBackend {
@@ -877,13 +893,15 @@ unsafe fn pack_cpu_frame(
 ) -> Result<DecodedFrame, MediaError> {
     let width = unsafe { (*frame).width };
     let height = unsafe { (*frame).height };
-    if width <= 0 || height <= 0 {
+    let width_u = width.max(0) as u32;
+    let height_u = height.max(0) as u32;
+    if !decoded_frame_dimensions_supported(width_u, height_u) {
         return Err(MediaError::DecodeFailed(format!(
-            "invalid decoded frame dimensions: {width}x{height}"
+            "decoded frame {width}x{height} is outside the supported range 1..={MAX_DECODED_FRAME_DIMENSION}"
         )));
     }
-    let w = width as usize;
-    let h = height as usize;
+    let w = width_u as usize;
+    let h = height_u as usize;
     let chroma_w = w.div_ceil(2);
     let chroma_h = h.div_ceil(2);
 
@@ -1217,6 +1235,23 @@ unsafe fn interleave_uv_16le(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_frame_dimensions_reject_empty_and_absurd_sizes() {
+        assert!(decoded_frame_dimensions_supported(1920, 1080));
+        assert!(decoded_frame_dimensions_supported(8192, 4320));
+        assert!(decoded_frame_dimensions_supported(
+            MAX_DECODED_FRAME_DIMENSION,
+            16
+        ));
+        assert!(!decoded_frame_dimensions_supported(0, 1080));
+        assert!(!decoded_frame_dimensions_supported(1920, 0));
+        assert!(!decoded_frame_dimensions_supported(100_000, 100_000));
+        assert!(!decoded_frame_dimensions_supported(
+            MAX_DECODED_FRAME_DIMENSION + 1,
+            16
+        ));
+    }
 
     #[test]
     fn named_qsv_open_returns_specific_error_instead_of_generic_hwaccel_mismatch() {

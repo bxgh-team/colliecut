@@ -258,10 +258,12 @@ fn hash12(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+// Source textures have one mip. Explicit LOD avoids FXC forcing loop unrolling
+// for implicit derivatives in the delogo and bloom sampling loops.
 fn sample_source_sdr(uv_in: vec2<f32>) -> vec4<f32> {
     let clamped_uv = clamp(uv_in, vec2<f32>(0.0), vec2<f32>(1.0));
     if (params.pixel_mode == 3u) {
-        return textureSample(y_tex, linear_sampler, clamped_uv);
+        return textureSampleLevel(y_tex, linear_sampler, clamped_uv, 0.0);
     }
 
     var y_raw: f32;
@@ -270,8 +272,8 @@ fn sample_source_sdr(uv_in: vec2<f32>) -> vec4<f32> {
         y_raw = sample_p010_packed_y(clamped_uv);
         uv_raw = sample_p010_packed_uv(clamped_uv);
     } else {
-        y_raw = textureSample(y_tex, linear_sampler, clamped_uv).r;
-        uv_raw = textureSample(uv_tex, linear_sampler, clamped_uv).rg;
+        y_raw = textureSampleLevel(y_tex, linear_sampler, clamped_uv, 0.0).r;
+        uv_raw = textureSampleLevel(uv_tex, linear_sampler, clamped_uv, 0.0).rg;
     }
 
     var y_norm: f32;

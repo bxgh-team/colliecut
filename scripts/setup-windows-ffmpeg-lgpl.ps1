@@ -14,28 +14,22 @@ $ExtractStage = Join-Path ([System.IO.Path]::GetTempPath()) "ffmpeg-win64-lgpl-s
 
 if ([string]::IsNullOrWhiteSpace($AssetUrl)) {
     Write-Host "Resolving BtbN FFmpeg 8.x win64-lgpl-shared release asset..."
-    $ReleaseApi = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/$VersionTag"
+    $ReleaseApi = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/$VersionTag"
     try {
         $Release = Invoke-RestMethod -Uri $ReleaseApi -Headers @{ "User-Agent" = "CollieCut-Setup" }
         $Asset = $Release.assets | Where-Object {
             $_.name -match "^ffmpeg-n8\..*-win64-lgpl-shared-8\..*\.zip$"
         } | Select-Object -First 1
 
-        if (-not $Asset) {
-            $Asset = $Release.assets | Where-Object {
-                $_.name -match "win64-lgpl-shared.*\.zip$" -and $_.name -notmatch "(^|[-_])gpl"
-            } | Select-Object -First 1
-        }
-
         if ($Asset) {
             $AssetUrl = $Asset.browser_download_url
         }
     } catch {
-        Write-Warning "GitHub API lookup failed ($_); falling back to canonical FFmpeg 8.0 asset URL."
+        Write-Warning "GitHub API lookup failed ($_); falling back to canonical FFmpeg 8.1 asset URL."
     }
 
     if ([string]::IsNullOrWhiteSpace($AssetUrl)) {
-        $AssetUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-win64-lgpl-shared-8.0.zip"
+        $AssetUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
     }
 }
 
