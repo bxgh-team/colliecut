@@ -632,7 +632,7 @@ pub struct GpuCompositor {
 impl GpuCompositor {
     /// Creates a headless compositor targeting `Rgba8UnormSrgb` (for tests, CLI tools, and export).
     pub fn new_headless() -> Result<Self, CompositorError> {
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,

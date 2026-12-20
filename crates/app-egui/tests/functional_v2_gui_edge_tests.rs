@@ -161,7 +161,7 @@ fn add_probed_asset_to_project(project: &mut Project, path: &Path) -> AssetId {
 }
 
 fn build_headless_monitor_renderer() -> MonitorRenderer {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
