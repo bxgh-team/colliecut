@@ -104,7 +104,12 @@ impl MonitorRenderer {
 
     /// Releases GPU-registered preview texture and cached thumbnail handles on app shutdown.
     pub fn destroy(&mut self) {
-        self.asset_thumbnails.clear();
+        // A final preview submission can still be running when the window closes.
+        // Wait only at shutdown, never on the playback or project-switch path.
+        if self.preview_target.is_some() {
+            self.render_state.device.poll(wgpu::Maintain::Wait);
+        }
+        self.clear_thumbnails();
         if let Some(old) = self.preview_target.take() {
             self.render_state.renderer.write().free_texture(&old.id);
         }

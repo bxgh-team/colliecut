@@ -795,7 +795,11 @@ fn full_gui_headless_render_sweep_bilingual_compact_and_wide() {
 
     // Empty project render pass across both languages at compact viewport
     let mut empty_state = EditorState::new();
-    let mut empty_renderer = build_headless_monitor_renderer();
+    // Exercise the real project-switch path on the same device and queue.
+    monitor_renderer.clear_thumbnails();
+    monitor_renderer.invalidate_preview();
+    monitor_renderer.update_preview(None, 640, 360, PreviewScale::Half);
+    assert!(monitor_renderer.preview_texture_id().is_some());
     for lang in [Lang::ZhCn, Lang::En] {
         empty_state.lang = lang;
         empty_state.magic_panel_open = true;
@@ -804,7 +808,7 @@ fn full_gui_headless_render_sweep_bilingual_compact_and_wide() {
             &ctx,
             compact_rect,
             &mut empty_state,
-            &mut empty_renderer,
+            &mut monitor_renderer,
             &mut timeline_interaction,
             &mut ui_anchors,
             &mut agent_presence,
@@ -815,7 +819,6 @@ fn full_gui_headless_render_sweep_bilingual_compact_and_wide() {
 
     timeline_interaction.clear_textures();
     monitor_renderer.destroy();
-    empty_renderer.destroy();
 }
 
 #[test]
