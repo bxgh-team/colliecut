@@ -54,14 +54,17 @@ jobs:
       - name: Run unit and non-GPU tests
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # Use the SDK shader compiler and serialize tests sharing the software adapter.
-          $sdkBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-          $dxc = Get-ChildItem "$sdkBin\*\x64\dxcompiler.dll" |
-            Where-Object { Test-Path (Join-Path $_.DirectoryName "dxil.dll") } |
+          # Hosted Windows runners have no hardware GPU. Exercise the full
+          # compositor on Chrome's software Vulkan adapter instead of WARP.
+          $chrome = "$env:ProgramFiles\Google\Chrome\Application"
+          $icd = Get-ChildItem "$chrome\*\vk_swiftshader_icd.json" |
+            Where-Object { Test-Path (Join-Path $_.DirectoryName "vulkan-1.dll") } |
             Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $dxc) { throw "Windows SDK DXC libraries not found" }
-          $env:PATH = "$($dxc.DirectoryName);$env:PATH"
-          $env:WGPU_DX12_COMPILER = "dxc"
+          if (-not $icd) { throw "Chrome SwiftShader Vulkan driver not found" }
+          $env:PATH = "$($icd.DirectoryName);$env:PATH"
+          $env:VK_ICD_FILENAMES = $icd.FullName
+          $env:VK_DRIVER_FILES = $icd.FullName
+          $env:WGPU_BACKEND = "vulkan"
           $env:RUST_TEST_THREADS = "1"
           $env:RUST_MIN_STACK = "16777216"
           cargo test -p project-model -p auto-planner -p media-analyzer -p app-egui
