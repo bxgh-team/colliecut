@@ -772,7 +772,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                             "w": { "type": "number", "description": "Width in (0..1]." },
                             "h": { "type": "number", "description": "Height in (0..1]." },
                             "feather": { "type": "number", "description": "Edge feather in [0.001..0.08] (default 0.012)." },
-                            "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." }
+                            "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." },
+                            "target": { "type": "string", "enum": ["watermark", "subtitle"], "description": "watermark (default) or subtitle. A label for the box; it does not detect text or logos." },
+                            "start_s": { "type": "number", "description": "Clip-local window start in seconds. Used with end_s when end_s > start_s." },
+                            "end_s": { "type": "number", "description": "Clip-local window end in seconds. Omit both start_s and end_s to cover the whole clip." }
                         }
                     },
                     "delogos": {
@@ -787,7 +790,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                                 "w": { "type": "number", "description": "Width in (0..1]." },
                                 "h": { "type": "number", "description": "Height in (0..1]." },
                                 "feather": { "type": "number", "description": "Edge feather in [0.001..0.08] (default 0.012)." },
-                                "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." }
+                                "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." },
+                                "target": { "type": "string", "enum": ["watermark", "subtitle"], "description": "watermark (default) or subtitle. A label for the box; it does not detect text or logos." },
+                                "start_s": { "type": "number", "description": "Clip-local window start in seconds. Used with end_s." },
+                                "end_s": { "type": "number", "description": "Clip-local window end in seconds. Omit both to cover the whole clip." }
                             },
                             "required": ["x", "y", "w", "h"]
                         }
@@ -799,6 +805,9 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "delogo_h": { "type": "number", "description": "Shorthand delogo height (0..1]." },
                     "delogo_feather": { "type": "number", "description": "Shorthand delogo feather [0.001..0.08]." },
                     "delogo_mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Shorthand delogo mode." },
+                    "delogo_target": { "type": "string", "enum": ["watermark", "subtitle"], "description": "Shorthand erase target. Does not auto-detect text or logos." },
+                    "delogo_start_s": { "type": "number", "description": "Shorthand clip-local window start in seconds." },
+                    "delogo_end_s": { "type": "number", "description": "Shorthand clip-local window end in seconds." },
                     "clear": { "type": "boolean", "description": "Reset all creative effects on this clip." }
                 }),
                 &["clip_id"],
@@ -1225,7 +1234,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                                 "w": { "type": "number", "description": "Width in (0..1]." },
                                 "h": { "type": "number", "description": "Height in (0..1]." },
                                 "feather": { "type": "number", "description": "Edge feather in [0.001..0.08] (default 0.012)." },
-                                "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." }
+                                "mode": { "type": "string", "enum": ["edge_inpaint", "soft_blur", "mosaic"], "description": "Removal mode (default edge_inpaint)." },
+                                "target": { "type": "string", "enum": ["watermark", "subtitle"], "description": "watermark (default) or subtitle. A label for the remembered box." },
+                                "start_s": { "type": "number", "description": "Clip-local window start in seconds." },
+                                "end_s": { "type": "number", "description": "Clip-local window end in seconds." }
                             },
                             "required": ["x", "y", "w", "h"]
                         }

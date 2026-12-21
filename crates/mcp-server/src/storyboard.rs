@@ -18,7 +18,8 @@ use project_model::keyframes::{ClipKeyframes, EasingKind};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
     AspectPreset, AssetId, AudioEnhance, BlendMode, CaptionPreset, CaptionStyle, Clip, ClipEffects,
-    ClipId, ClipKind, ClipTransform, ColorGrade, DelogoMode, DelogoRegion, MarkerTint, MediaAsset,
+    ClipId, ClipKind, ClipTransform, ColorGrade, DelogoMode, DelogoRegion, DelogoTarget, MarkerTint,
+    MediaAsset,
     MediaKind, Project, Rgba, SvgTemplateBinding, TrackKind, Transition, TransitionKind, ZoomMode,
     ZoomMove,
 };
@@ -565,6 +566,28 @@ pub struct StoryboardDelogo {
     pub feather: f32,
     #[serde(default)]
     pub mode: Option<DelogoMode>,
+    /// `"watermark"` (default) or `"subtitle"`. A label only; it does not detect pixels.
+    #[serde(default)]
+    pub target: Option<DelogoTarget>,
+    /// Clip-local window start in seconds. Stored only together with `end_s` when `end_s > start_s`.
+    #[serde(default)]
+    pub start_s: Option<f64>,
+    /// Clip-local window end in seconds.
+    #[serde(default)]
+    pub end_s: Option<f64>,
+}
+
+fn storyboard_delogo_region(d: &StoryboardDelogo) -> DelogoRegion {
+    DelogoRegion {
+        x: d.x.clamp(0.0, 0.995),
+        y: d.y.clamp(0.0, 0.995),
+        w: d.w.clamp(0.004, 1.0),
+        h: d.h.clamp(0.004, 1.0),
+        feather: d.feather.clamp(0.001, 0.08),
+        mode: d.mode.unwrap_or(DelogoMode::EdgeInpaint),
+        ..DelogoRegion::default()
+    }
+    .with_optional_custom(d.target.map(DelogoTarget::as_str), d.start_s, d.end_s)
 }
 
 fn default_feather() -> f32 {
@@ -2351,24 +2374,10 @@ fn compile_storyboard_into_project_inner(
                 }
                 let mut merged_delogos: Vec<DelogoRegion> = Vec::new();
                 if let Some(d) = shot.delogo {
-                    merged_delogos.push(DelogoRegion {
-                        x: d.x.clamp(0.0, 0.995),
-                        y: d.y.clamp(0.0, 0.995),
-                        w: d.w.clamp(0.004, 1.0),
-                        h: d.h.clamp(0.004, 1.0),
-                        feather: d.feather.clamp(0.001, 0.08),
-                        mode: d.mode.unwrap_or(DelogoMode::EdgeInpaint),
-                    });
+                    merged_delogos.push(storyboard_delogo_region(&d));
                 }
                 for d in &shot.delogos {
-                    merged_delogos.push(DelogoRegion {
-                        x: d.x.clamp(0.0, 0.995),
-                        y: d.y.clamp(0.0, 0.995),
-                        w: d.w.clamp(0.004, 1.0),
-                        h: d.h.clamp(0.004, 1.0),
-                        feather: d.feather.clamp(0.001, 0.08),
-                        mode: d.mode.unwrap_or(DelogoMode::EdgeInpaint),
-                    });
+                    merged_delogos.push(storyboard_delogo_region(d));
                 }
                 if merged_delogos.len() > 4 {
                     warnings.push(format!(
@@ -3490,6 +3499,9 @@ mod tests {
                             h: 0.06,
                             feather: 0.016,
                             mode: Some(DelogoMode::EdgeInpaint),
+                            target: None,
+                            start_s: None,
+                            end_s: None,
                         }),
                         delogos: vec![],
                         inherit_delogo: true,
@@ -4549,6 +4561,7 @@ mod tests {
                 h: 0.07,
                 feather: 0.016,
                 mode: DelogoMode::EdgeInpaint,
+                ..DelogoRegion::default()
             },
             DelogoRegion {
                 x: 0.78,
@@ -4557,6 +4570,7 @@ mod tests {
                 h: 0.09,
                 feather: 0.018,
                 mode: DelogoMode::SoftBlur,
+                ..DelogoRegion::default()
             },
         ];
         store
@@ -4856,5 +4870,16 @@ mod tests {
         assert!(locked_card.text.locked);
         assert_eq!(locked_card.text.size, 132.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_delogo_keeps_a_manual_subtitle_window() {
+        let raw = r#"{"x":0.08,"y":0.8,"w":0.84,"h":0.14,"target":"subtitle","start_s":1.0,"end_s":2.5}"#;
+        let spec: StoryboardDelogo = serde_json::from_str(raw).expect("parse delogo");
+        let region = storyboard_delogo_region(&spec);
+        assert_eq!(region.target, DelogoTarget::Subtitle);
+        assert!(region.active_at_local_us(1_000_000));
+        assert!(!region.active_at_local_us(2_500_000));
+        assert!((region.y - 0.8).abs() < 1e-5);
     }
 }

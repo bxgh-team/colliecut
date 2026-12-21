@@ -2034,6 +2034,9 @@ fn sanitize_delogos(regions: &[DelogoRegion]) -> Vec<DelogoRegion> {
             h: d.h.clamp(0.004, 1.0),
             feather: d.feather.clamp(0.001, 0.08),
             mode: d.mode,
+            start_us: d.start_us.max(0),
+            end_us: d.end_us.max(0),
+            ..*d
         })
         .collect()
 }
@@ -2784,6 +2787,7 @@ mod tests {
             h: 0.08,
             feather: 0.012,
             mode: DelogoMode::EdgeInpaint,
+            ..DelogoRegion::default()
         };
         // Delogos replace & cap at 4 valid regions (invalid zero-size regions filtered out)
         let five_delogos = vec![
@@ -2973,6 +2977,7 @@ mod tests {
             h: 0.07,
             feather: 0.015,
             mode: DelogoMode::SoftBlur,
+            ..DelogoRegion::default()
         };
         let range = LibraryClipRange {
             start: 4.0,

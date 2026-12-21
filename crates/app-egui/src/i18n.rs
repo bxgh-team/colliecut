@@ -599,6 +599,21 @@ pub enum TextKey {
     MediaOfflineBadge,
     TrackDoubleClickRenameTip,
     TrackRenameHint,
+    DelogoTargetLabel,
+    DelogoTargetWatermark,
+    DelogoTargetSubtitle,
+    DelogoSubtitleBand,
+    DelogoDrawWatermark,
+    DelogoDrawSubtitle,
+    DelogoDrawCancel,
+    DelogoDrawHint,
+    DelogoManualOnlyHint,
+    DelogoWindowWholeClip,
+    DelogoWindowStart,
+    DelogoWindowEnd,
+    DelogoSetStartPlayhead,
+    DelogoSetEndPlayhead,
+    DelogoInactiveBadge,
 }
 
 impl TextKey {
@@ -1070,6 +1085,21 @@ impl TextKey {
         TextKey::MediaOfflineBadge,
         TextKey::TrackDoubleClickRenameTip,
         TextKey::TrackRenameHint,
+        TextKey::DelogoTargetLabel,
+        TextKey::DelogoTargetWatermark,
+        TextKey::DelogoTargetSubtitle,
+        TextKey::DelogoSubtitleBand,
+        TextKey::DelogoDrawWatermark,
+        TextKey::DelogoDrawSubtitle,
+        TextKey::DelogoDrawCancel,
+        TextKey::DelogoDrawHint,
+        TextKey::DelogoManualOnlyHint,
+        TextKey::DelogoWindowWholeClip,
+        TextKey::DelogoWindowStart,
+        TextKey::DelogoWindowEnd,
+        TextKey::DelogoSetStartPlayhead,
+        TextKey::DelogoSetEndPlayhead,
+        TextKey::DelogoInactiveBadge,
     ];
 }
 
@@ -2084,6 +2114,42 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         }
         (Lang::ZhCn, TextKey::TrackRenameHint) => "轨道名称...",
         (Lang::En, TextKey::TrackRenameHint) => "Track name...",
+        (Lang::ZhCn, TextKey::DelogoTargetLabel) => "擦除对象",
+        (Lang::En, TextKey::DelogoTargetLabel) => "Erase target",
+        (Lang::ZhCn, TextKey::DelogoTargetWatermark) => "水印",
+        (Lang::En, TextKey::DelogoTargetWatermark) => "Watermark",
+        (Lang::ZhCn, TextKey::DelogoTargetSubtitle) => "硬字幕",
+        (Lang::En, TextKey::DelogoTargetSubtitle) => "Hard subtitle",
+        (Lang::ZhCn, TextKey::DelogoSubtitleBand) => "底部字幕带",
+        (Lang::En, TextKey::DelogoSubtitleBand) => "Bottom band",
+        (Lang::ZhCn, TextKey::DelogoDrawWatermark) => "框选水印",
+        (Lang::En, TextKey::DelogoDrawWatermark) => "Box watermark",
+        (Lang::ZhCn, TextKey::DelogoDrawSubtitle) => "框选字幕",
+        (Lang::En, TextKey::DelogoDrawSubtitle) => "Box subtitle",
+        (Lang::ZhCn, TextKey::DelogoDrawCancel) => "取消框选",
+        (Lang::En, TextKey::DelogoDrawCancel) => "Cancel box",
+        (Lang::ZhCn, TextKey::DelogoDrawHint) => "在预览画面拖拽框选擦除区域，按 Esc 取消。",
+        (Lang::En, TextKey::DelogoDrawHint) => {
+            "Drag on the preview to box an erase region. Press Esc to cancel."
+        }
+        (Lang::ZhCn, TextKey::DelogoManualOnlyHint) => {
+            "当前引擎只擦除你框选的区域（边界修补、模糊或马赛克），不会自动识别水印或字幕。"
+        }
+        (Lang::En, TextKey::DelogoManualOnlyHint) => {
+            "This engine erases only the region you box (edge inpaint, blur, or mosaic). It does not auto-detect watermarks or subtitles."
+        }
+        (Lang::ZhCn, TextKey::DelogoWindowWholeClip) => "整段生效",
+        (Lang::En, TextKey::DelogoWindowWholeClip) => "Whole clip",
+        (Lang::ZhCn, TextKey::DelogoWindowStart) => "开始",
+        (Lang::En, TextKey::DelogoWindowStart) => "Start",
+        (Lang::ZhCn, TextKey::DelogoWindowEnd) => "结束",
+        (Lang::En, TextKey::DelogoWindowEnd) => "End",
+        (Lang::ZhCn, TextKey::DelogoSetStartPlayhead) => "起点=播放头",
+        (Lang::En, TextKey::DelogoSetStartPlayhead) => "Start=playhead",
+        (Lang::ZhCn, TextKey::DelogoSetEndPlayhead) => "终点=播放头",
+        (Lang::En, TextKey::DelogoSetEndPlayhead) => "End=playhead",
+        (Lang::ZhCn, TextKey::DelogoInactiveBadge) => "未到时间",
+        (Lang::En, TextKey::DelogoInactiveBadge) => "Outside range",
     }
 }
 
