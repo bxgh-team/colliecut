@@ -483,7 +483,9 @@ pub fn show(
     let has_out = project.out_point_us.is_some();
 
     let total_rect = ui.available_rect_before_wrap();
-    let viewport_h = (total_rect.height() - TRANSPORT_HEIGHT).max(60.0);
+    let expanded = state.preview_expanded;
+    let seek_height = if expanded { 16.0 } else { 0.0 };
+    let viewport_h = (total_rect.height() - TRANSPORT_HEIGHT - seek_height).max(1.0);
 
     // Top area: Matte dark viewport canvas
     let (viewport_rect, _) =
@@ -494,16 +496,14 @@ pub fn show(
         theme::paint_top_specular_hairline(painter, viewport_rect);
     }
 
-    let padded = viewport_rect.shrink(12.0);
+    let padded = viewport_rect.shrink(if expanded { 0.0 } else { 12.0 });
     if padded.width() > 8.0 && padded.height() > 8.0 {
         let fitted = fit_aspect_rect(padded, canvas_w, canvas_h);
         {
             let painter = ui.painter();
             painter.rect_filled(fitted, CornerRadius::ZERO, Color32::BLACK);
 
-            if !show_hero
-                && let Some(tex_id) = renderer.preview_texture_id()
-            {
+            if !show_hero && let Some(tex_id) = renderer.preview_texture_id() {
                 painter.image(
                     tex_id,
                     fitted,
@@ -523,7 +523,8 @@ pub fn show(
                 FontId::proportional(13.0),
                 theme::TEXT_MUTED,
             );
-        } else if !state.magic_show_active
+        } else if !expanded
+            && !state.magic_show_active
             && matches!(state.voiceover.phase, VoiceoverBarPhase::Idle)
         {
             paint_and_interact_canvas_gizmo(ui, fitted, state);
@@ -544,18 +545,54 @@ pub fn show(
     }
 
     // Optional top-left telemetry HUD
-    if state.show_telemetry_hud {
+    if !expanded && state.show_telemetry_hud {
         paint_telemetry_hud(ui, viewport_rect, renderer, telemetry, lang);
     }
 
     // Live stereo dB VU meter along the right edge of the monitor when timeline has clips
-    if !is_empty && viewport_rect.width() > 200.0 && viewport_rect.height() > 100.0 {
+    if !expanded && !is_empty && viewport_rect.width() > 200.0 && viewport_rect.height() > 100.0 {
         paint_stereo_vu_meter(ui, viewport_rect, telemetry.stereo_levels);
+    }
+
+    if expanded && duration_us > 0 && viewport_rect.width() > 32.0 {
+        let track = Rect::from_min_size(
+            viewport_rect.left_bottom() + vec2(12.0, 0.0),
+            vec2(viewport_rect.width() - 24.0, seek_height),
+        );
+        let seek = ui
+            .interact(track, ui.id().with("preview_seek"), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if (seek.clicked() || seek.dragged())
+            && let Some(pos) = seek.interact_pointer_pos()
+        {
+            let fraction = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            actions.seek_to_us = Some((fraction as f64 * duration_us as f64).round() as Micros);
+        }
+        let t = actions
+            .seek_to_us
+            .unwrap_or(state.playhead_us)
+            .clamp(0, duration_us);
+        let knob = track.left_center() + vec2(track.width() * (t as f32 / duration_us as f32), 0.0);
+        let painter = ui.painter();
+        painter.line_segment(
+            [track.left_center(), track.right_center()],
+            Stroke::new(3.0, theme::BORDER),
+        );
+        painter.line_segment([track.left_center(), knob], Stroke::new(3.0, theme::ACCENT));
+        painter.circle_filled(
+            knob,
+            if seek.hovered() || seek.dragged() {
+                6.0
+            } else {
+                4.0
+            },
+            theme::ACCENT,
+        );
     }
 
     // Bottom area: Editroom-style transport strip
     let transport_rect = Rect::from_min_size(
-        pos2(viewport_rect.min.x, viewport_rect.max.y),
+        pos2(viewport_rect.min.x, viewport_rect.max.y + seek_height),
         Vec2::new(viewport_rect.width(), TRANSPORT_HEIGHT),
     );
     {
@@ -727,13 +764,12 @@ fn compute_transport_bar_layout(
     };
 
     // Shed lower-priority / redundant items gracefully before letting zones crowd or clip.
-    // 1. Transport VU meter (the monitor viewport already draws the vertical stereo VU meter)
-    if !fits(show_duration, show_vu, show_copy_pins, show_mark_buttons) {
-        show_vu = false;
-    }
-    // 2. Total duration suffix on the timecode (full timecode remains in hover tooltip)
+    // Keep the VU meter before the duration suffix (also available in the tooltip).
     if !fits(show_duration, show_vu, show_copy_pins, show_mark_buttons) {
         show_duration = false;
+    }
+    if !fits(show_duration, show_vu, show_copy_pins, show_mark_buttons) {
+        show_vu = false;
     }
     // 3. Review pin copy pill
     if show_copy_pins && !fits(show_duration, show_vu, show_copy_pins, show_mark_buttons) {
@@ -836,6 +872,15 @@ fn render_transport_bar(
     let center_w = 28.0 * 4.0 + 30.0 + 6.0 * 4.0; // 4 icon buttons + 30px play button + 4 gaps = 166px
     let scale_w = (measure_single_line_width(ui, scale_label, FontId::proportional(11.5)) + 34.0)
         .max(76.0);
+    let expand_label = match (lang, state.preview_expanded) {
+        (Lang::ZhCn, false) => "放大预览  F",
+        (Lang::ZhCn, true) => "返回剪辑  Esc",
+        (Lang::En, false) => "Expand  F",
+        (Lang::En, true) => "Back  Esc",
+    };
+    let compact = total_rect.width() < 800.0 && (pin_count > 0 || total_rect.width() < 480.0);
+    let expand_w = if compact { 28.0 } else { 96.0 };
+    let show_scale = total_rect.width() >= 400.0;
     let mark_buttons_w = 24.0 * 5.0 + 4.0 * 5.0; // [, ], ×, M, Pin + 5 item spacings = 140px
     let copy_pins_w = copy_lbl.as_ref().map_or(0.0, |lbl| {
         let text_w = measure_single_line_width(ui, lbl, FontId::proportional(10.5));
@@ -848,7 +893,7 @@ fn render_transport_bar(
         dur_tc_w,
         vu_slot_w,
         center_w,
-        scale_w,
+        expand_w + if show_scale { scale_w + 4.0 } else { 0.0 },
         mark_buttons_w,
         copy_pins_w,
     );
@@ -920,19 +965,52 @@ fn render_transport_bar(
     right_ui.set_clip_rect(right_ui.clip_rect().intersect(layout.right_rect));
     right_ui.spacing_mut().item_spacing.x = 4.0;
 
-    egui::ComboBox::from_id_salt("monitor_scale_mode")
-        .selected_text(RichText::new(scale_label).size(11.5))
-        .width(72.0)
-        .show_ui(&mut right_ui, |ui| {
-            for mode in ScaleMode::ALL {
-                if ui
-                    .selectable_label(state.scale_mode == mode, scale_mode_label(lang, mode))
-                    .clicked()
-                {
-                    state.scale_mode = mode;
-                }
+    let label = if compact { "" } else { expand_label };
+    let can_toggle = !state.magic_show_active
+        && matches!(state.voiceover.phase, VoiceoverBarPhase::Idle)
+        && !state.is_dragging_edit()
+        && !state.is_scrubbing;
+    let expand = right_ui
+        .add_enabled(
+            can_toggle,
+            egui::Button::new(RichText::new(label).size(12.0).color(theme::TEXT_PRIMARY))
+                .min_size(vec2(expand_w, 26.0))
+                .fill(theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER)),
+        )
+        .on_hover_text(expand_label);
+    if compact {
+        let center = expand.rect.center();
+        let stroke = Stroke::new(1.6, if can_toggle { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED });
+        for x in [-1.0, 1.0] {
+            for y in [-1.0, 1.0] {
+                let (r, d) = if state.preview_expanded { (2.0, 4.0) } else { (6.0, -4.0) };
+                let corner = center + vec2(x, y) * r;
+                right_ui.painter().line_segment([corner, corner + vec2(x * d, 0.0)], stroke);
+                right_ui.painter().line_segment([corner, corner + vec2(0.0, y * d)], stroke);
             }
-        });
+        }
+    }
+    if expand.clicked() {
+        state.preview_expanded = !state.preview_expanded;
+        ui.ctx().request_repaint();
+    }
+
+    if show_scale {
+        egui::ComboBox::from_id_salt("monitor_scale_mode")
+            .selected_text(RichText::new(scale_label).size(11.5))
+            .width(72.0)
+            .show_ui(&mut right_ui, |ui| {
+                for mode in ScaleMode::ALL {
+                    if ui
+                        .selectable_label(state.scale_mode == mode, scale_mode_label(lang, mode))
+                        .clicked()
+                    {
+                        state.scale_mode = mode;
+                    }
+                }
+            });
+    }
 
     if layout.show_copy_pins
         && let Some(lbl) = copy_lbl

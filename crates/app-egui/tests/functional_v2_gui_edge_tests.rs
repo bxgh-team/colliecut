@@ -1374,3 +1374,96 @@ fn repro_defect_local_brain_speed_substring_false_match() {
         cmds_12x
     );
 }
+
+#[test]
+fn portrait_preview_expands_seeks_and_restores_without_editing() {
+    use app_egui::shortcuts::{
+        ShortcutEvent, apply_shortcut, is_shortcut_allowed_with_modals, resolve_shortcut_key,
+    };
+    let mut state = EditorState::new();
+    state.lang = Lang::En;
+    state.commit_edit("Portrait", |p| {
+        p.apply_aspect_preset(AspectPreset::Vertical9x16)
+    });
+    state.add_solid_at_playhead().unwrap();
+    let revision = state.history.current_revision();
+    let duration = state.active_project().duration_us();
+    let renderer = build_headless_monitor_renderer();
+    let ctx = egui::Context::default();
+    let frame = |state: &mut EditorState, events| {
+        let mut actions = UiActions::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui::monitor::show(
+                        ui,
+                        state,
+                        &renderer,
+                        PlaybackTelemetry::default(),
+                        &mut actions,
+                    );
+                });
+        });
+        (out, actions)
+    };
+    let click = |state: &mut EditorState, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        frame(state, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(state, vec![button(false)]).1
+    };
+    frame(&mut state, vec![]);
+    let button = frame(&mut state, vec![])
+        .0
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Expand  F" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        })
+        .expect("expand button visible");
+    click(&mut state, button);
+    assert!(state.preview_expanded);
+    let (out, _) = frame(&mut state, vec![]);
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+        if r.rect.height() > 650.0 && (r.rect.aspect_ratio() - 9.0 / 16.0).abs() < 0.001)));
+    let seek = click(&mut state, egui::pos2(640.0, 666.0));
+    assert_eq!(seek.seek_to_us, Some(duration / 2));
+    assert!(!is_shortcut_allowed_with_modals(
+        ShortcutEvent::SplitAtPlayhead,
+        &state
+    ));
+    assert!(is_shortcut_allowed_with_modals(
+        ShortcutEvent::TogglePlay,
+        &state
+    ));
+    assert_eq!(
+        resolve_shortcut_key(egui::Key::F, Default::default(), true, false),
+        None
+    );
+    let mut timeline = TimelineInteraction::default();
+    let mut actions = UiActions::default();
+    apply_shortcut(
+        ShortcutEvent::Escape,
+        &mut state,
+        &mut timeline,
+        &mut actions,
+    );
+    assert!(!state.preview_expanded);
+    assert_eq!(state.history.current_revision(), revision);
+    let event = resolve_shortcut_key(egui::Key::F, Default::default(), false, false).unwrap();
+    apply_shortcut(event, &mut state, &mut timeline, &mut actions);
+    assert!(state.preview_expanded);
+    state.new_project();
+    assert!(!state.preview_expanded);
+}

@@ -2836,6 +2836,141 @@ impl CollieCutApp {
             }
         }
     }
+
+    fn show_editor_panels(
+        &mut self,
+        ctx: &egui::Context,
+        actions: &mut UiActions,
+        voiceover_active: bool,
+    ) {
+        // 1. Top Bar (~40px)
+        let top_resp = egui::TopBottomPanel::top("top_bar")
+            .exact_height(40.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ctx, |ui| {
+                if voiceover_active {
+                    ui.disable();
+                }
+                ui::top_bar::show(ui, &mut self.state, actions, &mut self.ui_anchors);
+            });
+        theme::paint_top_specular_hairline(
+            &ctx.layer_painter(top_resp.response.layer_id),
+            top_resp.response.rect,
+        );
+
+        // 2. Bottom Magnetic Multi-Track Timeline Panel
+        let magic_visual_mask = self
+            .magic_show
+            .as_ref()
+            .map(|show| show.visual_mask_at(show.elapsed_sec()));
+        let timeline_resp = egui::TopBottomPanel::bottom("timeline_panel")
+            .resizable(true)
+            .default_height(280.0)
+            .min_height(180.0)
+            .max_height(480.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ctx, |ui| {
+                let magic_preview = self
+                    .magic_show
+                    .as_ref()
+                    .zip(magic_visual_mask.as_ref())
+                    .map(|(show, mask)| (&show.pending_project, mask));
+                ui::timeline::show(
+                    ui,
+                    &mut self.state,
+                    &mut self.timeline_interaction,
+                    actions,
+                    &mut self.ui_anchors,
+                    magic_preview,
+                );
+            });
+        theme::paint_top_specular_hairline(
+            &ctx.layer_painter(timeline_resp.response.layer_id),
+            timeline_resp.response.rect,
+        );
+
+        // 3. Left Dock: Media Library / Effects / Subtitles / Frame Review (~272px, resizable up to 440px)
+        let media_resp = egui::SidePanel::left("media_bin")
+            .resizable(true)
+            .default_width(ui::review_panel::LEFT_DOCK_DEFAULT_WIDTH)
+            .min_width(ui::review_panel::LEFT_DOCK_MIN_WIDTH)
+            .max_width(440.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::same(ui::review_panel::LEFT_DOCK_INNER_MARGIN))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ctx, |ui| {
+                if voiceover_active {
+                    ui.disable();
+                }
+                ui::review_panel::show_left_dock_tabs(ui, &mut self.state);
+                ui.add_space(6.0);
+
+                match self.state.left_panel_tab {
+                    LeftPanelTab::Media => {
+                        ui::media_bin::show(
+                            ui,
+                            &mut self.state,
+                            &mut self.renderer,
+                            actions,
+                            &mut self.ui_anchors,
+                        );
+                    }
+                    LeftPanelTab::Effects => {
+                        ui::effects_panel::show(ui, &mut self.state);
+                    }
+                    LeftPanelTab::Subtitles => {
+                        ui::subtitle_panel::show(ui, &mut self.state, actions);
+                    }
+                    LeftPanelTab::Review => {
+                        ui::review_panel::show(ui, &mut self.state, actions);
+                    }
+                }
+            });
+        self.ui_anchors.media_bin_rect = Some(media_resp.response.rect);
+        theme::paint_top_specular_hairline(
+            &ctx.layer_painter(media_resp.response.layer_id),
+            media_resp.response.rect,
+        );
+
+        // 4. Right Collapsible Inspector (~265px, shown for single clip OR multi-clip segment selection)
+        if self.state.show_inspector && ui::inspector::has_inspector_content(&self.state) {
+            let inspector_resp = egui::SidePanel::right("inspector")
+                .resizable(true)
+                .default_width(265.0)
+                .min_width(240.0)
+                .max_width(360.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG_PANEL)
+                        .inner_margin(egui::Margin::same(10))
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                )
+                .show(ctx, |ui| {
+                    if voiceover_active {
+                        ui.disable();
+                    }
+                    ui::inspector::show_with_actions(ui, &mut self.state, actions);
+                });
+            self.ui_anchors.inspector_rect = Some(inspector_resp.response.rect);
+            theme::paint_top_specular_hairline(
+                &ctx.layer_painter(inspector_resp.response.layer_id),
+                inspector_resp.response.rect,
+            );
+        }
+    }
 }
 
 impl eframe::App for CollieCutApp {
@@ -2979,132 +3114,8 @@ impl eframe::App for CollieCutApp {
         self.ui_anchors.clear();
         let voiceover_active = self.is_voiceover_active();
 
-        // 1. Top Bar (~40px)
-        let top_resp = egui::TopBottomPanel::top("top_bar")
-            .exact_height(40.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .stroke(Stroke::new(1.0, theme::BORDER)),
-            )
-            .show(ctx, |ui| {
-                if voiceover_active {
-                    ui.disable();
-                }
-                ui::top_bar::show(ui, &mut self.state, &mut actions, &mut self.ui_anchors);
-            });
-        theme::paint_top_specular_hairline(
-            &ctx.layer_painter(top_resp.response.layer_id),
-            top_resp.response.rect,
-        );
-
-        // 2. Bottom Magnetic Multi-Track Timeline Panel
-        let magic_visual_mask = self
-            .magic_show
-            .as_ref()
-            .map(|show| show.visual_mask_at(show.elapsed_sec()));
-        let timeline_resp = egui::TopBottomPanel::bottom("timeline_panel")
-            .resizable(true)
-            .default_height(280.0)
-            .min_height(180.0)
-            .max_height(480.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(8, 4))
-                    .stroke(Stroke::new(1.0, theme::BORDER)),
-            )
-            .show(ctx, |ui| {
-                let magic_preview = self
-                    .magic_show
-                    .as_ref()
-                    .zip(magic_visual_mask.as_ref())
-                    .map(|(show, mask)| (&show.pending_project, mask));
-                ui::timeline::show(
-                    ui,
-                    &mut self.state,
-                    &mut self.timeline_interaction,
-                    &mut actions,
-                    &mut self.ui_anchors,
-                    magic_preview,
-                );
-            });
-        theme::paint_top_specular_hairline(
-            &ctx.layer_painter(timeline_resp.response.layer_id),
-            timeline_resp.response.rect,
-        );
-
-        // 3. Left Dock: Media Library / Effects / Subtitles / Frame Review (~272px, resizable up to 440px)
-        let media_resp = egui::SidePanel::left("media_bin")
-            .resizable(true)
-            .default_width(ui::review_panel::LEFT_DOCK_DEFAULT_WIDTH)
-            .min_width(ui::review_panel::LEFT_DOCK_MIN_WIDTH)
-            .max_width(440.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::same(ui::review_panel::LEFT_DOCK_INNER_MARGIN))
-                    .stroke(Stroke::new(1.0, theme::BORDER)),
-            )
-            .show(ctx, |ui| {
-                if voiceover_active {
-                    ui.disable();
-                }
-                ui::review_panel::show_left_dock_tabs(ui, &mut self.state);
-                ui.add_space(6.0);
-
-                match self.state.left_panel_tab {
-                    LeftPanelTab::Media => {
-                        ui::media_bin::show(
-                            ui,
-                            &mut self.state,
-                            &mut self.renderer,
-                            &mut actions,
-                            &mut self.ui_anchors,
-                        );
-                    }
-                    LeftPanelTab::Effects => {
-                        ui::effects_panel::show(ui, &mut self.state);
-                    }
-                    LeftPanelTab::Subtitles => {
-                        ui::subtitle_panel::show(ui, &mut self.state, &mut actions);
-                    }
-                    LeftPanelTab::Review => {
-                        ui::review_panel::show(ui, &mut self.state, &mut actions);
-                    }
-                }
-            });
-        self.ui_anchors.media_bin_rect = Some(media_resp.response.rect);
-        theme::paint_top_specular_hairline(
-            &ctx.layer_painter(media_resp.response.layer_id),
-            media_resp.response.rect,
-        );
-
-        // 4. Right Collapsible Inspector (~265px, shown for single clip OR multi-clip segment selection)
-        if self.state.show_inspector && ui::inspector::has_inspector_content(&self.state) {
-            let inspector_resp = egui::SidePanel::right("inspector")
-                .resizable(true)
-                .default_width(265.0)
-                .min_width(240.0)
-                .max_width(360.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::BG_PANEL)
-                        .inner_margin(egui::Margin::same(10))
-                        .stroke(Stroke::new(1.0, theme::BORDER)),
-                )
-                .show(ctx, |ui| {
-                    if voiceover_active {
-                        ui.disable();
-                    }
-                    ui::inspector::show_with_actions(ui, &mut self.state, &mut actions);
-                });
-            self.ui_anchors.inspector_rect = Some(inspector_resp.response.rect);
-            theme::paint_top_specular_hairline(
-                &ctx.layer_painter(inspector_resp.response.layer_id),
-                inspector_resp.response.rect,
-            );
+        if !self.state.preview_expanded {
+            self.show_editor_panels(ctx, &mut actions, voiceover_active);
         }
 
         // 5. Center Monitor + Transport
@@ -3116,7 +3127,9 @@ impl eframe::App for CollieCutApp {
 
         // 6. Floating Magic drawer, Settings modal, Help modal, Export Modal & New Project confirmation modal
         if !voiceover_active {
-            ui::magic_panel::show(ctx, &mut self.state, &mut actions);
+            if !self.state.preview_expanded {
+                ui::magic_panel::show(ctx, &mut self.state, &mut actions);
+            }
             ui::settings_modal::show(ctx, &mut self.state, &mut actions);
             ui::help_modal::show(ctx, &mut self.state);
             ui::export_modal::show(ctx, &mut self.state, &mut actions);
@@ -3125,7 +3138,9 @@ impl eframe::App for CollieCutApp {
             ui::update_modal::show(ctx, &mut self.state, &mut actions);
             self.show_confirm_new_project_modal(ctx);
         }
-        ui::voiceover_bar::show(ctx, &mut self.state, &mut actions);
+        if !self.state.preview_expanded || voiceover_active {
+            ui::voiceover_bar::show(ctx, &mut self.state, &mut actions);
+        }
 
         // 6b. MagicShow 60fps Multi-Cursor Overlay, Live External AgentPresence & Completion Toast
         if let Some(ref show) = self.magic_show {

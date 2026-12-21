@@ -51,8 +51,8 @@ impl Lang {
     /// Short top-bar toggle button label.
     pub const fn toggle_label(self) -> &'static str {
         match self {
-            Lang::ZhCn => "中 / EN",
-            Lang::En => "EN / 中",
+            Lang::ZhCn => "中文",
+            Lang::En => "EN",
         }
     }
 }
@@ -2112,8 +2112,8 @@ mod tests {
 
         assert_eq!(Lang::ZhCn.toggle(), Lang::En);
         assert_eq!(Lang::En.toggle(), Lang::ZhCn);
-        assert_eq!(Lang::ZhCn.toggle_label(), "中 / EN");
-        assert_eq!(Lang::En.toggle_label(), "EN / 中");
+        assert_eq!(Lang::ZhCn.toggle_label(), "中文");
+        assert_eq!(Lang::En.toggle_label(), "EN");
     }
 
     #[test]

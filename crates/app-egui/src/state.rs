@@ -594,6 +594,7 @@ pub struct EditorState {
     pub scale_mode: ScaleMode,
     pub decode_backend: DecodeBackend,
     pub show_inspector: bool,
+    pub preview_expanded: bool,
     pub show_telemetry_hud: bool,
     pub media_search: String,
     pub active_media_folder: Option<FolderId>,
@@ -765,6 +766,7 @@ impl EditorState {
             scale_mode: ScaleMode::Auto,
             decode_backend: DecodeBackend::Auto,
             show_inspector: false,
+            preview_expanded: false,
             show_telemetry_hud: false,
             media_search: String::new(),
             active_media_folder: None,
@@ -1571,6 +1573,7 @@ impl EditorState {
         self.selected_clips.clear();
         self.playhead_us = 0;
         self.playing = false;
+        self.preview_expanded = false;
         self.is_scrubbing = false;
         self.scroll_x_px = 0.0;
         self.show_inspector = false;
@@ -1601,6 +1604,7 @@ impl EditorState {
         self.selected_clips.clear();
         self.playhead_us = 0;
         self.playing = false;
+        self.preview_expanded = false;
         self.is_scrubbing = false;
         self.scroll_x_px = 0.0;
         self.show_inspector = false;
@@ -1661,6 +1665,7 @@ impl EditorState {
         self.selected_clips.clear();
         self.playhead_us = 0;
         self.playing = false;
+        self.preview_expanded = false;
         self.is_scrubbing = false;
         self.scroll_x_px = 0.0;
         self.show_inspector = false;

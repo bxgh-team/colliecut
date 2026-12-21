@@ -38,6 +38,7 @@ impl ShortcutModifiers {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutEvent {
     TogglePlay,
+    TogglePreview,
     StepFrame(i64),
     JumpPrevEdit,
     JumpNextEdit,
@@ -178,6 +179,7 @@ pub fn resolve_shortcut_key(
     // Unmodified single-key shortcuts
     if modifiers.none() {
         return match key {
+            Key::F => Some(ShortcutEvent::TogglePreview),
             Key::Space => Some(ShortcutEvent::TogglePlay),
             Key::ArrowLeft => Some(ShortcutEvent::StepFrame(-1)),
             Key::ArrowRight => Some(ShortcutEvent::StepFrame(1)),
@@ -223,6 +225,27 @@ pub fn is_shortcut_allowed_with_modals(event: ShortcutEvent, state: &EditorState
     if state.export_modal_open || state.settings_modal_open {
         return event == ShortcutEvent::Escape;
     }
+    if state.preview_expanded {
+        // Never edit an invisible timeline with Delete, ripple trim, etc.
+        return matches!(
+            event,
+            ShortcutEvent::TogglePreview
+                | ShortcutEvent::Escape
+                | ShortcutEvent::TogglePlay
+                | ShortcutEvent::StepFrame(_)
+                | ShortcutEvent::JumpPrevEdit
+                | ShortcutEvent::JumpNextEdit
+                | ShortcutEvent::JumpStart
+                | ShortcutEvent::JumpEnd
+                | ShortcutEvent::ShuttleBack
+                | ShortcutEvent::ShuttlePause
+                | ShortcutEvent::ShuttleForward
+                | ShortcutEvent::AddMarker
+                | ShortcutEvent::QuickReviewPin
+                | ShortcutEvent::SaveProject
+                | ShortcutEvent::ToggleHelpModal
+        );
+    }
     true
 }
 
@@ -235,6 +258,11 @@ pub fn apply_shortcut(
 ) {
     match event {
         ShortcutEvent::TogglePlay => actions.toggle_play = true,
+        ShortcutEvent::TogglePreview => {
+            if !timeline.is_dragging() && !state.is_dragging_edit() && !state.is_scrubbing {
+                state.preview_expanded = !state.preview_expanded;
+            }
+        }
         ShortcutEvent::StepFrame(delta) => actions.step_frames += delta,
         ShortcutEvent::JumpPrevEdit => actions.jump_prev_edit = true,
         ShortcutEvent::JumpNextEdit => actions.jump_next_edit = true,
@@ -334,6 +362,8 @@ pub fn apply_shortcut(
                 if !matches!(state.export_state, ExportUiState::Running { .. }) {
                     state.export_modal_open = false;
                 }
+            } else if state.preview_expanded {
+                state.preview_expanded = false;
             } else if state.magic_completion_toast_visible {
                 actions.dismiss_magic_toast = true;
             } else if state.magic_panel_open && !state.magic_running {

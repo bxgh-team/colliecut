@@ -528,36 +528,10 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, actions: &mut UiAction
                 .strong()
                 .color(theme::TEXT_MUTED),
             );
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if is_zh { "界面语言" } else { "Language" })
-                        .size(11.5)
-                        .color(theme::TEXT_MUTED),
-                );
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(if is_zh {
-                                "简体中文 (切换 English)"
-                            } else {
-                                "English (Switch to 中文)"
-                            })
-                            .size(11.0)
-                            .color(theme::TEXT_PRIMARY),
-                        )
-                        .fill(theme::BG_PANEL)
-                        .stroke(Stroke::new(1.0, theme::BORDER)),
-                    )
-                    .clicked()
-                {
-                    state.toggle_lang();
-                }
-                ui.add_space(10.0);
-                ui.checkbox(
-                    &mut state.show_telemetry_hud,
-                    RichText::new(tr(lang, TextKey::TelemetryHud)).size(11.5),
-                );
-            });
+            ui.checkbox(
+                &mut state.show_telemetry_hud,
+                RichText::new(tr(lang, TextKey::TelemetryHud)).size(11.5),
+            );
 
             ui.separator();
 

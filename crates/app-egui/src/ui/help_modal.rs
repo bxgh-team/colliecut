@@ -80,6 +80,14 @@ pub fn shortcut_help_groups(lang: Lang) -> Vec<ShortcutGroup> {
                     accent_magic: false,
                 },
                 ShortcutEntry {
+                    keys: "F / Esc".to_string(),
+                    description: match lang {
+                        Lang::ZhCn => "放大预览 / 返回剪辑",
+                        Lang::En => "Expand preview / Return to editor",
+                    },
+                    accent_magic: false,
+                },
+                ShortcutEntry {
                     keys: "J / K / L".to_string(),
                     description: tr(lang, TextKey::HelpShuttleJkl),
                     accent_magic: false,

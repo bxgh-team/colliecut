@@ -402,11 +402,13 @@ if [[ "${NO_DMG}" -eq 0 ]]; then
     mkdir -p "${DMG_STAGE}"
     cp -R "${APP_BUNDLE}" "${DMG_STAGE}/CollieCut.app"
     ln -s /Applications "${DMG_STAGE}/Applications"
+    # Keep the app on the left and Applications on the right, including on headless CI.
+    cp "${REPO_ROOT}/packaging/macos/finder_layout.dsstore" "${DMG_STAGE}/.DS_Store"
 
     echo "==> Creating DMG at ${DMG_PATH}..."
     rm -f "${DMG_PATH}"
     hdiutil create \
-        -volname "CollieCut" \
+        -volname "CollieCut ${APP_VERSION}" \
         -srcfolder "${DMG_STAGE}" \
         -ov \
         -format UDZO \

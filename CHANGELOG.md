@@ -2,6 +2,15 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.10.2] - 2026-12-21
+
+### Added
+- Press **F** or use the monitor's expand button to give portrait videos more room. The preview keeps the original aspect ratio and provides playback controls, frame stepping, and a seek bar. Press **Esc** or **F** to return to the editing layout.
+
+### Changed
+- Choose **中文** or **EN** next to the CollieCut icon in the top-left corner. The active language is highlighted and saved between sessions. The duplicate language control has been removed from Settings.
+- The macOS installer opens with CollieCut on the left and Applications on the right. The mounted volume includes the version number.
+
 ## [0.10.1] - 2026-12-20
 
 ### Fixed
