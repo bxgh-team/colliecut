@@ -1,5 +1,7 @@
 use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
-use project_model::{ClipEffects, ClipKind, TextAnimation, Transition, TransitionKind};
+use project_model::{
+    ClipEffects, ClipKind, TextAnimation, Transition, TransitionKind, UserPresetKind,
+};
 
 use crate::i18n::Lang;
 use crate::state::{EditorState, EffectsFilterTab};
@@ -213,6 +215,163 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         .show(ui, |ui| {
             let filter = state.effects_filter_tab;
             let col_w = ((ui.available_width() - 6.0) * 0.5).max(76.0);
+
+            // 0. Cross-project User Presets ("我的预设"): save & reuse tuned looks, effects, or subtitle styles
+            if matches!(filter, EffectsFilterTab::All) {
+                let preset_count = state.user_presets.len();
+                let can_save = !visual_ids.is_empty()
+                    || !text_ids.is_empty()
+                    || state.active_project().captions.is_some();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if zh {
+                            format!("★ 我的预设 ({preset_count})")
+                        } else {
+                            format!("★ My Presets ({preset_count})")
+                        })
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(0xFF, 0xD2, 0x40)),
+                    );
+                });
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let input_w = (ui.available_width() - 68.0).max(90.0);
+                    let resp = ui.add_enabled(
+                        can_save,
+                        egui::TextEdit::singleline(&mut state.user_preset_name_draft)
+                            .id_salt("user_preset_name_input")
+                            .hint_text(if zh {
+                                "把当前选中存为预设…"
+                            } else {
+                                "Name for new preset…"
+                            })
+                            .desired_width(input_w),
+                    );
+                    let submitted = can_save
+                        && resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let save_clicked = ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new(
+                                RichText::new(if zh { "+ 保存" } else { "+ Save" })
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if can_save {
+                                        Color32::WHITE
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if can_save {
+                                theme::ACCENT
+                            } else {
+                                theme::BG_SURFACE
+                            })
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(58.0, 22.0)),
+                        )
+                        .on_hover_text(if zh {
+                            "保存当前选中片段的调色/特效/变换/转场，或字幕样式，供以后工程一键复用"
+                        } else {
+                            "Save selected clip's grade/effects/transform or subtitle style for cross-project reuse"
+                        })
+                        .clicked();
+                    if submitted || save_clicked {
+                        let draft = state.user_preset_name_draft.clone();
+                        match state.save_selected_as_user_preset(&draft) {
+                            Ok(_) => state.user_preset_name_draft.clear(),
+                            Err(msg) => state.set_status(msg),
+                        }
+                    }
+                });
+
+                if !state.user_presets.is_empty() {
+                    ui.add_space(4.0);
+                    let snapshot: Vec<(String, String, UserPresetKind)> = state
+                        .user_presets
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone(), p.kind()))
+                        .collect();
+                    let mut to_apply: Option<String> = None;
+                    let mut to_delete: Option<String> = None;
+
+                    for (pid, pname, pkind) in snapshot {
+                        let (badge, badge_col) = match (pkind, zh) {
+                            (UserPresetKind::Visual, true) => {
+                                ("画面", Color32::from_rgb(0x64, 0xB5, 0xF6))
+                            }
+                            (UserPresetKind::Visual, false) => {
+                                ("FX", Color32::from_rgb(0x64, 0xB5, 0xF6))
+                            }
+                            (UserPresetKind::Text, true) => {
+                                ("字幕", Color32::from_rgb(0x81, 0xC7, 0x84))
+                            }
+                            (UserPresetKind::Text, false) => {
+                                ("Text", Color32::from_rgb(0x81, 0xC7, 0x84))
+                            }
+                            (UserPresetKind::Caption, true) => {
+                                ("AI字幕", Color32::from_rgb(0xFF, 0xD2, 0x40))
+                            }
+                            (UserPresetKind::Caption, false) => {
+                                ("Cap", Color32::from_rgb(0xFF, 0xD2, 0x40))
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let btn_w = (ui.available_width() - 26.0).max(80.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("[{badge}] {pname}"))
+                                            .size(11.0)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .fill(theme::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0, badge_col.linear_multiply(0.55)))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(Vec2::new(btn_w, 24.0)),
+                                )
+                                .on_hover_text(if zh {
+                                    "点击一键套用到当前选中片段"
+                                } else {
+                                    "Click to apply to selected clip(s)"
+                                })
+                                .clicked()
+                            {
+                                to_apply = Some(pid.clone());
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(11.0).color(theme::TEXT_MUTED),
+                                    )
+                                    .fill(theme::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0, theme::BORDER))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(Vec2::new(20.0, 24.0)),
+                                )
+                                .on_hover_text(if zh { "删除该预设" } else { "Delete preset" })
+                                .clicked()
+                            {
+                                to_delete = Some(pid);
+                            }
+                        });
+                    }
+                    if let Some(pid) = to_apply {
+                        state.apply_user_preset(&pid);
+                    }
+                    if let Some(pid) = to_delete {
+                        state.delete_user_preset(&pid);
+                    }
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+            }
 
             // 1. GPU Transitions (10 real-time WGSL transitions)
             if matches!(filter, EffectsFilterTab::All | EffectsFilterTab::Transitions) {

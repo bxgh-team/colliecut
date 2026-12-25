@@ -440,6 +440,61 @@ pub fn show(
                 state.magic_panel_open = !state.magic_panel_open;
             }
 
+            // Prominent AI Annotation pill right next to Magic so users can leave frame notes for AI anytime.
+            let open_pins = state.open_review_pin_count();
+            let ai_note_active = state.quick_ai_note_open
+                || state.left_panel_tab == crate::state::LeftPanelTab::Review;
+            let ai_note_label = if zh {
+                if open_pins > 0 {
+                    format!("📌 标给AI ({open_pins})")
+                } else {
+                    "📌 标给AI".to_string()
+                }
+            } else if open_pins > 0 {
+                format!("📌 Note AI ({open_pins})")
+            } else {
+                "📌 Note AI".to_string()
+            };
+            let amber = Color32::from_rgb(0xFF, 0xD2, 0x40);
+            let ai_note_btn = egui::Button::new(
+                RichText::new(ai_note_label)
+                    .size(11.5)
+                    .strong()
+                    .color(if ai_note_active {
+                        Color32::from_rgb(0x18, 0x16, 0x12)
+                    } else {
+                        amber
+                    }),
+            )
+            .fill(if ai_note_active {
+                amber
+            } else if open_pins > 0 {
+                Color32::from_rgb(0x33, 0x2A, 0x14)
+            } else {
+                theme::BG_SURFACE
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if ai_note_active || open_pins > 0 {
+                    amber
+                } else {
+                    Color32::from_rgb(0xAF, 0x8A, 0x2A)
+                },
+            ))
+            .corner_radius(CornerRadius::same(13))
+            .min_size(Vec2::new(76.0, 26.0));
+            if ui
+                .add(ai_note_btn)
+                .on_hover_text(tr(lang, TextKey::ReviewTabTooltip))
+                .clicked()
+            {
+                if state.quick_ai_note_open {
+                    state.quick_ai_note_open = false;
+                } else {
+                    actions.quick_review_pin = true;
+                }
+            }
+
             // Plugin Center button with live installed plugin count badge
             let plugins_active = state.plugins_modal_open;
             let plugin_count = state.installed_plugins.len();

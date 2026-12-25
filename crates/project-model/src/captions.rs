@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::id::{AssetId, ClipId};
-use crate::model::{ClipKind, Project, Rgba};
+use crate::model::{ClipKind, Project, Rgba, TextOrientation};
 use crate::time::{MICROS_PER_SEC, Micros};
 
 /// A single recognized word with source-media timestamps in microseconds.
@@ -390,18 +390,28 @@ fn default_highlight_scale() -> f32 {
     1.0
 }
 
+fn default_caption_x() -> f32 {
+    0.88
+}
+
 /// Visual styling for the sequence-wide [`CaptionTrack`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptionStyle {
     /// Named studio preset this style was derived from (informational + serialization).
     #[serde(default)]
     pub preset: CaptionPreset,
+    /// Horizontal lines (default) or vertical columns (top-to-bottom, right-to-left).
+    #[serde(default, skip_serializing_if = "TextOrientation::is_default")]
+    pub orientation: TextOrientation,
     /// Point size relative to a 1080px short edge (`[28.0, 140.0]`).
     #[serde(default = "default_caption_size")]
     pub size: f32,
-    /// Normalized vertical center `[0.1, 0.94]` down the frame.
+    /// Normalized vertical center `[0.08, 0.94]` down the frame (used in horizontal mode).
     #[serde(default = "default_caption_y")]
     pub y: f32,
+    /// Normalized horizontal center `[0.05, 0.95]` across the frame (used in vertical mode).
+    #[serde(default = "default_caption_x")]
+    pub x: f32,
     /// Highlights the currently spoken word in [`Self::highlight_color`].
     #[serde(default = "default_true")]
     pub highlight: bool,
@@ -439,6 +449,8 @@ impl CaptionStyle {
     pub const MAX_SIZE: f32 = 140.0;
     pub const MIN_Y: f32 = 0.08;
     pub const MAX_Y: f32 = 0.94;
+    pub const MIN_X: f32 = 0.05;
+    pub const MAX_X: f32 = 0.95;
 
     /// Returns a curated broadcast/cinema [`CaptionStyle`] for `preset`.
     pub fn from_preset(preset: CaptionPreset) -> Self {
@@ -446,8 +458,10 @@ impl CaptionStyle {
             CaptionPreset::Default => Self::default(),
             CaptionPreset::CinemaMinimal => Self {
                 preset,
+                orientation: TextOrientation::Horizontal,
                 size: 42.0,
                 y: 0.89,
+                x: default_caption_x(),
                 highlight: false,
                 text_color: Rgba::new(0.96, 0.96, 0.97, 1.0),
                 highlight_color: Rgba::new(1.0, 0.95, 0.80, 1.0),
@@ -462,8 +476,10 @@ impl CaptionStyle {
             },
             CaptionPreset::ViralPop => Self {
                 preset,
+                orientation: TextOrientation::Horizontal,
                 size: 58.0,
                 y: 0.78,
+                x: default_caption_x(),
                 highlight: true,
                 text_color: Rgba::WHITE,
                 highlight_color: Rgba::new(1.0, 0.84, 0.04, 1.0),
@@ -478,8 +494,10 @@ impl CaptionStyle {
             },
             CaptionPreset::CleanBox => Self {
                 preset,
+                orientation: TextOrientation::Horizontal,
                 size: 46.0,
                 y: 0.86,
+                x: default_caption_x(),
                 highlight: true,
                 text_color: Rgba::WHITE,
                 highlight_color: Rgba::new(0.36, 0.88, 0.90, 1.0),
@@ -494,8 +512,10 @@ impl CaptionStyle {
             },
             CaptionPreset::EditorialGold => Self {
                 preset,
+                orientation: TextOrientation::Horizontal,
                 size: 48.0,
                 y: 0.87,
+                x: default_caption_x(),
                 highlight: true,
                 text_color: Rgba::new(0.98, 0.96, 0.93, 1.0),
                 highlight_color: Rgba::new(0.95, 0.79, 0.30, 1.0),
@@ -514,6 +534,7 @@ impl CaptionStyle {
     pub fn clamped(&self) -> Self {
         Self {
             preset: self.preset,
+            orientation: self.orientation,
             size: if self.size.is_finite() {
                 self.size.clamp(Self::MIN_SIZE, Self::MAX_SIZE)
             } else {
@@ -523,6 +544,11 @@ impl CaptionStyle {
                 self.y.clamp(Self::MIN_Y, Self::MAX_Y)
             } else {
                 default_caption_y()
+            },
+            x: if self.x.is_finite() {
+                self.x.clamp(Self::MIN_X, Self::MAX_X)
+            } else {
+                default_caption_x()
             },
             highlight: self.highlight,
             text_color: self.text_color,
@@ -555,8 +581,10 @@ impl Default for CaptionStyle {
     fn default() -> Self {
         Self {
             preset: CaptionPreset::Default,
+            orientation: TextOrientation::Horizontal,
             size: default_caption_size(),
             y: default_caption_y(),
+            x: default_caption_x(),
             highlight: true,
             text_color: Rgba::WHITE,
             highlight_color: default_highlight_yellow(),

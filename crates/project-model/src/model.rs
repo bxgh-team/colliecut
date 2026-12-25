@@ -399,6 +399,38 @@ impl TextAnimation {
     }
 }
 
+/// Reading direction for text clips, subtitles, and dynamic captions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextOrientation {
+    /// Standard left-to-right horizontal lines.
+    #[default]
+    Horizontal,
+    /// Traditional top-to-bottom vertical columns, wrapping right-to-left.
+    Vertical,
+}
+
+impl TextOrientation {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Horizontal)
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "horizontal" | "h" | "横排" => Some(Self::Horizontal),
+            "vertical" | "v" | "竖排" => Some(Self::Vertical),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+}
+
 /// Typography and normalized screen placement for text title clips.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
@@ -419,6 +451,9 @@ pub struct TextStyle {
     /// Normalized vertical center `[0.0, 1.0]`.
     #[serde(default = "default_half_f32")]
     pub y: f32,
+    /// Horizontal lines (default) or vertical top-to-bottom columns.
+    #[serde(default, skip_serializing_if = "TextOrientation::is_default")]
+    pub orientation: TextOrientation,
     /// Optional real-time GPU entrance/motion animation.
     #[serde(default, skip_serializing_if = "TextAnimation::is_default")]
     pub animation: TextAnimation,
@@ -437,6 +472,7 @@ impl Default for TextStyle {
             color: Rgba::WHITE,
             x: 0.5,
             y: 0.5,
+            orientation: TextOrientation::Horizontal,
             animation: TextAnimation::None,
             locked: false,
         }

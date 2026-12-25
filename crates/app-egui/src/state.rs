@@ -684,9 +684,14 @@ pub struct EditorState {
     pub review_pin_tint: MarkerTint,
     pub review_filter: ReviewPinFilter,
     pub review_focus_input: bool,
+    /// When `true`, shows the quick floating AI-note composer above the monitor transport bar.
+    pub quick_ai_note_open: bool,
     pub review_editing_pin_id: Option<MarkerId>,
     pub review_editing_buf: String,
     pub review_editing_focus: bool,
+    /// Cross-project user-saved effect / subtitle / caption presets (`~/.colliecut/presets.json`).
+    pub user_presets: Vec<project_model::UserPreset>,
+    pub user_preset_name_draft: String,
     pub bg_task_running: Option<String>,
     pub proxy_ready_assets: HashSet<AssetId>,
 
@@ -854,9 +859,12 @@ impl EditorState {
             review_pin_tint: MarkerTint::Red,
             review_filter: ReviewPinFilter::All,
             review_focus_input: false,
+            quick_ai_note_open: false,
             review_editing_pin_id: None,
             review_editing_buf: String::new(),
             review_editing_focus: false,
+            user_presets: project_model::load_user_presets(),
+            user_preset_name_draft: String::new(),
             bg_task_running: None,
             proxy_ready_assets: HashSet::new(),
             left_panel_tab: LeftPanelTab::Media,
@@ -1486,6 +1494,7 @@ impl EditorState {
         self.review_editing_buf.clear();
         self.review_editing_focus = false;
         self.review_focus_input = false;
+        self.quick_ai_note_open = false;
         self.editing_marker_id = None;
         self.editing_marker_name.clear();
     }
@@ -2114,6 +2123,7 @@ impl EditorState {
                 {
                     c.text.font_name = template_style.font_name.clone();
                     c.text.bold = template_style.bold;
+                    c.text.orientation = template_style.orientation;
                     c.text.size = template_style.size;
                     c.text.color = template_style.color;
                     c.text.x = template_style.x;
@@ -2153,6 +2163,7 @@ impl EditorState {
                 if c.kind == project_model::ClipKind::Text && c.id != src_id {
                     c.text.font_name = template_style.font_name.clone();
                     c.text.bold = template_style.bold;
+                    c.text.orientation = template_style.orientation;
                     c.text.size = template_style.size;
                     c.text.color = template_style.color;
                     c.text.x = template_style.x;
@@ -2164,6 +2175,100 @@ impl EditorState {
             }
         });
         other_count
+    }
+
+    /// Saves the currently selected visual/text clip (or active caption track style if no visual/text
+    /// clip is selected) as a reusable cross-project [`project_model::UserPreset`].
+    pub fn save_selected_as_user_preset(&mut self, name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        let zh = self.lang == crate::i18n::Lang::ZhCn;
+        if trimmed.is_empty() {
+            return Err(if zh {
+                "请先输入预设名称".to_string()
+            } else {
+                "Please enter a preset name".to_string()
+            });
+        }
+        let preset = {
+            let p = self.active_project();
+            let picked = self
+                .selected_clips
+                .iter()
+                .find_map(|id| {
+                    p.clip(id)
+                        .filter(|c| c.kind != project_model::ClipKind::Audio)
+                })
+                .and_then(|c| project_model::UserPreset::from_clip(trimmed, c));
+            picked.or_else(|| {
+                p.captions.as_ref().and_then(|t| {
+                    project_model::UserPreset::from_caption_style(trimmed, t.style.clone())
+                })
+            })
+        };
+        let Some(preset) = preset else {
+            return Err(if zh {
+                "请先在时间线选中一个画面或字幕片段（或开启 AI 动态字幕）".to_string()
+            } else {
+                "Select a visual or subtitle clip first (or enable AI captions)".to_string()
+            });
+        };
+        let saved_name = preset.name.clone();
+        self.user_presets.insert(0, preset);
+        if let Err(err) = project_model::save_user_presets(&self.user_presets) {
+            self.set_status(if zh {
+                format!("预设已添加到当前列表，但写入磁盘失败：{err}")
+            } else {
+                format!("Preset added in memory, but failed to write disk: {err}")
+            });
+        } else {
+            self.set_status(if zh {
+                format!("已保存预设「{saved_name}」，下次打开任何工程都可复用")
+            } else {
+                format!("Saved preset \"{saved_name}\" for reuse across projects")
+            });
+        }
+        Ok(saved_name)
+    }
+
+    /// Applies the saved [`project_model::UserPreset`] identified by `preset_id` to matching
+    /// selected clips (or the sequence caption track) in one atomic Undo step.
+    pub fn apply_user_preset(&mut self, preset_id: &str) -> usize {
+        let Some(preset) = self.user_presets.iter().find(|p| p.id == preset_id).cloned() else {
+            return 0;
+        };
+        let ids: Vec<ClipId> = self.selected_clips.iter().cloned().collect();
+        let label = format!("Apply Preset: {}", preset.name);
+        let mut applied = 0usize;
+        self.commit_edit(&label, |p| {
+            applied = preset.apply_to_project(p, &ids);
+        });
+        let zh = self.lang == crate::i18n::Lang::ZhCn;
+        if applied > 0 {
+            self.set_status(if zh {
+                format!("已将预设「{}」套用到 {applied} 个目标", preset.name)
+            } else {
+                format!("Applied preset \"{}\" to {applied} target(s)", preset.name)
+            });
+        } else {
+            self.set_status(if zh {
+                format!("请先选中对应类型的片段再套用「{}」", preset.name)
+            } else {
+                format!("Select a matching clip first to apply \"{}\"", preset.name)
+            });
+        }
+        applied
+    }
+
+    /// Removes a saved user preset and persists the updated library to disk.
+    pub fn delete_user_preset(&mut self, preset_id: &str) -> bool {
+        let before = self.user_presets.len();
+        self.user_presets.retain(|p| p.id != preset_id);
+        if self.user_presets.len() < before {
+            let _ = project_model::save_user_presets(&self.user_presets);
+            true
+        } else {
+            false
+        }
     }
 
     /// Adds a new subtitle clip at the current playhead on the active/filtered Text track
@@ -2952,6 +3057,7 @@ impl EditorState {
                     {
                         c.text.font_name = ts.font_name.clone();
                         c.text.bold = ts.bold;
+                        c.text.orientation = ts.orientation;
                         c.text.size = ts.size;
                         c.text.color = ts.color;
                         c.text.x = ts.x;

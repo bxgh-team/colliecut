@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, point};
-use project_model::{ActiveCaption, CaptionStyle, TextStyle, needs_space_between};
+use project_model::{ActiveCaption, CaptionStyle, TextOrientation, TextStyle, needs_space_between};
 use tracing::{debug, warn};
 
 /// Maximum number of rasterized text bitmaps retained in [`TextRasterizer`]'s LRU cache.
@@ -553,6 +553,7 @@ struct TextCacheKey {
     text: String,
     font_name: String,
     bold: bool,
+    orientation: TextOrientation,
     size_bits: u32,
     color_bits: [u32; 4],
     x_bits: u32,
@@ -567,6 +568,7 @@ impl TextCacheKey {
             text: style.text.clone(),
             font_name: style.font_name.clone(),
             bold: style.bold,
+            orientation: style.orientation,
             size_bits: f32_canonical_bits(style.size),
             color_bits: [
                 f32_canonical_bits(style.color.r),
@@ -586,8 +588,10 @@ impl TextCacheKey {
 struct CaptionCacheKey {
     words: Vec<String>,
     lit_word: Option<usize>,
+    orientation: TextOrientation,
     size_bits: u32,
     y_bits: u32,
+    x_bits: u32,
     highlight: bool,
     outline: bool,
     bold: bool,
@@ -609,8 +613,10 @@ impl CaptionCacheKey {
         Self {
             words: caption.words.clone(),
             lit_word: caption.lit_word,
+            orientation: s.orientation,
             size_bits: f32_canonical_bits(s.size),
             y_bits: f32_canonical_bits(s.y),
+            x_bits: f32_canonical_bits(s.x),
             highlight: s.highlight,
             outline: s.outline,
             bold: s.bold,
@@ -847,6 +853,109 @@ fn measure_line_glyphs(
     }
 }
 
+/// Maps horizontal CJK punctuation to Unicode Vertical Presentation Forms for vertical layout.
+fn vertical_punct_substitute(ch: char) -> char {
+    match ch {
+        '「' => '\u{FE41}', // ﹁
+        '」' => '\u{FE42}', // ﹂
+        '『' => '\u{FE43}', // ﹃
+        '』' => '\u{FE44}', // ﹄
+        '（' => '\u{FE35}', // ︵
+        '）' => '\u{FE36}', // ︶
+        '《' => '\u{FE3D}', // ︽
+        '》' => '\u{FE3E}', // ︾
+        '〈' => '\u{FE3F}', // ︿
+        '〉' => '\u{FE40}', // ﹀
+        '【' => '\u{FE3B}', // ︻
+        '】' => '\u{FE3C}', // ︼
+        '〔' => '\u{FE39}', // ︹
+        '〕' => '\u{FE3A}', // ︺
+        '—' => '\u{FE31}', // ︱
+        '…' => '\u{FE19}', // ︙
+        '、' => '\u{FE11}', // ︑
+        '，' => '\u{FE10}', // ︐
+        '。' => '\u{FE12}', // ︒
+        '：' => '\u{FE13}', // ︓
+        '；' => '\u{FE14}', // ︔
+        '！' => '\u{FE15}', // ︕
+        '？' => '\u{FE16}', // ︖
+        other => other,
+    }
+}
+
+struct MeasuredVerticalColumn {
+    /// `(use_fallback, glyph_id, glyph_h_advance, y_offset_from_top)`
+    glyphs: Vec<(bool, GlyphId, f32, f32)>,
+    height: f32,
+    max_glyph_w: f32,
+}
+
+fn measure_vertical_column_glyphs(
+    text: &str,
+    p_scaled: &ab_glyph::PxScaleFont<&FontArc>,
+    f_scaled: Option<&ab_glyph::PxScaleFont<&FontArc>>,
+    px_size: f32,
+    tracking_px: f32,
+) -> MeasuredVerticalColumn {
+    let char_step = (px_size * 1.08 + tracking_px).max(px_size * 0.6);
+    let space_step = (px_size * 0.45 + tracking_px).max(px_size * 0.25);
+    let mut cursor_y = 0.0_f32;
+    let mut max_glyph_w = 0.0_f32;
+    let mut glyphs: Vec<(bool, GlyphId, f32, f32)> = Vec::with_capacity(text.chars().count());
+
+    for raw_ch in text.chars() {
+        if raw_ch == '\r' {
+            continue;
+        }
+        if raw_ch == ' ' || raw_ch == '\t' {
+            cursor_y += space_step;
+            continue;
+        }
+        let sub = vertical_punct_substitute(raw_ch);
+        let resolve = |c: char| -> (bool, GlyphId, f32) {
+            let p_id = p_scaled.glyph_id(c);
+            if p_id.0 != 0 {
+                return (false, p_id, p_scaled.h_advance(p_id));
+            }
+            if let Some(fs) = f_scaled {
+                let f_id = fs.glyph_id(c);
+                if f_id.0 != 0 {
+                    return (true, f_id, fs.h_advance(f_id));
+                }
+            }
+            (false, p_id, p_scaled.h_advance(p_id))
+        };
+
+        let (use_fallback, gid, adv_w) = if sub != raw_ch {
+            let candidate = resolve(sub);
+            if candidate.1.0 != 0 {
+                candidate
+            } else {
+                resolve(raw_ch)
+            }
+        } else {
+            resolve(raw_ch)
+        };
+
+        max_glyph_w = max_glyph_w.max(adv_w);
+        glyphs.push((use_fallback, gid, adv_w, cursor_y));
+        cursor_y += char_step;
+    }
+
+    // Trim trailing inter-character gap so column height matches the actual glyph span.
+    let height = if glyphs.is_empty() {
+        cursor_y
+    } else {
+        (cursor_y - (char_step - px_size)).max(px_size)
+    };
+
+    MeasuredVerticalColumn {
+        glyphs,
+        height,
+        max_glyph_w: max_glyph_w.max(px_size * 0.6),
+    }
+}
+
 fn rasterize_with_fonts(
     primary: &FontArc,
     fallback: Option<&FontArc>,
@@ -866,47 +975,6 @@ fn rasterize_with_fonts(
     let initial_px_size = (raw_size * base_scale_factor).clamp(4.0, (short_edge * 2.0).max(4.0));
 
     let lines: Vec<&str> = style.text.split('\n').collect();
-    let initial_scale = PxScale::from(initial_px_size);
-    let mut measured: Vec<MeasuredLine> = {
-        let p_init = primary.as_scaled(initial_scale);
-        let f_init = fallback.map(|f| f.as_scaled(initial_scale));
-        lines
-            .iter()
-            .map(|line| measure_line_glyphs(line, &p_init, f_init.as_ref()))
-            .collect()
-    };
-
-    // Guard against long horizontal titles overflowing narrow vertical/square frames:
-    // shrink proportionally into a 90% title-safe width (5% margin on each side).
-    let safe_max_width = (canvas_w as f32 * 0.90).max(1.0);
-    let max_line_width = measured
-        .iter()
-        .map(|line| line.width)
-        .fold(0.0_f32, f32::max);
-    let px_size = if max_line_width > safe_max_width {
-        (initial_px_size * (safe_max_width / max_line_width)).max(4.0)
-    } else {
-        initial_px_size
-    };
-
-    let scale = PxScale::from(px_size);
-    let p_scaled = primary.as_scaled(scale);
-    let f_scaled = fallback.map(|f| f.as_scaled(scale));
-    if (px_size - initial_px_size).abs() > f32::EPSILON {
-        measured = lines
-            .iter()
-            .map(|line| measure_line_glyphs(line, &p_scaled, f_scaled.as_ref()))
-            .collect();
-    }
-
-    let effective_scale_factor = base_scale_factor * (px_size / initial_px_size).min(1.0);
-    let ascent = p_scaled.ascent();
-    let descent = p_scaled.descent();
-    let line_height = (ascent - descent + p_scaled.line_gap()).max(px_size * 1.15);
-
-    let num_lines = lines.len().max(1);
-    let total_height = (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
-
     let norm_x = if style.x.is_finite() {
         style.x.clamp(0.0, 1.0)
     } else {
@@ -919,19 +987,130 @@ fn rasterize_with_fonts(
     };
     let center_x = norm_x * canvas_w as f32;
     let center_y = norm_y * canvas_h as f32;
-    let first_baseline = center_y - total_height * 0.5 + ascent;
 
-    let mut placed: Vec<PositionedGlyph> = Vec::new();
-    for (line_idx, line) in measured.into_iter().enumerate() {
-        let start_x = center_x - line.width * 0.5;
-        let baseline_y = first_baseline + (line_idx as f32) * line_height;
-        for (use_fallback, gid, x_off) in line.glyphs {
-            placed.push(PositionedGlyph {
-                use_fallback,
-                glyph: gid.with_scale_and_position(scale, point(start_x + x_off, baseline_y)),
-            });
+    let (effective_scale_factor, placed) = if style.orientation == TextOrientation::Vertical {
+        let initial_scale = PxScale::from(initial_px_size);
+        let mut cols: Vec<MeasuredVerticalColumn> = {
+            let p_init = primary.as_scaled(initial_scale);
+            let f_init = fallback.map(|f| f.as_scaled(initial_scale));
+            lines
+                .iter()
+                .map(|col| {
+                    measure_vertical_column_glyphs(
+                        col,
+                        &p_init,
+                        f_init.as_ref(),
+                        initial_px_size,
+                        0.0,
+                    )
+                })
+                .collect()
+        };
+
+        // Guard against tall vertical columns overflowing the frame: shrink proportionally into 90% height.
+        let safe_max_height = (canvas_h as f32 * 0.90).max(1.0);
+        let max_col_height = cols.iter().map(|c| c.height).fold(0.0_f32, f32::max);
+        let px_size = if max_col_height > safe_max_height {
+            (initial_px_size * (safe_max_height / max_col_height)).max(4.0)
+        } else {
+            initial_px_size
+        };
+
+        let scale = PxScale::from(px_size);
+        let p_scaled = primary.as_scaled(scale);
+        let f_scaled = fallback.map(|f| f.as_scaled(scale));
+        if (px_size - initial_px_size).abs() > f32::EPSILON {
+            cols = lines
+                .iter()
+                .map(|col| {
+                    measure_vertical_column_glyphs(col, &p_scaled, f_scaled.as_ref(), px_size, 0.0)
+                })
+                .collect();
         }
-    }
+
+        let eff = base_scale_factor * (px_size / initial_px_size).min(1.0);
+        let ascent = p_scaled.ascent();
+        let max_glyph_w = cols
+            .iter()
+            .map(|c| c.max_glyph_w)
+            .fold(px_size, f32::max);
+        let col_step = (px_size * 1.25).max(max_glyph_w * 1.18);
+        let num_cols = cols.len().max(1);
+        let total_width = max_glyph_w + (num_cols.saturating_sub(1) as f32) * col_step;
+        let first_col_cx = center_x + total_width * 0.5 - max_glyph_w * 0.5;
+
+        let mut placed: Vec<PositionedGlyph> = Vec::new();
+        for (col_idx, col) in cols.into_iter().enumerate() {
+            let col_cx = first_col_cx - (col_idx as f32) * col_step;
+            let top_y = center_y - col.height * 0.5 + ascent;
+            for (use_fallback, gid, adv_w, y_off) in col.glyphs {
+                placed.push(PositionedGlyph {
+                    use_fallback,
+                    glyph: gid.with_scale_and_position(
+                        scale,
+                        point(col_cx - adv_w * 0.5, top_y + y_off),
+                    ),
+                });
+            }
+        }
+        (eff, placed)
+    } else {
+        let initial_scale = PxScale::from(initial_px_size);
+        let mut measured: Vec<MeasuredLine> = {
+            let p_init = primary.as_scaled(initial_scale);
+            let f_init = fallback.map(|f| f.as_scaled(initial_scale));
+            lines
+                .iter()
+                .map(|line| measure_line_glyphs(line, &p_init, f_init.as_ref()))
+                .collect()
+        };
+
+        // Guard against long horizontal titles overflowing narrow vertical/square frames:
+        // shrink proportionally into a 90% title-safe width (5% margin on each side).
+        let safe_max_width = (canvas_w as f32 * 0.90).max(1.0);
+        let max_line_width = measured
+            .iter()
+            .map(|line| line.width)
+            .fold(0.0_f32, f32::max);
+        let px_size = if max_line_width > safe_max_width {
+            (initial_px_size * (safe_max_width / max_line_width)).max(4.0)
+        } else {
+            initial_px_size
+        };
+
+        let scale = PxScale::from(px_size);
+        let p_scaled = primary.as_scaled(scale);
+        let f_scaled = fallback.map(|f| f.as_scaled(scale));
+        if (px_size - initial_px_size).abs() > f32::EPSILON {
+            measured = lines
+                .iter()
+                .map(|line| measure_line_glyphs(line, &p_scaled, f_scaled.as_ref()))
+                .collect();
+        }
+
+        let eff = base_scale_factor * (px_size / initial_px_size).min(1.0);
+        let ascent = p_scaled.ascent();
+        let descent = p_scaled.descent();
+        let line_height = (ascent - descent + p_scaled.line_gap()).max(px_size * 1.15);
+
+        let num_lines = lines.len().max(1);
+        let total_height =
+            (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
+        let first_baseline = center_y - total_height * 0.5 + ascent;
+
+        let mut placed: Vec<PositionedGlyph> = Vec::new();
+        for (line_idx, line) in measured.into_iter().enumerate() {
+            let start_x = center_x - line.width * 0.5;
+            let baseline_y = first_baseline + (line_idx as f32) * line_height;
+            for (use_fallback, gid, x_off) in line.glyphs {
+                placed.push(PositionedGlyph {
+                    use_fallback,
+                    glyph: gid.with_scale_and_position(scale, point(start_x + x_off, baseline_y)),
+                });
+            }
+        }
+        (eff, placed)
+    };
 
     let bold_shift = if style.bold {
         (0.75 * effective_scale_factor).clamp(0.5, 2.0)
@@ -1127,62 +1306,6 @@ fn rasterize_caption_with_font(
     let scaled = font.as_scaled(scale);
     let space_w = (scaled.h_advance(scaled.glyph_id(' ')) + px_size * 0.06).max(px_size * 0.25);
 
-    // Measure every word individually (applying subtle tracking if requested) so we wrap cleanly
-    // into <= 86% canvas width.
-    let safe_w = (canvas_w as f32 * 0.86).max(32.0);
-    let measured_words: Vec<MeasuredLine> = words
-        .iter()
-        .map(|w| {
-            let mut m = measure_line_glyphs(w, &scaled, None);
-            if tracking_px.abs() > 1e-4 && m.glyphs.len() > 1 {
-                for (gi, g) in m.glyphs.iter_mut().enumerate() {
-                    g.2 += (gi as f32) * tracking_px;
-                }
-                m.width += ((m.glyphs.len() - 1) as f32) * tracking_px;
-            }
-            m
-        })
-        .collect();
-
-    // Greedy word-wrap preserving word indices for karaoke highlighting.
-    let mut wrapped_lines: Vec<Vec<(usize, f32)>> = Vec::new();
-    let mut cur_line: Vec<(usize, f32)> = Vec::new();
-    let mut cur_w = 0.0_f32;
-    for (idx, mw) in measured_words.iter().enumerate() {
-        let gap = if let Some(&(prev_idx, _)) = cur_line.last() {
-            if needs_space_between(&words[prev_idx], &words[idx]) {
-                space_w
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        if !cur_line.is_empty() && cur_w + gap + mw.width > safe_w {
-            wrapped_lines.push(std::mem::take(&mut cur_line));
-            cur_line.push((idx, 0.0));
-            cur_w = mw.width;
-        } else {
-            let x = cur_w + gap;
-            cur_line.push((idx, x));
-            cur_w = x + mw.width;
-        }
-    }
-    if !cur_line.is_empty() {
-        wrapped_lines.push(cur_line);
-    }
-
-    let ascent = scaled.ascent();
-    let descent = scaled.descent();
-    let line_height = (ascent - descent + scaled.line_gap()).max(px_size * 1.18);
-    let num_lines = wrapped_lines.len().max(1);
-    let total_height = (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
-    let center_x = canvas_w as f32 * 0.5;
-    let raw_center_y = style.y.clamp(CaptionStyle::MIN_Y, CaptionStyle::MAX_Y) * canvas_h as f32;
-    let half_h = total_height * 0.5 + px_size * 0.35;
-    let center_y = raw_center_y.clamp(half_h, (canvas_h as f32 - half_h).max(half_h));
-    let first_baseline = center_y - total_height * 0.5 + ascent;
-
     let bold_shift = (0.95 * scale_factor).clamp(0.5, 2.2);
     let lit_scale_mult = style.highlight_scale.clamp(1.0, 1.35);
     let lit_scale = PxScale::from(px_size * lit_scale_mult);
@@ -1192,53 +1315,215 @@ fn rasterize_caption_with_font(
     let mut max_x = i32::MIN;
     let mut max_y = i32::MIN;
 
-    for (line_idx, line_words) in wrapped_lines.into_iter().enumerate() {
-        let line_w = line_words
-            .last()
-            .map(|&(wi, wx)| wx + measured_words[wi].width)
-            .unwrap_or(0.0);
-        let start_x = center_x - line_w * 0.5;
-        let baseline_y = first_baseline + (line_idx as f32) * line_height;
+    if style.orientation == TextOrientation::Vertical {
+        // Measure each word vertically and greedily wrap into top-to-bottom columns (right-to-left)
+        // inside an 86% safe canvas height.
+        let safe_h = (canvas_h as f32 * 0.86).max(32.0);
+        let word_gap = (px_size * 0.35).max(8.0);
+        let measured_words_v: Vec<MeasuredVerticalColumn> = words
+            .iter()
+            .map(|w| measure_vertical_column_glyphs(w, &scaled, None, px_size, tracking_px))
+            .collect();
 
-        for (wi, wx) in line_words {
-            let is_lit = style.highlight && lit_word == Some(wi);
-            let word_w = measured_words[wi].width;
-            let (glyph_scale, x_offset, y_offset) = if is_lit && lit_scale_mult > 1.001 {
-                let extra_w = word_w * (lit_scale_mult - 1.0);
-                let lift_y = px_size * (lit_scale_mult - 1.0) * 0.16;
-                (lit_scale, -extra_w * 0.5, -lift_y)
-            } else {
-                (scale, 0.0, 0.0)
-            };
-
-            for &(_, gid, gx) in &measured_words[wi].glyphs {
-                let gx_scaled = if is_lit && lit_scale_mult > 1.001 {
-                    gx * lit_scale_mult
+        let mut wrapped_cols: Vec<Vec<(usize, f32)>> = Vec::new();
+        let mut cur_col: Vec<(usize, f32)> = Vec::new();
+        let mut cur_h = 0.0_f32;
+        for (idx, mw) in measured_words_v.iter().enumerate() {
+            let gap = if let Some(&(prev_idx, _)) = cur_col.last() {
+                if needs_space_between(&words[prev_idx], &words[idx]) {
+                    word_gap
                 } else {
-                    gx
-                };
-                let g = gid.with_scale_and_position(
-                    glyph_scale,
-                    point(start_x + wx + x_offset + gx_scaled, baseline_y + y_offset),
-                );
-                if let Some(og) = font.outline_glyph(g.clone()) {
-                    let bb = og.px_bounds();
-                    min_x = min_x.min(bb.min.x.floor() as i32);
-                    min_y = min_y.min(bb.min.y.floor() as i32);
-                    max_x = max_x.max(bb.max.x.ceil() as i32);
-                    max_y = max_y.max(bb.max.y.ceil() as i32);
-                    outlined.push((is_lit, og));
+                    (px_size * 0.08 + tracking_px).max(0.0)
                 }
-                if style.bold {
-                    let mut bold_g = g;
-                    bold_g.position.x += bold_shift;
-                    if let Some(og) = font.outline_glyph(bold_g) {
+            } else {
+                0.0
+            };
+            if !cur_col.is_empty() && cur_h + gap + mw.height > safe_h {
+                wrapped_cols.push(std::mem::take(&mut cur_col));
+                cur_col.push((idx, 0.0));
+                cur_h = mw.height;
+            } else {
+                let y = cur_h + gap;
+                cur_col.push((idx, y));
+                cur_h = y + mw.height;
+            }
+        }
+        if !cur_col.is_empty() {
+            wrapped_cols.push(cur_col);
+        }
+
+        let ascent = scaled.ascent();
+        let max_glyph_w = measured_words_v
+            .iter()
+            .map(|m| m.max_glyph_w)
+            .fold(px_size, f32::max);
+        let col_step = (px_size * 1.28).max(max_glyph_w * 1.20);
+        let num_cols = wrapped_cols.len().max(1);
+        let total_width = max_glyph_w + (num_cols.saturating_sub(1) as f32) * col_step;
+        let raw_center_x = style.x.clamp(CaptionStyle::MIN_X, CaptionStyle::MAX_X) * canvas_w as f32;
+        let half_w = total_width * 0.5 + px_size * 0.35;
+        let center_x = raw_center_x.clamp(half_w, (canvas_w as f32 - half_w).max(half_w));
+        let center_y = canvas_h as f32 * 0.5;
+        let first_col_cx = center_x + total_width * 0.5 - max_glyph_w * 0.5;
+
+        for (col_idx, col_words) in wrapped_cols.into_iter().enumerate() {
+            let col_h = col_words
+                .last()
+                .map(|&(wi, wy)| wy + measured_words_v[wi].height)
+                .unwrap_or(0.0);
+            let col_cx = first_col_cx - (col_idx as f32) * col_step;
+            let start_y = center_y - col_h * 0.5 + ascent;
+
+            for (wi, wy) in col_words {
+                let is_lit = style.highlight && lit_word == Some(wi);
+                let glyph_scale = if is_lit && lit_scale_mult > 1.001 {
+                    lit_scale
+                } else {
+                    scale
+                };
+                let scale_ratio = if is_lit && lit_scale_mult > 1.001 {
+                    lit_scale_mult
+                } else {
+                    1.0
+                };
+                let extra_h = measured_words_v[wi].height * (scale_ratio - 1.0);
+                for &(_, gid, adv_w, gy) in &measured_words_v[wi].glyphs {
+                    let scaled_adv_w = adv_w * scale_ratio;
+                    let g = gid.with_scale_and_position(
+                        glyph_scale,
+                        point(
+                            col_cx - scaled_adv_w * 0.5,
+                            start_y + wy - extra_h * 0.5 + gy * scale_ratio,
+                        ),
+                    );
+                    if let Some(og) = font.outline_glyph(g.clone()) {
                         let bb = og.px_bounds();
                         min_x = min_x.min(bb.min.x.floor() as i32);
                         min_y = min_y.min(bb.min.y.floor() as i32);
                         max_x = max_x.max(bb.max.x.ceil() as i32);
                         max_y = max_y.max(bb.max.y.ceil() as i32);
                         outlined.push((is_lit, og));
+                    }
+                    if style.bold {
+                        let mut bold_g = g;
+                        bold_g.position.x += bold_shift;
+                        if let Some(og) = font.outline_glyph(bold_g) {
+                            let bb = og.px_bounds();
+                            min_x = min_x.min(bb.min.x.floor() as i32);
+                            min_y = min_y.min(bb.min.y.floor() as i32);
+                            max_x = max_x.max(bb.max.x.ceil() as i32);
+                            max_y = max_y.max(bb.max.y.ceil() as i32);
+                            outlined.push((is_lit, og));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Measure every word individually (applying subtle tracking if requested) so we wrap cleanly
+        // into <= 86% canvas width.
+        let safe_w = (canvas_w as f32 * 0.86).max(32.0);
+        let measured_words: Vec<MeasuredLine> = words
+            .iter()
+            .map(|w| {
+                let mut m = measure_line_glyphs(w, &scaled, None);
+                if tracking_px.abs() > 1e-4 && m.glyphs.len() > 1 {
+                    for (gi, g) in m.glyphs.iter_mut().enumerate() {
+                        g.2 += (gi as f32) * tracking_px;
+                    }
+                    m.width += ((m.glyphs.len() - 1) as f32) * tracking_px;
+                }
+                m
+            })
+            .collect();
+
+        // Greedy word-wrap preserving word indices for karaoke highlighting.
+        let mut wrapped_lines: Vec<Vec<(usize, f32)>> = Vec::new();
+        let mut cur_line: Vec<(usize, f32)> = Vec::new();
+        let mut cur_w = 0.0_f32;
+        for (idx, mw) in measured_words.iter().enumerate() {
+            let gap = if let Some(&(prev_idx, _)) = cur_line.last() {
+                if needs_space_between(&words[prev_idx], &words[idx]) {
+                    space_w
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            if !cur_line.is_empty() && cur_w + gap + mw.width > safe_w {
+                wrapped_lines.push(std::mem::take(&mut cur_line));
+                cur_line.push((idx, 0.0));
+                cur_w = mw.width;
+            } else {
+                let x = cur_w + gap;
+                cur_line.push((idx, x));
+                cur_w = x + mw.width;
+            }
+        }
+        if !cur_line.is_empty() {
+            wrapped_lines.push(cur_line);
+        }
+
+        let ascent = scaled.ascent();
+        let descent = scaled.descent();
+        let line_height = (ascent - descent + scaled.line_gap()).max(px_size * 1.18);
+        let num_lines = wrapped_lines.len().max(1);
+        let total_height = (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
+        let center_x = canvas_w as f32 * 0.5;
+        let raw_center_y = style.y.clamp(CaptionStyle::MIN_Y, CaptionStyle::MAX_Y) * canvas_h as f32;
+        let half_h = total_height * 0.5 + px_size * 0.35;
+        let center_y = raw_center_y.clamp(half_h, (canvas_h as f32 - half_h).max(half_h));
+        let first_baseline = center_y - total_height * 0.5 + ascent;
+
+        for (line_idx, line_words) in wrapped_lines.into_iter().enumerate() {
+            let line_w = line_words
+                .last()
+                .map(|&(wi, wx)| wx + measured_words[wi].width)
+                .unwrap_or(0.0);
+            let start_x = center_x - line_w * 0.5;
+            let baseline_y = first_baseline + (line_idx as f32) * line_height;
+
+            for (wi, wx) in line_words {
+                let is_lit = style.highlight && lit_word == Some(wi);
+                let word_w = measured_words[wi].width;
+                let (glyph_scale, x_offset, y_offset) = if is_lit && lit_scale_mult > 1.001 {
+                    let extra_w = word_w * (lit_scale_mult - 1.0);
+                    let lift_y = px_size * (lit_scale_mult - 1.0) * 0.16;
+                    (lit_scale, -extra_w * 0.5, -lift_y)
+                } else {
+                    (scale, 0.0, 0.0)
+                };
+
+                for &(_, gid, gx) in &measured_words[wi].glyphs {
+                    let gx_scaled = if is_lit && lit_scale_mult > 1.001 {
+                        gx * lit_scale_mult
+                    } else {
+                        gx
+                    };
+                    let g = gid.with_scale_and_position(
+                        glyph_scale,
+                        point(start_x + wx + x_offset + gx_scaled, baseline_y + y_offset),
+                    );
+                    if let Some(og) = font.outline_glyph(g.clone()) {
+                        let bb = og.px_bounds();
+                        min_x = min_x.min(bb.min.x.floor() as i32);
+                        min_y = min_y.min(bb.min.y.floor() as i32);
+                        max_x = max_x.max(bb.max.x.ceil() as i32);
+                        max_y = max_y.max(bb.max.y.ceil() as i32);
+                        outlined.push((is_lit, og));
+                    }
+                    if style.bold {
+                        let mut bold_g = g;
+                        bold_g.position.x += bold_shift;
+                        if let Some(og) = font.outline_glyph(bold_g) {
+                            let bb = og.px_bounds();
+                            min_x = min_x.min(bb.min.x.floor() as i32);
+                            min_y = min_y.min(bb.min.y.floor() as i32);
+                            max_x = max_x.max(bb.max.x.ceil() as i32);
+                            max_y = max_y.max(bb.max.y.ceil() as i32);
+                            outlined.push((is_lit, og));
+                        }
                     }
                 }
             }
@@ -1717,5 +2002,81 @@ mod tests {
         assert!(gold_vis > cinema_vis * 2, "editorial_gold ribbon should render visible pill");
         assert!(viral_vis > cinema_vis, "viral_pop bold + outline should render thicker pixels");
         assert_ne!(clean_box.rgba, gold.rgba, "presets must produce distinct visual output");
+    }
+
+    #[test]
+    fn vertical_text_and_caption_layout_renders_tall_columns_and_respects_x_position() {
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let (w, h) = (960_u32, 540_u32);
+        let bbox = |img: &RasterizedText| -> (u32, u32, u32, u32) {
+            let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+            for y in 0..h {
+                for x in 0..w {
+                    if img.rgba[((y * w + x) * 4 + 3) as usize] > 120 {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            (x0, y0, x1, y1)
+        };
+
+        let horiz_style = TextStyle {
+            text: "今天天气真好".into(),
+            size: 72.0,
+            orientation: TextOrientation::Horizontal,
+            ..TextStyle::default()
+        };
+        let vert_style = TextStyle {
+            orientation: TextOrientation::Vertical,
+            ..horiz_style.clone()
+        };
+        let h_img = r.rasterize(&horiz_style, w, h);
+        let v_img = r.rasterize(&vert_style, w, h);
+        assert!(!Arc::ptr_eq(&h_img, &v_img), "orientation must be part of text cache key");
+
+        let (hx0, hy0, hx1, hy1) = bbox(&h_img);
+        let (vx0, vy0, vx1, vy1) = bbox(&v_img);
+        assert!(hx1 - hx0 > hy1 - hy0, "horizontal text should be wider than tall");
+        assert!(vy1 - vy0 > vx1 - vx0, "vertical text should be taller than wide");
+
+        let mut cap_right = CaptionStyle::default();
+        cap_right.orientation = TextOrientation::Vertical;
+        cap_right.x = 0.88;
+        let mut cap_left = cap_right.clone();
+        cap_left.x = 0.14;
+
+        let words = vec!["今天".into(), "天气".into(), "真好，".into(), "竖排字幕".into()];
+        let right_img = r.rasterize_caption(
+            &ActiveCaption {
+                block_id: "vr".into(),
+                words: words.clone(),
+                lit_word: Some(1),
+                style: cap_right,
+            },
+            w,
+            h,
+        );
+        let left_img = r.rasterize_caption(
+            &ActiveCaption {
+                block_id: "vl".into(),
+                words,
+                lit_word: Some(1),
+                style: cap_left,
+            },
+            w,
+            h,
+        );
+        let (rx0, ry0, rx1, ry1) = bbox(&right_img);
+        let (lx0, ly0, lx1, ly1) = bbox(&left_img);
+        assert!(ry1 - ry0 > rx1 - rx0, "vertical caption should be taller than wide");
+        assert!(ly1 - ly0 > lx1 - lx0, "left vertical caption should be taller than wide");
+        assert!(rx0 > w / 2, "x=0.88 vertical caption should sit on right half (rx0={rx0})");
+        assert!(lx1 < w / 2, "x=0.14 vertical caption should sit on left half (lx1={lx1})");
     }
 }

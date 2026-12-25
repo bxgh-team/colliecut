@@ -246,6 +246,15 @@ pub(super) fn tool_add_title(
     let track_spec = opt_str(args, "track")?.map(str::to_string);
     let size = opt_f64(args, "size")?;
     let bold = opt_bool(args, "bold")?;
+    let orientation = match opt_str(args, "orientation")? {
+        Some(raw) => Some(project_model::TextOrientation::from_name(raw).ok_or_else(|| {
+            McpToolError::InvalidArg {
+                name: "orientation",
+                message: format!("unknown orientation '{raw}' (supported: horizontal, vertical)"),
+            }
+        })?),
+        None => None,
+    };
     let x = opt_f64(args, "x")?;
     let y = opt_f64(args, "y")?;
 
@@ -272,6 +281,9 @@ pub(super) fn tool_add_title(
             }
             if let Some(b) = bold {
                 clip.text.bold = b;
+            }
+            if let Some(o) = orientation {
+                clip.text.orientation = o;
             }
             if let Some(nx) = x {
                 clip.text.x = (nx as f32).clamp(0.0, 1.0);

@@ -1806,7 +1806,7 @@ impl CollieCutApp {
                 self.pause_playback();
             }
             self.state.flush_pending_edits();
-            self.state.left_panel_tab = LeftPanelTab::Review;
+            self.state.quick_ai_note_open = true;
             self.state.review_focus_input = true;
         }
         if actions.ripple_trim_start && self.state.ripple_trim_at_playhead(true) {

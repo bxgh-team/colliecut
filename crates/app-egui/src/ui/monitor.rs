@@ -620,6 +620,196 @@ pub fn show(
         has_out,
         actions,
     );
+
+    if state.quick_ai_note_open {
+        render_quick_ai_note_popover(ui.ctx(), transport_rect, state, fps);
+    }
+}
+
+/// Lightweight floating AI-annotation composer anchored directly above the monitor transport bar
+/// so users can leave frame-accurate instructions for AI while watching without switching left tabs.
+fn render_quick_ai_note_popover(
+    ctx: &egui::Context,
+    transport_rect: Rect,
+    state: &mut EditorState,
+    fps: FrameRate,
+) {
+    let lang = state.lang;
+    let zh = lang == Lang::ZhCn;
+    let cur_tc = EditorState::format_timecode(state.playhead_us, fps);
+    let cur_frame = EditorState::frame_index_at(state.playhead_us, fps);
+    let open_pins = state.open_review_pin_count();
+    let total_pins = state.active_project().markers.len();
+
+    let pop_w = (transport_rect.width() - 32.0).clamp(320.0, 560.0);
+    let pop_h = 84.0;
+    let pos = pos2(
+        (transport_rect.center().x - pop_w * 0.5).max(transport_rect.left() + 8.0),
+        (transport_rect.top() - pop_h - 10.0).max(48.0),
+    );
+    let amber = Color32::from_rgb(0xFF, 0xD2, 0x40);
+
+    egui::Area::new(egui::Id::new("quick_ai_note_popover"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(0x18, 0x1A, 0x20, 245))
+                .stroke(Stroke::new(1.5, amber))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 24.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if zh { "📌 给 AI 留修改提醒" } else { "📌 Note for AI" })
+                                .size(12.0)
+                                .strong()
+                                .color(amber),
+                        );
+                        ui.label(
+                            RichText::new(format!("{cur_tc}  #{cur_frame}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(12.5).color(theme::TEXT_MUTED),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                state.quick_ai_note_open = false;
+                            }
+                            let list_lbl = if zh {
+                                format!("全部({total_pins})")
+                            } else {
+                                format!("All({total_pins})")
+                            };
+                            if ui
+                                .small_button(list_lbl)
+                                .on_hover_text(tr(lang, TextKey::ReviewTabTooltip))
+                                .clicked()
+                            {
+                                state.left_panel_tab = LeftPanelTab::Review;
+                                state.quick_ai_note_open = false;
+                            }
+                            if open_pins > 0 {
+                                let cp_lbl = if zh {
+                                    format!("发给AI({open_pins})")
+                                } else {
+                                    format!("Copy({open_pins})")
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(cp_lbl).size(10.5).strong().color(amber),
+                                        )
+                                        .fill(Color32::from_rgb(44, 38, 22))
+                                        .stroke(Stroke::new(1.0, Color32::from_rgb(175, 138, 42)))
+                                        .corner_radius(CornerRadius::same(5)),
+                                    )
+                                    .clicked()
+                                {
+                                    let proj_dir =
+                                        state.project_dir().map(std::path::Path::to_path_buf);
+                                    let md = EditorState::export_review_pins_markdown_with_snapshots(
+                                        state.active_project(),
+                                        proj_dir.as_deref(),
+                                    );
+                                    ctx.copy_text(md);
+                                    state.set_status(if zh {
+                                        format!("已复制 {total_pins} 条 AI 批注，可直接粘贴给 AI 返工")
+                                    } else {
+                                        format!("Copied {total_pins} AI notes to clipboard")
+                                    });
+                                }
+                            }
+                            for tint in [
+                                project_model::MarkerTint::Green,
+                                project_model::MarkerTint::Yellow,
+                                project_model::MarkerTint::Red,
+                            ] {
+                                let rgb = tint.hex();
+                                let col = Color32::from_rgb(
+                                    ((rgb >> 16) & 0xFF) as u8,
+                                    ((rgb >> 8) & 0xFF) as u8,
+                                    (rgb & 0xFF) as u8,
+                                );
+                                let active = state.review_pin_tint == tint;
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("●").size(11.0).color(col))
+                                            .fill(if active {
+                                                theme::BG_ELEVATED
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .stroke(if active {
+                                                Stroke::new(1.0, col)
+                                            } else {
+                                                Stroke::NONE
+                                            })
+                                            .corner_radius(CornerRadius::same(4)),
+                                    )
+                                    .clicked()
+                                {
+                                    state.review_pin_tint = tint;
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        let hint = if zh {
+                            "输入给 AI 的修改意见（如：这里切太慢 / 字幕遮脸），回车添加，Esc 关闭…"
+                        } else {
+                            "Leave an edit note for AI at this frame (Enter to add, Esc to close)…"
+                        };
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.review_pin_draft)
+                                .id_salt("quick_ai_note_input")
+                                .hint_text(hint)
+                                .desired_width((ui.available_width() - 62.0).max(160.0)),
+                        );
+                        if state.review_focus_input {
+                            resp.request_focus();
+                            state.review_focus_input = false;
+                        }
+                        let submitted = resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        let add_clicked = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if zh { "添加" } else { "Add" })
+                                        .size(11.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(0x18, 0x16, 0x12)),
+                                )
+                                .fill(amber)
+                                .corner_radius(CornerRadius::same(5))
+                                .min_size(Vec2::new(52.0, 24.0)),
+                            )
+                            .clicked();
+                        if submitted || add_clicked {
+                            let draft = state.review_pin_draft.trim().to_string();
+                            if !draft.is_empty() {
+                                state.add_review_pin_at_playhead(&draft);
+                                state.review_pin_draft.clear();
+                                state.quick_ai_note_open = false;
+                            }
+                        } else if esc_pressed {
+                            state.quick_ai_note_open = false;
+                        }
+                    });
+                });
+        });
 }
 
 fn paint_voiceover_countdown_badge(painter: &egui::Painter, fitted: Rect, remaining_secs: u8) {
@@ -857,9 +1047,9 @@ fn render_transport_bar(
     let pin_count = state.active_project().markers.len();
     let copy_lbl = if pin_count > 0 {
         Some(if lang == Lang::ZhCn {
-            format!("复制{pin_count}批注")
+            format!("发给AI({pin_count})")
         } else {
-            format!("Copy {pin_count} Pins")
+            format!("Copy AI({pin_count})")
         })
     } else {
         None
@@ -1051,7 +1241,8 @@ fn render_transport_bar(
     }
 
     if layout.show_mark_buttons {
-        let review_active = state.left_panel_tab == LeftPanelTab::Review;
+        let review_active =
+            state.quick_ai_note_open || state.left_panel_tab == LeftPanelTab::Review;
         if quick_review_pin_btn(
             &mut right_ui,
             review_active,
@@ -1059,7 +1250,11 @@ fn render_transport_bar(
         )
         .clicked()
         {
-            actions.quick_review_pin = true;
+            if state.quick_ai_note_open {
+                state.quick_ai_note_open = false;
+            } else {
+                actions.quick_review_pin = true;
+            }
         }
         if compact_mark_btn(&mut right_ui, "M", false, tr(lang, TextKey::AddMarker)).clicked() {
             actions.add_marker = true;

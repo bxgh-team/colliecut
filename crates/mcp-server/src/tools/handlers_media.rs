@@ -90,6 +90,7 @@ pub(super) fn tool_get_project(
                     "text": c.text.text,
                     "size": c.text.size,
                     "bold": c.text.bold,
+                    "orientation": c.text.orientation.as_str(),
                     "x": c.text.x,
                     "y": c.text.y,
                 })

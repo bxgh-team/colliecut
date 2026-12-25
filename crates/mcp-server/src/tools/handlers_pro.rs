@@ -163,8 +163,20 @@ pub(super) fn tool_set_captions(
         })?),
         None => None,
     };
+    let orientation = match opt_str(args, "orientation")? {
+        Some(raw) => Some(project_model::TextOrientation::from_name(raw).ok_or_else(|| {
+            McpToolError::InvalidArg {
+                name: "orientation",
+                message: format!(
+                    "unknown caption orientation '{raw}' (supported: horizontal, vertical)"
+                ),
+            }
+        })?),
+        None => None,
+    };
     let size = opt_f64(args, "size")?;
     let y = opt_f64(args, "y")?;
+    let x = opt_f64(args, "x")?;
     let highlight = opt_bool(args, "highlight")?;
     let outline = opt_bool(args, "outline")?;
     let text_color = parse_optional_hex_color(args, "text_color")?;
@@ -208,8 +220,10 @@ pub(super) fn tool_set_captions(
                 project.disable_captions();
             } else {
                 let any_style = preset.is_some()
+                    || orientation.is_some()
                     || size.is_some()
                     || y.is_some()
+                    || x.is_some()
                     || highlight.is_some()
                     || outline.is_some()
                     || text_color.is_some()
@@ -220,7 +234,14 @@ pub(super) fn tool_set_captions(
                 }
                 if let Some(ref mut track) = project.captions {
                     if let Some(p) = preset {
+                        let prev_orientation = track.style.orientation;
+                        let prev_x = track.style.x;
                         track.style = CaptionStyle::from_preset(p);
+                        track.style.orientation = prev_orientation;
+                        track.style.x = prev_x;
+                    }
+                    if let Some(o) = orientation {
+                        track.style.orientation = o;
                     }
                     if let Some(h) = hidden {
                         track.hidden = h;
@@ -230,6 +251,9 @@ pub(super) fn tool_set_captions(
                     }
                     if let Some(yv) = y {
                         track.style.y = yv as f32;
+                    }
+                    if let Some(xv) = x {
+                        track.style.x = xv as f32;
                     }
                     if let Some(hl) = highlight {
                         track.style.highlight = hl;

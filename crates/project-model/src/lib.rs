@@ -8,6 +8,7 @@ pub mod model;
 pub mod motion;
 pub mod ops;
 pub mod time;
+pub mod user_presets;
 
 pub use captions::{
     ActiveCaption, CaptionBlock, CaptionFix, CaptionPreset, CaptionStyle, CaptionTrack,
@@ -26,8 +27,12 @@ pub use model::{
     AspectPreset, AudioEnhance, AudioEqPreset, BlendMode, Clip, ClipEffects, ClipKind,
     ClipTransform, ColorGrade, ColorPipeline, DelogoMode, DelogoRegion, FadeCurve, FitMode,
     LogProfile, Marker, MarkerTint, MediaAsset, MediaFolder, MediaKind, PROJECT_SCHEMA_VERSION,
-    Project, Rgba, SvgTemplateBinding, TextAnimation, TextStyle, Track, TrackKind, Transition,
-    TransitionKind, db_to_linear,
+    Project, Rgba, SvgTemplateBinding, TextAnimation, TextOrientation, TextStyle, Track, TrackKind,
+    Transition, TransitionKind, db_to_linear,
 };
 pub use motion::{SpeedRamp, ZoomMode, ZoomMove};
 pub use ops::{ActiveAudioClip, ActiveVideoLayer, TransitionSpan};
+pub use user_presets::{
+    UserPreset, UserPresetKind, UserPresetPayload, default_user_presets_path, load_user_presets,
+    load_user_presets_from, save_user_presets, save_user_presets_to,
+};

@@ -2,6 +2,20 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.10.3] - 2026-12-25
+
+### Added
+- **Horizontal & Vertical Subtitle/Caption Orientation (`project-model`, `gpu-compositor`, `app-egui`, `mcp-server`)**:
+  - Added `TextOrientation` (`horizontal` / `vertical`) to both manual/SRT subtitle clips (`TextStyle`) and transcript-derived dynamic captions (`CaptionStyle`), with backward-compatible JSON serialization.
+  - Implemented vertical top-to-bottom, right-to-left column layout in `TextRasterizer` with automatic Unicode CJK vertical punctuation substitution, safe-height auto-scaling, and independent vertical-mode horizontal positioning (`CaptionStyle.x`, default `0.88`).
+  - Added **Direction (`横排 / 竖排`)** switches to single/batch Text Inspector and Dynamic Captions Inspector, synced across track/all subtitle style sync and Paste Attributes, and exposed `orientation` (and `x` for `set_captions`) in MCP tools (`add_title`, `set_captions`, `get_project`).
+- **Cross-Project User Presets ("★ 我的预设 / My Presets") (`project-model`, `app-egui`)**:
+  - Added `UserPreset` / `UserPresetPayload` persisted to `~/.colliecut/presets.json` for saving and reusing tuned visual clip looks (color grade, WGSL effects, transform, fades, transition), subtitle/text typography styles (preserving target clip text), and dynamic caption styles across projects.
+  - Added an inline **★ My Presets** save/apply/delete section at the top of the Effects (`特效 / FX`) panel with single-step Undo.
+- **Prominent AI Annotation Entry & Monitor Quick-Note Popover (`app-egui`)**:
+  - Added a high-contrast **`📌 标给AI / 📌 Note AI`** pill button (with open-pin badge count) right next to **Magic** in the top bar, and renamed the review tab to **`AI批注 / AI Notes`**.
+  - Added a floating quick AI-note composer anchored directly above the monitor transport bar (`Shift+M` or clicking `📌 标给AI`) for frame-accurate note entry without leaving the current left dock tab, plus one-click **`发给AI(N)`** Markdown export.
+
 ## [0.10.2] - 2026-12-21
 
 ### Added

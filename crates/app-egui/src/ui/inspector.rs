@@ -10,7 +10,8 @@ use project_model::{
     AudioEnhance, AudioEqPreset, BlendMode, CaptionFix, CaptionPreset, CaptionStyle, ClipEffects,
     ClipId, ClipKeyframes, ClipKind, ClipTransform, ColorGrade, ColorPipeline, DelogoMode,
     DelogoRegion, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp, SvgTemplateBinding,
-    TextAnimation, TrackId, Transition, TransitionKind, ZoomMode, ZoomMove, derive_caption_blocks,
+    TextAnimation, TextOrientation, TrackId, Transition, TransitionKind, ZoomMode, ZoomMove,
+    derive_caption_blocks,
     export_ass, export_srt,
 };
 use speech_engine::{AsrBackendKind, detect_asr_backend};
@@ -1203,10 +1204,51 @@ fn render_captions_section(
     if chosen_preset != style.preset {
         state.commit_edit("Apply Caption Preset", |p| {
             if let Some(ref mut t) = p.captions {
+                let prev_orientation = t.style.orientation;
+                let prev_x = t.style.x;
                 t.style = CaptionStyle::from_preset(chosen_preset);
+                t.style.orientation = prev_orientation;
+                t.style.x = prev_x;
             }
         });
     }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(tr(lang, TextKey::TextOrientation))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+        for (orient, key) in [
+            (TextOrientation::Horizontal, TextKey::OrientationHorizontal),
+            (TextOrientation::Vertical, TextKey::OrientationVertical),
+        ] {
+            let active = style.orientation == orient;
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(tr(lang, key)).size(11.0).color(if active {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_MUTED
+                    }))
+                    .fill(if active {
+                        theme::ACCENT
+                    } else {
+                        theme::BG_SURFACE
+                    })
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .clicked()
+                && !active
+            {
+                state.commit_edit("Change Caption Direction", |p| {
+                    if let Some(ref mut t) = p.captions {
+                        t.style.orientation = orient;
+                    }
+                });
+            }
+        }
+    });
 
     let mut size = style.size;
     inspector_slider(
@@ -1225,22 +1267,41 @@ fn render_captions_section(
         },
     );
 
-    let mut y = style.y;
-    inspector_slider(
-        ui,
-        state,
-        tr(lang, TextKey::CaptionVerticalPos),
-        &mut y,
-        CaptionStyle::MIN_Y..=CaptionStyle::MAX_Y,
-        "",
-        "Caption Vertical Position",
-        |p, v| {
-            if let Some(ref mut t) = p.captions {
-                t.style.y = v;
-                t.style = t.style.clamped();
-            }
-        },
-    );
+    if style.orientation == TextOrientation::Vertical {
+        let mut x = style.x;
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::CaptionHorizontalPos),
+            &mut x,
+            CaptionStyle::MIN_X..=CaptionStyle::MAX_X,
+            "",
+            "Caption Horizontal Position",
+            |p, v| {
+                if let Some(ref mut t) = p.captions {
+                    t.style.x = v;
+                    t.style = t.style.clamped();
+                }
+            },
+        );
+    } else {
+        let mut y = style.y;
+        inspector_slider(
+            ui,
+            state,
+            tr(lang, TextKey::CaptionVerticalPos),
+            &mut y,
+            CaptionStyle::MIN_Y..=CaptionStyle::MAX_Y,
+            "",
+            "Caption Vertical Position",
+            |p, v| {
+                if let Some(ref mut t) = p.captions {
+                    t.style.y = v;
+                    t.style = t.style.clamped();
+                }
+            },
+        );
+    }
 
     let mut highlight = style.highlight;
     if ui
@@ -3503,6 +3564,44 @@ fn render_text_section(
 
     ui.horizontal(|ui| {
         ui.label(
+            RichText::new(tr(lang, TextKey::TextOrientation))
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        for (orient, key) in [
+            (TextOrientation::Horizontal, TextKey::OrientationHorizontal),
+            (TextOrientation::Vertical, TextKey::OrientationVertical),
+        ] {
+            let active = text_style.orientation == orient;
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(tr(lang, key)).size(11.0).color(if active {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_MUTED
+                    }))
+                    .fill(if active {
+                        theme::ACCENT
+                    } else {
+                        theme::BG_SURFACE
+                    })
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .clicked()
+                && !active
+            {
+                let cid = clip_id.clone();
+                state.commit_edit("Change Text Direction", |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        c.text.orientation = orient;
+                    }
+                });
+            }
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(
             RichText::new(tr(lang, TextKey::TextColor))
                 .size(11.5)
                 .color(theme::TEXT_MUTED),
@@ -3866,6 +3965,49 @@ fn render_multi_selection_inspector(
                 }
             });
         }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr(lang, TextKey::TextOrientation))
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            for (orient, key) in [
+                (TextOrientation::Horizontal, TextKey::OrientationHorizontal),
+                (TextOrientation::Vertical, TextKey::OrientationVertical),
+            ] {
+                let active = sample.orientation == orient;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(tr(lang, key)).size(11.0).color(
+                            if active {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_MUTED
+                            },
+                        ))
+                        .fill(if active {
+                            theme::ACCENT
+                        } else {
+                            theme::BG_SURFACE
+                        })
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .clicked()
+                {
+                    let ids = text_clip_ids.clone();
+                    state.commit_edit("Batch Change Text Direction", |p| {
+                        for cid in &ids {
+                            if let Some(c) = p.clip_mut(cid)
+                                && c.kind == ClipKind::Text
+                            {
+                                c.text.orientation = orient;
+                            }
+                        }
+                    });
+                }
+            }
+        });
 
         ui.horizontal(|ui| {
             ui.label(

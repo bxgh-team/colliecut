@@ -122,12 +122,12 @@ pub fn show_left_dock_tabs(ui: &mut egui::Ui, state: &mut EditorState) {
 
         let review_label = if zh {
             if open_pin_count > 0 {
-                format!("审片({open_pin_count})")
+                format!("AI批注({open_pin_count})")
             } else {
                 tr(lang, TextKey::ReviewTabLabel).to_string()
             }
         } else if open_pin_count > 0 {
-            format!("Rev({open_pin_count})")
+            format!("AI({open_pin_count})")
         } else {
             tr(lang, TextKey::ReviewTabLabel).to_string()
         };

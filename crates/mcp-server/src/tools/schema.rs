@@ -167,6 +167,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "track": { "type": "string", "description": "Video track label like V2 (defaults to a free video track)." },
                     "size": { "type": "number", "description": "Font size relative to 1080p frame (default 110)." },
                     "bold": { "type": "boolean", "description": "Bold weight (default true)." },
+                    "orientation": {
+                        "type": "string",
+                        "enum": ["horizontal", "vertical"],
+                        "description": "Text reading direction: horizontal lines (default) or vertical top-to-bottom columns."
+                    },
                     "x": { "type": "number", "description": "Normalized horizontal center 0..1 (default 0.5)." },
                     "y": { "type": "number", "description": "Normalized vertical center 0..1 (default 0.5)." }
                 }),
@@ -529,8 +534,14 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "enum": ["default", "cinema_minimal", "viral_pop", "clean_box", "editorial_gold"],
                         "description": "Curated studio caption preset applied before any explicit field overrides."
                     },
+                    "orientation": {
+                        "type": "string",
+                        "enum": ["horizontal", "vertical"],
+                        "description": "Caption layout direction: horizontal lines (default) or vertical columns (top-to-bottom, right-to-left)."
+                    },
                     "size": { "type": "number", "description": "Caption font size relative to 1080px short edge (28..140, default 64)." },
-                    "y": { "type": "number", "description": "Normalized vertical center down the frame (0.08..0.94, default 0.78)." },
+                    "y": { "type": "number", "description": "Normalized vertical center down the frame (0.08..0.94, default 0.78; used in horizontal mode)." },
+                    "x": { "type": "number", "description": "Normalized horizontal center across the frame (0.05..0.95, default 0.88; used in vertical mode)." },
                     "highlight": { "type": "boolean", "description": "Highlight the currently spoken word (default true)." },
                     "text_color": { "type": "string", "description": "Hex color for normal caption text (e.g. \"#FFFFFF\")." },
                     "highlight_color": { "type": "string", "description": "Hex color for the currently spoken word (e.g. \"#FFD640\")." },
