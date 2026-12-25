@@ -1966,6 +1966,52 @@ impl Project {
         changed
     }
 
+    /// Applies a smooth speed ramp strictly to the timeline window `[range_in_us, range_out_us]`
+    /// overlapping `clip_id`: outside the window plays at `around_speed` (typically `1.0x`), while
+    /// inside smoothly eases over `ease_s` into `segment_speed` (e.g. `0.5x` slow-mo or `3.0x` fast).
+    pub fn apply_speed_ramp_to_timeline_range(
+        &mut self,
+        clip_id: &ClipId,
+        range_in_us: Micros,
+        range_out_us: Micros,
+        segment_speed: f64,
+        around_speed: f64,
+        ease_s: f64,
+    ) -> bool {
+        let Some(clip) = self.clip(clip_id).cloned() else {
+            return false;
+        };
+        if !clip.kind.uses_source() || self.is_track_locked(&clip.track_id) {
+            return false;
+        }
+        let clip_start = clip.start_us;
+        let clip_end = clip.end_us();
+        let ov_start = range_in_us.max(clip_start);
+        let ov_end = range_out_us.min(clip_end);
+        if ov_end <= ov_start + 50_000 {
+            return false;
+        }
+        let src_start_s = (clip.source_start_us as f64) / (MICROS_PER_SEC as f64);
+        let src_end_s = ((clip.source_start_us + clip.source_span_us()) as f64) / (MICROS_PER_SEC as f64);
+        let seg_start_s = (clip.source_time_at_us(ov_start) as f64) / (MICROS_PER_SEC as f64);
+        let seg_end_s = (clip.source_time_at_us(ov_end) as f64) / (MICROS_PER_SEC as f64);
+        let (a, b) = if seg_start_s <= seg_end_s {
+            (seg_start_s, seg_end_s)
+        } else {
+            (seg_end_s, seg_start_s)
+        };
+        let ramp = crate::SpeedRamp::segment_window(
+            src_start_s,
+            src_end_s,
+            a,
+            b,
+            around_speed,
+            around_speed,
+            ease_s,
+        );
+        self.set_clip_speed_ramp(clip_id, Some(ramp), Some(segment_speed))
+    }
+
     /// Inserts a frozen-frame hold clip of `hold_duration_us` at timeline timestamp `at_us` inside
     /// `clip_id`, shifting the trailing half and subsequent clips on the same track right cleanly.
     pub fn insert_freeze_frame(

@@ -2,6 +2,13 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.10.4] - 2026-12-25
+
+### Added
+- **Interactive Speed Ramp & Segment Speed Editor (`project-model`, `app-egui`)**:
+  - Added 6 curated studio speed-curve presets (`SpeedRampPreset`: Hero Slow-Mo, Bullet Time, Fast Middle, Ramp Up, Ramp Down, Flash In) and `SpeedRamp::segment_window` / `Project::apply_speed_ramp_to_timeline_range` with linked A/V sync and exact duration recalculation.
+  - Added a complete Speed Ramp card in the Inspector Speed section with one-click preset chips, a live log-scaled speed curve visualization graph (with `1x` reference line, active segment highlight, and live playhead cursor), fine-tune sliders for Start/Middle/End speeds (`0.25x–8.0x`), segment start/end window (`%`), and smooth ease duration (`0.05s–2.0s`), plus one-click I/O range segment speed buttons (`0.35x`, `0.5x`, `2x`, `4x`).
+
 ## [0.10.3] - 2026-12-25
 
 ### Added

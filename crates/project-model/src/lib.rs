@@ -30,7 +30,7 @@ pub use model::{
     Project, Rgba, SvgTemplateBinding, TextAnimation, TextOrientation, TextStyle, Track, TrackKind,
     Transition, TransitionKind, db_to_linear,
 };
-pub use motion::{SpeedRamp, ZoomMode, ZoomMove};
+pub use motion::{SpeedRamp, SpeedRampPreset, ZoomMode, ZoomMove};
 pub use ops::{ActiveAudioClip, ActiveVideoLayer, TransitionSpan};
 pub use user_presets::{
     UserPreset, UserPresetKind, UserPresetPayload, default_user_presets_path, load_user_presets,

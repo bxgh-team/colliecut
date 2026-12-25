@@ -125,3 +125,39 @@ fn reverse_clip_and_insert_freeze_frame_preserve_av_sync_and_timestamps() {
     // Total project duration grew cleanly from 4.0s to 5.5s!
     assert_eq!(project.duration_us(), 5_500_000);
 }
+
+#[test]
+fn speed_ramp_presets_and_timeline_range_ramp_compute_valid_durations() {
+    use project_model::SpeedRampPreset;
+
+    let mut project = Project::new("RampRange");
+    let aid = project.add_asset(video_asset("ramp.mp4", 10_000_000));
+    let ids = project.append_asset(&aid);
+    let vid = ids
+        .into_iter()
+        .find(|id| project.clip(id).is_some_and(|c| c.kind == ClipKind::Video))
+        .unwrap();
+
+    for preset in SpeedRampPreset::ALL {
+        let (ramp, mid) = preset.build(0.0, 10.0);
+        let span = ramp.timeline_span(0.0, 10.0, mid);
+        assert!(span > 1.0 && span < 45.0, "preset {preset:?} span out of bounds: {span}");
+    }
+
+    // Apply 3.0x fast-forward strictly to [3s, 7s] while keeping surrounding footage at 1.0x.
+    assert!(project.apply_speed_ramp_to_timeline_range(&vid, 3_000_000, 7_000_000, 3.0, 1.0, 0.35));
+    let fast_dur = project.clip(&vid).unwrap().duration_us;
+    assert!(
+        fast_dur < 8_500_000 && fast_dur > 6_000_000,
+        "fast middle segment should shorten 10s clip cleanly (got {fast_dur}us)"
+    );
+
+    // Reset back to 1x and apply 0.4x slow-mo strictly to [2s, 5s].
+    assert!(project.set_clip_speed_ramp(&vid, None, Some(1.0)));
+    assert!(project.apply_speed_ramp_to_timeline_range(&vid, 2_000_000, 5_000_000, 0.4, 1.0, 0.35));
+    let slow_dur = project.clip(&vid).unwrap().duration_us;
+    assert!(
+        slow_dur > 12_500_000 && slow_dur < 16_500_000,
+        "slow-mo middle segment should lengthen 10s clip cleanly (got {slow_dur}us)"
+    );
+}

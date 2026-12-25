@@ -9,9 +9,9 @@ use project_model::time::MICROS_PER_SEC;
 use project_model::{
     AudioEnhance, AudioEqPreset, BlendMode, CaptionFix, CaptionPreset, CaptionStyle, ClipEffects,
     ClipId, ClipKeyframes, ClipKind, ClipTransform, ColorGrade, ColorPipeline, DelogoMode,
-    DelogoRegion, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp, SvgTemplateBinding,
-    TextAnimation, TextOrientation, TrackId, Transition, TransitionKind, ZoomMode, ZoomMove,
-    derive_caption_blocks,
+    DelogoRegion, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp, SpeedRampPreset,
+    SvgTemplateBinding, TextAnimation, TextOrientation, TrackId, Transition, TransitionKind,
+    ZoomMode, ZoomMove, derive_caption_blocks,
     export_ass, export_srt,
 };
 use speech_engine::{AsrBackendKind, detect_asr_backend};
@@ -1741,6 +1741,8 @@ fn render_playback_section(
         }
     });
 
+    render_speed_ramp_editor(ui, state, clip_id, lang);
+
     if let Some(aid) = audio_clip_id {
         let mut gain = current_gain_db;
         let aid_owned = aid.clone();
@@ -1815,6 +1817,407 @@ fn render_playback_section(
             actions.separate_vocals_for_clip = Some(aid.clone());
         }
     }
+}
+
+fn speed_ramp_preset_label(preset: SpeedRampPreset, zh: bool) -> &'static str {
+    match (preset, zh) {
+        (SpeedRampPreset::HeroSlowmo, true) => "英雄时刻",
+        (SpeedRampPreset::HeroSlowmo, false) => "Hero Slow",
+        (SpeedRampPreset::BulletTime, true) => "子弹时间",
+        (SpeedRampPreset::BulletTime, false) => "Bullet",
+        (SpeedRampPreset::FastMiddle, true) => "中段快放",
+        (SpeedRampPreset::FastMiddle, false) => "Fast Mid",
+        (SpeedRampPreset::RampUp, true) => "渐快推进",
+        (SpeedRampPreset::RampUp, false) => "Ramp Up",
+        (SpeedRampPreset::RampDown, true) => "渐慢入戏",
+        (SpeedRampPreset::RampDown, false) => "Ramp Down",
+        (SpeedRampPreset::FlashIn, true) => "快进切入",
+        (SpeedRampPreset::FlashIn, false) => "Flash In",
+    }
+}
+
+/// Interactive Speed Ramp & Segment Speed editor:
+/// - 6 curated speed-curve presets (Hero, Bullet Time, Fast Middle, Ramp Up/Down, Flash In)
+/// - One-click I/O range segment speed (`0.35x`, `0.5x`, `2x`, `4x`) when timeline In/Out overlaps the clip
+/// - Live log-scaled speed curve preview graph with active playhead indicator
+/// - Fine-tune sliders for Start/Middle/End speeds, segment start/end window, and smooth ease duration.
+fn render_speed_ramp_editor(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    clip_id: &ClipId,
+    lang: Lang,
+) {
+    let zh = lang == Lang::ZhCn;
+    let Some((src_start_s, src_end_s, clip_start_us, clip_end_us, mid_speed, active_ramp)) = state
+        .active_project()
+        .clip(clip_id)
+        .filter(|c| c.kind.uses_source())
+        .map(|c| {
+            let s0 = (c.source_start_us as f64) / (MICROS_PER_SEC as f64);
+            let s1 = ((c.source_start_us + c.source_span_us()) as f64) / (MICROS_PER_SEC as f64);
+            (s0, s1.max(s0 + 0.1), c.start_us, c.end_us(), c.speed, c.speed_ramp)
+        })
+    else {
+        return;
+    };
+    let src_len = (src_end_s - src_start_s).max(0.1);
+
+    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(theme::BG_SURFACE)
+        .stroke(Stroke::new(
+            1.0,
+            if active_ramp.is_some() {
+                theme::ACCENT.linear_multiply(0.65)
+            } else {
+                theme::BORDER
+            },
+        ))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if zh {
+                        "曲线变速 / 分段变速"
+                    } else {
+                        "Speed Ramp / Segment Speed"
+                    })
+                    .size(11.0)
+                    .strong()
+                    .color(if active_ramp.is_some() {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+                );
+                if active_ramp.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button(if zh { "重置 1x" } else { "Reset 1x" })
+                            .clicked()
+                        {
+                            let cid = clip_id.clone();
+                            state.commit_edit("Clear Speed Ramp", |p| {
+                                p.set_clip_speed_ramp(&cid, None, Some(1.0));
+                            });
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(4.0);
+            let col_w = ((ui.available_width() - 8.0) / 3.0).max(56.0);
+            egui::Grid::new(("speed_ramp_presets_grid", clip_id.as_str()))
+                .num_columns(3)
+                .spacing(Vec2::new(4.0, 4.0))
+                .show(ui, |ui| {
+                    for (idx, preset) in SpeedRampPreset::ALL.iter().copied().enumerate() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(speed_ramp_preset_label(preset, zh))
+                                        .size(10.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .fill(theme::BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(col_w, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            let cid = clip_id.clone();
+                            let (ramp, mid) = preset.build(src_start_s, src_end_s);
+                            state.commit_edit("Apply Speed Ramp Preset", |p| {
+                                p.set_clip_speed_ramp(&cid, Some(ramp), Some(mid));
+                            });
+                        }
+                        if idx % 3 == 2 {
+                            ui.end_row();
+                        }
+                    }
+                });
+
+            // One-click I/O range segment speed shortcut whenever timeline In/Out overlaps this clip.
+            let io_overlap = {
+                let p = state.active_project();
+                p.in_point_us
+                    .zip(p.out_point_us)
+                    .filter(|&(a, b)| b > a && b > clip_start_us + 50_000 && a < clip_end_us - 50_000)
+            };
+            ui.add_space(5.0);
+            if let Some((io_in, io_out)) = io_overlap {
+                ui.label(
+                    RichText::new(if zh {
+                        "I/O 选区一键分段变速（其余保持 1x）："
+                    } else {
+                        "Apply to I/O Range (rest stays 1x):"
+                    })
+                    .size(10.0)
+                    .color(Color32::from_rgb(0xFF, 0xD2, 0x40)),
+                );
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (lbl, spd) in [
+                        (if zh { "慢 0.35x" } else { "0.35x" }, 0.35_f64),
+                        (if zh { "慢 0.5x" } else { "0.5x" }, 0.5_f64),
+                        (if zh { "快 2x" } else { "2x" }, 2.0_f64),
+                        (if zh { "快 4x" } else { "4x" }, 4.0_f64),
+                    ] {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lbl)
+                                        .size(10.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(0xFF, 0xD2, 0x40)),
+                                )
+                                .fill(Color32::from_rgb(44, 38, 22))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(175, 138, 42)))
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            let cid = clip_id.clone();
+                            state.commit_edit("Segment Speed on I/O Range", |p| {
+                                p.apply_speed_ramp_to_timeline_range(
+                                    &cid, io_in, io_out, spd, 1.0, 0.30,
+                                );
+                            });
+                        }
+                    }
+                });
+            } else {
+                ui.label(
+                    RichText::new(if zh {
+                        "提示：按 I / O 标出入点后，可直接只对选区快放或慢放"
+                    } else {
+                        "Tip: Mark I / O points to speed up or slow down just that segment"
+                    })
+                    .size(9.5)
+                    .color(theme::TEXT_MUTED),
+                );
+            }
+
+            // Visual curve graph + fine-tune sliders when a speed ramp is active.
+            if let Some(ramp) = active_ramp {
+                ui.add_space(6.0);
+                let graph_h = 68.0;
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), graph_h),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, CornerRadius::same(5), theme::BG_APP);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(5),
+                    Stroke::new(1.0, theme::BORDER),
+                    egui::StrokeKind::Inside,
+                );
+
+                let log_min = SpeedRamp::MIN_SPEED.ln();
+                let log_max = SpeedRamp::MAX_SPEED.ln();
+                let speed_to_y = |spd: f64| -> f32 {
+                    let norm = ((spd.clamp(SpeedRamp::MIN_SPEED, SpeedRamp::MAX_SPEED).ln()
+                        - log_min)
+                        / (log_max - log_min)) as f32;
+                    rect.bottom() - 6.0 - norm * (rect.height() - 12.0)
+                };
+
+                // Highlight active middle segment [in_to, out_from]
+                let x_seg_a = rect.left()
+                    + (((ramp.in_to - src_start_s) / src_len).clamp(0.0, 1.0) as f32)
+                        * rect.width();
+                let x_seg_b = rect.left()
+                    + (((ramp.out_from - src_start_s) / src_len).clamp(0.0, 1.0) as f32)
+                        * rect.width();
+                if x_seg_b > x_seg_a + 1.0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x_seg_a, rect.top() + 1.0),
+                            egui::pos2(x_seg_b, rect.bottom() - 1.0),
+                        ),
+                        CornerRadius::ZERO,
+                        theme::ACCENT.linear_multiply(0.14),
+                    );
+                }
+
+                // 1.0x reference line
+                let y_1x = speed_to_y(1.0);
+                painter.line_segment(
+                    [egui::pos2(rect.left() + 2.0, y_1x), egui::pos2(rect.right() - 2.0, y_1x)],
+                    Stroke::new(1.0, theme::BORDER),
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 4.0, y_1x - 2.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    "1x",
+                    egui::FontId::monospace(9.0),
+                    theme::TEXT_MUTED,
+                );
+
+                // Sample 56 points along source span
+                const SAMPLES: usize = 56;
+                let mut pts = Vec::with_capacity(SAMPLES + 1);
+                for i in 0..=SAMPLES {
+                    let t = (i as f64) / (SAMPLES as f64);
+                    let s = src_start_s + t * src_len;
+                    let spd = ramp.speed_at(s, mid_speed);
+                    pts.push(egui::pos2(
+                        rect.left() + (t as f32) * rect.width(),
+                        speed_to_y(spd),
+                    ));
+                }
+                painter.add(egui::Shape::line(pts, Stroke::new(2.0, theme::ACCENT)));
+
+                // Playhead vertical cursor if inside clip
+                if state.playhead_us >= clip_start_us && state.playhead_us <= clip_end_us {
+                    let ph_src = state
+                        .active_project()
+                        .clip(clip_id)
+                        .map(|c| (c.source_time_at_us(state.playhead_us) as f64) / (MICROS_PER_SEC as f64))
+                        .unwrap_or(src_start_s);
+                    let px = rect.left()
+                        + (((ph_src - src_start_s) / src_len).clamp(0.0, 1.0) as f32)
+                            * rect.width();
+                    painter.line_segment(
+                        [egui::pos2(px, rect.top() + 1.0), egui::pos2(px, rect.bottom() - 1.0)],
+                        Stroke::new(1.5, Color32::from_rgb(0xFF, 0xD2, 0x40)),
+                    );
+                }
+
+                ui.add_space(4.0);
+                let mut start_spd = ramp.start_speed as f32;
+                let cid = clip_id.clone();
+                inspector_slider(
+                    ui,
+                    state,
+                    if zh { "开头倍率" } else { "Start Speed" },
+                    &mut start_spd,
+                    0.25..=8.0,
+                    "x",
+                    "Ramp Start Speed",
+                    move |p, v| {
+                        if let Some(mut r) = p.clip(&cid).and_then(|c| c.speed_ramp) {
+                            r.start_speed = v as f64;
+                            p.set_clip_speed_ramp(&cid, Some(r), None);
+                        }
+                    },
+                );
+
+                let mut mid_spd = mid_speed as f32;
+                let cid = clip_id.clone();
+                inspector_slider(
+                    ui,
+                    state,
+                    if zh { "中段倍率" } else { "Mid Speed" },
+                    &mut mid_spd,
+                    0.25..=8.0,
+                    "x",
+                    "Ramp Mid Speed",
+                    move |p, v| {
+                        if let Some(r) = p.clip(&cid).and_then(|c| c.speed_ramp) {
+                            p.set_clip_speed_ramp(&cid, Some(r), Some(v as f64));
+                        }
+                    },
+                );
+
+                let mut end_spd = ramp.end_speed as f32;
+                let cid = clip_id.clone();
+                inspector_slider(
+                    ui,
+                    state,
+                    if zh { "结尾倍率" } else { "End Speed" },
+                    &mut end_spd,
+                    0.25..=8.0,
+                    "x",
+                    "Ramp End Speed",
+                    move |p, v| {
+                        if let Some(mut r) = p.clip(&cid).and_then(|c| c.speed_ramp) {
+                            r.end_speed = v as f64;
+                            p.set_clip_speed_ramp(&cid, Some(r), None);
+                        }
+                    },
+                );
+
+                let cur_ease = ((ramp.in_to - ramp.in_from)
+                    .max(ramp.out_to - ramp.out_from)
+                    .clamp(0.05, 2.0)) as f32;
+                let mut seg_a_pct = (((ramp.in_to - src_start_s) / src_len).clamp(0.0, 0.95) * 100.0) as f32;
+                let mut seg_b_pct = (((ramp.out_from - src_start_s) / src_len).clamp(0.05, 1.0) * 100.0) as f32;
+                let mut ease_val = cur_ease;
+
+                let cid = clip_id.clone();
+                inspector_slider(
+                    ui,
+                    state,
+                    if zh { "变速起点" } else { "Seg Start" },
+                    &mut seg_a_pct,
+                    0.0..=95.0,
+                    "%",
+                    "Ramp Segment Start",
+                    move |p, v| {
+                        if let Some(c) = p.clip(&cid).cloned()
+                            && let Some(r) = c.speed_ramp
+                        {
+                            let s0 = (c.source_start_us as f64) / (MICROS_PER_SEC as f64);
+                            let s1 = ((c.source_start_us + c.source_span_us()) as f64) / (MICROS_PER_SEC as f64);
+                            let a = s0 + (v as f64 / 100.0) * (s1 - s0);
+                            let b = r.out_from.max(a);
+                            let nr = SpeedRamp::segment_window(s0, s1, a, b, r.start_speed, r.end_speed, cur_ease as f64);
+                            p.set_clip_speed_ramp(&cid, Some(nr), None);
+                        }
+                    },
+                );
+
+                let cid = clip_id.clone();
+                inspector_slider(
+                    ui,
+                    state,
+                    if zh { "变速终点" } else { "Seg End" },
+                    &mut seg_b_pct,
+                    5.0..=100.0,
+                    "%",
+                    "Ramp Segment End",
+                    move |p, v| {
+                        if let Some(c) = p.clip(&cid).cloned()
+                            && let Some(r) = c.speed_ramp
+                        {
+                            let s0 = (c.source_start_us as f64) / (MICROS_PER_SEC as f64);
+                            let s1 = ((c.source_start_us + c.source_span_us()) as f64) / (MICROS_PER_SEC as f64);
+                            let b = s0 + (v as f64 / 100.0) * (s1 - s0);
+                            let a = r.in_to.min(b);
+                            let nr = SpeedRamp::segment_window(s0, s1, a, b, r.start_speed, r.end_speed, cur_ease as f64);
+                            p.set_clip_speed_ramp(&cid, Some(nr), None);
+                        }
+                    },
+                );
+
+                let cid = clip_id.clone();
+                inspector_slider(
+                    ui,
+                    state,
+                    if zh { "平滑过渡" } else { "Ease" },
+                    &mut ease_val,
+                    0.05..=2.0,
+                    " s",
+                    "Ramp Ease Duration",
+                    move |p, v| {
+                        if let Some(c) = p.clip(&cid).cloned()
+                            && let Some(r) = c.speed_ramp
+                        {
+                            let s0 = (c.source_start_us as f64) / (MICROS_PER_SEC as f64);
+                            let s1 = ((c.source_start_us + c.source_span_us()) as f64) / (MICROS_PER_SEC as f64);
+                            let nr = SpeedRamp::segment_window(s0, s1, r.in_to, r.out_from, r.start_speed, r.end_speed, v as f64);
+                            p.set_clip_speed_ramp(&cid, Some(nr), None);
+                        }
+                    },
+                );
+            }
+        });
 }
 
 fn eq_preset_label(lang: Lang, preset: AudioEqPreset) -> &'static str {

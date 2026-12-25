@@ -144,6 +144,84 @@ impl ZoomMove {
     }
 }
 
+/// Curated studio speed-ramp curves (inspired by CapCut / Final Cut Pro / Premiere Pro).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedRampPreset {
+    /// Fast entry (2.5x) -> dramatic slow-mo hero middle (0.5x) -> fast exit (2.5x).
+    HeroSlowmo,
+    /// Normal (1.0x) -> deep bullet-time slow-mo middle (0.35x) -> normal (1.0x).
+    BulletTime,
+    /// Normal (1.0x) -> fast-forward skip middle (3.5x) -> normal (1.0x).
+    FastMiddle,
+    /// Gradual acceleration from 0.7x up to 2.5x.
+    RampUp,
+    /// Fast entry (2.5x) decelerating smoothly into 0.5x slow-mo.
+    RampDown,
+    /// Quick 3.0x whip-in settling into 1.0x normal playback.
+    FlashIn,
+}
+
+impl SpeedRampPreset {
+    pub const ALL: [Self; 6] = [
+        Self::HeroSlowmo,
+        Self::BulletTime,
+        Self::FastMiddle,
+        Self::RampUp,
+        Self::RampDown,
+        Self::FlashIn,
+    ];
+
+    /// Builds `(SpeedRamp, mid_speed)` spanning `[src_start_s, src_end_s]`.
+    pub fn build(self, src_start_s: f64, src_end_s: f64) -> (SpeedRamp, f64) {
+        let len = (src_end_s - src_start_s).max(0.2);
+        match self {
+            Self::HeroSlowmo => (SpeedRamp::hero_slowmo(src_start_s, src_end_s), 0.5),
+            Self::BulletTime => {
+                let seg_a = src_start_s + len * 0.28;
+                let seg_b = src_start_s + len * 0.72;
+                let ease = (len * 0.14).clamp(0.15, 0.8);
+                (
+                    SpeedRamp::segment_window(src_start_s, src_end_s, seg_a, seg_b, 1.0, 1.0, ease),
+                    0.35,
+                )
+            }
+            Self::FastMiddle => {
+                let seg_a = src_start_s + len * 0.22;
+                let seg_b = src_start_s + len * 0.78;
+                let ease = (len * 0.12).clamp(0.15, 0.7);
+                (
+                    SpeedRamp::segment_window(src_start_s, src_end_s, seg_a, seg_b, 1.0, 1.0, ease),
+                    3.5,
+                )
+            }
+            Self::RampUp => (
+                SpeedRamp {
+                    in_from: src_start_s,
+                    in_to: src_start_s + len * 0.65,
+                    out_from: src_end_s,
+                    out_to: src_end_s,
+                    start_speed: 0.7,
+                    end_speed: 2.5,
+                },
+                2.5,
+            ),
+            Self::RampDown => (
+                SpeedRamp {
+                    in_from: src_start_s,
+                    in_to: src_start_s + len * 0.55,
+                    out_from: src_end_s,
+                    out_to: src_end_s,
+                    start_speed: 2.5,
+                    end_speed: 0.5,
+                },
+                0.5,
+            ),
+            Self::FlashIn => (SpeedRamp::ramp_in(src_start_s, src_end_s, 3.0), 1.0),
+        }
+    }
+}
+
 /// Source-time-parameterized speed curve with log-space smoothstep easing.
 ///
 /// Playback moves from `start_speed`, eases into the clip's base `mid` speed over
@@ -161,6 +239,36 @@ pub struct SpeedRamp {
 impl SpeedRamp {
     pub const MIN_SPEED: f64 = 0.25;
     pub const MAX_SPEED: f64 = 8.0;
+
+    /// Creates a ramp that runs at `start_speed` before `seg_start_s`, smoothly eases over `ease_s`
+    /// into the clip's `mid` speed across `[seg_start_s, seg_end_s]`, and eases out to `end_speed`.
+    pub fn segment_window(
+        src_start_s: f64,
+        src_end_s: f64,
+        seg_start_s: f64,
+        seg_end_s: f64,
+        start_speed: f64,
+        end_speed: f64,
+        ease_s: f64,
+    ) -> Self {
+        let s0 = src_start_s.min(src_end_s);
+        let s1 = src_end_s.max(s0 + 0.05);
+        let a = seg_start_s.clamp(s0, s1);
+        let b = seg_end_s.clamp(a, s1);
+        let ease = ease_s.clamp(0.02, (s1 - s0) * 0.45);
+        let in_to = a;
+        let in_from = (a - ease).max(s0);
+        let out_from = b.max(in_to);
+        let out_to = (b + ease).min(s1);
+        Self {
+            in_from,
+            in_to,
+            out_from,
+            out_to,
+            start_speed: clamp_ramp_speed(start_speed),
+            end_speed: clamp_ramp_speed(end_speed),
+        }
+    }
 
     /// Creates a classic "fast-in -> slow-mo hero -> fast-out" ramp spanning `[src_start_s, src_end_s]`.
     pub fn hero_slowmo(src_start_s: f64, src_end_s: f64) -> Self {
