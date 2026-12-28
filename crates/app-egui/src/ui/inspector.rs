@@ -10,9 +10,9 @@ use project_model::{
     AudioEnhance, AudioEqPreset, BlendMode, CaptionFix, CaptionPreset, CaptionStyle, ClipEffects,
     ClipId, ClipKeyframes, ClipKind, ClipTransform, ColorGrade, ColorPipeline, DelogoMode,
     DelogoRegion, EasingKind, FadeCurve, LogProfile, Project, Rgba, SpeedRamp, SpeedRampPreset,
-    SvgTemplateBinding, TextAnimation, TextOrientation, TrackId, Transition, TransitionKind,
-    ZoomMode, ZoomMove, derive_caption_blocks,
-    export_ass, export_srt,
+    SubtitleStylePreset, SvgTemplateBinding, TextAnimation, TextBgBand, TextBgBandMode,
+    TextLayoutMode, TextOrientation, TextSubLine, TrackId, Transition, TransitionKind, ZoomMode,
+    ZoomMove, derive_caption_blocks, export_ass, export_srt,
 };
 use speech_engine::{AsrBackendKind, detect_asr_backend};
 
@@ -25,9 +25,35 @@ const TEXT_COLOR_PRESETS: [(&str, Rgba); 5] = [
     ("White", Rgba::WHITE),
     ("Black", Rgba::new(0.07, 0.07, 0.08, 1.0)),
     ("Yellow", Rgba::new(0.95, 0.79, 0.30, 1.0)),
-    ("Vermilion", Rgba::new(0.95, 0.36, 0.23, 1.0)),
+    ("Vermilion", Rgba::new(0.788, 0.169, 0.114, 1.0)),
     ("Sky", Rgba::new(0.34, 0.80, 0.95, 1.0)),
 ];
+
+const SUB_COLOR_PRESETS: [(&str, Rgba); 4] = [
+    ("Poster Green", Rgba::new(0.365, 0.498, 0.404, 1.0)),
+    ("White", Rgba::WHITE),
+    ("Cream", Rgba::new(0.92, 0.90, 0.84, 0.94)),
+    ("Ink", Rgba::new(0.239, 0.188, 0.141, 1.0)),
+];
+
+const BAND_COLOR_PRESETS: [(&str, Rgba); 3] = [
+    ("Poster Paper", Rgba::new(0.925, 0.894, 0.820, 1.0)),
+    ("Warm Cream", Rgba::new(0.980, 0.965, 0.933, 1.0)),
+    ("Dark Scrim", Rgba::new(0.08, 0.08, 0.10, 0.85)),
+];
+
+fn subtitle_preset_label(preset: SubtitleStylePreset, zh: bool) -> &'static str {
+    match (preset, zh) {
+        (SubtitleStylePreset::DefaultPlain, true) => "默认纯文字",
+        (SubtitleStylePreset::DefaultPlain, false) => "Default Plain",
+        (SubtitleStylePreset::RetroPoster1964, true) => "1964 复古海报（刀隶体+拼音）",
+        (SubtitleStylePreset::RetroPoster1964, false) => "1964 Retro Poster (Pinyin)",
+        (SubtitleStylePreset::BilingualCinema, true) => "双语电影字幕",
+        (SubtitleStylePreset::BilingualCinema, false) => "Bilingual Cinema",
+        (SubtitleStylePreset::EditorialMinimal, true) => "绘本平印宋体",
+        (SubtitleStylePreset::EditorialMinimal, false) => "Editorial Minimal",
+    }
+}
 
 /// Widget interaction snapshot fed to [`apply_coalesced_edit`] so every continuous Inspector
 /// drag coalesces into exactly 1 Undo step upon release.
@@ -3893,6 +3919,40 @@ fn render_text_section(
     actions: &mut UiActions,
 ) {
     let zh = lang == Lang::ZhCn;
+
+    // Built-in Subtitle Style Preset selector
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if zh { "字幕预设" } else { "Preset" })
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        let active_preset = text_style
+            .style_preset
+            .as_deref()
+            .and_then(SubtitleStylePreset::from_slug);
+        let selected_label = active_preset
+            .map(|p| subtitle_preset_label(p, zh))
+            .unwrap_or(if zh { "自定义" } else { "Custom" });
+        egui::ComboBox::from_id_salt("inspector_subtitle_preset")
+            .width((ui.available_width() - 4.0).max(120.0))
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                for &preset in &SubtitleStylePreset::ALL {
+                    if ui
+                        .selectable_label(
+                            active_preset == Some(preset),
+                            subtitle_preset_label(preset, zh),
+                        )
+                        .clicked()
+                    {
+                        state.apply_subtitle_preset(std::slice::from_ref(clip_id), preset);
+                    }
+                }
+            });
+    });
+    ui.add_space(4.0);
+
     ui.label(
         RichText::new(tr(lang, TextKey::TextContent))
             .size(11.5)
@@ -4090,6 +4150,582 @@ fn render_text_section(
                 }
             });
     });
+
+    // Print / Editorial typography controls: tracking, controllable shadow, optional stroke, split columns
+    let mut letter_spacing = text_style.letter_spacing;
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        if zh { "字距" } else { "Tracking" },
+        &mut letter_spacing,
+        -4.0..=30.0,
+        " px",
+        "Adjust Letter Spacing",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.letter_spacing = v;
+            }
+        },
+    );
+
+    let mut shadow_opacity = text_style.shadow_opacity;
+    let cid = clip_id.clone();
+    inspector_slider(
+        ui,
+        state,
+        if zh { "投影强度" } else { "Shadow" },
+        &mut shadow_opacity,
+        0.0..=1.0,
+        "",
+        "Adjust Shadow Opacity",
+        move |p, v| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.shadow_opacity = v;
+            }
+        },
+    );
+
+    // Optional outline stroke
+    let mut stroke_enabled = text_style.stroke_color.is_some();
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut stroke_enabled, if zh { "文字描边" } else { "Stroke" })
+            .changed()
+        {
+            let cid = clip_id.clone();
+            state.commit_edit("Toggle Text Stroke", |p| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    if stroke_enabled {
+                        c.text.stroke_color = Some(Rgba::BLACK);
+                        if c.text.stroke_width <= 0.0 {
+                            c.text.stroke_width = 2.0;
+                        }
+                    } else {
+                        c.text.stroke_color = None;
+                    }
+                }
+            });
+        }
+        if let Some(scol) = text_style.stroke_color {
+            let mut srgba = scol.to_array();
+            let sresp = ui.color_edit_button_rgba_unmultiplied(&mut srgba);
+            let cid = clip_id.clone();
+            coalesce_color_picker(
+                ui,
+                state,
+                "text_stroke_color",
+                &sresp,
+                "Change Stroke Color",
+                move |p| {
+                    if let Some(c) = p.clip_mut(&cid) {
+                        c.text.stroke_color =
+                            Some(Rgba::new(srgba[0], srgba[1], srgba[2], srgba[3]));
+                    }
+                },
+            );
+        }
+    });
+    if text_style.stroke_color.is_some() {
+        let mut sw = text_style.stroke_width;
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            if zh { "描边宽度" } else { "Stroke W" },
+            &mut sw,
+            0.5..=10.0,
+            " px",
+            "Adjust Stroke Width",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    c.text.stroke_width = v;
+                }
+            },
+        );
+    }
+
+    // SplitColumns phrase alignment toggle
+    let mut is_split = text_style.layout == TextLayoutMode::SplitColumns;
+    if ui
+        .checkbox(
+            &mut is_split,
+            if zh {
+                "分栏词组对齐 (SplitColumns)"
+            } else {
+                "Split-Column Alignment"
+            },
+        )
+        .on_hover_text(if zh {
+            "按逗号或 | 将主行与副行拆成等数词组，每组副行自动居中在对应主行下方"
+        } else {
+            "Split primary & secondary lines into phrase columns and center each pair automatically"
+        })
+        .changed()
+    {
+        let cid = clip_id.clone();
+        let next_layout = if is_split {
+            TextLayoutMode::SplitColumns
+        } else {
+            TextLayoutMode::Centered
+        };
+        state.commit_edit("Toggle Split Columns", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                c.text.layout = next_layout;
+            }
+        });
+    }
+    if text_style.layout == TextLayoutMode::SplitColumns {
+        let mut col_gap = text_style.column_gap;
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            if zh { "分栏间距" } else { "Col Gap" },
+            &mut col_gap,
+            12.0..=160.0,
+            " px",
+            "Adjust Column Gap",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid) {
+                    c.text.column_gap = v;
+                }
+            },
+        );
+    }
+
+    // Secondary Line (Pinyin / Translation) section
+    ui.add_space(4.0);
+    ui.separator();
+    let mut has_sub = text_style.sub_line.is_some();
+    if ui
+        .checkbox(
+            &mut has_sub,
+            RichText::new(if zh {
+                "副行（拼音 / 双语）"
+            } else {
+                "Secondary Line (Pinyin / Bilingual)"
+            })
+            .size(11.5)
+            .strong(),
+        )
+        .changed()
+    {
+        let cid = clip_id.clone();
+        state.commit_edit("Toggle Subtitle Sub-Line", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                if has_sub {
+                    if c.text.sub_line.is_none() {
+                        c.text.sub_line = Some(TextSubLine::default());
+                    }
+                } else {
+                    c.text.sub_line = None;
+                }
+            }
+        });
+    }
+    if let Some(ref sub) = text_style.sub_line {
+        let sub_owner = format!("inspector_sub_text:{}", clip_id.as_str());
+        let mut sub_buf = sub.text.clone();
+        let sub_resp = ui.add(
+            egui::TextEdit::singleline(&mut sub_buf)
+                .id_salt(("inspector_sub_text", clip_id.as_str()))
+                .hint_text(if zh {
+                    "副行内容（分栏用 | 分隔）..."
+                } else {
+                    "Secondary text (use | for columns)..."
+                })
+                .desired_width(f32::INFINITY),
+        );
+        if sub_resp.gained_focus() {
+            state.begin_drag_edit_for(&sub_owner);
+        }
+        if sub_resp.changed() {
+            if sub_resp.lost_focus() && state.drag_owner() != Some(sub_owner.as_str()) {
+                state.update_subtitle_sub_text(clip_id, sub_buf.clone());
+            } else {
+                let cid = clip_id.clone();
+                let next_sub = sub_buf.clone();
+                state.update_drag_edit_for(&sub_owner, |p| {
+                    if let Some(c) = p.clip_mut(&cid)
+                        && let Some(ref mut s) = c.text.sub_line
+                    {
+                        s.text = next_sub;
+                        s.manual_override = true;
+                    }
+                });
+            }
+        }
+        if sub_resp.lost_focus() {
+            state.finish_drag_edit_for(&sub_owner, "Edit Subtitle Sub-Line");
+        }
+
+        ui.horizontal(|ui| {
+            let mut locked = sub.manual_override;
+            if ui
+                .checkbox(
+                    &mut locked,
+                    RichText::new(if zh { "人工锁定" } else { "Manual Lock" }).size(10.5),
+                )
+                .on_hover_text(if zh {
+                    "锁定后批量生成拼音不会覆盖本句副文本"
+                } else {
+                    "Prevents batch pinyin generation from overwriting this sub-line"
+                })
+                .changed()
+            {
+                state.toggle_subtitle_manual_override(clip_id);
+            }
+            if ui
+                .small_button(if zh { "重新生成拼音" } else { "Gen Pinyin" })
+                .clicked()
+            {
+                state.regenerate_pinyin_for_clip(clip_id);
+            }
+        });
+
+        // Sub font selector
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if zh { "副行字体" } else { "Sub Font" })
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            let mut sub_font_buf = sub.font_name.clone();
+            let sf_owner = format!("inspector_sub_font:{}", clip_id.as_str());
+            let sf_resp = ui.add(
+                egui::TextEdit::singleline(&mut sub_font_buf)
+                    .id_salt(("inspector_sub_font", clip_id.as_str()))
+                    .hint_text("Georgia Bold / Helvetica Neue")
+                    .desired_width(ui.available_width()),
+            );
+            if sf_resp.gained_focus() {
+                state.begin_drag_edit_for(&sf_owner);
+            }
+            if sf_resp.changed() {
+                let cid = clip_id.clone();
+                let next_f = sub_font_buf.clone();
+                state.update_drag_edit_for(&sf_owner, |p| {
+                    if let Some(c) = p.clip_mut(&cid)
+                        && let Some(ref mut s) = c.text.sub_line
+                    {
+                        s.font_name = next_f;
+                    }
+                });
+            }
+            if sf_resp.lost_focus() {
+                state.finish_drag_edit_for(&sf_owner, "Change Sub-Line Font");
+            }
+        });
+
+        let mut sub_size = sub.size;
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            if zh { "副行字号" } else { "Sub Size" },
+            &mut sub_size,
+            12.0..=120.0,
+            " px",
+            "Adjust Sub-Line Size",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid)
+                    && let Some(ref mut s) = c.text.sub_line
+                {
+                    s.size = v;
+                }
+            },
+        );
+
+        let mut sub_gap = sub.gap;
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            if zh { "主副行距" } else { "Sub Gap" },
+            &mut sub_gap,
+            0.0..=64.0,
+            " px",
+            "Adjust Sub-Line Gap",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid)
+                    && let Some(ref mut s) = c.text.sub_line
+                {
+                    s.gap = v;
+                }
+            },
+        );
+
+        let mut sub_ls = sub.letter_spacing;
+        let cid = clip_id.clone();
+        inspector_slider(
+            ui,
+            state,
+            if zh { "副行字距" } else { "Sub Track" },
+            &mut sub_ls,
+            -2.0..=16.0,
+            " px",
+            "Adjust Sub-Line Tracking",
+            move |p, v| {
+                if let Some(c) = p.clip_mut(&cid)
+                    && let Some(ref mut s) = c.text.sub_line
+                {
+                    s.letter_spacing = v;
+                }
+            },
+        );
+
+        let mut sub_bold = sub.bold;
+        if ui
+            .checkbox(&mut sub_bold, if zh { "副行加粗" } else { "Sub Bold" })
+            .changed()
+        {
+            let cid = clip_id.clone();
+            state.commit_edit("Toggle Sub-Line Bold", |p| {
+                if let Some(c) = p.clip_mut(&cid)
+                    && let Some(ref mut s) = c.text.sub_line
+                {
+                    s.bold = sub_bold;
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if zh { "副行颜色" } else { "Sub Color" })
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            let mut srgba = sub.color.to_array();
+            let sresp = ui.color_edit_button_rgba_unmultiplied(&mut srgba);
+            let cid = clip_id.clone();
+            coalesce_color_picker(
+                ui,
+                state,
+                "sub_line_color_picker",
+                &sresp,
+                "Change Sub-Line Color",
+                move |p| {
+                    if let Some(c) = p.clip_mut(&cid)
+                        && let Some(ref mut s) = c.text.sub_line
+                    {
+                        s.color = Rgba::new(srgba[0], srgba[1], srgba[2], srgba[3]);
+                    }
+                },
+            );
+            for &(name, preset) in &SUB_COLOR_PRESETS {
+                if color_swatch_button(ui, preset, name).clicked() {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Change Sub-Line Color", |p| {
+                        if let Some(c) = p.clip_mut(&cid)
+                            && let Some(ref mut s) = c.text.sub_line
+                        {
+                            s.color = preset;
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // Background Band (Poster Paper Strip / Pill) section
+    ui.add_space(4.0);
+    ui.separator();
+    let mut has_band = text_style.bg_band.is_some();
+    if ui
+        .checkbox(
+            &mut has_band,
+            RichText::new(if zh {
+                "海报底带 / 胶囊背景"
+            } else {
+                "Background Band / Pill"
+            })
+            .size(11.5)
+            .strong(),
+        )
+        .changed()
+    {
+        let cid = clip_id.clone();
+        state.commit_edit("Toggle Text Background Band", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                if has_band {
+                    if c.text.bg_band.is_none() {
+                        c.text.bg_band = Some(TextBgBand::default());
+                    }
+                } else {
+                    c.text.bg_band = None;
+                }
+            }
+        });
+    }
+    if let Some(ref band) = text_style.bg_band {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if zh { "底带模式" } else { "Mode" })
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            for (mode, lbl) in [
+                (
+                    TextBgBandMode::FullWidth,
+                    if zh { "通栏纸带" } else { "Full Width" },
+                ),
+                (TextBgBandMode::Pill, if zh { "圆角胶囊" } else { "Pill" }),
+            ] {
+                let active = band.mode == mode;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(lbl).size(10.5).color(if active {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT_MUTED
+                        }))
+                        .fill(if active {
+                            theme::ACCENT
+                        } else {
+                            theme::BG_SURFACE
+                        })
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .clicked()
+                    && !active
+                {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Change Band Mode", |p| {
+                        if let Some(c) = p.clip_mut(&cid)
+                            && let Some(ref mut b) = c.text.bg_band
+                        {
+                            b.mode = mode;
+                        }
+                    });
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if zh { "底带颜色" } else { "Band Color" })
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            let mut brgba = band.color.to_array();
+            let bresp = ui.color_edit_button_rgba_unmultiplied(&mut brgba);
+            let cid = clip_id.clone();
+            coalesce_color_picker(
+                ui,
+                state,
+                "bg_band_color_picker",
+                &bresp,
+                "Change Band Color",
+                move |p| {
+                    if let Some(c) = p.clip_mut(&cid)
+                        && let Some(ref mut b) = c.text.bg_band
+                    {
+                        b.color = Rgba::new(brgba[0], brgba[1], brgba[2], brgba[3]);
+                    }
+                },
+            );
+            for &(name, preset) in &BAND_COLOR_PRESETS {
+                if color_swatch_button(ui, preset, name).clicked() {
+                    let cid = clip_id.clone();
+                    state.commit_edit("Change Band Color", |p| {
+                        if let Some(c) = p.clip_mut(&cid)
+                            && let Some(ref mut b) = c.text.bg_band
+                        {
+                            b.color = preset;
+                        }
+                    });
+                }
+            }
+        });
+
+        let mut use_fixed = band.fixed_y_range.is_some();
+        if band.mode == TextBgBandMode::FullWidth
+            && ui
+                .checkbox(
+                    &mut use_fixed,
+                    if zh {
+                        "固定垂直区间（贴合 16:9 底部纸条）"
+                    } else {
+                        "Fixed Y Range (frame-locked)"
+                    },
+                )
+                .changed()
+        {
+            let cid = clip_id.clone();
+            state.commit_edit("Toggle Fixed Band Y Range", |p| {
+                if let Some(c) = p.clip_mut(&cid)
+                    && let Some(ref mut b) = c.text.bg_band
+                {
+                    b.fixed_y_range = if use_fixed {
+                        Some((0.5865, 0.6583))
+                    } else {
+                        None
+                    };
+                }
+            });
+        }
+
+        if let Some((fy0, fy1)) = band.fixed_y_range {
+            let mut y0 = fy0;
+            let cid = clip_id.clone();
+            inspector_slider(
+                ui,
+                state,
+                if zh { "上边缘 Y0" } else { "Top Y0" },
+                &mut y0,
+                0.0..=1.0,
+                "",
+                "Adjust Band Y0",
+                move |p, v| {
+                    if let Some(c) = p.clip_mut(&cid)
+                        && let Some(ref mut b) = c.text.bg_band
+                    {
+                        let cur_y1 = b.fixed_y_range.map(|(_, y1)| y1).unwrap_or(0.6583);
+                        b.fixed_y_range = Some((v.min(cur_y1), cur_y1));
+                    }
+                },
+            );
+            let mut y1 = fy1;
+            let cid = clip_id.clone();
+            inspector_slider(
+                ui,
+                state,
+                if zh { "下边缘 Y1" } else { "Bottom Y1" },
+                &mut y1,
+                0.0..=1.0,
+                "",
+                "Adjust Band Y1",
+                move |p, v| {
+                    if let Some(c) = p.clip_mut(&cid)
+                        && let Some(ref mut b) = c.text.bg_band
+                    {
+                        let cur_y0 = b.fixed_y_range.map(|(y0, _)| y0).unwrap_or(0.5865);
+                        b.fixed_y_range = Some((cur_y0, v.max(cur_y0)));
+                    }
+                },
+            );
+        } else {
+            let mut pad_y = band.pad_y;
+            let cid = clip_id.clone();
+            inspector_slider(
+                ui,
+                state,
+                if zh { "上下内边距" } else { "Band Pad Y" },
+                &mut pad_y,
+                0.0..=60.0,
+                " px",
+                "Adjust Band Pad Y",
+                move |p, v| {
+                    if let Some(c) = p.clip_mut(&cid)
+                        && let Some(ref mut b) = c.text.bg_band
+                    {
+                        b.pad_y = v;
+                    }
+                },
+            );
+        }
+    }
 
     // Track-scoped style sync: applies font, size, bold, color, position, animation & fades
     // ONLY to other text clips on the SAME track (never corrupting separate prologue/title tracks!).
@@ -4323,6 +4959,39 @@ fn render_multi_selection_inspector(
             format!("Batch Text Style ({text_n})")
         };
         section_header(ui, &batch_title, None);
+
+        // Batch subtitle style preset selector
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if zh { "字幕预设" } else { "Preset" })
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            let active_preset = sample
+                .style_preset
+                .as_deref()
+                .and_then(SubtitleStylePreset::from_slug);
+            let selected_label = active_preset
+                .map(|p| subtitle_preset_label(p, zh))
+                .unwrap_or(if zh { "自定义" } else { "Custom" });
+            egui::ComboBox::from_id_salt("inspector_batch_subtitle_preset")
+                .width((ui.available_width() - 4.0).max(110.0))
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for &preset in &SubtitleStylePreset::ALL {
+                        if ui
+                            .selectable_label(
+                                active_preset == Some(preset),
+                                subtitle_preset_label(preset, zh),
+                            )
+                            .clicked()
+                        {
+                            state.apply_subtitle_preset(&text_clip_ids, preset);
+                        }
+                    }
+                });
+        });
+
         render_font_selector(
             ui,
             state,
@@ -4504,6 +5173,92 @@ fn render_multi_selection_inspector(
                     }
                 });
         });
+
+        let mut batch_shadow = sample.shadow_opacity;
+        let ids_sh = text_clip_ids.clone();
+        inspector_slider(
+            ui,
+            state,
+            if zh { "投影强度" } else { "Shadow" },
+            &mut batch_shadow,
+            0.0..=1.0,
+            "",
+            "Batch Shadow Opacity",
+            move |p, v| {
+                for cid in &ids_sh {
+                    if let Some(c) = p.clip_mut(cid)
+                        && c.kind == ClipKind::Text
+                    {
+                        c.text.shadow_opacity = v;
+                    }
+                }
+            },
+        );
+
+        let mut batch_band = sample.bg_band.is_some();
+        if ui
+            .checkbox(
+                &mut batch_band,
+                if zh {
+                    "启用海报纸带底条"
+                } else {
+                    "Enable Poster Bg Band"
+                },
+            )
+            .changed()
+        {
+            let ids = text_clip_ids.clone();
+            state.commit_edit("Batch Toggle Text Bg Band", |p| {
+                for cid in &ids {
+                    if let Some(c) = p.clip_mut(cid)
+                        && c.kind == ClipKind::Text
+                    {
+                        c.text.bg_band = if batch_band {
+                            Some(TextBgBand {
+                                fixed_y_range: Some((0.5865, 0.6583)),
+                                ..TextBgBand::default()
+                            })
+                        } else {
+                            None
+                        };
+                    }
+                }
+            });
+        }
+
+        if let Some(first_id) = text_clip_ids.first()
+            && text_clip_ids.len() > 1
+        {
+            ui.add_space(4.0);
+            let sync_sel_lbl = if zh {
+                format!("将首条完整样式同步到当前选中 ({text_n} 条)")
+            } else {
+                format!("Sync First Clip Style to Selected ({text_n})")
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(sync_sel_lbl)
+                            .size(11.0)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .min_size(Vec2::new(ui.available_width(), 24.0))
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(CornerRadius::same(5)),
+                )
+                .clicked()
+            {
+                let n = state.sync_text_style_to_selection(first_id);
+                if n > 0 {
+                    state.status_message = Some(if zh {
+                        format!("已将样式同步到所选其余 {n} 条字幕")
+                    } else {
+                        format!("Synced style to {n} other selected subtitle(s)")
+                    });
+                }
+            }
+        }
 
         ui.add_space(6.0);
         ui.separator();

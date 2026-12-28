@@ -11,6 +11,15 @@ pub struct ToolDefinition {
     pub read_only: bool,
 }
 
+fn merge_json_objs(mut a: Value, b: Value) -> Value {
+    if let (Some(ma), Some(mb)) = (a.as_object_mut(), b.as_object()) {
+        for (k, v) in mb {
+            ma.insert(k.clone(), v.clone());
+        }
+    }
+    a
+}
+
 fn schema_obj(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -971,55 +980,88 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             title: "Surgically patch a single clip by clip_id or (time_s, track)",
             description: "Atomically updates only the specified properties (scale, x, y, zoom, fit_mode, blend_mode, blur_radius, corner_radius, source_start_s, start_s, duration_s, speed, preserve_pitch, gain_db, audio_enhance, captioned, transition_in, delogos) on one clip without rebuilding unaffected beats, and seeks any open CollieCut GUI window to that timestamp.",
             input_schema: schema_obj(
-                json!({
-                    "clip_id": { "type": "string", "description": "Target clip ID (optional if time_s is given)." },
-                    "time_s": { "type": "number", "description": "Timeline timestamp in seconds used to select the clip on 'track' (defaults to V1)." },
-                    "track": { "type": "string", "description": "Track selector such as V1, V2, A2, A4 (used with time_s)." },
-                    "scale": { "type": "number" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "zoom": { "type": "string", "enum": ["in", "out", "in_out", "none"] },
-                    "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"] },
-                    "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "add"] },
-                    "blur_radius": { "type": "number" },
-                    "corner_radius": { "type": "number" },
-                    "vignette": { "type": "number" },
-                    "film_grain": { "type": "number" },
-                    "rotation_deg": { "type": "number" },
-                    "source_start_s": { "type": "number" },
-                    "start_s": { "type": "number" },
-                    "duration_s": { "type": "number" },
-                    "speed": { "type": "number" },
-                    "preserve_pitch": { "type": "boolean" },
-                    "gain_db": { "type": "number" },
-                    "audio_enhance": {
-                        "description": "Pure-Rust Voice Cleanup & 3-band EQ: preset name ('off', 'clear_voice', 'warm_podcast', 'background_music') or object { enabled?, preset?, highpass_hz?, noise_gate_db?, low_db?, mid_db?, high_db? }.",
-                        "oneOf": [
-                            { "type": "string", "enum": ["off", "clear_voice", "warm_podcast", "background_music"] },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "enabled": { "type": "boolean" },
-                                    "preset": { "type": "string", "enum": ["off", "clear_voice", "warm_podcast", "background_music"] },
-                                    "highpass_hz": { "type": "number" },
-                                    "noise_gate_db": { "type": "number" },
-                                    "low_db": { "type": "number" },
-                                    "mid_db": { "type": "number" },
-                                    "high_db": { "type": "number" }
+                merge_json_objs(
+                    json!({
+                        "clip_id": { "type": "string", "description": "Target clip ID (optional if time_s is given)." },
+                        "time_s": { "type": "number", "description": "Timeline timestamp in seconds used to select the clip on 'track' (defaults to V1)." },
+                        "track": { "type": "string", "description": "Track selector such as V1, V2, T1, A2, A4 (used with time_s)." },
+                        "scale": { "type": "number" },
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "zoom": { "type": "string", "enum": ["in", "out", "in_out", "none"] },
+                        "fit_mode": { "type": "string", "enum": ["fit", "fill", "contain_blurred_bg"] },
+                        "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "add"] },
+                        "blur_radius": { "type": "number" },
+                        "corner_radius": { "type": "number" },
+                        "vignette": { "type": "number" },
+                        "film_grain": { "type": "number" },
+                        "rotation_deg": { "type": "number" },
+                        "source_start_s": { "type": "number" },
+                        "start_s": { "type": "number" },
+                        "duration_s": { "type": "number" },
+                        "speed": { "type": "number" },
+                        "preserve_pitch": { "type": "boolean" },
+                        "gain_db": { "type": "number" },
+                        "audio_enhance": {
+                            "description": "Pure-Rust Voice Cleanup & 3-band EQ: preset name ('off', 'clear_voice', 'warm_podcast', 'background_music') or object { enabled?, preset?, highpass_hz?, noise_gate_db?, low_db?, mid_db?, high_db? }.",
+                            "oneOf": [
+                                { "type": "string", "enum": ["off", "clear_voice", "warm_podcast", "background_music"] },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "enabled": { "type": "boolean" },
+                                        "preset": { "type": "string", "enum": ["off", "clear_voice", "warm_podcast", "background_music"] },
+                                        "highpass_hz": { "type": "number" },
+                                        "noise_gate_db": { "type": "number" },
+                                        "low_db": { "type": "number" },
+                                        "mid_db": { "type": "number" },
+                                        "high_db": { "type": "number" }
+                                    }
                                 }
+                            ]
+                        },
+                        "fade_in_s": { "type": "number" },
+                        "fade_out_s": { "type": "number" },
+                        "captioned": { "type": "boolean" },
+                        "opacity": { "type": "number" },
+                        "transition_in": { "type": "string", "enum": ["dissolve", "whip_pan", "zoom_blur", "none"] },
+                        "transition_duration_s": { "type": "number" },
+                        "template_preset": { "type": "string", "description": "Optional SVG template preset override for parametric template clips (pass empty string to clear)." },
+                        "template_params": { "type": "object", "description": "Optional partial parameter map merged into clip.svg_template.params before regenerating the content-hashed .svg." }
+                    }),
+                    json!({
+                        "text": { "type": "string", "description": "Updated primary text for ClipKind::Text clips." },
+                        "sub_text": { "type": "string", "description": "Updated secondary line text (pinyin / translation) for ClipKind::Text clips; sets manual_override=true unless overridden." },
+                        "manual_override": { "type": "boolean", "description": "Lock or unlock secondary line against automatic pinyin regeneration." },
+                        "font": { "type": "string", "description": "Primary font family or font file path for text clips." },
+                        "sub_font": { "type": "string", "description": "Secondary line font family or font file path." },
+                        "size": { "type": "number", "description": "Primary font size relative to 1080px short edge." },
+                        "sub_size": { "type": "number", "description": "Secondary line font size relative to 1080px short edge." },
+                        "color": { "type": "string", "description": "Primary text hex color (e.g. '#C92B1D')." },
+                        "sub_color": { "type": "string", "description": "Secondary line hex color (e.g. '#5D7F67')." },
+                        "bold": { "type": "boolean", "description": "Primary bold toggle for text clips." },
+                        "shadow_opacity": { "type": "number", "description": "Text drop shadow opacity [0.0..1.0] (0.0 = flat print, 0.55 = default)." },
+                        "letter_spacing": { "type": "number", "description": "Primary inter-character spacing in px (at 1080px short edge)." },
+                        "stroke_color": { "type": "string", "description": "Optional outline stroke hex color (or 'none' to clear)." },
+                        "stroke_width": { "type": "number", "description": "Optional outline stroke thickness in px." },
+                        "layout": { "type": "string", "enum": ["centered", "split_columns"], "description": "Horizontal text layout mode." },
+                        "column_gap": { "type": "number", "description": "Horizontal column gap in px for split_columns layout." },
+                        "sub_gap": { "type": "number", "description": "Vertical gap between primary and secondary lines in px." },
+                        "style_preset": { "type": "string", "enum": ["default", "retro_poster_1964", "bilingual_cinema", "editorial_minimal"], "description": "Built-in styled subtitle preset applied before explicit field overrides." },
+                        "bg_band": {
+                            "type": "object",
+                            "description": "Optional solid background band/pill behind text.",
+                            "properties": {
+                                "color": { "type": "string" },
+                                "mode": { "type": "string", "enum": ["full_width", "pill"] },
+                                "pad_y": { "type": "number" },
+                                "fixed_y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                             }
-                        ]
-                    },
-                    "fade_in_s": { "type": "number" },
-                    "fade_out_s": { "type": "number" },
-                    "captioned": { "type": "boolean" },
-                    "opacity": { "type": "number" },
-                    "transition_in": { "type": "string", "enum": ["dissolve", "whip_pan", "zoom_blur", "none"] },
-                    "transition_duration_s": { "type": "number" },
-                    "template_preset": { "type": "string", "description": "Optional SVG template preset override for parametric template clips (pass empty string to clear)." },
-                    "template_params": { "type": "object", "description": "Optional partial parameter map merged into clip.svg_template.params before regenerating the content-hashed .svg." },
-                    "note": { "type": "string", "description": "Short note displayed in the live review GUI banner." }
-                }),
+                        },
+                        "clear_bg_band": { "type": "boolean", "description": "Set true to remove any existing background band from a text clip." },
+                        "note": { "type": "string", "description": "Short note displayed in the live review GUI banner." }
+                    }),
+                ),
                 &[],
             ),
             read_only: false,

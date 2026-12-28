@@ -705,6 +705,8 @@ pub struct EditorState {
     pub subtitle_shift_ms_input: String,
     pub subtitle_editing_clip: Option<ClipId>,
     pub subtitle_editing_buf: String,
+    pub subtitle_srt_split_dual_line: bool,
+    pub subtitle_srt_export_dual_line: bool,
     pub group_speed_factor: f32,
 
     // Timeline clipboard (Cmd+C / Cmd+V / Paste Attributes)
@@ -876,6 +878,8 @@ impl EditorState {
             subtitle_shift_ms_input: "100".to_string(),
             subtitle_editing_clip: None,
             subtitle_editing_buf: String::new(),
+            subtitle_srt_split_dual_line: true,
+            subtitle_srt_export_dual_line: true,
             group_speed_factor: 1.5,
             clipboard_clips: Vec::new(),
             clipboard_attrs: None,
@@ -1960,7 +1964,192 @@ impl EditorState {
         true
     }
 
-    /// Nudges a subtitle clip's start and/or end timestamp (clamped to `start >= 0`, `dur >= 0.1s`).
+    /// Updates a subtitle clip's secondary line text (`sub_line.text`) and marks
+    /// `manual_override = true` so batch auto-pinyin will not overwrite manual corrections.
+    pub fn update_subtitle_sub_text(&mut self, clip_id: &ClipId, new_sub_text: String) -> bool {
+        let unchanged = self
+            .active_project()
+            .clip(clip_id)
+            .and_then(|c| c.text.sub_line.as_ref())
+            .is_some_and(|s| s.text == new_sub_text && s.manual_override);
+        if unchanged {
+            return false;
+        }
+        let cid = clip_id.clone();
+        self.commit_edit("Edit Subtitle Sub-Line", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let sub = c
+                    .text
+                    .sub_line
+                    .get_or_insert_with(project_model::TextSubLine::default);
+                sub.text = new_sub_text;
+                sub.manual_override = true;
+            }
+        });
+        true
+    }
+
+    /// Toggles `sub_line.manual_override` on a subtitle clip as an atomic Undo step.
+    pub fn toggle_subtitle_manual_override(&mut self, clip_id: &ClipId) -> bool {
+        let Some(current) = self
+            .active_project()
+            .clip(clip_id)
+            .and_then(|c| c.text.sub_line.as_ref())
+            .map(|s| s.manual_override)
+        else {
+            return false;
+        };
+        let cid = clip_id.clone();
+        self.commit_edit("Toggle Sub-Line Lock", |p| {
+            if let Some(c) = p.clip_mut(&cid)
+                && let Some(ref mut sub) = c.text.sub_line
+            {
+                sub.manual_override = !current;
+            }
+        });
+        true
+    }
+
+    /// Regenerates offline pinyin for a single subtitle clip (clears `manual_override` explicitly).
+    pub fn regenerate_pinyin_for_clip(&mut self, clip_id: &ClipId) -> bool {
+        let Some((main_text, split_by_clause, flat_print)) = self
+            .active_project()
+            .clip(clip_id)
+            .filter(|c| c.kind == project_model::ClipKind::Text)
+            .map(|c| {
+                (
+                    c.text.text.clone(),
+                    c.text.layout == project_model::TextLayoutMode::SplitColumns,
+                    c.text.shadow_opacity <= 1e-4,
+                )
+            })
+        else {
+            return false;
+        };
+        let py = project_model::hanzi_to_pinyin(
+            &main_text,
+            &project_model::PinyinOptions {
+                case: project_model::PinyinCase::Upper,
+                split_by_clause,
+                overrides: std::collections::HashMap::new(),
+            },
+        );
+        let cid = clip_id.clone();
+        self.commit_edit("Regenerate Pinyin", |p| {
+            if let Some(c) = p.clip_mut(&cid) {
+                let sub = c.text.sub_line.get_or_insert_with(|| {
+                    if flat_print {
+                        project_model::SubtitleStylePreset::RetroPoster1964
+                            .to_style()
+                            .sub_line
+                            .unwrap_or_default()
+                    } else {
+                        project_model::TextSubLine::default()
+                    }
+                });
+                sub.text = py;
+                sub.manual_override = false;
+            }
+        });
+        true
+    }
+
+    /// Generates offline pinyin for all unlocked `ClipKind::Text` clips matching `track_filter`,
+    /// skipping any clip whose `sub_line.manual_override` is `true`. Returns updated count.
+    pub fn generate_pinyin_for_subtitles(&mut self, track_filter: Option<&TrackId>) -> usize {
+        let filter = track_filter.cloned();
+        let updates: Vec<(ClipId, String, bool)> = self
+            .active_project()
+            .clips
+            .iter()
+            .filter(|c| {
+                c.kind == project_model::ClipKind::Text
+                    && filter.as_ref().is_none_or(|tid| &c.track_id == tid)
+                    && !self.active_project().is_track_locked(&c.track_id)
+                    && !c
+                        .text
+                        .sub_line
+                        .as_ref()
+                        .is_some_and(|s| s.manual_override)
+            })
+            .filter_map(|c| {
+                let split_by_clause = c.text.layout == project_model::TextLayoutMode::SplitColumns;
+                let py = project_model::hanzi_to_pinyin(
+                    &c.text.text,
+                    &project_model::PinyinOptions {
+                        case: project_model::PinyinCase::Upper,
+                        split_by_clause,
+                        overrides: std::collections::HashMap::new(),
+                    },
+                );
+                if py.is_empty() {
+                    None
+                } else {
+                    Some((c.id.clone(), py, c.text.shadow_opacity <= 1e-4))
+                }
+            })
+            .collect();
+
+        if updates.is_empty() {
+            return 0;
+        }
+        let count = updates.len();
+        self.commit_edit("Generate Pinyin", |p| {
+            for (cid, py, flat_print) in updates {
+                if let Some(c) = p.clip_mut(&cid) {
+                    let sub = c.text.sub_line.get_or_insert_with(|| {
+                        if flat_print {
+                            project_model::SubtitleStylePreset::RetroPoster1964
+                                .to_style()
+                                .sub_line
+                                .unwrap_or_default()
+                        } else {
+                            project_model::TextSubLine::default()
+                        }
+                    });
+                    sub.text = py;
+                    sub.manual_override = false;
+                }
+            }
+        });
+        count
+    }
+
+    /// Applies a built-in [`project_model::SubtitleStylePreset`] to `clip_ids` in one Undo step,
+    /// preserving each clip's main text, secondary text, and manual override lock.
+    pub fn apply_subtitle_preset(
+        &mut self,
+        clip_ids: &[ClipId],
+        preset: project_model::SubtitleStylePreset,
+    ) -> usize {
+        let targets: Vec<ClipId> = clip_ids
+            .iter()
+            .filter(|id| {
+                self.active_project()
+                    .clip(id)
+                    .is_some_and(|c| {
+                        c.kind == project_model::ClipKind::Text
+                            && !self.active_project().is_track_locked(&c.track_id)
+                    })
+            })
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+        let count = targets.len();
+        self.commit_edit("Apply Subtitle Preset", |p| {
+            for cid in &targets {
+                if let Some(c) = p.clip_mut(cid) {
+                    c.text.apply_preset(preset);
+                }
+            }
+        });
+        count
+    }
+
+    /// Nudges a subtitle clip's start and/or end timestamp (clamped to `start >= 0`, `dur >= 0.1s`),
+    /// syncing any unlocked linked partner clips via `linked_clip_ids`.
     pub fn nudge_subtitle_timing(
         &mut self,
         clip_id: &ClipId,
@@ -1968,13 +2157,22 @@ impl EditorState {
         delta_end_us: Micros,
     ) -> bool {
         const MIN_SUB_DUR_US: Micros = 100_000;
-        let Some((old_start, old_dur)) = self
+        let Some((old_start, old_dur, locked)) = self
             .active_project()
             .clip(clip_id)
-            .map(|c| (c.start_us, c.duration_us))
+            .map(|c| {
+                (
+                    c.start_us,
+                    c.duration_us,
+                    self.active_project().is_track_locked(&c.track_id),
+                )
+            })
         else {
             return false;
         };
+        if locked {
+            return false;
+        }
         let old_end = old_start + old_dur;
         let new_start = (old_start + delta_start_us).max(0);
         let new_end = (old_end + delta_end_us).max(new_start + MIN_SUB_DUR_US);
@@ -1982,27 +2180,43 @@ impl EditorState {
         if new_start == old_start && new_dur == old_dur {
             return false;
         }
+        let applied_ds = new_start - old_start;
+        let applied_de = new_end - old_end;
         let cid = clip_id.clone();
         self.commit_edit("Adjust Subtitle Timing", |p| {
-            if let Some(c) = p.clip_mut(&cid) {
-                c.start_us = new_start;
-                c.duration_us = new_dur;
+            let targets = p.unlocked_clip_ids(&p.linked_clip_ids(&HashSet::from([cid])));
+            for tid in targets {
+                if let Some(c) = p.clip_mut(&tid) {
+                    let s = (c.start_us + applied_ds).max(0);
+                    let e = (c.start_us + c.duration_us + applied_de).max(s + MIN_SUB_DUR_US);
+                    c.start_us = s;
+                    c.duration_us = e - s;
+                }
             }
         });
         true
     }
 
-    /// Snaps a subtitle clip's start time to the current playhead.
+    /// Snaps a subtitle clip's start time to the current playhead, syncing unlocked linked clips.
     pub fn set_subtitle_start_to_playhead(&mut self, clip_id: &ClipId) -> bool {
         const MIN_SUB_DUR_US: Micros = 100_000;
         let playhead = self.playhead_us.max(0);
-        let Some((old_start, old_dur)) = self
+        let Some((old_start, old_dur, locked)) = self
             .active_project()
             .clip(clip_id)
-            .map(|c| (c.start_us, c.duration_us))
+            .map(|c| {
+                (
+                    c.start_us,
+                    c.duration_us,
+                    self.active_project().is_track_locked(&c.track_id),
+                )
+            })
         else {
             return false;
         };
+        if locked {
+            return false;
+        }
         let old_end = old_start + old_dur;
         let (new_start, new_dur) = if playhead + MIN_SUB_DUR_US <= old_end {
             (playhead, old_end - playhead)
@@ -2012,38 +2226,56 @@ impl EditorState {
         if new_start == old_start && new_dur == old_dur {
             return false;
         }
+        let applied_ds = new_start - old_start;
+        let applied_de = (new_start + new_dur) - old_end;
         let cid = clip_id.clone();
         self.commit_edit("Snap Subtitle Start to Playhead", |p| {
-            if let Some(c) = p.clip_mut(&cid) {
-                c.start_us = new_start;
-                c.duration_us = new_dur;
+            let targets = p.unlocked_clip_ids(&p.linked_clip_ids(&HashSet::from([cid])));
+            for tid in targets {
+                if let Some(c) = p.clip_mut(&tid) {
+                    let s = (c.start_us + applied_ds).max(0);
+                    let e = (c.start_us + c.duration_us + applied_de).max(s + MIN_SUB_DUR_US);
+                    c.start_us = s;
+                    c.duration_us = e - s;
+                }
             }
         });
         true
     }
 
-    /// Snaps a subtitle clip's end time to the current playhead (when playhead is after start + 0.1s).
+    /// Snaps a subtitle clip's end time to the current playhead (when playhead is after start + 0.1s),
+    /// syncing unlocked linked partner clips.
     pub fn set_subtitle_end_to_playhead(&mut self, clip_id: &ClipId) -> bool {
         const MIN_SUB_DUR_US: Micros = 100_000;
         let playhead = self.playhead_us.max(0);
-        let Some((old_start, old_dur)) = self
+        let Some((old_start, old_dur, locked)) = self
             .active_project()
             .clip(clip_id)
-            .map(|c| (c.start_us, c.duration_us))
+            .map(|c| {
+                (
+                    c.start_us,
+                    c.duration_us,
+                    self.active_project().is_track_locked(&c.track_id),
+                )
+            })
         else {
             return false;
         };
-        if playhead < old_start + MIN_SUB_DUR_US {
+        if locked || playhead < old_start + MIN_SUB_DUR_US {
             return false;
         }
         let new_dur = playhead - old_start;
         if new_dur == old_dur {
             return false;
         }
+        let applied_de = new_dur - old_dur;
         let cid = clip_id.clone();
         self.commit_edit("Snap Subtitle End to Playhead", |p| {
-            if let Some(c) = p.clip_mut(&cid) {
-                c.duration_us = new_dur;
+            let targets = p.unlocked_clip_ids(&p.linked_clip_ids(&HashSet::from([cid])));
+            for tid in targets {
+                if let Some(c) = p.clip_mut(&tid) {
+                    c.duration_us = (c.duration_us + applied_de).max(MIN_SUB_DUR_US);
+                }
             }
         });
         true
@@ -2121,20 +2353,55 @@ impl EditorState {
                     && c.track_id == track_id
                     && c.id != src_id
                 {
-                    c.text.font_name = template_style.font_name.clone();
-                    c.text.bold = template_style.bold;
-                    c.text.orientation = template_style.orientation;
-                    c.text.size = template_style.size;
-                    c.text.color = template_style.color;
-                    c.text.x = template_style.x;
-                    c.text.y = template_style.y;
-                    c.text.animation = template_style.animation;
+                    c.text.apply_style_from(&template_style);
                     c.fade_in_us = fade_in;
                     c.fade_out_us = fade_out;
+                    c.clamp_fades();
                 }
             }
         });
         other_count
+    }
+
+    /// Copies typography, dual-line style, background band, layout, and fade timing from
+    /// `source_clip_id` to all other currently selected `ClipKind::Text` clips (preserving each
+    /// target clip's main/sub text & manual override lock) in one atomic Undo step.
+    pub fn sync_text_style_to_selection(&mut self, source_clip_id: &ClipId) -> usize {
+        let Some((template_style, fade_in, fade_out)) = self
+            .active_project()
+            .clip(source_clip_id)
+            .filter(|c| c.kind == project_model::ClipKind::Text)
+            .map(|c| (c.text.clone(), c.fade_in_us, c.fade_out_us))
+        else {
+            return 0;
+        };
+        let targets: Vec<ClipId> = self
+            .selected_clips
+            .iter()
+            .filter(|id| {
+                *id != source_clip_id
+                    && self.active_project().clip(id).is_some_and(|c| {
+                        c.kind == project_model::ClipKind::Text
+                            && !self.active_project().is_track_locked(&c.track_id)
+                    })
+            })
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+        let count = targets.len();
+        self.commit_edit("Sync Text Style to Selection", |p| {
+            for tid in &targets {
+                if let Some(c) = p.clip_mut(tid) {
+                    c.text.apply_style_from(&template_style);
+                    c.fade_in_us = fade_in;
+                    c.fade_out_us = fade_out;
+                    c.clamp_fades();
+                }
+            }
+        });
+        count
     }
 
     /// Copies typography, color, position, and fade timing from `source_clip_id` to all other
@@ -2161,16 +2428,10 @@ impl EditorState {
         self.commit_edit("Sync Subtitle Style to All", |p| {
             for c in &mut p.clips {
                 if c.kind == project_model::ClipKind::Text && c.id != src_id {
-                    c.text.font_name = template_style.font_name.clone();
-                    c.text.bold = template_style.bold;
-                    c.text.orientation = template_style.orientation;
-                    c.text.size = template_style.size;
-                    c.text.color = template_style.color;
-                    c.text.x = template_style.x;
-                    c.text.y = template_style.y;
-                    c.text.animation = template_style.animation;
+                    c.text.apply_style_from(&template_style);
                     c.fade_in_us = fade_in;
                     c.fade_out_us = fade_out;
+                    c.clamp_fades();
                 }
             }
         });
@@ -2324,7 +2585,11 @@ impl EditorState {
                 start,
                 2_500_000,
             );
-            if let Some((_, style, fi, fo)) = template {
+            if let Some((_, mut style, fi, fo)) = template {
+                if let Some(ref mut sub) = style.sub_line {
+                    sub.text.clear();
+                    sub.manual_override = false;
+                }
                 clip.text = style;
                 clip.fade_in_us = fi;
                 clip.fade_out_us = fo;
@@ -2389,6 +2654,7 @@ impl EditorState {
             })
             .map(|t| t.id.clone());
 
+        let split_dual = self.subtitle_srt_split_dual_line;
         let imported = cues.len();
         let mut created_track_id: Option<TrackId> = None;
         self.commit_edit("Import SRT Subtitles", |p| {
@@ -2406,6 +2672,10 @@ impl EditorState {
                 );
                 if let Some((ref style, fi, fo)) = template {
                     clip.text = style.clone();
+                    if let Some(ref mut sub) = clip.text.sub_line {
+                        sub.text.clear();
+                        sub.manual_override = false;
+                    }
                     clip.fade_in_us = fi;
                     clip.fade_out_us = fo;
                 } else {
@@ -2413,7 +2683,22 @@ impl EditorState {
                     clip.text.x = 0.5;
                     clip.text.y = 0.85;
                 }
-                clip.text.text = text;
+                let non_empty_lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if split_dual && non_empty_lines.len() == 2 {
+                    clip.text.text = non_empty_lines[0].to_string();
+                    let sub = clip
+                        .text
+                        .sub_line
+                        .get_or_insert_with(project_model::TextSubLine::default);
+                    sub.text = non_empty_lines[1].to_string();
+                    sub.manual_override = true;
+                } else {
+                    clip.text.text = text;
+                }
                 p.clips.push(clip);
             }
         });
@@ -2423,18 +2708,34 @@ impl EditorState {
         imported
     }
 
-    /// Serializes all timeline `ClipKind::Text` clips chronologically to standard `.srt` format.
+    /// Serializes all timeline `ClipKind::Text` clips chronologically to standard `.srt` format
+    /// (including `sub_line.text` as a second cue line when `subtitle_srt_export_dual_line` is enabled).
     pub fn export_text_clips_as_srt(&self) -> String {
         let items = self.subtitle_clips_sorted();
+        let include_sub = self.subtitle_srt_export_dual_line;
         let mut out = String::new();
-        for (idx, (_, start_us, dur_us, text, _)) in items.iter().enumerate() {
+        for (idx, (clip_id, start_us, dur_us, text, _)) in items.iter().enumerate() {
             let end_us = *start_us + (*dur_us).max(100_000);
+            let sub_text = if include_sub {
+                self.active_project()
+                    .clip(clip_id)
+                    .and_then(|c| c.text.sub_line.as_ref())
+                    .map(|s| s.text.trim())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let body = if let Some(sub) = sub_text {
+                format!("{}\n{}", text.trim(), sub)
+            } else {
+                text.trim().to_string()
+            };
             out.push_str(&format!(
                 "{}\n{} --> {}\n{}\n\n",
                 idx + 1,
                 format_srt_timestamp(*start_us),
                 format_srt_timestamp(end_us),
-                text.trim()
+                body
             ));
         }
         out
@@ -3055,14 +3356,7 @@ impl EditorState {
                     } else if c.kind == project_model::ClipKind::Text
                         && let Some(ref ts) = attrs.text_style
                     {
-                        c.text.font_name = ts.font_name.clone();
-                        c.text.bold = ts.bold;
-                        c.text.orientation = ts.orientation;
-                        c.text.size = ts.size;
-                        c.text.color = ts.color;
-                        c.text.x = ts.x;
-                        c.text.y = ts.y;
-                        c.text.animation = ts.animation;
+                        c.text.apply_style_from(ts);
                         c.fade_in_us = attrs.fade_in_us;
                         c.fade_out_us = attrs.fade_out_us;
                         c.clamp_fades();
@@ -4068,6 +4362,152 @@ mod tests {
         assert_eq!(state.subtitle_clips_sorted().len(), 1);
         assert!(state.undo());
         assert_eq!(state.subtitle_clips_sorted().len(), 2);
+    }
+
+    #[test]
+    fn subtitle_timing_syncs_linked_clips_respects_locks_and_pinyin_manual_override() {
+        let mut state = EditorState::new();
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\n唐长老\n\n2\n00:00:04,000 --> 00:00:06,000\n多喝牛奶，多补钙\n";
+        assert_eq!(state.import_srt_as_text_clips(srt), 2);
+        let list = state.subtitle_clips_sorted();
+        let id1 = list[0].0.clone();
+        let id2 = list[1].0.clone();
+
+        // Apply 1964 poster preset and generate pinyin
+        assert_eq!(
+            state.apply_subtitle_preset(
+                &[id1.clone(), id2.clone()],
+                project_model::SubtitleStylePreset::RetroPoster1964
+            ),
+            2
+        );
+        assert_eq!(state.generate_pinyin_for_subtitles(None), 2);
+        assert_eq!(
+            state
+                .active_project()
+                .clip(&id1)
+                .unwrap()
+                .text
+                .sub_line
+                .as_ref()
+                .unwrap()
+                .text,
+            "TANG ZHANG LAO"
+        );
+        assert_eq!(
+            state
+                .active_project()
+                .clip(&id2)
+                .unwrap()
+                .text
+                .sub_line
+                .as_ref()
+                .unwrap()
+                .text,
+            "DUO HE NIU NAI|DUO BU GAI"
+        );
+
+        // Manually override id1 sub_text; subsequent batch pinyin must NOT overwrite id1.
+        assert!(state.update_subtitle_sub_text(&id1, "TANG CHANG LAO".to_string()));
+        assert!(
+            state
+                .active_project()
+                .clip(&id1)
+                .unwrap()
+                .text
+                .sub_line
+                .as_ref()
+                .unwrap()
+                .manual_override
+        );
+        assert_eq!(state.generate_pinyin_for_subtitles(None), 1);
+        assert_eq!(
+            state
+                .active_project()
+                .clip(&id1)
+                .unwrap()
+                .text
+                .sub_line
+                .as_ref()
+                .unwrap()
+                .text,
+            "TANG CHANG LAO"
+        );
+
+        // Dual-line SRT export & re-import preserves both lines and sets manual_override on imported dual lines.
+        let dual_srt = state.export_text_clips_as_srt();
+        assert!(dual_srt.contains("唐长老\nTANG CHANG LAO"));
+        assert!(dual_srt.contains("多喝牛奶，多补钙\nDUO HE NIU NAI|DUO BU GAI"));
+
+        let mut state2 = EditorState::new();
+        assert_eq!(state2.import_srt_as_text_clips(&dual_srt), 2);
+        let imported_first = &state2.subtitle_clips_sorted()[0].0;
+        let sub = state2
+            .active_project()
+            .clip(imported_first)
+            .unwrap()
+            .text
+            .sub_line
+            .as_ref()
+            .expect("imported dual line");
+        assert_eq!(sub.text, "TANG CHANG LAO");
+        assert!(sub.manual_override);
+
+        // Linked clips sync across nudge / snap start / snap end while respecting track locks.
+        let link = project_model::LinkId::new();
+        let t2 = state.commit_project_edit("Add Linked Track", |p| {
+            let tid = p.add_track(TrackKind::Text);
+            let mut partner = project_model::Clip::new(
+                tid.clone(),
+                project_model::ClipKind::Text,
+                None,
+                1_000_000,
+                2_000_000,
+            );
+            partner.link_id = Some(link.clone());
+            let pid = partner.id.clone();
+            p.clips.push(partner);
+            p.clip_mut(&id1).unwrap().link_id = Some(link.clone());
+            (tid, pid)
+        });
+        let (partner_track, partner_id) = t2;
+
+        assert!(state.nudge_subtitle_timing(&id1, 200_000, 100_000));
+        assert_eq!(state.active_project().clip(&id1).unwrap().start_us, 1_200_000);
+        assert_eq!(
+            state.active_project().clip(&partner_id).unwrap().start_us,
+            1_200_000
+        );
+        assert_eq!(
+            state.active_project().clip(&partner_id).unwrap().duration_us,
+            1_900_000
+        );
+
+        state.playhead_us = 1_500_000;
+        assert!(state.set_subtitle_start_to_playhead(&id1));
+        assert_eq!(
+            state.active_project().clip(&partner_id).unwrap().start_us,
+            1_500_000
+        );
+
+        state.playhead_us = 2_800_000;
+        assert!(state.set_subtitle_end_to_playhead(&id1));
+        assert_eq!(
+            state.active_project().clip(&partner_id).unwrap().duration_us,
+            1_300_000
+        );
+
+        // Lock partner track: nudging id1 must NOT move locked partner.
+        let pt = partner_track.clone();
+        state.commit_edit("Lock Partner Track", |p| {
+            p.track_mut(&pt).unwrap().locked = true;
+        });
+        assert!(state.nudge_subtitle_timing(&id1, 100_000, 0));
+        assert_eq!(state.active_project().clip(&id1).unwrap().start_us, 1_600_000);
+        assert_eq!(
+            state.active_project().clip(&partner_id).unwrap().start_us,
+            1_500_000
+        );
     }
 
     #[test]

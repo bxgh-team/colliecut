@@ -65,6 +65,7 @@ CollieCut is built in Rust using the following primary open-source crates (plus 
 | `ureq` | Synchronous HTTP/TLS client for Magic AI LLM APIs | MIT OR Apache-2.0 | <https://github.com/algesten/ureq> |
 | `tiny_http` | Localhost Streamable HTTP MCP server | MIT OR Apache-2.0 | <https://github.com/tiny-http/tiny-http> |
 | `ab_glyph` | TrueType/OpenType text overlay glyph rasterization | Apache-2.0 | <https://github.com/alexheretic/ab-glyph> |
+| `pinyin` | Offline pure-Rust Hanzi-to-Pinyin conversion for dual-line subtitles | MIT | <https://github.com/mozillazg/rust-pinyin> |
 | `image` | PNG/JPEG decoding & frame encoding | MIT OR Apache-2.0 | <https://github.com/image-rs/image> |
 | `ffmpeg-next` | Safe Rust FFI bindings to FFmpeg C libraries | WTFPL (permissive) | <https://github.com/zmwangx/rust-ffmpeg> |
 | `clap` | Command-line argument parsing (`--project`, `--mcp`) | MIT OR Apache-2.0 | <https://github.com/clap-rs/clap> |

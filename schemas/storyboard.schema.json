@@ -346,14 +346,135 @@
     "subtitles": {
       "type": "object",
       "required": ["path"],
-      "description": "Independent timed subtitle/lyric track loaded from an .srt or .lrc file.",
+      "description": "Independent timed subtitle/lyric track loaded from an .srt or .lrc file, supporting dual-line styled subtitles (poster/pinyin/bilingual), flat-print shadow control, background bands, split-column phrase alignment, offline pinyin generation, long-line scaling, and beat/range style zones.",
       "properties": {
         "path": { "type": "string" },
-        "font": { "type": "string", "description": "System font family name (e.g. 'Songti SC', 'Kaiti') or font file path." },
-        "size": { "type": "number", "minimum": 16.0, "maximum": 180.0 },
+        "preset": {
+          "type": "string",
+          "enum": ["default", "retro_poster_1964", "bilingual_cinema", "editorial_minimal"],
+          "description": "Optional built-in cross-platform subtitle style preset applied before explicit field overrides."
+        },
+        "font": { "type": "string", "description": "System font family name, comma-separated fallback chain, or font file path (relative paths resolve against storyboard directory)." },
+        "size": { "type": "number", "minimum": 16.0, "maximum": 240.0 },
+        "x": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
         "y": { "type": "number", "minimum": 0.05, "maximum": 0.96 },
         "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
         "bold": { "type": "boolean" },
+        "shadow_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.55, "description": "Drop shadow opacity (0.0 disables shadow for flat print / poster typography)." },
+        "letter_spacing": { "type": "number", "minimum": -8.0, "maximum": 48.0, "default": 0.0 },
+        "stroke_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+        "stroke_width": { "type": "number", "minimum": 0.0, "maximum": 16.0, "default": 0.0 },
+        "layout": {
+          "type": "string",
+          "enum": ["centered", "split_columns"],
+          "default": "centered",
+          "description": "Horizontal layout mode; split_columns aligns each secondary phrase directly under its corresponding primary phrase."
+        },
+        "column_separator": { "type": "string", "default": "，" },
+        "column_gap": { "type": "number", "minimum": 0.0, "maximum": 240.0, "default": 72.0 },
+        "sub_line": {
+          "type": "object",
+          "description": "Secondary line typography (pinyin, English translation, romaji) rendered atomically below the primary line.",
+          "properties": {
+            "font": { "type": "string" },
+            "bold": { "type": "boolean" },
+            "size": { "type": "number", "minimum": 10.0, "maximum": 160.0 },
+            "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+            "letter_spacing": { "type": "number", "minimum": -8.0, "maximum": 48.0 },
+            "gap": { "type": "number", "minimum": 0.0, "maximum": 120.0 }
+          }
+        },
+        "auto_pinyin": {
+          "type": "object",
+          "description": "Offline pure-Rust Hanzi-to-Pinyin generation with built-in polyphone phrase dictionary and custom overrides.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "case": { "type": "string", "enum": ["upper", "lower", "tone_mark"], "default": "upper" },
+            "split_by_clause": { "type": "boolean" },
+            "overrides": {
+              "type": "object",
+              "additionalProperties": { "type": "string" },
+              "description": "Project-specific polyphone phrase overrides (e.g. {\"长老\": \"ZHANG LAO\"})."
+            }
+          }
+        },
+        "long_line_scale": {
+          "type": "object",
+          "required": ["min_chars"],
+          "description": "Automatically cap primary/secondary font size when a cue has >= min_chars characters.",
+          "properties": {
+            "min_chars": { "type": "integer", "minimum": 1 },
+            "size": { "type": "number", "minimum": 16.0, "maximum": 240.0 },
+            "sub_size": { "type": "number", "minimum": 10.0, "maximum": 160.0 }
+          }
+        },
+        "bg_band": {
+          "type": "object",
+          "description": "Optional solid background strip or rounded pill rendered behind text.",
+          "properties": {
+            "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+            "mode": { "type": "string", "enum": ["full_width", "pill"], "default": "full_width" },
+            "pad_y": { "type": "number", "minimum": 0.0, "maximum": 120.0, "default": 16.0 },
+            "fixed_y_range": {
+              "type": "array",
+              "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          }
+        },
+        "split_dual_srt": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true, 2-line SRT cues automatically split into primary line + locked sub_line."
+        },
+        "zones": {
+          "type": "array",
+          "description": "Beat- or time-range-scoped style override zones (matched by cue midpoint).",
+          "items": {
+            "type": "object",
+            "properties": {
+              "beats": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+              "ranges": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": { "type": "number", "minimum": 0.0 },
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              },
+              "x": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
+              "y": { "type": "number", "minimum": 0.05, "maximum": 0.96 },
+              "size": { "type": "number", "minimum": 16.0, "maximum": 240.0 },
+              "sub_size": { "type": "number", "minimum": 10.0, "maximum": 160.0 },
+              "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+              "sub_color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+              "font": { "type": "string" },
+              "sub_font": { "type": "string" },
+              "bold": { "type": "boolean" },
+              "shadow_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "letter_spacing": { "type": "number", "minimum": -8.0, "maximum": 48.0 },
+              "layout": { "type": "string", "enum": ["centered", "split_columns"] },
+              "column_gap": { "type": "number", "minimum": 0.0, "maximum": 240.0 },
+              "bg_band": {
+                "type": "object",
+                "properties": {
+                  "color": { "type": "string", "pattern": "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$" },
+                  "mode": { "type": "string", "enum": ["full_width", "pill"] },
+                  "pad_y": { "type": "number", "minimum": 0.0, "maximum": 120.0 },
+                  "fixed_y_range": {
+                    "type": "array",
+                    "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "minItems": 2,
+                    "maxItems": 2
+                  }
+                }
+              },
+              "clear_bg_band": { "type": "boolean", "default": false }
+            }
+          }
+        },
         "animation": { "$ref": "#/definitions/textAnimation" },
         "blend_mode": { "$ref": "#/definitions/blendMode" },
         "fade_in": { "type": "number", "minimum": 0.0, "default": 0.18 },

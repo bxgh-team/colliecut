@@ -13,8 +13,9 @@ use project_model::keyframes::{ClipKeyframes, EasingKind};
 use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
     AssetId, AudioEnhance, AudioEqPreset, BlendMode, ClipId, ClipKind, DelogoMode, DelogoRegion,
-    FitMode, MediaAsset, MediaKind, Project, TrackKind, Transition, TransitionKind, ZoomMode,
-    ZoomMove, active_caption_at, join_spoken_tokens,
+    FitMode, MediaAsset, MediaKind, Project, SubtitleStylePreset, TextLayoutMode, TextSubLine,
+    TrackKind, Transition, TransitionKind, ZoomMode, ZoomMove, active_caption_at,
+    join_spoken_tokens,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -421,6 +422,47 @@ pub struct ClipPatchSpec {
     /// Optional partial parameter map merged into `clip.svg_template.params` before regenerating `.svg`.
     #[serde(default)]
     pub template_params: Option<BTreeMap<String, Value>>,
+    /// Styled subtitle / text clip fields for surgical patching on `T1..Tn` clips.
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub sub_text: Option<String>,
+    #[serde(default)]
+    pub manual_override: Option<bool>,
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub sub_font: Option<String>,
+    #[serde(default)]
+    pub size: Option<f32>,
+    #[serde(default)]
+    pub sub_size: Option<f32>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub sub_color: Option<String>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub shadow_opacity: Option<f32>,
+    #[serde(default)]
+    pub letter_spacing: Option<f32>,
+    #[serde(default)]
+    pub stroke_color: Option<String>,
+    #[serde(default)]
+    pub stroke_width: Option<f32>,
+    #[serde(default)]
+    pub layout: Option<String>,
+    #[serde(default)]
+    pub column_gap: Option<f32>,
+    #[serde(default)]
+    pub sub_gap: Option<f32>,
+    #[serde(default)]
+    pub style_preset: Option<String>,
+    #[serde(default)]
+    pub bg_band: Option<crate::storyboard::StoryboardBgBandSpec>,
+    #[serde(default)]
+    pub clear_bg_band: Option<bool>,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -765,6 +807,54 @@ pub fn apply_clip_patch_with_context(
         None => None,
     };
 
+    let parsed_style_preset = match patch.style_preset {
+        Some(ref raw) => Some(SubtitleStylePreset::from_slug(raw).ok_or_else(|| {
+            format!(
+                "unknown style_preset '{raw}' (use default, retro_poster_1964, bilingual_cinema, or editorial_minimal)"
+            )
+        })?),
+        None => None,
+    };
+
+    let parsed_text_layout = match patch.layout {
+        Some(ref raw) => Some(TextLayoutMode::from_slug(raw).ok_or_else(|| {
+            format!("unknown layout '{raw}' (use centered or split_columns)")
+        })?),
+        None => None,
+    };
+
+    let parsed_text_color = match patch.color {
+        Some(ref hex) => Some(
+            crate::storyboard::parse_hex_color(hex)
+                .ok_or_else(|| format!("invalid color '{hex}'"))?,
+        ),
+        None => None,
+    };
+
+    let parsed_sub_color = match patch.sub_color {
+        Some(ref hex) => Some(
+            crate::storyboard::parse_hex_color(hex)
+                .ok_or_else(|| format!("invalid sub_color '{hex}'"))?,
+        ),
+        None => None,
+    };
+
+    let parsed_stroke_color: Option<Option<project_model::Rgba>> = match patch.stroke_color {
+        Some(ref hex) if hex.trim().is_empty() || hex.trim().eq_ignore_ascii_case("none") => {
+            Some(None)
+        }
+        Some(ref hex) => Some(Some(
+            crate::storyboard::parse_hex_color(hex)
+                .ok_or_else(|| format!("invalid stroke_color '{hex}'"))?,
+        )),
+        None => None,
+    };
+
+    let parsed_bg_band = match patch.bg_band {
+        Some(ref bs) => Some(bs.to_model("patch_clip")?),
+        None => None,
+    };
+
     let parsed_transition_in: Option<Option<Transition>> = match patch.transition_in {
         Some(ref tr_in) => {
             let dur_us = s_to_us(patch.transition_duration_s.unwrap_or(0.35).clamp(0.05, 3.0));
@@ -868,7 +958,104 @@ pub fn apply_clip_patch_with_context(
             updated.push("captioned".to_string());
         }
 
-        if patch.scale.is_some()
+        if clip.kind == ClipKind::Text {
+            if let Some(preset) = parsed_style_preset {
+                clip.text.apply_preset(preset);
+                updated.push("style_preset".to_string());
+            }
+            if let Some(x) = patch.x {
+                clip.text.x = x.clamp(0.0, 1.0);
+                updated.push("x".to_string());
+            }
+            if let Some(y) = patch.y {
+                clip.text.y = y.clamp(0.0, 1.0);
+                updated.push("y".to_string());
+            }
+            if let Some(ref txt) = patch.text {
+                clip.text.text = txt.clone();
+                updated.push("text".to_string());
+            }
+            if let Some(ref f) = patch.font {
+                clip.text.font_name = f.trim().to_string();
+                updated.push("font".to_string());
+            }
+            if let Some(sz) = patch.size {
+                clip.text.size = sz.clamp(12.0, 240.0);
+                updated.push("size".to_string());
+            }
+            if let Some(col) = parsed_text_color {
+                clip.text.color = col;
+                updated.push("color".to_string());
+            }
+            if let Some(b) = patch.bold {
+                clip.text.bold = b;
+                updated.push("bold".to_string());
+            }
+            if let Some(sh) = patch.shadow_opacity {
+                clip.text.shadow_opacity = sh.clamp(0.0, 1.0);
+                updated.push("shadow_opacity".to_string());
+            }
+            if let Some(ls) = patch.letter_spacing {
+                clip.text.letter_spacing = ls.clamp(-8.0, 48.0);
+                updated.push("letter_spacing".to_string());
+            }
+            if let Some(sc) = parsed_stroke_color {
+                clip.text.stroke_color = sc;
+                updated.push("stroke_color".to_string());
+            }
+            if let Some(sw) = patch.stroke_width {
+                clip.text.stroke_width = sw.clamp(0.0, 16.0);
+                updated.push("stroke_width".to_string());
+            }
+            if let Some(lay) = parsed_text_layout {
+                clip.text.layout = lay;
+                updated.push("layout".to_string());
+            }
+            if let Some(cg) = patch.column_gap {
+                clip.text.column_gap = cg.clamp(0.0, 240.0);
+                updated.push("column_gap".to_string());
+            }
+            if patch.clear_bg_band == Some(true) {
+                clip.text.bg_band = None;
+                updated.push("bg_band".to_string());
+            } else if let Some(ref band) = parsed_bg_band {
+                clip.text.bg_band = Some(band.clone());
+                updated.push("bg_band".to_string());
+            }
+            if patch.sub_text.is_some()
+                || patch.sub_font.is_some()
+                || patch.sub_size.is_some()
+                || parsed_sub_color.is_some()
+                || patch.sub_gap.is_some()
+                || patch.manual_override.is_some()
+            {
+                let sub = clip.text.sub_line.get_or_insert_with(TextSubLine::default);
+                if let Some(ref st) = patch.sub_text {
+                    sub.text = st.clone();
+                    sub.manual_override = patch.manual_override.unwrap_or(true);
+                    updated.push("sub_text".to_string());
+                } else if let Some(mo) = patch.manual_override {
+                    sub.manual_override = mo;
+                    updated.push("manual_override".to_string());
+                }
+                if let Some(ref sf) = patch.sub_font {
+                    sub.font_name = sf.trim().to_string();
+                    updated.push("sub_font".to_string());
+                }
+                if let Some(ssz) = patch.sub_size {
+                    sub.size = ssz.clamp(10.0, 160.0);
+                    updated.push("sub_size".to_string());
+                }
+                if let Some(scol) = parsed_sub_color {
+                    sub.color = scol;
+                    updated.push("sub_color".to_string());
+                }
+                if let Some(sg) = patch.sub_gap {
+                    sub.gap = sg.clamp(0.0, 120.0);
+                    updated.push("sub_gap".to_string());
+                }
+            }
+        } else if patch.scale.is_some()
             || patch.x.is_some()
             || patch.y.is_some()
             || parsed_zoom.is_some()
@@ -1353,5 +1540,44 @@ mod tests {
                 "failed patch must never leave partial mutations on &mut Project: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn patch_clip_updates_dual_line_subtitle_style_and_bg_band() {
+        let mut proj = Project::new("sub-patch");
+        let tid = proj.add_track(TrackKind::Text);
+        let cid = proj
+            .insert_text_clip("唐长老", Some(&tid), 1_000_000, 2_000_000)
+            .expect("insert text clip");
+
+        let patch: ClipPatchSpec = serde_json::from_value(json!({
+            "track": "T1",
+            "time_s": 1.5,
+            "style_preset": "retro_poster_1964",
+            "sub_text": "TANG ZHANG LAO",
+            "y": 0.613,
+            "shadow_opacity": 0.0,
+            "layout": "split_columns",
+            "bg_band": {
+                "color": "#ECE4D1",
+                "mode": "full_width",
+                "fixed_y_range": [0.5865, 0.6583]
+            }
+        }))
+        .expect("deserialize subtitle patch");
+
+        let res = apply_clip_patch(&mut proj, &patch).expect("apply subtitle patch");
+        assert_eq!(res.clip_id, cid.as_str());
+        let clip = proj.clip(&cid).unwrap();
+        assert_eq!(clip.text.y, 0.613);
+        assert_eq!(clip.text.shadow_opacity, 0.0);
+        assert_eq!(clip.text.layout, TextLayoutMode::SplitColumns);
+        let sub = clip.text.sub_line.as_ref().expect("sub_line created");
+        assert_eq!(sub.text, "TANG ZHANG LAO");
+        assert!(sub.manual_override);
+        assert_eq!(
+            clip.text.bg_band.as_ref().unwrap().fixed_y_range,
+            Some((0.5865, 0.6583))
+        );
     }
 }

@@ -19,8 +19,9 @@ use project_model::time::{FrameRate, MICROS_PER_SEC, Micros};
 use project_model::{
     AspectPreset, AssetId, AudioEnhance, BlendMode, CaptionPreset, CaptionStyle, Clip, ClipEffects,
     ClipId, ClipKind, ClipTransform, ColorGrade, DelogoMode, DelogoRegion, MarkerTint, MediaAsset,
-    MediaKind, Project, Rgba, SvgTemplateBinding, TrackKind, Transition, TransitionKind, ZoomMode,
-    ZoomMove,
+    MediaKind, PinyinCase, PinyinOptions, Project, Rgba, SubtitleStylePreset, SvgTemplateBinding,
+    TextBgBand, TextBgBandMode, TextLayoutMode, TextSubLine, TrackKind, Transition, TransitionKind,
+    ZoomMode, ZoomMove, hanzi_to_pinyin,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use speech_engine::{TtsProvider, TtsRequest, synthesize_tts, write_canonical_wav_48k_stereo};
@@ -606,20 +607,173 @@ pub struct StoryboardTitle {
     pub blend_mode: Option<String>,
 }
 
-/// Independent timed subtitle/lyric track loaded from `.srt` or `.lrc`.
+/// Secondary line typography configuration inside [`StoryboardSubtitles`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoryboardSubLineSpec {
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub size: Option<f32>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub letter_spacing: Option<f32>,
+    #[serde(default)]
+    pub gap: Option<f32>,
+}
+
+/// Offline Hanzi-to-Pinyin generation configuration inside [`StoryboardSubtitles`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoryboardAutoPinyinSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `"upper"` (default), `"lower"`, or `"tone_mark"`.
+    #[serde(default)]
+    pub case: Option<String>,
+    /// Defaults to `true` when `layout == "split_columns"`, else `false`.
+    #[serde(default)]
+    pub split_by_clause: Option<bool>,
+    /// Optional project-specific polyphone phrase overrides (`{"长老": "ZHANG LAO"}`).
+    #[serde(default)]
+    pub overrides: HashMap<String, String>,
+}
+
+/// Optional font downscaling threshold for long subtitle lines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryboardLongLineScaleSpec {
+    pub min_chars: usize,
+    #[serde(default)]
+    pub size: Option<f32>,
+    #[serde(default)]
+    pub sub_size: Option<f32>,
+}
+
+/// Optional solid background band or pill behind subtitle clips.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoryboardBgBandSpec {
+    #[serde(default)]
+    pub color: Option<String>,
+    /// `"full_width"` (default) or `"pill"`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub pad_y: Option<f32>,
+    /// Optional normalized `[y0, y1]` range in `[0.0, 1.0]` for exact frame alignment.
+    #[serde(default)]
+    pub fixed_y_range: Option<[f32; 2]>,
+}
+
+impl StoryboardBgBandSpec {
+    pub(crate) fn to_model(&self, ctx: &str) -> Result<TextBgBand, String> {
+        let mut band = TextBgBand::default();
+        if let Some(ref hex) = self.color {
+            band.color = parse_hex_color(hex)
+                .ok_or_else(|| format!("{ctx}: invalid bg_band.color '{hex}'"))?;
+        }
+        if let Some(ref m) = self.mode {
+            band.mode = TextBgBandMode::from_slug(m).ok_or_else(|| {
+                format!("{ctx}: unknown bg_band.mode '{m}' (use full_width or pill)")
+            })?;
+        }
+        if let Some(py) = self.pad_y {
+            band.pad_y = py.clamp(0.0, 120.0);
+        }
+        if let Some([y0, y1]) = self.fixed_y_range {
+            band.fixed_y_range = Some((y0.clamp(0.0, 1.0), y1.clamp(0.0, 1.0)));
+        }
+        Ok(band)
+    }
+}
+
+/// Time/beat-scoped style override zone for [`StoryboardSubtitles`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoryboardSubtitleZone {
+    /// 1-based beat indices matched dynamically against compiled beat start/end spans.
+    #[serde(default)]
+    pub beats: Vec<usize>,
+    /// Explicit `[start_s, end_s]` timeline second ranges.
+    #[serde(default)]
+    pub ranges: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub size: Option<f32>,
+    #[serde(default)]
+    pub sub_size: Option<f32>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub sub_color: Option<String>,
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub sub_font: Option<String>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub shadow_opacity: Option<f32>,
+    #[serde(default)]
+    pub letter_spacing: Option<f32>,
+    #[serde(default)]
+    pub layout: Option<String>,
+    #[serde(default)]
+    pub column_gap: Option<f32>,
+    #[serde(default)]
+    pub bg_band: Option<StoryboardBgBandSpec>,
+    #[serde(default)]
+    pub clear_bg_band: bool,
+}
+
+/// Independent timed subtitle/lyric track loaded from `.srt` or `.lrc`, with optional presets,
+/// dual-line typography, offline pinyin generation, long-line scaling, and beat/range zones.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoryboardSubtitles {
     pub path: String,
     #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
     pub font: Option<String>,
     #[serde(default)]
     pub size: Option<f32>,
+    #[serde(default)]
+    pub x: Option<f32>,
     #[serde(default)]
     pub y: Option<f32>,
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
     pub bold: Option<bool>,
+    #[serde(default)]
+    pub shadow_opacity: Option<f32>,
+    #[serde(default)]
+    pub letter_spacing: Option<f32>,
+    #[serde(default)]
+    pub stroke_color: Option<String>,
+    #[serde(default)]
+    pub stroke_width: Option<f32>,
+    #[serde(default)]
+    pub layout: Option<String>,
+    #[serde(default)]
+    pub column_separator: Option<String>,
+    #[serde(default)]
+    pub column_gap: Option<f32>,
+    #[serde(default)]
+    pub sub_line: Option<StoryboardSubLineSpec>,
+    #[serde(default)]
+    pub auto_pinyin: Option<StoryboardAutoPinyinSpec>,
+    #[serde(default)]
+    pub long_line_scale: Option<StoryboardLongLineScaleSpec>,
+    #[serde(default)]
+    pub bg_band: Option<StoryboardBgBandSpec>,
+    /// When `true` (default), 2-line SRT cues automatically split into primary + `sub_line`.
+    #[serde(default = "default_true")]
+    pub split_dual_srt: bool,
+    #[serde(default)]
+    pub zones: Vec<StoryboardSubtitleZone>,
     #[serde(default)]
     pub animation: Option<String>,
     #[serde(default)]
@@ -1005,7 +1159,7 @@ fn parse_brand_frame_track_index(raw: Option<&str>) -> Result<usize, String> {
     ))
 }
 
-fn parse_hex_color(hex: &str) -> Option<Rgba> {
+pub(crate) fn parse_hex_color(hex: &str) -> Option<Rgba> {
     let s = hex.trim().trim_start_matches('#');
     if s.len() != 6 && s.len() != 8 {
         return None;
@@ -1184,6 +1338,34 @@ struct TimedSubtitleCue {
     start_us: Micros,
     end_us: Micros,
     text: String,
+}
+
+fn resolve_font_hint(raw: &str, base_dir: Option<&Path>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .split(',')
+        .map(|part| {
+            let p = part.trim();
+            let lower = p.to_ascii_lowercase();
+            let looks_like_path = p.contains('/')
+                || p.contains('\\')
+                || lower.ends_with(".ttf")
+                || lower.ends_with(".otf")
+                || lower.ends_with(".ttc")
+                || lower.ends_with(".otc");
+            if looks_like_path {
+                let resolved = resolve_media_path(p, base_dir);
+                if resolved.is_file() {
+                    return resolved.to_string_lossy().into_owned();
+                }
+            }
+            p.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn parse_srt_timestamp_us(raw: &str) -> Option<Micros> {
@@ -2550,17 +2732,29 @@ fn compile_storyboard_into_project_inner(
             let ov_path = if let Some(ref tpl_id) = ov.template
                 && !tpl_id.trim().is_empty()
             {
+                let mut params = ov.params.clone();
+                let preset_norm = ov
+                    .preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if tpl_id.trim() == "story_card"
+                    && preset_norm.as_deref() == Some("cinema_scrim")
+                    && spec.brand_frame.is_some()
+                    && !params.contains_key("transparent_matte")
+                {
+                    params.insert(
+                        "transparent_matte".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 let binding = SvgTemplateBinding {
                     template: tpl_id.trim().to_string(),
-                    preset: ov
-                        .preset
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
+                    preset: preset_norm,
                     width: project.width,
                     height: project.height,
-                    params: ov.params.clone(),
+                    params,
                 };
                 let (svg_path, tpl_warnings) =
                     materialize_template_svg(&binding, &cards_dir, base_dir).map_err(|e| {
@@ -2958,20 +3152,138 @@ fn compile_storyboard_into_project_inner(
             ));
         } else {
             let sub_track_id = project.add_track(TrackKind::Text);
-            let sub_color = sub_cfg
-                .color
-                .as_deref()
-                .and_then(parse_hex_color)
-                .unwrap_or(Rgba {
+            let mut base_style = if let Some(ref preset_raw) = sub_cfg.preset {
+                let preset = SubtitleStylePreset::from_slug(preset_raw).ok_or_else(|| {
+                    format!(
+                        "subtitles.preset: unknown preset '{preset_raw}' (use default, retro_poster_1964, bilingual_cinema, or editorial_minimal)"
+                    )
+                })?;
+                preset.to_style()
+            } else {
+                let mut st = project_model::TextStyle::default();
+                st.size = 46.0;
+                st.y = 0.91;
+                st.bold = false;
+                st.color = Rgba {
                     r: 0.95,
                     g: 0.90,
                     b: 0.78,
                     a: 0.96,
-                });
-            let sub_size = sub_cfg.size.unwrap_or(46.0).clamp(16.0, 180.0);
-            let sub_y = sub_cfg.y.unwrap_or(0.91).clamp(0.05, 0.96);
-            let sub_bold = sub_cfg.bold.unwrap_or(false);
-            let sub_font = sub_cfg.font.clone().unwrap_or_default();
+                };
+                st
+            };
+
+            if let Some(ref font) = sub_cfg.font
+                && !font.trim().is_empty()
+            {
+                base_style.font_name = resolve_font_hint(font, base_dir);
+            }
+            if let Some(sz) = sub_cfg.size {
+                base_style.size = sz.clamp(16.0, 240.0);
+            }
+            if let Some(x) = sub_cfg.x {
+                base_style.x = x.clamp(0.05, 0.95);
+            }
+            if let Some(y) = sub_cfg.y {
+                base_style.y = y.clamp(0.05, 0.96);
+            }
+            if let Some(bold) = sub_cfg.bold {
+                base_style.bold = bold;
+            }
+            if let Some(ref hex) = sub_cfg.color
+                && let Some(rgba) = parse_hex_color(hex)
+            {
+                base_style.color = rgba;
+            }
+            if let Some(sh) = sub_cfg.shadow_opacity {
+                base_style.shadow_opacity = sh.clamp(0.0, 1.0);
+            }
+            if let Some(ls) = sub_cfg.letter_spacing {
+                base_style.letter_spacing = ls.clamp(-8.0, 48.0);
+            }
+            if let Some(ref hex) = sub_cfg.stroke_color {
+                base_style.stroke_color = Some(
+                    parse_hex_color(hex)
+                        .ok_or_else(|| format!("subtitles.stroke_color: invalid color '{hex}'"))?,
+                );
+            }
+            if let Some(sw) = sub_cfg.stroke_width {
+                base_style.stroke_width = sw.clamp(0.0, 16.0);
+            }
+            if let Some(ref layout_raw) = sub_cfg.layout {
+                base_style.layout = TextLayoutMode::from_slug(layout_raw).ok_or_else(|| {
+                    format!(
+                        "subtitles.layout: unknown layout '{layout_raw}' (use centered or split_columns)"
+                    )
+                })?;
+            }
+            if let Some(ref sep) = sub_cfg.column_separator
+                && !sep.is_empty()
+            {
+                base_style.column_separator = sep.clone();
+            }
+            if let Some(cg) = sub_cfg.column_gap {
+                base_style.column_gap = cg.clamp(0.0, 240.0);
+            }
+            if let Some(ref anim_raw) = sub_cfg.animation
+                && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
+            {
+                base_style.animation = anim;
+            }
+            if let Some(ref band_spec) = sub_cfg.bg_band {
+                base_style.bg_band = Some(band_spec.to_model("subtitles")?);
+            }
+            if let Some(ref sl) = sub_cfg.sub_line {
+                let mut sub = base_style.sub_line.unwrap_or_default();
+                if let Some(ref f) = sl.font
+                    && !f.trim().is_empty()
+                {
+                    sub.font_name = resolve_font_hint(f, base_dir);
+                }
+                if let Some(b) = sl.bold {
+                    sub.bold = b;
+                }
+                if let Some(sz) = sl.size {
+                    sub.size = sz.clamp(10.0, 160.0);
+                }
+                if let Some(ref hex) = sl.color
+                    && let Some(rgba) = parse_hex_color(hex)
+                {
+                    sub.color = rgba;
+                }
+                if let Some(ls) = sl.letter_spacing {
+                    sub.letter_spacing = ls.clamp(-8.0, 48.0);
+                }
+                if let Some(gap) = sl.gap {
+                    sub.gap = gap.clamp(0.0, 120.0);
+                }
+                base_style.sub_line = Some(sub);
+            }
+
+            let auto_pinyin_opts: Option<PinyinOptions> = sub_cfg
+                .auto_pinyin
+                .as_ref()
+                .filter(|ap| ap.enabled)
+                .map(|ap| {
+                    let case = match ap.case.as_deref() {
+                        Some(raw) => PinyinCase::from_slug(raw).ok_or_else(|| {
+                            format!(
+                                "subtitles.auto_pinyin.case: unknown '{raw}' (use upper, lower, or tone_mark)"
+                            )
+                        })?,
+                        None => PinyinCase::Upper,
+                    };
+                    let split_by_clause = ap
+                        .split_by_clause
+                        .unwrap_or(base_style.layout == TextLayoutMode::SplitColumns);
+                    Ok::<PinyinOptions, String>(PinyinOptions {
+                        case,
+                        split_by_clause,
+                        overrides: ap.overrides.clone(),
+                    })
+                })
+                .transpose()?;
+
             let sub_fade_in = secs_to_us(sub_cfg.fade_in.max(0.0));
             let sub_fade_out = secs_to_us(sub_cfg.fade_out.max(0.0));
             let sub_blend_mode = match sub_cfg.blend_mode {
@@ -2979,25 +3291,175 @@ fn compile_storyboard_into_project_inner(
                 None => None,
             };
 
+            // Pre-validate all zone overrides once before creating clips.
+            let mut parsed_zones: Vec<(&StoryboardSubtitleZone, Option<TextBgBand>, Option<TextLayoutMode>)> =
+                Vec::with_capacity(sub_cfg.zones.len());
+            for (z_idx, z) in sub_cfg.zones.iter().enumerate() {
+                let ctx = format!("subtitles.zones[{z_idx}]");
+                let z_band = match z.bg_band {
+                    Some(ref bs) => Some(bs.to_model(&ctx)?),
+                    None => None,
+                };
+                let z_layout = match z.layout {
+                    Some(ref raw) => Some(TextLayoutMode::from_slug(raw).ok_or_else(|| {
+                        format!("{ctx}.layout: unknown layout '{raw}' (use centered or split_columns)")
+                    })?),
+                    None => None,
+                };
+                parsed_zones.push((z, z_band, z_layout));
+            }
+
             for cue in cues {
                 let dur_us = cue.end_us.saturating_sub(cue.start_us).max(100_000);
-                if let Some(tid) =
-                    project.insert_text_clip(cue.text, Some(&sub_track_id), cue.start_us, dur_us)
-                    && let Some(tc) = project.clip_mut(&tid)
-                {
-                    if !sub_font.trim().is_empty() {
-                        tc.text.font_name = sub_font.trim().to_string();
+                let mid_s = us_to_secs(cue.start_us + dur_us / 2);
+
+                let non_empty_lines: Vec<&str> = cue
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let (main_text, srt_sub_text) =
+                    if sub_cfg.split_dual_srt && non_empty_lines.len() == 2 {
+                        (
+                            non_empty_lines[0].to_string(),
+                            Some(non_empty_lines[1].to_string()),
+                        )
+                    } else {
+                        (cue.text.clone(), None)
+                    };
+
+                let mut cue_style = base_style.clone();
+                cue_style.text = main_text;
+
+                // Apply matching zone overrides (by 1-based beat index or explicit second range).
+                for (zone, z_band, z_layout) in &parsed_zones {
+                    let hit_beat = zone.beats.iter().any(|&b_idx| {
+                        beat_summaries.iter().any(|bs| {
+                            bs.index == b_idx && mid_s >= bs.start_s && mid_s < bs.start_s + bs.duration_s
+                        })
+                    });
+                    let hit_range = zone
+                        .ranges
+                        .iter()
+                        .any(|&[r0, r1]| mid_s >= r0.min(r1) && mid_s <= r0.max(r1));
+                    if !(hit_beat || hit_range) {
+                        continue;
                     }
-                    tc.text.size = sub_size;
-                    tc.text.x = 0.5;
-                    tc.text.y = sub_y;
-                    tc.text.bold = sub_bold;
-                    tc.text.color = sub_color;
-                    if let Some(ref anim_raw) = sub_cfg.animation
-                        && let Some(anim) = project_model::TextAnimation::from_slug(anim_raw)
+                    if let Some(x) = zone.x {
+                        cue_style.x = x.clamp(0.05, 0.95);
+                    }
+                    if let Some(y) = zone.y {
+                        cue_style.y = y.clamp(0.05, 0.96);
+                    }
+                    if let Some(sz) = zone.size {
+                        cue_style.size = sz.clamp(16.0, 240.0);
+                    }
+                    if let Some(b) = zone.bold {
+                        cue_style.bold = b;
+                    }
+                    if let Some(ref hex) = zone.color
+                        && let Some(rgba) = parse_hex_color(hex)
                     {
-                        tc.text.animation = anim;
+                        cue_style.color = rgba;
                     }
+                    if let Some(ref f) = zone.font
+                        && !f.trim().is_empty()
+                    {
+                        cue_style.font_name = resolve_font_hint(f, base_dir);
+                    }
+                    if let Some(sh) = zone.shadow_opacity {
+                        cue_style.shadow_opacity = sh.clamp(0.0, 1.0);
+                    }
+                    if let Some(ls) = zone.letter_spacing {
+                        cue_style.letter_spacing = ls.clamp(-8.0, 48.0);
+                    }
+                    if let Some(lay) = *z_layout {
+                        cue_style.layout = lay;
+                    }
+                    if let Some(cg) = zone.column_gap {
+                        cue_style.column_gap = cg.clamp(0.0, 240.0);
+                    }
+                    if zone.clear_bg_band {
+                        cue_style.bg_band = None;
+                    } else if let Some(band) = z_band {
+                        cue_style.bg_band = Some(band.clone());
+                    }
+                    if zone.sub_size.is_some()
+                        || zone.sub_color.is_some()
+                        || zone.sub_font.is_some()
+                    {
+                        let sub = cue_style.sub_line.get_or_insert_with(TextSubLine::default);
+                        if let Some(ssz) = zone.sub_size {
+                            sub.size = ssz.clamp(10.0, 160.0);
+                        }
+                        if let Some(ref hex) = zone.sub_color
+                            && let Some(rgba) = parse_hex_color(hex)
+                        {
+                            sub.color = rgba;
+                        }
+                        if let Some(ref sf) = zone.sub_font
+                            && !sf.trim().is_empty()
+                        {
+                            sub.font_name = resolve_font_hint(sf, base_dir);
+                        }
+                    }
+                }
+
+                // Populate secondary text from dual-line SRT (locked) or offline auto-pinyin.
+                if let Some(explicit_sub) = srt_sub_text {
+                    let sub = cue_style.sub_line.get_or_insert_with(TextSubLine::default);
+                    sub.text = explicit_sub;
+                    sub.manual_override = true;
+                } else if let Some(ref py_opts) = auto_pinyin_opts {
+                    let mut effective_opts = py_opts.clone();
+                    if sub_cfg
+                        .auto_pinyin
+                        .as_ref()
+                        .and_then(|ap| ap.split_by_clause)
+                        .is_none()
+                    {
+                        effective_opts.split_by_clause =
+                            cue_style.layout == TextLayoutMode::SplitColumns;
+                    }
+                    let py = hanzi_to_pinyin(&cue_style.text, &effective_opts);
+                    if !py.is_empty() {
+                        let sub = cue_style.sub_line.get_or_insert_with(TextSubLine::default);
+                        sub.text = py;
+                        sub.manual_override = false;
+                    }
+                }
+
+                // Apply long_line_scale downscaling if primary text meets min_chars threshold.
+                if let Some(ref lls) = sub_cfg.long_line_scale {
+                    let char_cnt = cue_style
+                        .text
+                        .chars()
+                        .filter(|c| {
+                            !c.is_whitespace()
+                                && !matches!(c, '，' | ',' | '|' | '。' | '！' | '？' | '、')
+                        })
+                        .count();
+                    if char_cnt >= lls.min_chars {
+                        if let Some(sz) = lls.size {
+                            cue_style.size = cue_style.size.min(sz.clamp(16.0, 240.0));
+                        }
+                        if let Some(ssz) = lls.sub_size
+                            && let Some(ref mut sub) = cue_style.sub_line
+                        {
+                            sub.size = sub.size.min(ssz.clamp(10.0, 160.0));
+                        }
+                    }
+                }
+
+                if let Some(tid) = project.insert_text_clip(
+                    cue_style.text.clone(),
+                    Some(&sub_track_id),
+                    cue.start_us,
+                    dur_us,
+                ) && let Some(tc) = project.clip_mut(&tid)
+                {
+                    tc.text = cue_style;
                     if let Some(bm) = sub_blend_mode
                         && !bm.is_default()
                     {
@@ -4855,6 +5317,165 @@ mod tests {
             .expect("locked title card must exist");
         assert!(locked_card.text.locked);
         assert_eq!(locked_card.text.size, 132.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storyboard_dual_line_poster_subtitles_zones_auto_pinyin_and_brand_frame_transparent_scrim() {
+        let dir = std::env::temp_dir().join(format!(
+            "colliecut_dual_sub_storyboard_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(320, 180, image::Rgba([40, 80, 120, 255]));
+        img.save(dir.join("still.png")).unwrap();
+
+        let srt = "\
+1
+00:00:00,500 --> 00:00:02,000
+唐长老都明了
+
+2
+00:00:02,500 --> 00:00:04,500
+多喝牛奶，多补钙
+
+3
+00:00:05,200 --> 00:00:07,000
+我左边有如来右边有二郎
+";
+        std::fs::write(dir.join("lyrics.srt"), srt).unwrap();
+
+        let raw = serde_json::json!({
+            "name": "jingyun-poster-demo",
+            "aspect": "9:16",
+            "fps": 24,
+            "normalize_lufs": null,
+            "brand_frame": {
+                "template": "cinema_frame",
+                "preset": "cream",
+                "params": { "title": "耳石症" }
+            },
+            "subtitles": {
+                "path": "lyrics.srt",
+                "preset": "retro_poster_1964",
+                "auto_pinyin": {
+                    "enabled": true,
+                    "case": "upper",
+                    "overrides": { "长老": "ZHANG LAO" }
+                },
+                "long_line_scale": {
+                    "min_chars": 10,
+                    "size": 68.0,
+                    "sub_size": 24.0
+                },
+                "zones": [
+                    {
+                        "beats": [2],
+                        "y": 0.613,
+                        "size": 86.0,
+                        "sub_size": 30.0,
+                        "bg_band": {
+                            "color": "#ECE4D1",
+                            "mode": "full_width",
+                            "fixed_y_range": [0.5865, 0.6583]
+                        }
+                    },
+                    {
+                        "ranges": [[5.0, 7.5]],
+                        "y": 0.613,
+                        "size": 86.0,
+                        "sub_size": 30.0,
+                        "bg_band": {
+                            "color": "#ECE4D1",
+                            "mode": "full_width",
+                            "fixed_y_range": [0.5865, 0.6583]
+                        }
+                    }
+                ],
+                "fade_in": 0.04,
+                "fade_out": 0.04
+            },
+            "beats": [
+                {
+                    "shots": [{ "path": "still.png", "duration": 2.2 }],
+                    "overlays": [{
+                        "template": "story_card",
+                        "preset": "cinema_scrim",
+                        "params": { "lines": ["序言测试"] }
+                    }]
+                },
+                {
+                    "shots": [{ "path": "still.png", "duration": 2.6 }]
+                },
+                {
+                    "shots": [{ "path": "still.png", "duration": 2.8 }]
+                }
+            ]
+        });
+
+        let spec: StoryboardSpec = serde_json::from_value(raw).unwrap();
+        let mut proj = Project::new("jingyun-poster-demo");
+        let rep = compile_storyboard_into_project(&mut proj, &spec, Some(&dir), None).unwrap();
+        assert_eq!(rep.subtitle_count, 3);
+
+        // 1. story_card cinema_scrim must auto-default transparent_matte=true when brand_frame exists
+        let scrim_clip = proj
+            .clips
+            .iter()
+            .find(|c| {
+                c.svg_template
+                    .as_ref()
+                    .is_some_and(|t| t.template == "story_card" && t.preset.as_deref() == Some("cinema_scrim"))
+            })
+            .expect("story_card cinema_scrim clip");
+        assert_eq!(
+            scrim_clip
+                .svg_template
+                .as_ref()
+                .unwrap()
+                .params
+                .get("transparent_matte"),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        // 2. Verify all 3 subtitle clips: verse default vs beat-2 zone vs range zone + long_line_scale
+        let mut subs: Vec<&Clip> = proj
+            .clips
+            .iter()
+            .filter(|c| c.kind == ClipKind::Text)
+            .collect();
+        subs.sort_by_key(|c| c.start_us);
+        assert_eq!(subs.len(), 3);
+
+        // Cue 1 (verse, beat 1): default poster y=0.698, no bg_band, polyphone pinyin
+        assert!((subs[0].text.y - 0.698).abs() < 1e-4);
+        assert_eq!(subs[0].text.shadow_opacity, 0.0);
+        assert!(subs[0].text.bg_band.is_none());
+        assert_eq!(
+            subs[0].text.sub_line.as_ref().unwrap().text,
+            "TANG ZHANG LAO DOU MING LIAO"
+        );
+
+        // Cue 2 (chorus, beat 2): zone matched via beats:[2] -> y=0.613, size=86, bg_band fixed_y_range, split pinyin
+        assert!((subs[1].text.y - 0.613).abs() < 1e-4);
+        assert_eq!(subs[1].text.size, 86.0);
+        assert_eq!(subs[1].text.sub_line.as_ref().unwrap().size, 30.0);
+        assert_eq!(
+            subs[1].text.sub_line.as_ref().unwrap().text,
+            "DUO HE NIU NAI|DUO BU GAI"
+        );
+        assert_eq!(
+            subs[1].text.bg_band.as_ref().unwrap().fixed_y_range,
+            Some((0.5865, 0.6583))
+        );
+
+        // Cue 3 (range zone + 11 chars >= min_chars 10): matched range zone AND long_line_scale clamped size to 68 / sub 24
+        assert!((subs[2].text.y - 0.613).abs() < 1e-4);
+        assert_eq!(subs[2].text.size, 68.0);
+        assert_eq!(subs[2].text.sub_line.as_ref().unwrap().size, 24.0);
+        assert!(subs[2].text.bg_band.is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,22 @@
 
 All notable changes to **CollieCut** are documented in this file.
 
+## [0.11.0] - 2026-12-28
+
+### Added
+- **Native Single-Clip Dual-Line Styled Subtitles (`project-model`, `gpu-compositor`, `app-egui`, `mcp-server`, `schemas/`)**:
+  - Extended `TextStyle` with backward-compatible optional fields (`letter_spacing`, controllable `shadow_opacity` defaulting to `0.55` with `0.0` flat-print mode, `stroke_color` / `stroke_width`, `TextLayoutMode::SplitColumns`, `column_separator`, `column_gap`, atomic secondary line `TextSubLine` with `manual_override` lock, `TextBgBand` supporting `FullWidth` / `fixed_y_range` / `Pill`, and `style_preset`) plus 4 built-in cross-platform presets (`default`, `retro_poster_1964`, `bilingual_cinema`, `editorial_minimal`) and full `UserPresetPayload::Text` parity.
+  - Added pure-Rust offline Hanzi-to-Pinyin engine (`project_model::pinyin`) powered by the MIT `pinyin` crate with a built-in longest-prefix Mandarin polyphone phrase dictionary, custom overrides, `upper`/`lower`/`tone_mark` output modes, and clause-splitting `|` support.
+  - Upgraded `gpu-compositor::font::TextRasterizer` with comma-separated cross-platform font fallback chains, dual-font resolution, zero-shadow flat-print fast path, tracking, circular outline stroke, `< 1px` phrase-centered `SplitColumns` alignment with 90% safe-width scaling and graceful fallback, pixel-exact `bg_band` rendering, and complete `TextCacheKey` invalidation.
+  - Added Subtitle Panel batch **Generate Pinyin**, inline secondary-line editor with manual lock & single-cue regeneration, dual-line `.srt` import/export toggles, and Inspector controls for presets, tracking, shadow opacity, stroke, split columns, secondary line typography, background bands, and track/selection batch style sync.
+  - Extended `StoryboardSubtitles` (`preset`, `shadow_opacity`, `letter_spacing`, `stroke_*`, `layout`, `sub_line`, `auto_pinyin`, `long_line_scale`, `bg_band`, `split_dual_srt`, beat/range `zones`, and `base_dir`-relative font path resolution) and `patch_clip` / CLI `--patch` for live subtitle text, sub-line, style, preset, and band updates.
+- **Transparent Matte & Gradient Scrim for `story_card` (`cinema_scrim`) (`media-engine`, `mcp-server`)**:
+  - Added `transparent_matte`, `scrim_gradient`, and `text_stroke` parameters to the built-in `story_card` `cinema_scrim` SVG template, auto-defaulting `transparent_matte: true` in `storyboard.json` whenever top-level `brand_frame` is active so warm-cream or dark brand frames stay 100% visible above and below the 16:9 window.
+
+### Fixed
+- **Subtitle Panel `link_id` Timing Sync (`app-egui`)**:
+  - Updated `nudge_subtitle_timing`, `set_subtitle_start_to_playhead`, and `set_subtitle_end_to_playhead` to sync all unlocked linked partner clips via `unlocked_clip_ids(linked_clip_ids(...))`, eliminating timing desync on linked text clips while respecting locked tracks.
+
 ## [0.10.4] - 2026-12-25
 
 ### Added

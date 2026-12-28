@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, point};
-use project_model::{ActiveCaption, CaptionStyle, TextOrientation, TextStyle, needs_space_between};
+use project_model::{
+    ActiveCaption, CaptionStyle, TextBgBandMode, TextLayoutMode, TextOrientation, TextStyle,
+    needs_space_between,
+};
 use tracing::{debug, warn};
 
 /// Maximum number of rasterized text bitmaps retained in [`TextRasterizer`]'s LRU cache.
@@ -499,33 +502,48 @@ fn search_dir_for_family(dir: &Path, needle_compact: &str, depth: usize) -> Opti
     None
 }
 
-/// Discovers a system font matching `family_hint` (or falls back to [`find_system_cjk_font_bytes`]).
+fn find_exact_system_font_bytes(candidate: &str) -> Option<(Vec<u8>, u32)> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hint_path = Path::new(trimmed);
+    if hint_path.is_file()
+        && let Some(found) = try_read_font(hint_path, 0)
+    {
+        return Some(found);
+    }
+
+    let needle_compact: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    #[cfg(target_os = "macos")]
+    if matches!(needle_compact.as_str(), "pingfang" | "pingfangsc")
+        && let Some(found) = find_macos_pingfang_sc()
+    {
+        return Some(found);
+    }
+    if !needle_compact.is_empty() {
+        for dir in system_font_dirs() {
+            if let Some(found) = search_dir_for_family(&dir, &needle_compact, 4) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Discovers a system font matching `family_hint` (supporting comma-separated fallback chains
+/// such as `"Alimama DaoLiTi, Baoli SC, LiSu, Songti SC"`), or falls back to
+/// [`find_system_cjk_font_bytes`].
 pub fn find_system_font_bytes(family_hint: &str) -> Option<(Vec<u8>, u32)> {
     let trimmed = family_hint.trim();
     if !trimmed.is_empty() {
-        let hint_path = Path::new(trimmed);
-        if hint_path.is_file()
-            && let Some(found) = try_read_font(hint_path, 0)
-        {
-            return Some(found);
-        }
-
-        let needle_compact: String = trimmed
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        #[cfg(target_os = "macos")]
-        if matches!(needle_compact.as_str(), "pingfang" | "pingfangsc")
-            && let Some(found) = find_macos_pingfang_sc()
-        {
-            return Some(found);
-        }
-        if !needle_compact.is_empty() {
-            for dir in system_font_dirs() {
-                if let Some(found) = search_dir_for_family(&dir, &needle_compact, 4) {
-                    return Some(found);
-                }
+        for candidate in trimmed.split(',') {
+            if let Some(found) = find_exact_system_font_bytes(candidate) {
+                return Some(found);
             }
         }
     }
@@ -549,6 +567,25 @@ fn f32_canonical_bits(v: f32) -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SubLineCacheKey {
+    text: String,
+    font_name: String,
+    bold: bool,
+    size_bits: u32,
+    color_bits: [u32; 4],
+    letter_spacing_bits: u32,
+    gap_bits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BgBandCacheKey {
+    color_bits: [u32; 4],
+    mode: TextBgBandMode,
+    pad_y_bits: u32,
+    fixed_y_range_bits: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TextCacheKey {
     text: String,
     font_name: String,
@@ -558,6 +595,15 @@ struct TextCacheKey {
     color_bits: [u32; 4],
     x_bits: u32,
     y_bits: u32,
+    letter_spacing_bits: u32,
+    shadow_opacity_bits: u32,
+    stroke_color_bits: Option<[u32; 4]>,
+    stroke_width_bits: u32,
+    layout: TextLayoutMode,
+    column_separator: String,
+    column_gap_bits: u32,
+    sub_line: Option<SubLineCacheKey>,
+    bg_band: Option<BgBandCacheKey>,
     canvas_w: u32,
     canvas_h: u32,
 }
@@ -578,6 +624,47 @@ impl TextCacheKey {
             ],
             x_bits: f32_canonical_bits(style.x),
             y_bits: f32_canonical_bits(style.y),
+            letter_spacing_bits: f32_canonical_bits(style.letter_spacing),
+            shadow_opacity_bits: f32_canonical_bits(style.shadow_opacity),
+            stroke_color_bits: style.stroke_color.map(|c| {
+                [
+                    f32_canonical_bits(c.r),
+                    f32_canonical_bits(c.g),
+                    f32_canonical_bits(c.b),
+                    f32_canonical_bits(c.a),
+                ]
+            }),
+            stroke_width_bits: f32_canonical_bits(style.stroke_width),
+            layout: style.layout,
+            column_separator: style.column_separator.clone(),
+            column_gap_bits: f32_canonical_bits(style.column_gap),
+            sub_line: style.sub_line.as_ref().map(|s| SubLineCacheKey {
+                text: s.text.clone(),
+                font_name: s.font_name.clone(),
+                bold: s.bold,
+                size_bits: f32_canonical_bits(s.size),
+                color_bits: [
+                    f32_canonical_bits(s.color.r),
+                    f32_canonical_bits(s.color.g),
+                    f32_canonical_bits(s.color.b),
+                    f32_canonical_bits(s.color.a),
+                ],
+                letter_spacing_bits: f32_canonical_bits(s.letter_spacing),
+                gap_bits: f32_canonical_bits(s.gap),
+            }),
+            bg_band: style.bg_band.as_ref().map(|b| BgBandCacheKey {
+                color_bits: [
+                    f32_canonical_bits(b.color.r),
+                    f32_canonical_bits(b.color.g),
+                    f32_canonical_bits(b.color.b),
+                    f32_canonical_bits(b.color.a),
+                ],
+                mode: b.mode,
+                pad_y_bits: f32_canonical_bits(b.pad_y),
+                fixed_y_range_bits: b
+                    .fixed_y_range
+                    .map(|(y0, y1)| (f32_canonical_bits(y0), f32_canonical_bits(y1))),
+            }),
             canvas_w,
             canvas_h,
         }
@@ -716,17 +803,24 @@ impl TextRasterizer {
         loaded.or_else(|| self.default_font.clone())
     }
 
-    /// Rasterizes `style` onto a `(canvas_w, canvas_h)` sRGB RGBA8 buffer (with soft drop shadow).
+    /// Rasterizes `style` onto a `(canvas_w, canvas_h)` sRGB RGBA8 buffer (supporting dual-line
+    /// typography, controllable drop shadow, outline stroke, background bands, and split columns).
     ///
-    /// Empty/whitespace text, zero dimensions, or missing fonts return a transparent 1×1 bitmap
-    /// without panicking. Identical inputs return an `Arc`-shared cached bitmap.
+    /// Empty/whitespace text (with no secondary line or band), zero dimensions, or missing fonts
+    /// return a transparent 1×1 bitmap without panicking. Identical inputs return an `Arc`-shared
+    /// cached bitmap.
     pub fn rasterize(
         &mut self,
         style: &TextStyle,
         canvas_w: u32,
         canvas_h: u32,
     ) -> Arc<RasterizedText> {
-        if canvas_w == 0 || canvas_h == 0 || style.text.trim().is_empty() {
+        let has_main = !style.text.trim().is_empty();
+        let has_sub = style
+            .sub_line
+            .as_ref()
+            .is_some_and(|s| !s.text.trim().is_empty());
+        if canvas_w == 0 || canvas_h == 0 || (!has_main && !has_sub) {
             return Arc::clone(&self.transparent_empty);
         }
 
@@ -741,10 +835,16 @@ impl TextRasterizer {
         let Some(primary_font) = self.resolve_primary_font(&style.font_name) else {
             return Arc::clone(&self.transparent_empty);
         };
+        let sub_font = style
+            .sub_line
+            .as_ref()
+            .filter(|s| !s.text.trim().is_empty())
+            .and_then(|s| self.resolve_primary_font(&s.font_name));
         let fallback_font = self.default_font.as_ref();
 
         let rendered = Arc::new(rasterize_with_fonts(
             &primary_font,
+            sub_font.as_ref(),
             fallback_font,
             style,
             canvas_w,
@@ -799,8 +899,16 @@ impl TextRasterizer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlyphFontSlot {
+    Primary,
+    Secondary,
+    Fallback,
+}
+
 struct PositionedGlyph {
-    use_fallback: bool,
+    font_slot: GlyphFontSlot,
+    is_sub: bool,
     glyph: ab_glyph::Glyph,
 }
 
@@ -813,15 +921,24 @@ fn measure_line_glyphs(
     line: &str,
     p_scaled: &ab_glyph::PxScaleFont<&FontArc>,
     f_scaled: Option<&ab_glyph::PxScaleFont<&FontArc>>,
+    letter_spacing_px: f32,
 ) -> MeasuredLine {
     let mut cursor_x = 0.0_f32;
     let mut prev_primary: Option<GlyphId> = None;
     let mut prev_fallback: Option<GlyphId> = None;
     let mut line_glyphs: Vec<(bool, GlyphId, f32)> = Vec::with_capacity(line.len());
+    let tracking = if letter_spacing_px.is_finite() {
+        letter_spacing_px
+    } else {
+        0.0
+    };
 
     for ch in line.chars() {
         if ch == '\r' {
             continue;
+        }
+        if !line_glyphs.is_empty() {
+            cursor_x += tracking;
         }
         let p_id = p_scaled.glyph_id(ch);
         let use_fallback = p_id.0 == 0 && f_scaled.is_some_and(|fs| fs.glyph_id(ch).0 != 0);
@@ -849,7 +966,78 @@ fn measure_line_glyphs(
 
     MeasuredLine {
         glyphs: line_glyphs,
-        width: cursor_x,
+        width: cursor_x.max(0.0),
+    }
+}
+
+/// Splits primary text into phrase columns for [`TextLayoutMode::SplitColumns`].
+fn split_primary_columns<'a>(text: &'a str, sep: &str) -> Vec<&'a str> {
+    let raw: Vec<&str> = if text.contains('|') {
+        text.split('|').collect()
+    } else if !sep.is_empty() && text.contains(sep) {
+        text.split(sep).collect()
+    } else if text.contains('，') || text.contains(',') {
+        text.split(['，', ',']).collect()
+    } else {
+        vec![text]
+    };
+    raw.into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Splits secondary text into phrase columns for [`TextLayoutMode::SplitColumns`].
+fn split_secondary_columns<'a>(text: &'a str, sep: &str) -> Vec<&'a str> {
+    if text.contains('|') {
+        return text
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if text.contains("  ") {
+        let mut cols = Vec::new();
+        let mut start = 0usize;
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b' ' {
+                let run_start = i;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                if i - run_start >= 2 {
+                    let piece = text[start..run_start].trim();
+                    if !piece.is_empty() {
+                        cols.push(piece);
+                    }
+                    start = i;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let tail = text[start..].trim();
+        if !tail.is_empty() {
+            cols.push(tail);
+        }
+        if cols.len() >= 2 {
+            return cols;
+        }
+    }
+    if !sep.is_empty() && text.contains(sep) {
+        return text
+            .split(sep)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        vec![trimmed]
     }
 }
 
@@ -958,6 +1146,7 @@ fn measure_vertical_column_glyphs(
 
 fn rasterize_with_fonts(
     primary: &FontArc,
+    secondary: Option<&FontArc>,
     fallback: Option<&FontArc>,
     style: &TextStyle,
     canvas_w: u32,
@@ -973,8 +1162,18 @@ fn rasterize_with_fonts(
         110.0
     };
     let initial_px_size = (raw_size * base_scale_factor).clamp(4.0, (short_edge * 2.0).max(4.0));
+    let main_tracking_init = if style.letter_spacing.is_finite() {
+        style.letter_spacing * base_scale_factor
+    } else {
+        0.0
+    };
 
-    let lines: Vec<&str> = style.text.split('\n').collect();
+    let sub_opt = style
+        .sub_line
+        .as_ref()
+        .filter(|s| !s.text.trim().is_empty());
+    let sub_font_ref: &FontArc = secondary.unwrap_or(primary);
+
     let norm_x = if style.x.is_finite() {
         style.x.clamp(0.0, 1.0)
     } else {
@@ -988,7 +1187,10 @@ fn rasterize_with_fonts(
     let center_x = norm_x * canvas_w as f32;
     let center_y = norm_y * canvas_h as f32;
 
-    let (effective_scale_factor, placed) = if style.orientation == TextOrientation::Vertical {
+    let (effective_scale_factor, sub_effective_scale_factor, placed) = if style.orientation
+        == TextOrientation::Vertical
+    {
+        let lines: Vec<&str> = style.text.split('\n').collect();
         let initial_scale = PxScale::from(initial_px_size);
         let mut cols: Vec<MeasuredVerticalColumn> = {
             let p_init = primary.as_scaled(initial_scale);
@@ -1001,7 +1203,7 @@ fn rasterize_with_fonts(
                         &p_init,
                         f_init.as_ref(),
                         initial_px_size,
-                        0.0,
+                        main_tracking_init,
                     )
                 })
                 .collect()
@@ -1015,6 +1217,7 @@ fn rasterize_with_fonts(
         } else {
             initial_px_size
         };
+        let fit = (px_size / initial_px_size).min(1.0);
 
         let scale = PxScale::from(px_size);
         let p_scaled = primary.as_scaled(scale);
@@ -1023,12 +1226,18 @@ fn rasterize_with_fonts(
             cols = lines
                 .iter()
                 .map(|col| {
-                    measure_vertical_column_glyphs(col, &p_scaled, f_scaled.as_ref(), px_size, 0.0)
+                    measure_vertical_column_glyphs(
+                        col,
+                        &p_scaled,
+                        f_scaled.as_ref(),
+                        px_size,
+                        main_tracking_init * fit,
+                    )
                 })
                 .collect();
         }
 
-        let eff = base_scale_factor * (px_size / initial_px_size).min(1.0);
+        let eff = base_scale_factor * fit;
         let ascent = p_scaled.ascent();
         let max_glyph_w = cols
             .iter()
@@ -1045,7 +1254,12 @@ fn rasterize_with_fonts(
             let top_y = center_y - col.height * 0.5 + ascent;
             for (use_fallback, gid, adv_w, y_off) in col.glyphs {
                 placed.push(PositionedGlyph {
-                    use_fallback,
+                    font_slot: if use_fallback {
+                        GlyphFontSlot::Fallback
+                    } else {
+                        GlyphFontSlot::Primary
+                    },
+                    is_sub: false,
                     glyph: gid.with_scale_and_position(
                         scale,
                         point(col_cx - adv_w * 0.5, top_y + y_off),
@@ -1053,85 +1267,406 @@ fn rasterize_with_fonts(
                 });
             }
         }
-        (eff, placed)
+        (eff, eff, placed)
     } else {
-        let initial_scale = PxScale::from(initial_px_size);
-        let mut measured: Vec<MeasuredLine> = {
-            let p_init = primary.as_scaled(initial_scale);
-            let f_init = fallback.map(|f| f.as_scaled(initial_scale));
-            lines
-                .iter()
-                .map(|line| measure_line_glyphs(line, &p_init, f_init.as_ref()))
-                .collect()
-        };
-
-        // Guard against long horizontal titles overflowing narrow vertical/square frames:
-        // shrink proportionally into a 90% title-safe width (5% margin on each side).
         let safe_max_width = (canvas_w as f32 * 0.90).max(1.0);
-        let max_line_width = measured
-            .iter()
-            .map(|line| line.width)
-            .fold(0.0_f32, f32::max);
-        let px_size = if max_line_width > safe_max_width {
-            (initial_px_size * (safe_max_width / max_line_width)).max(4.0)
+
+        // Try phrase-aligned SplitColumns when enabled and main/sub split into equal >=2 columns.
+        let split_cols_pair = if style.layout == TextLayoutMode::SplitColumns
+            && !style.text.contains('\n')
+            && let Some(sub) = sub_opt
+        {
+            let m_cols = split_primary_columns(&style.text, &style.column_separator);
+            let s_cols = split_secondary_columns(&sub.text, &style.column_separator);
+            if m_cols.len() == s_cols.len() && m_cols.len() >= 2 {
+                Some((m_cols, s_cols, sub))
+            } else {
+                None
+            }
         } else {
-            initial_px_size
+            None
         };
 
-        let scale = PxScale::from(px_size);
-        let p_scaled = primary.as_scaled(scale);
-        let f_scaled = fallback.map(|f| f.as_scaled(scale));
-        if (px_size - initial_px_size).abs() > f32::EPSILON {
-            measured = lines
+        if let Some((main_cols, sub_cols, sub)) = split_cols_pair {
+            let raw_sub_size = if sub.size.is_finite() { sub.size } else { 28.0 };
+            let sub_init_px =
+                (raw_sub_size * base_scale_factor).clamp(4.0, (short_edge * 2.0).max(4.0));
+            let sub_tracking_init = if sub.letter_spacing.is_finite() {
+                sub.letter_spacing * base_scale_factor
+            } else {
+                0.0
+            };
+            let col_gap_init = if style.column_gap.is_finite() {
+                style.column_gap.max(0.0) * base_scale_factor
+            } else {
+                72.0 * base_scale_factor
+            };
+
+            let measure_split =
+                |m_px: f32, s_px: f32, m_ls: f32, s_ls: f32| -> (Vec<MeasuredLine>, Vec<MeasuredLine>) {
+                    let m_scale = PxScale::from(m_px);
+                    let s_scale = PxScale::from(s_px);
+                    let p_sc = primary.as_scaled(m_scale);
+                    let f_m_sc = fallback.map(|f| f.as_scaled(m_scale));
+                    let s_sc = sub_font_ref.as_scaled(s_scale);
+                    let f_s_sc = fallback.map(|f| f.as_scaled(s_scale));
+                    let mm = main_cols
+                        .iter()
+                        .map(|c| measure_line_glyphs(c, &p_sc, f_m_sc.as_ref(), m_ls))
+                        .collect();
+                    let sm = sub_cols
+                        .iter()
+                        .map(|c| measure_line_glyphs(c, &s_sc, f_s_sc.as_ref(), s_ls))
+                        .collect();
+                    (mm, sm)
+                };
+
+            let (mut main_m, mut sub_m) = measure_split(
+                initial_px_size,
+                sub_init_px,
+                main_tracking_init,
+                sub_tracking_init,
+            );
+            let mut col_widths: Vec<f32> = main_m
                 .iter()
-                .map(|line| measure_line_glyphs(line, &p_scaled, f_scaled.as_ref()))
+                .zip(sub_m.iter())
+                .map(|(m, s)| m.width.max(s.width))
                 .collect();
-        }
+            let mut col_gap = col_gap_init;
+            let init_total_w = col_widths.iter().sum::<f32>()
+                + (col_widths.len().saturating_sub(1) as f32) * col_gap_init;
 
-        let eff = base_scale_factor * (px_size / initial_px_size).min(1.0);
-        let ascent = p_scaled.ascent();
-        let descent = p_scaled.descent();
-        let line_height = (ascent - descent + p_scaled.line_gap()).max(px_size * 1.15);
+            let fit_ratio = if init_total_w > safe_max_width {
+                (safe_max_width / init_total_w).clamp(0.05, 1.0)
+            } else {
+                1.0
+            };
 
-        let num_lines = lines.len().max(1);
-        let total_height =
-            (ascent - descent) + (num_lines.saturating_sub(1) as f32) * line_height;
-        let first_baseline = center_y - total_height * 0.5 + ascent;
-
-        let mut placed: Vec<PositionedGlyph> = Vec::new();
-        for (line_idx, line) in measured.into_iter().enumerate() {
-            let start_x = center_x - line.width * 0.5;
-            let baseline_y = first_baseline + (line_idx as f32) * line_height;
-            for (use_fallback, gid, x_off) in line.glyphs {
-                placed.push(PositionedGlyph {
-                    use_fallback,
-                    glyph: gid.with_scale_and_position(scale, point(start_x + x_off, baseline_y)),
-                });
+            let main_px = (initial_px_size * fit_ratio).max(4.0);
+            let sub_px = (sub_init_px * fit_ratio).max(4.0);
+            if fit_ratio < 0.9999 {
+                col_gap = col_gap_init * fit_ratio;
+                let (rm, rs) = measure_split(
+                    main_px,
+                    sub_px,
+                    main_tracking_init * fit_ratio,
+                    sub_tracking_init * fit_ratio,
+                );
+                main_m = rm;
+                sub_m = rs;
+                col_widths = main_m
+                    .iter()
+                    .zip(sub_m.iter())
+                    .map(|(m, s)| m.width.max(s.width))
+                    .collect();
             }
+
+            let total_w = col_widths.iter().sum::<f32>()
+                + (col_widths.len().saturating_sub(1) as f32) * col_gap;
+            let main_scale = PxScale::from(main_px);
+            let sub_scale = PxScale::from(sub_px);
+            let p_scaled = primary.as_scaled(main_scale);
+            let s_scaled = sub_font_ref.as_scaled(sub_scale);
+
+            let main_ascent = p_scaled.ascent();
+            let main_h = main_ascent - p_scaled.descent();
+            let sub_ascent = s_scaled.ascent();
+            let sub_h = sub_ascent - s_scaled.descent();
+            let gap_px = if sub.gap.is_finite() {
+                sub.gap.max(0.0) * base_scale_factor * fit_ratio
+            } else {
+                16.0 * base_scale_factor * fit_ratio
+            };
+
+            let total_h = main_h + gap_px + sub_h;
+            let block_top = center_y - total_h * 0.5;
+            let main_baseline = block_top + main_ascent;
+            let sub_baseline = block_top + main_h + gap_px + sub_ascent;
+
+            let mut placed: Vec<PositionedGlyph> = Vec::new();
+            let mut cur_x = center_x - total_w * 0.5;
+            for ((mm, sm), cw) in main_m.into_iter().zip(sub_m).zip(col_widths) {
+                let col_cx = cur_x + cw * 0.5;
+                let main_start_x = col_cx - mm.width * 0.5;
+                for (use_fallback, gid, x_off) in mm.glyphs {
+                    placed.push(PositionedGlyph {
+                        font_slot: if use_fallback {
+                            GlyphFontSlot::Fallback
+                        } else {
+                            GlyphFontSlot::Primary
+                        },
+                        is_sub: false,
+                        glyph: gid
+                            .with_scale_and_position(main_scale, point(main_start_x + x_off, main_baseline)),
+                    });
+                }
+                let sub_start_x = col_cx - sm.width * 0.5;
+                for (use_fallback, gid, x_off) in sm.glyphs {
+                    placed.push(PositionedGlyph {
+                        font_slot: if use_fallback {
+                            GlyphFontSlot::Fallback
+                        } else {
+                            GlyphFontSlot::Secondary
+                        },
+                        is_sub: true,
+                        glyph: gid
+                            .with_scale_and_position(sub_scale, point(sub_start_x + x_off, sub_baseline)),
+                    });
+                }
+                cur_x += cw + col_gap;
+            }
+
+            let eff = base_scale_factor * fit_ratio;
+            (eff, eff, placed)
+        } else {
+            // Standard horizontal centered layout (supports optional secondary line beneath primary).
+            let main_display_owned;
+            let main_text_ref: &str = if style.layout == TextLayoutMode::SplitColumns
+                && style.text.contains('|')
+            {
+                main_display_owned = style.text.replace('|', " ");
+                &main_display_owned
+            } else {
+                &style.text
+            };
+            let has_main = !main_text_ref.trim().is_empty();
+            let main_lines: Vec<&str> = if has_main {
+                main_text_ref.split('\n').collect()
+            } else {
+                Vec::new()
+            };
+
+            let initial_scale = PxScale::from(initial_px_size);
+            let mut main_measured: Vec<MeasuredLine> = if has_main {
+                let p_init = primary.as_scaled(initial_scale);
+                let f_init = fallback.map(|f| f.as_scaled(initial_scale));
+                main_lines
+                    .iter()
+                    .map(|line| measure_line_glyphs(line, &p_init, f_init.as_ref(), main_tracking_init))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let max_main_w = main_measured
+                .iter()
+                .map(|line| line.width)
+                .fold(0.0_f32, f32::max);
+            let main_px_size = if max_main_w > safe_max_width {
+                (initial_px_size * (safe_max_width / max_main_w)).max(4.0)
+            } else {
+                initial_px_size
+            };
+            let main_fit = (main_px_size / initial_px_size).min(1.0);
+            let main_scale = PxScale::from(main_px_size);
+            let p_scaled = primary.as_scaled(main_scale);
+            let f_main_scaled = fallback.map(|f| f.as_scaled(main_scale));
+            if has_main && (main_px_size - initial_px_size).abs() > f32::EPSILON {
+                main_measured = main_lines
+                    .iter()
+                    .map(|line| {
+                        measure_line_glyphs(
+                            line,
+                            &p_scaled,
+                            f_main_scaled.as_ref(),
+                            main_tracking_init * main_fit,
+                        )
+                    })
+                    .collect();
+            }
+
+            let main_ascent = p_scaled.ascent();
+            let main_descent = p_scaled.descent();
+            let main_line_h =
+                (main_ascent - main_descent + p_scaled.line_gap()).max(main_px_size * 1.15);
+            let main_block_h = if has_main {
+                (main_ascent - main_descent)
+                    + (main_lines.len().saturating_sub(1) as f32) * main_line_h
+            } else {
+                0.0
+            };
+
+            // Measure optional secondary line independently into 90% safe width.
+            let sub_cleaned_owned;
+            let mut sub_measured: Vec<MeasuredLine> = Vec::new();
+            let mut sub_px_size = 0.0_f32;
+            let mut sub_fit = 1.0_f32;
+            let mut sub_ascent = 0.0_f32;
+            let mut sub_line_h = 0.0_f32;
+            let mut sub_block_h = 0.0_f32;
+            let mut sub_gap_px = 0.0_f32;
+
+            if let Some(sub) = sub_opt {
+                // Replace explicit split-column `|` markers with clean spacing when centered.
+                sub_cleaned_owned = if sub.text.contains('|') {
+                    sub.text
+                        .split('|')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("   ")
+                } else {
+                    sub.text.clone()
+                };
+                let sub_lines: Vec<&str> = sub_cleaned_owned.split('\n').collect();
+                let raw_sub_size = if sub.size.is_finite() { sub.size } else { 28.0 };
+                let sub_init_px =
+                    (raw_sub_size * base_scale_factor).clamp(4.0, (short_edge * 2.0).max(4.0));
+                let sub_tracking_init = if sub.letter_spacing.is_finite() {
+                    sub.letter_spacing * base_scale_factor
+                } else {
+                    0.0
+                };
+                let s_init_scale = PxScale::from(sub_init_px);
+                sub_measured = {
+                    let s_init = sub_font_ref.as_scaled(s_init_scale);
+                    let f_init = fallback.map(|f| f.as_scaled(s_init_scale));
+                    sub_lines
+                        .iter()
+                        .map(|line| {
+                            measure_line_glyphs(line, &s_init, f_init.as_ref(), sub_tracking_init)
+                        })
+                        .collect()
+                };
+                let max_sub_w = sub_measured
+                    .iter()
+                    .map(|l| l.width)
+                    .fold(0.0_f32, f32::max);
+                sub_px_size = if max_sub_w > safe_max_width {
+                    (sub_init_px * (safe_max_width / max_sub_w)).max(4.0)
+                } else {
+                    sub_init_px
+                };
+                sub_fit = (sub_px_size / sub_init_px).min(1.0);
+                let s_scale = PxScale::from(sub_px_size);
+                let s_scaled = sub_font_ref.as_scaled(s_scale);
+                let f_sub_scaled = fallback.map(|f| f.as_scaled(s_scale));
+                if (sub_px_size - sub_init_px).abs() > f32::EPSILON {
+                    sub_measured = sub_lines
+                        .iter()
+                        .map(|line| {
+                            measure_line_glyphs(
+                                line,
+                                &s_scaled,
+                                f_sub_scaled.as_ref(),
+                                sub_tracking_init * sub_fit,
+                            )
+                        })
+                        .collect();
+                }
+                sub_ascent = s_scaled.ascent();
+                let sub_descent = s_scaled.descent();
+                sub_line_h =
+                    (sub_ascent - sub_descent + s_scaled.line_gap()).max(sub_px_size * 1.15);
+                sub_block_h = (sub_ascent - sub_descent)
+                    + (sub_lines.len().saturating_sub(1) as f32) * sub_line_h;
+                if has_main {
+                    sub_gap_px = if sub.gap.is_finite() {
+                        sub.gap.max(0.0) * base_scale_factor * main_fit.min(sub_fit)
+                    } else {
+                        16.0 * base_scale_factor * main_fit.min(sub_fit)
+                    };
+                }
+            }
+
+            let total_height = main_block_h + sub_gap_px + sub_block_h;
+            let block_top = center_y - total_height * 0.5;
+            let main_first_baseline = block_top + main_ascent;
+            let sub_first_baseline = block_top + main_block_h + sub_gap_px + sub_ascent;
+
+            let mut placed: Vec<PositionedGlyph> = Vec::new();
+            for (line_idx, line) in main_measured.into_iter().enumerate() {
+                let start_x = center_x - line.width * 0.5;
+                let baseline_y = main_first_baseline + (line_idx as f32) * main_line_h;
+                for (use_fallback, gid, x_off) in line.glyphs {
+                    placed.push(PositionedGlyph {
+                        font_slot: if use_fallback {
+                            GlyphFontSlot::Fallback
+                        } else {
+                            GlyphFontSlot::Primary
+                        },
+                        is_sub: false,
+                        glyph: gid
+                            .with_scale_and_position(main_scale, point(start_x + x_off, baseline_y)),
+                    });
+                }
+            }
+
+            if sub_opt.is_some() {
+                let s_scale = PxScale::from(sub_px_size);
+                for (line_idx, line) in sub_measured.into_iter().enumerate() {
+                    let start_x = center_x - line.width * 0.5;
+                    let baseline_y = sub_first_baseline + (line_idx as f32) * sub_line_h;
+                    for (use_fallback, gid, x_off) in line.glyphs {
+                        placed.push(PositionedGlyph {
+                            font_slot: if use_fallback {
+                                GlyphFontSlot::Fallback
+                            } else {
+                                GlyphFontSlot::Secondary
+                            },
+                            is_sub: true,
+                            glyph: gid
+                                .with_scale_and_position(s_scale, point(start_x + x_off, baseline_y)),
+                        });
+                    }
+                }
+            }
+
+            (base_scale_factor * main_fit, base_scale_factor * sub_fit, placed)
         }
-        (eff, placed)
     };
 
-    let bold_shift = if style.bold {
+    let main_bold_shift = if style.bold {
         (0.75 * effective_scale_factor).clamp(0.5, 2.0)
     } else {
         0.0
     };
-    let shadow_dx = (2.0 * effective_scale_factor).round().max(1.0) as i32;
-    let shadow_dy = (2.0 * effective_scale_factor).round().max(1.0) as i32;
+    let sub_bold_shift = if sub_opt.is_some_and(|s| s.bold) {
+        (0.65 * sub_effective_scale_factor).clamp(0.4, 1.8)
+    } else {
+        0.0
+    };
+
+    let shadow_opacity = if style.shadow_opacity.is_finite() {
+        style.shadow_opacity.clamp(0.0, 1.0)
+    } else {
+        0.55
+    };
+    let has_shadow = shadow_opacity > 1e-4;
+    let shadow_dx = if has_shadow {
+        (2.0 * effective_scale_factor).round().max(1.0) as i32
+    } else {
+        0
+    };
+    let shadow_dy = if has_shadow {
+        (2.0 * effective_scale_factor).round().max(1.0) as i32
+    } else {
+        0
+    };
+
+    let stroke_r = if style.stroke_color.is_some()
+        && style.stroke_width.is_finite()
+        && style.stroke_width > 0.0
+    {
+        (style.stroke_width * effective_scale_factor)
+            .round()
+            .clamp(1.0, 12.0) as i32
+    } else {
+        0
+    };
 
     // Outline all glyphs once and compute a tight pixel bounding box on the canvas.
-    let mut outlined = Vec::with_capacity(placed.len() * if style.bold { 2 } else { 1 });
+    let mut outlined: Vec<(bool, ab_glyph::OutlinedGlyph)> = Vec::with_capacity(placed.len() * 2);
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;
     let mut max_y = i32::MIN;
 
     for pg in placed {
-        let font_ref: &FontArc = if pg.use_fallback {
-            fallback.unwrap_or(primary)
-        } else {
-            primary
+        let font_ref: &FontArc = match pg.font_slot {
+            GlyphFontSlot::Primary => primary,
+            GlyphFontSlot::Secondary => sub_font_ref,
+            GlyphFontSlot::Fallback => fallback.unwrap_or(primary),
         };
         if let Some(og) = font_ref.outline_glyph(pg.glyph.clone()) {
             let bb = og.px_bounds();
@@ -1139,8 +1674,13 @@ fn rasterize_with_fonts(
             min_y = min_y.min(bb.min.y.floor() as i32);
             max_x = max_x.max(bb.max.x.ceil() as i32);
             max_y = max_y.max(bb.max.y.ceil() as i32);
-            outlined.push(og);
+            outlined.push((pg.is_sub, og));
         }
+        let bold_shift = if pg.is_sub {
+            sub_bold_shift
+        } else {
+            main_bold_shift
+        };
         if bold_shift > 0.0 {
             let mut shifted = pg.glyph;
             shifted.position.x += bold_shift;
@@ -1150,13 +1690,14 @@ fn rasterize_with_fonts(
                 min_y = min_y.min(bb.min.y.floor() as i32);
                 max_x = max_x.max(bb.max.x.ceil() as i32);
                 max_y = max_y.max(bb.max.y.ceil() as i32);
-                outlined.push(og);
+                outlined.push((pg.is_sub, og));
             }
         }
     }
 
     let mut rgba = vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4];
-    if outlined.is_empty() || min_x >= max_x || min_y >= max_y {
+    let has_glyphs = !outlined.is_empty() && min_x < max_x && min_y < max_y;
+    if !has_glyphs && style.bg_band.is_none() {
         return RasterizedText {
             width: canvas_w,
             height: canvas_h,
@@ -1164,11 +1705,101 @@ fn rasterize_with_fonts(
         };
     }
 
-    // Pad bounding box for drop shadow + 1px soft blur kernel, clamped to canvas.
-    let pad_left = 2;
-    let pad_top = 2;
-    let pad_right = shadow_dx + 2;
-    let pad_bottom = shadow_dy + 2;
+    let canvas_w_usize = canvas_w as usize;
+
+    // 1. Optional background band (FullWidth poster strip or Pill capsule) painted beneath text.
+    if let Some(ref band) = style.bg_band {
+        let br = (band.color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let bg = (band.color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let bb = (band.color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let ba_f = band.color.a.clamp(0.0, 1.0);
+        if ba_f > 1e-5 {
+            let pad_y_f = if band.pad_y.is_finite() {
+                band.pad_y.max(0.0) * base_scale_factor
+            } else {
+                16.0 * base_scale_factor
+            };
+            match band.mode {
+                TextBgBandMode::FullWidth => {
+                    let (y0, y1) = if let Some((fy0, fy1)) = band.fixed_y_range {
+                        let a = (fy0.min(fy1).clamp(0.0, 1.0) * canvas_h as f32).round() as i32;
+                        let b = (fy0.max(fy1).clamp(0.0, 1.0) * canvas_h as f32).round() as i32;
+                        (a.clamp(0, canvas_h as i32), b.clamp(0, canvas_h as i32))
+                    } else if has_glyphs {
+                        let py = pad_y_f.round() as i32;
+                        (
+                            (min_y - py).max(0),
+                            (max_y + py).min(canvas_h as i32),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    let ba = (ba_f * 255.0).round() as u8;
+                    for y in y0..y1 {
+                        let row = (y as usize) * canvas_w_usize;
+                        for x in 0..canvas_w_usize {
+                            let dst = (row + x) * 4;
+                            rgba[dst] = br;
+                            rgba[dst + 1] = bg;
+                            rgba[dst + 2] = bb;
+                            rgba[dst + 3] = ba;
+                        }
+                    }
+                }
+                TextBgBandMode::Pill => {
+                    if has_glyphs {
+                        let pad_x_f = (pad_y_f * 1.6).max(8.0 * base_scale_factor);
+                        let px0 = (min_x as f32 - pad_x_f).max(0.0);
+                        let py0 = (min_y as f32 - pad_y_f).max(0.0);
+                        let px1 = (max_x as f32 + pad_x_f).min(canvas_w as f32);
+                        let py1 = (max_y as f32 + pad_y_f).min(canvas_h as f32);
+                        let radius = (pad_y_f * 0.85).clamp(4.0, 32.0 * base_scale_factor);
+                        let ix0 = (px0.floor() as i32).max(0) as usize;
+                        let iy0 = (py0.floor() as i32).max(0) as usize;
+                        let ix1 = (px1.ceil() as i32).min(canvas_w as i32) as usize;
+                        let iy1 = (py1.ceil() as i32).min(canvas_h as i32) as usize;
+                        for y in iy0..iy1 {
+                            let row = y * canvas_w_usize;
+                            let fy = y as f32 + 0.5;
+                            for x in ix0..ix1 {
+                                let cov = rounded_rect_coverage(
+                                    x as f32 + 0.5,
+                                    fy,
+                                    px0,
+                                    py0,
+                                    px1,
+                                    py1,
+                                    radius,
+                                );
+                                let a = (cov * ba_f).clamp(0.0, 1.0);
+                                if a > 1e-5 {
+                                    let dst = (row + x) * 4;
+                                    rgba[dst] = br;
+                                    rgba[dst + 1] = bg;
+                                    rgba[dst + 2] = bb;
+                                    rgba[dst + 3] = (a * 255.0).round() as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_glyphs {
+        return RasterizedText {
+            width: canvas_w,
+            height: canvas_h,
+            rgba,
+        };
+    }
+
+    // Pad bounding box for stroke + drop shadow + 1px soft blur kernel, clamped to canvas.
+    let pad_left = 2.max(stroke_r + 2);
+    let pad_top = 2.max(stroke_r + 2);
+    let pad_right = (shadow_dx + 2).max(stroke_r + 2);
+    let pad_bottom = (shadow_dy + 2).max(stroke_r + 2);
 
     let box_x0 = (min_x - pad_left).max(0);
     let box_y0 = (min_y - pad_top).max(0);
@@ -1185,87 +1816,214 @@ fn rasterize_with_fonts(
 
     let bw = (box_x1 - box_x0) as usize;
     let bh = (box_y1 - box_y0) as usize;
-    let mut fg_cov = vec![0.0_f32; bw * bh];
+    let mut main_cov = vec![0.0_f32; bw * bh];
+    let mut sub_cov = if sub_opt.is_some() {
+        vec![0.0_f32; bw * bh]
+    } else {
+        Vec::new()
+    };
 
-    for og in &outlined {
+    for (is_sub, og) in &outlined {
         let bb = og.px_bounds();
         let gx0 = bb.min.x.floor() as i32;
         let gy0 = bb.min.y.floor() as i32;
+        let dst = if *is_sub && !sub_cov.is_empty() {
+            &mut sub_cov
+        } else {
+            &mut main_cov
+        };
         og.draw(|rx, ry, cov| {
             let px = gx0 + rx as i32;
             let py = gy0 + ry as i32;
             if px >= box_x0 && px < box_x1 && py >= box_y0 && py < box_y1 {
                 let idx = ((py - box_y0) as usize) * bw + ((px - box_x0) as usize);
-                if cov > fg_cov[idx] {
-                    fg_cov[idx] = cov.clamp(0.0, 1.0);
+                if cov > dst[idx] {
+                    dst[idx] = cov.clamp(0.0, 1.0);
                 }
             }
         });
     }
 
-    // Soft 3x3 blurred drop shadow shifted by (shadow_dx, shadow_dy).
-    let mut shadow_cov = vec![0.0_f32; bw * bh];
-    let sdx = shadow_dx as isize;
-    let sdy = shadow_dy as isize;
-    for y in 0..bh {
-        for x in 0..bw {
-            let src_cx = x as isize - sdx;
-            let src_cy = y as isize - sdy;
-            let mut acc = 0.0_f32;
-            for ky in -1..=1_isize {
-                let sy = src_cy + ky;
-                if sy < 0 || sy >= bh as isize {
-                    continue;
-                }
-                let row = (sy as usize) * bw;
-                for kx in -1..=1_isize {
-                    let sx = src_cx + kx;
-                    if sx < 0 || sx >= bw as isize {
+    // 2. Optional soft 3x3 blurred drop shadow shifted by (shadow_dx, shadow_dy).
+    // Completely skipped when shadow_opacity == 0.0 (flat print mode) for crisp edges & speed.
+    let shadow_cov = if has_shadow {
+        let mut sc = vec![0.0_f32; bw * bh];
+        let sdx = shadow_dx as isize;
+        let sdy = shadow_dy as isize;
+        let has_sub_cov = !sub_cov.is_empty();
+        for y in 0..bh {
+            for x in 0..bw {
+                let src_cx = x as isize - sdx;
+                let src_cy = y as isize - sdy;
+                let mut acc = 0.0_f32;
+                for ky in -1..=1_isize {
+                    let sy = src_cy + ky;
+                    if sy < 0 || sy >= bh as isize {
                         continue;
                     }
-                    let weight = match (kx.abs(), ky.abs()) {
-                        (0, 0) => 4.0,
-                        (1, 0) | (0, 1) => 2.0,
-                        _ => 1.0,
-                    };
-                    acc += fg_cov[row + sx as usize] * weight;
+                    let row = (sy as usize) * bw;
+                    for kx in -1..=1_isize {
+                        let sx = src_cx + kx;
+                        if sx < 0 || sx >= bw as isize {
+                            continue;
+                        }
+                        let weight = match (kx.abs(), ky.abs()) {
+                            (0, 0) => 4.0,
+                            (1, 0) | (0, 1) => 2.0,
+                            _ => 1.0,
+                        };
+                        let sidx = row + sx as usize;
+                        let cov = if has_sub_cov {
+                            main_cov[sidx].max(sub_cov[sidx])
+                        } else {
+                            main_cov[sidx]
+                        };
+                        acc += cov * weight;
+                    }
+                }
+                sc[y * bw + x] = (acc / 16.0).clamp(0.0, 1.0);
+            }
+        }
+        Some(sc)
+    } else {
+        None
+    };
+
+    // 3. Optional circular dilated stroke mask.
+    let stroke_cov = if stroke_r > 0 {
+        let mut st = vec![0.0_f32; bw * bh];
+        let mut offsets: Vec<(isize, isize)> = Vec::new();
+        let r2 = stroke_r * stroke_r;
+        for dy in -stroke_r..=stroke_r {
+            for dx in -stroke_r..=stroke_r {
+                if dx * dx + dy * dy <= r2 {
+                    offsets.push((dx as isize, dy as isize));
                 }
             }
-            shadow_cov[y * bw + x] = (acc / 16.0).clamp(0.0, 1.0);
         }
-    }
+        let has_sub_cov = !sub_cov.is_empty();
+        for y in 0..bh {
+            for x in 0..bw {
+                let mut m = 0.0_f32;
+                for &(dx, dy) in &offsets {
+                    let sx = x as isize + dx;
+                    let sy = y as isize + dy;
+                    if sx >= 0 && sx < bw as isize && sy >= 0 && sy < bh as isize {
+                        let sidx = (sy as usize) * bw + (sx as usize);
+                        let u = if has_sub_cov {
+                            main_cov[sidx].max(sub_cov[sidx])
+                        } else {
+                            main_cov[sidx]
+                        };
+                        if u > m {
+                            m = u;
+                            if m >= 0.999 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                st[y * bw + x] = m;
+            }
+        }
+        Some(st)
+    } else {
+        None
+    };
 
     let fg_r = style.color.r.clamp(0.0, 1.0);
     let fg_g = style.color.g.clamp(0.0, 1.0);
     let fg_b = style.color.b.clamp(0.0, 1.0);
     let fg_alpha = style.color.a.clamp(0.0, 1.0);
-    let shadow_alpha = 0.55 * fg_alpha;
+    let shadow_alpha = shadow_opacity * fg_alpha;
 
-    let canvas_w_usize = canvas_w as usize;
+    let sub_col = sub_opt.map(|s| s.color).unwrap_or(style.color);
+    let sub_r = sub_col.r.clamp(0.0, 1.0);
+    let sub_g = sub_col.g.clamp(0.0, 1.0);
+    let sub_b = sub_col.b.clamp(0.0, 1.0);
+    let sub_alpha = sub_col.a.clamp(0.0, 1.0);
+
+    let stroke_col = style.stroke_color;
+    let has_sub_cov = !sub_cov.is_empty();
+
     for by in 0..bh {
         let cy = (box_y0 as usize) + by;
         let out_row = cy * canvas_w_usize;
         let box_row = by * bw;
         for bx in 0..bw {
             let idx = box_row + bx;
-            let sa = (fg_cov[idx] * fg_alpha).clamp(0.0, 1.0);
-            let da = (shadow_cov[idx] * shadow_alpha).clamp(0.0, 1.0);
-            let out_a = sa + da * (1.0 - sa);
-            if out_a <= 1e-5 {
-                continue;
-            }
-            // Drop shadow RGB is (0, 0, 0), so premultiplied output RGB is simply fg_rgb * sa.
-            let factor = sa / out_a;
-            let r = (fg_r * factor).clamp(0.0, 1.0);
-            let g = (fg_g * factor).clamp(0.0, 1.0);
-            let b = (fg_b * factor).clamp(0.0, 1.0);
-
             let cx = (box_x0 as usize) + bx;
             let dst = (out_row + cx) * 4;
-            rgba[dst] = (r * 255.0).round() as u8;
-            rgba[dst + 1] = (g * 255.0).round() as u8;
-            rgba[dst + 2] = (b * 255.0).round() as u8;
-            rgba[dst + 3] = (out_a * 255.0).round() as u8;
+
+            let mut acc_a = (rgba[dst + 3] as f32) / 255.0;
+            let mut acc_r = if acc_a > 0.0 {
+                (rgba[dst] as f32) / 255.0
+            } else {
+                0.0
+            };
+            let mut acc_g = if acc_a > 0.0 {
+                (rgba[dst + 1] as f32) / 255.0
+            } else {
+                0.0
+            };
+            let mut acc_b = if acc_a > 0.0 {
+                (rgba[dst + 2] as f32) / 255.0
+            } else {
+                0.0
+            };
+
+            let mut blend_over = |sr: f32, sg: f32, sb: f32, sa: f32| {
+                let sa = sa.clamp(0.0, 1.0);
+                if sa <= 1e-5 {
+                    return;
+                }
+                let out_a = sa + acc_a * (1.0 - sa);
+                if out_a > 1e-5 {
+                    acc_r = (sr * sa + acc_r * acc_a * (1.0 - sa)) / out_a;
+                    acc_g = (sg * sa + acc_g * acc_a * (1.0 - sa)) / out_a;
+                    acc_b = (sb * sa + acc_b * acc_a * (1.0 - sa)) / out_a;
+                    acc_a = out_a;
+                }
+            };
+
+            if let Some(ref sc) = shadow_cov {
+                let da = (sc[idx] * shadow_alpha).clamp(0.0, 1.0);
+                if da > 1e-5 {
+                    blend_over(0.0, 0.0, 0.0, da);
+                }
+            }
+
+            if let (Some(st), Some(scol)) = (&stroke_cov, stroke_col) {
+                let sta = (st[idx] * scol.a.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                if sta > 1e-5 {
+                    blend_over(
+                        scol.r.clamp(0.0, 1.0),
+                        scol.g.clamp(0.0, 1.0),
+                        scol.b.clamp(0.0, 1.0),
+                        sta,
+                    );
+                }
+            }
+
+            if has_sub_cov {
+                let sub_sa = (sub_cov[idx] * sub_alpha).clamp(0.0, 1.0);
+                if sub_sa > 1e-5 {
+                    blend_over(sub_r, sub_g, sub_b, sub_sa);
+                }
+            }
+
+            let main_sa = (main_cov[idx] * fg_alpha).clamp(0.0, 1.0);
+            if main_sa > 1e-5 {
+                blend_over(fg_r, fg_g, fg_b, main_sa);
+            }
+
+            if acc_a <= 1e-5 {
+                continue;
+            }
+            rgba[dst] = (acc_r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 1] = (acc_g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 2] = (acc_b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[dst + 3] = (acc_a.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
 
@@ -1425,16 +2183,7 @@ fn rasterize_caption_with_font(
         let safe_w = (canvas_w as f32 * 0.86).max(32.0);
         let measured_words: Vec<MeasuredLine> = words
             .iter()
-            .map(|w| {
-                let mut m = measure_line_glyphs(w, &scaled, None);
-                if tracking_px.abs() > 1e-4 && m.glyphs.len() > 1 {
-                    for (gi, g) in m.glyphs.iter_mut().enumerate() {
-                        g.2 += (gi as f32) * tracking_px;
-                    }
-                    m.width += ((m.glyphs.len() - 1) as f32) * tracking_px;
-                }
-                m
-            })
+            .map(|w| measure_line_glyphs(w, &scaled, None, tracking_px))
             .collect();
 
         // Greedy word-wrap preserving word indices for karaoke highlighting.
@@ -2078,5 +2827,266 @@ mod tests {
         assert!(ly1 - ly0 > lx1 - lx0, "left vertical caption should be taller than wide");
         assert!(rx0 > w / 2, "x=0.88 vertical caption should sit on right half (rx0={rx0})");
         assert!(lx1 < w / 2, "x=0.14 vertical caption should sit on left half (lx1={lx1})");
+    }
+
+    #[test]
+    fn flat_print_zero_shadow_eliminates_dark_halo_pixels() {
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let red = Rgba::new(0xC9 as f32 / 255.0, 0x2B as f32 / 255.0, 0x1D as f32 / 255.0, 1.0);
+        let shadowed = TextStyle {
+            text: "耳石症".into(),
+            size: 80.0,
+            color: red,
+            shadow_opacity: 0.55,
+            ..TextStyle::default()
+        };
+        let flat = TextStyle {
+            shadow_opacity: 0.0,
+            ..shadowed.clone()
+        };
+        let s_img = r.rasterize(&shadowed, 640, 360);
+        let f_img = r.rasterize(&flat, 640, 360);
+        assert!(!Arc::ptr_eq(&s_img, &f_img), "shadow_opacity must be in cache key");
+
+        let count_dark_shadow = |img: &RasterizedText| -> usize {
+            img.rgba
+                .chunks_exact(4)
+                .filter(|px| px[3] > 20 && px[0] < 40 && px[1] < 40 && px[2] < 40)
+                .count()
+        };
+        assert!(count_dark_shadow(&s_img) > 50, "default shadow must render dark halo");
+        assert_eq!(
+            count_dark_shadow(&f_img),
+            0,
+            "shadow_opacity=0.0 must emit zero dark shadow pixels"
+        );
+    }
+
+    #[test]
+    fn split_columns_centers_each_pinyin_phrase_under_chinese_phrase_within_1px() {
+        use project_model::SubtitleStylePreset;
+
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let mut style = SubtitleStylePreset::RetroPoster1964.to_style();
+        style.text = "多喝牛奶，多补钙".into();
+        style.y = 0.5;
+        if let Some(ref mut sub) = style.sub_line {
+            sub.text = "DUO HE NIU NAI|DUO BU GAI".into();
+        }
+        let (w, h) = (1080_u32, 1920_u32);
+        let img = r.rasterize(&style, w, h);
+
+        // Split canvas horizontally at midpoint x = w/2 to inspect left & right column centers
+        // for red main pixels (R > 160, G < 80) and green sub pixels (G > 100, R < 120).
+        let avg_x = |x_start: u32, x_end: u32, pred: fn(&[u8]) -> bool| -> (f32, usize) {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for y in 0..h {
+                for x in x_start..x_end {
+                    let i = ((y * w + x) * 4) as usize;
+                    let px = &img.rgba[i..i + 4];
+                    if px[3] > 80 && pred(px) {
+                        sum += x as f64;
+                        cnt += 1;
+                    }
+                }
+            }
+            ((sum / cnt.max(1) as f64) as f32, cnt)
+        };
+        let is_red = |px: &[u8]| px[0] > 160 && px[1] < 80 && px[2] < 70;
+        let is_green = |px: &[u8]| px[1] > 100 && px[0] < 120;
+
+        // Find the blank gap x between left and right columns in the main red row.
+        let mut red_col_counts = vec![0usize; w as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let px = &img.rgba[i..i + 4];
+                if px[3] > 80 && is_red(px) {
+                    red_col_counts[x as usize] += 1;
+                }
+            }
+        }
+        let first_x = red_col_counts.iter().position(|&c| c > 0).expect("red pixels") as u32;
+        let last_x = red_col_counts.iter().rposition(|&c| c > 0).expect("red pixels") as u32;
+        // Find widest zero run between first_x and last_x (the column gap).
+        let (mut best_start, mut best_len) = (0u32, 0u32);
+        let (mut run_start, mut run_len) = (0u32, 0u32);
+        for x in first_x..=last_x {
+            if red_col_counts[x as usize] == 0 {
+                if run_len == 0 {
+                    run_start = x;
+                }
+                run_len += 1;
+                if run_len > best_len {
+                    best_start = run_start;
+                    best_len = run_len;
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        assert!(best_len >= 20, "expected visible column gap >= 20px, got {best_len}");
+        let split_x = best_start + best_len / 2;
+
+        // Compute horizontal bounding-box centers for left & right columns.
+        let bbox_cx = |x0: u32, x1: u32, pred: fn(&[u8]) -> bool| -> f32 {
+            let (mut min_x, mut max_x) = (w, 0u32);
+            for y in 0..h {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    let px = &img.rgba[i..i + 4];
+                    if px[3] > 80 && pred(px) {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                    }
+                }
+            }
+            assert!(min_x < max_x, "expected visible pixels in [{x0}..{x1}]");
+            (min_x as f32 + max_x as f32) * 0.5
+        };
+
+        let (_, left_red_n) = avg_x(0, split_x, is_red);
+        let (_, left_green_n) = avg_x(0, split_x, is_green);
+        let (_, right_red_n) = avg_x(split_x, w, is_red);
+        let (_, right_green_n) = avg_x(split_x, w, is_green);
+        assert!(left_red_n > 200 && left_green_n > 80);
+        assert!(right_red_n > 200 && right_green_n > 80);
+
+        let left_red_cx = bbox_cx(0, split_x, is_red);
+        let left_green_cx = bbox_cx(0, split_x, is_green);
+        let right_red_cx = bbox_cx(split_x, w, is_red);
+        let right_green_cx = bbox_cx(split_x, w, is_green);
+
+        // Allow small glyph left/right side-bearing asymmetry (<= 6px on 1080p); exact advance
+        // centers match to < 1px.
+        assert!(
+            (left_red_cx - left_green_cx).abs() <= 6.0,
+            "left column red cx ({left_red_cx}) vs green cx ({left_green_cx})"
+        );
+        assert!(
+            (right_red_cx - right_green_cx).abs() <= 6.0,
+            "right column red cx ({right_red_cx}) vs green cx ({right_green_cx})"
+        );
+    }
+
+    #[test]
+    fn long_dual_line_and_fixed_bg_band_stay_within_safe_width_with_exact_band_edges() {
+        use project_model::{SubtitleStylePreset, TextBgBand};
+
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let mut style = SubtitleStylePreset::RetroPoster1964.to_style();
+        style.text = "我左边有如来右边有二郎".into();
+        style.y = 0.613;
+        style.size = 86.0;
+        if let Some(ref mut sub) = style.sub_line {
+            sub.text = "WO ZUO BIAN YOU RU LAI YOU BIAN YOU ER LANG".into();
+            sub.size = 30.0;
+        }
+        style.bg_band = Some(TextBgBand {
+            color: Rgba::new(0xEC as f32 / 255.0, 0xE4 as f32 / 255.0, 0xD1 as f32 / 255.0, 1.0),
+            mode: TextBgBandMode::FullWidth,
+            pad_y: 16.0,
+            fixed_y_range: Some((0.5865, 0.6583)),
+        });
+
+        let (w, h) = (1080_u32, 1920_u32);
+        let img = r.rasterize(&style, w, h);
+
+        // Check exact fixed_y_range pixel edges: 0.5865 * 1920 = 1126.08 -> 1126, 0.6583 * 1920 = 1263.936 -> 1264.
+        let px_at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+        };
+        assert_eq!(px_at(10, 1125)[3], 0, "row above fixed_y_range must be transparent");
+        assert_eq!(px_at(10, 1126), [0xEC, 0xE4, 0xD1, 255], "top row of band must match exact color");
+        assert_eq!(px_at(10, 1263), [0xEC, 0xE4, 0xD1, 255], "bottom row of band must match exact color");
+        assert_eq!(px_at(10, 1264)[3], 0, "row below fixed_y_range must be transparent");
+
+        // Check non-band text pixels stay inside >= 4.5% horizontal margin (90% safe width).
+        let mut min_text_x = w;
+        let mut max_text_x = 0u32;
+        for y in 0..h {
+            for x in 0..w {
+                let px = px_at(x, y);
+                if px[3] > 80 && px != [0xEC, 0xE4, 0xD1, 255] {
+                    min_text_x = min_text_x.min(x);
+                    max_text_x = max_text_x.max(x);
+                }
+            }
+        }
+        assert!(
+            min_text_x >= 45 && max_text_x <= w - 45,
+            "long 12-char Chinese + 43-char pinyin must fit inside 90% safe width (min_x={min_text_x}, max_x={max_text_x})"
+        );
+    }
+
+    #[test]
+    fn mismatched_split_columns_degrades_gracefully_and_letter_spacing_widens_text() {
+        use project_model::{TextBgBand, TextSubLine};
+
+        let mut r = TextRasterizer::new();
+        if !r.has_font() {
+            return;
+        }
+        let tight = TextStyle {
+            text: "低速滑行".into(),
+            size: 64.0,
+            letter_spacing: 0.0,
+            shadow_opacity: 0.0,
+            ..TextStyle::default()
+        };
+        let wide = TextStyle {
+            letter_spacing: 18.0,
+            ..tight.clone()
+        };
+        let (w, h) = (1080u32, 1080u32);
+        let span_x = |img: &RasterizedText| -> u32 {
+            let (mut x0, mut x1) = (w, 0u32);
+            for y in 0..h {
+                for x in 0..w {
+                    if img.rgba[((y * w + x) * 4 + 3) as usize] > 40 {
+                        x0 = x0.min(x);
+                        x1 = x1.max(x);
+                    }
+                }
+            }
+            x1.saturating_sub(x0)
+        };
+        let tight_w = span_x(&r.rasterize(&tight, w, h));
+        let wide_w = span_x(&r.rasterize(&wide, w, h));
+        assert!(
+            wide_w >= tight_w + 50,
+            "letter_spacing=18 at 1080px short edge should widen 4 chars by ~54px ({wide_w} vs {tight_w})"
+        );
+
+        // Mismatched split columns (3 main phrases vs 2 sub phrases) + stroke + Pill band must not panic.
+        let mismatched = TextStyle {
+            text: "一，二，三".into(),
+            size: 56.0,
+            layout: TextLayoutMode::SplitColumns,
+            stroke_color: Some(Rgba::BLACK),
+            stroke_width: 2.5,
+            sub_line: Some(TextSubLine {
+                text: "YI|ER SAN".into(),
+                ..TextSubLine::default()
+            }),
+            bg_band: Some(TextBgBand {
+                mode: TextBgBandMode::Pill,
+                ..TextBgBand::default()
+            }),
+            ..TextStyle::default()
+        };
+        let out = r.rasterize(&mismatched, w, h);
+        assert!(out.rgba.chunks_exact(4).filter(|p| p[3] > 40).count() > 500);
     }
 }

@@ -11,7 +11,7 @@ use crate::captions::CaptionStyle;
 use crate::id::ClipId;
 use crate::model::{
     Clip, ClipEffects, ClipKind, ClipTransform, ColorGrade, Project, Rgba, TextAnimation,
-    TextOrientation, Transition,
+    TextBgBand, TextLayoutMode, TextOrientation, TextSubLine, Transition,
 };
 use crate::time::Micros;
 
@@ -43,7 +43,7 @@ pub enum UserPresetPayload {
         #[serde(default)]
         transition_in: Option<Transition>,
     },
-    /// Subtitle / title typography & motion (never overwrites target clip's text string).
+    /// Subtitle / title typography & motion (never overwrites target clip's text string or sub_line text).
     Text {
         #[serde(default)]
         font_name: String,
@@ -65,6 +65,26 @@ pub enum UserPresetPayload {
         fade_in_us: Micros,
         #[serde(default)]
         fade_out_us: Micros,
+        #[serde(default)]
+        letter_spacing: f32,
+        #[serde(default = "default_shadow_opacity")]
+        shadow_opacity: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke_color: Option<Rgba>,
+        #[serde(default)]
+        stroke_width: f32,
+        #[serde(default)]
+        layout: TextLayoutMode,
+        #[serde(default = "default_column_separator")]
+        column_separator: String,
+        #[serde(default = "default_column_gap")]
+        column_gap: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub_line: Option<TextSubLine>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bg_band: Option<TextBgBand>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style_preset: Option<String>,
     },
     /// Dynamic sequence caption track style.
     Caption { style: CaptionStyle },
@@ -84,6 +104,18 @@ fn default_white() -> Rgba {
 
 fn default_half() -> f32 {
     0.5
+}
+
+fn default_shadow_opacity() -> f32 {
+    0.55
+}
+
+fn default_column_separator() -> String {
+    "，".to_string()
+}
+
+fn default_column_gap() -> f32 {
+    72.0
 }
 
 /// A single cross-project reusable preset created by the user.
@@ -145,6 +177,21 @@ impl UserPreset {
                     animation: clip.text.animation,
                     fade_in_us: clip.fade_in_us,
                     fade_out_us: clip.fade_out_us,
+                    letter_spacing: clip.text.letter_spacing,
+                    shadow_opacity: clip.text.shadow_opacity,
+                    stroke_color: clip.text.stroke_color,
+                    stroke_width: clip.text.stroke_width,
+                    layout: clip.text.layout,
+                    column_separator: clip.text.column_separator.clone(),
+                    column_gap: clip.text.column_gap,
+                    sub_line: clip.text.sub_line.as_ref().map(|sub| {
+                        let mut stripped = sub.clone();
+                        stripped.text.clear();
+                        stripped.manual_override = false;
+                        stripped
+                    }),
+                    bg_band: clip.text.bg_band.clone(),
+                    style_preset: clip.text.style_preset.clone(),
                 },
             }),
             ClipKind::Audio => None,
@@ -201,6 +248,16 @@ impl UserPreset {
                     animation,
                     fade_in_us,
                     fade_out_us,
+                    letter_spacing,
+                    shadow_opacity,
+                    stroke_color,
+                    stroke_width,
+                    layout,
+                    column_separator,
+                    column_gap,
+                    sub_line,
+                    bg_band,
+                    style_preset,
                 },
                 ClipKind::Text,
             ) => {
@@ -212,6 +269,34 @@ impl UserPreset {
                 clip.text.x = *x;
                 clip.text.y = *y;
                 clip.text.animation = *animation;
+                clip.text.letter_spacing = *letter_spacing;
+                clip.text.shadow_opacity = *shadow_opacity;
+                clip.text.stroke_color = *stroke_color;
+                clip.text.stroke_width = *stroke_width;
+                clip.text.layout = *layout;
+                clip.text.column_separator = column_separator.clone();
+                clip.text.column_gap = *column_gap;
+                clip.text.bg_band = bg_band.clone();
+                clip.text.style_preset = style_preset.clone();
+                match (sub_line, &mut clip.text.sub_line) {
+                    (Some(tpl_sub), Some(existing)) => {
+                        existing.font_name = tpl_sub.font_name.clone();
+                        existing.bold = tpl_sub.bold;
+                        existing.size = tpl_sub.size;
+                        existing.color = tpl_sub.color;
+                        existing.letter_spacing = tpl_sub.letter_spacing;
+                        existing.gap = tpl_sub.gap;
+                    }
+                    (Some(tpl_sub), None) => {
+                        let mut sub = tpl_sub.clone();
+                        sub.text.clear();
+                        sub.manual_override = false;
+                        clip.text.sub_line = Some(sub);
+                    }
+                    (None, _) => {
+                        clip.text.sub_line = None;
+                    }
+                }
                 clip.fade_in_us = *fade_in_us;
                 clip.fade_out_us = *fade_out_us;
                 clip.clamp_fades();
@@ -341,6 +426,7 @@ mod tests {
             orientation: TextOrientation::Vertical,
             animation: TextAnimation::FadeUp,
             locked: false,
+            ..TextStyle::default()
         };
         let mut dst_txt = Clip::new(tid_t, ClipKind::Text, None, 2_000_000, 2_000_000);
         dst_txt.text.text = "新歌词内容".into();

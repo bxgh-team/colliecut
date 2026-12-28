@@ -43,15 +43,39 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
             state.add_subtitle_at_playhead();
         }
 
+        if ui
+            .small_button(if zh { "生成拼音" } else { "Pinyin" })
+            .on_hover_text(if zh {
+                "为当前列表未手动锁定的字幕批量生成离线拼音（已手动修改多音字的条目保持不变）"
+            } else {
+                "Generate offline pinyin for unlocked subtitles in this list (preserves manual overrides)"
+            })
+            .clicked()
+        {
+            let filter = state.subtitle_track_filter.clone();
+            let n = state.generate_pinyin_for_subtitles(filter.as_ref());
+            state.status_message = Some(if n > 0 {
+                if zh {
+                    format!("已为 {n} 条未锁定字幕生成拼音")
+                } else {
+                    format!("Generated pinyin for {n} unlocked subtitle(s)")
+                }
+            } else if zh {
+                "没有需要生成拼音的未锁定字幕".to_string()
+            } else {
+                "No unlocked subtitles needed pinyin generation".to_string()
+            });
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let exp_lbl = if zh { "导出" } else { "Export" };
             if ui
                 .small_button(exp_lbl)
                 .on_hover_text(if zh {
-                    "将时间线字幕导出为 .srt 文件"
+                    "将时间线字幕导出为 .srt 文件（自动包含双行副文本）"
                 } else {
-                    "Export timeline subtitles to a .srt file"
+                    "Export timeline subtitles to a .srt file (includes sub-lines when dual mode is enabled)"
                 })
                 .clicked()
             {
@@ -61,9 +85,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
             if ui
                 .small_button(imp_lbl)
                 .on_hover_text(if zh {
-                    "从 .srt 歌词/字幕文件导入到独立字幕轨"
+                    "从 .srt 歌词/字幕文件导入到独立字幕轨（双行 SRT 自动拆为主行+副行）"
                 } else {
-                    "Import cues from a .srt file onto a dedicated subtitle track"
+                    "Import cues from a .srt file onto a dedicated subtitle track (2-line cues split into main + sub)"
                 })
                 .clicked()
             {
@@ -149,6 +173,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
         });
         ui.add_space(5.0);
     }
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.checkbox(
+            &mut state.subtitle_srt_split_dual_line,
+            RichText::new(if zh { "双行SRT拆副行" } else { "Split 2-line SRT" })
+                .size(10.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.checkbox(
+            &mut state.subtitle_srt_export_dual_line,
+            RichText::new(if zh { "导出含副行" } else { "Export sub-line" })
+                .size(10.0)
+                .color(theme::TEXT_MUTED),
+        );
+    });
+
+    ui.add_space(4.0);
 
     // 2. Search filter
     ui.horizontal(|ui| {
@@ -288,7 +330,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (idx, (clip_id, start_us, dur_us, text, _track_id)) in items.iter().enumerate() {
-                if !query_lower.is_empty() && !text.to_lowercase().contains(&query_lower) {
+                let sub_info: Option<(String, bool)> = state
+                    .active_project()
+                    .clip(clip_id)
+                    .and_then(|c| c.text.sub_line.as_ref())
+                    .map(|s| (s.text.clone(), s.manual_override));
+                if !query_lower.is_empty()
+                    && !text.to_lowercase().contains(&query_lower)
+                    && !sub_info
+                        .as_ref()
+                        .is_some_and(|(st, _)| st.to_lowercase().contains(&query_lower))
+                {
                     continue;
                 }
                 let end_us = *start_us + *dur_us;
@@ -401,6 +453,96 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, actions: &mut UiActions)
                         }
                         if resp.lost_focus() {
                             state.finish_drag_edit_for(&owner, "Edit Subtitle Text");
+                        }
+
+                        // Compact secondary line (pinyin / translation) editor when sub_line is active
+                        if let Some((sub_text, is_locked)) = sub_info {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                let sub_owner = format!("subtitle_panel_sub:{}", clip_id.as_str());
+                                let mut sub_buf = sub_text;
+                                let field_w = (ui.available_width() - 48.0).max(60.0);
+                                let sub_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut sub_buf)
+                                        .id_salt(("sub_line_edit", clip_id.as_str()))
+                                        .font(egui::TextStyle::Small)
+                                        .hint_text(if zh { "副行 / 拼音..." } else { "Sub-line / Pinyin..." })
+                                        .desired_width(field_w),
+                                );
+                                if sub_resp.gained_focus() {
+                                    state.select_clip(clip_id, false, false);
+                                    state.begin_drag_edit_for(&sub_owner);
+                                }
+                                if sub_resp.changed() {
+                                    if sub_resp.lost_focus()
+                                        && state.drag_owner() != Some(sub_owner.as_str())
+                                    {
+                                        state.update_subtitle_sub_text(clip_id, sub_buf.clone());
+                                    } else {
+                                        let cid = clip_id.clone();
+                                        let next_sub = sub_buf.clone();
+                                        state.update_drag_edit_for(&sub_owner, |p| {
+                                            if let Some(c) = p.clip_mut(&cid)
+                                                && let Some(ref mut s) = c.text.sub_line
+                                            {
+                                                s.text = next_sub;
+                                                s.manual_override = true;
+                                            }
+                                        });
+                                    }
+                                }
+                                if sub_resp.lost_focus() {
+                                    state.finish_drag_edit_for(&sub_owner, "Edit Subtitle Sub-Line");
+                                }
+
+                                let lock_lbl = if is_locked {
+                                    if zh { "锁" } else { "L" }
+                                } else if zh {
+                                    "自"
+                                } else {
+                                    "A"
+                                };
+                                let lock_color = if is_locked {
+                                    Color32::from_rgb(235, 175, 70)
+                                } else {
+                                    theme::TEXT_MUTED
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(lock_lbl).size(9.5).color(lock_color),
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_text(if is_locked {
+                                        if zh {
+                                            "已人工锁定（批量生成拼音时跳过）；点击解锁"
+                                        } else {
+                                            "Manually locked (skipped by batch pinyin); click to unlock"
+                                        }
+                                    } else if zh {
+                                        "自动模式（批量生成拼音可刷新）；点击锁定"
+                                    } else {
+                                        "Auto mode; click to lock against batch pinyin"
+                                    })
+                                    .clicked()
+                                {
+                                    state.toggle_subtitle_manual_override(clip_id);
+                                }
+
+                                if ui
+                                    .small_button("↻")
+                                    .on_hover_text(if zh {
+                                        "按主行重新生成本句拼音"
+                                    } else {
+                                        "Regenerate pinyin from main line"
+                                    })
+                                    .clicked()
+                                {
+                                    state.regenerate_pinyin_for_clip(clip_id);
+                                }
+                            });
                         }
 
                         // Surgical timing controls (expanded for selected or active row)

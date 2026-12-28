@@ -653,6 +653,27 @@ fn builtin_story_card_descriptor() -> SvgTemplateDescriptor {
                 required: false,
             },
             TemplateParamSpec {
+                name: "transparent_matte".to_string(),
+                kind: TemplateParamType::Bool,
+                label: "Transparent Matte / 透明上下留白 (搭配 brand_frame)".to_string(),
+                default: Some(json!(false)),
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "scrim_gradient".to_string(),
+                kind: TemplateParamType::Bool,
+                label: "Gradient Scrim / 垂直渐变暗纱".to_string(),
+                default: Some(json!(false)),
+                required: false,
+            },
+            TemplateParamSpec {
+                name: "text_stroke".to_string(),
+                kind: TemplateParamType::Color,
+                label: "Text Stroke / 正文描边色".to_string(),
+                default: None,
+                required: false,
+            },
+            TemplateParamSpec {
                 name: "sparkles".to_string(),
                 kind: TemplateParamType::Bool,
                 label: "Sparkles / 装饰星芒".to_string(),
@@ -2288,6 +2309,9 @@ fn render_story_card_cinema_scrim(
             format!("scrim_opacity {scrim_opacity} out of range; expected 0.0..=1.0"),
         ));
     }
+    let transparent_matte = param_bool(params, "transparent_matte").unwrap_or(false);
+    let scrim_gradient = param_bool(params, "scrim_gradient").unwrap_or(false);
+    let text_stroke = validate_optional_color("story_card", params, "text_stroke")?;
 
     let window_aspect = param_str(params, "window_aspect").unwrap_or_else(|| "16:9".to_string());
     let (top_h, win_h, win_bottom) =
@@ -2327,38 +2351,57 @@ fn render_story_card_cinema_scrim(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
     );
 
-    // Opaque top & bottom matte bars
-    let _ = writeln!(
-        svg,
-        r#"  <rect id="matte-top" x="0" y="0" width="{width}" height="{top_h}" fill="{}"/>"#,
-        palette.matte
-    );
-    let _ = writeln!(
-        svg,
-        r#"  <rect id="matte-bottom" x="0" y="{win_bottom}" width="{width}" height="{bottom_h}" fill="{}"/>"#,
-        palette.matte
-    );
+    // Opaque top & bottom matte bars (skipped when `transparent_matte` is true so an underlying
+    // warm-cream or dark `brand_frame` shows through untouched)
+    if !transparent_matte {
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="matte-top" x="0" y="0" width="{width}" height="{top_h}" fill="{}"/>"#,
+            palette.matte
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="matte-bottom" x="0" y="{win_bottom}" width="{width}" height="{bottom_h}" fill="{}"/>"#,
+            palette.matte
+        );
+    }
 
-    // Semi-transparent scrim over the center cinema window
-    let _ = writeln!(
-        svg,
-        r#"  <rect id="cinema-scrim" x="0" y="{top_h}" width="{width}" height="{win_h}" fill="{}" fill-opacity="{scrim_opacity:.3}"/>"#,
-        palette.scrim_fill
-    );
+    // Semi-transparent scrim over the center cinema window (solid or vertical gradient)
+    if scrim_gradient {
+        let mid_op = scrim_opacity.clamp(0.0, 1.0);
+        let edge_op = (mid_op * 0.5625).clamp(0.0, mid_op);
+        let _ = writeln!(
+            svg,
+            r#"  <defs><linearGradient id="cinema-scrim-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{c}" stop-opacity="{edge_op:.3}"/><stop offset="50%" stop-color="{c}" stop-opacity="{mid_op:.3}"/><stop offset="100%" stop-color="{c}" stop-opacity="{edge_op:.3}"/></linearGradient></defs>"#,
+            c = palette.scrim_fill
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="cinema-scrim" x="0" y="{top_h}" width="{width}" height="{win_h}" fill="url(#cinema-scrim-grad)"/>"#
+        );
+    } else {
+        let _ = writeln!(
+            svg,
+            r#"  <rect id="cinema-scrim" x="0" y="{top_h}" width="{width}" height="{win_h}" fill="{}" fill-opacity="{scrim_opacity:.3}"/>"#,
+            palette.scrim_fill
+        );
+    }
 
-    // Hairlines inside matte edges
-    let hairline_h = (2.0 * sx).max(1.0);
-    let _ = writeln!(
-        svg,
-        r#"  <rect x="0" y="{:.2}" width="{width}" height="{hairline_h:.2}" fill="{}"/>"#,
-        (top_hf - hairline_h).max(0.0),
-        palette.hairline
-    );
-    let _ = writeln!(
-        svg,
-        r#"  <rect x="0" y="{win_bottom}" width="{width}" height="{hairline_h:.2}" fill="{}"/>"#,
-        palette.hairline
-    );
+    // Hairlines inside matte edges (only when rendering own opaque mattes)
+    if !transparent_matte {
+        let hairline_h = (2.0 * sx).max(1.0);
+        let _ = writeln!(
+            svg,
+            r#"  <rect x="0" y="{:.2}" width="{width}" height="{hairline_h:.2}" fill="{}"/>"#,
+            (top_hf - hairline_h).max(0.0),
+            palette.hairline
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <rect x="0" y="{win_bottom}" width="{width}" height="{hairline_h:.2}" fill="{}"/>"#,
+            palette.hairline
+        );
+    }
 
     // Vertically centered eyebrow + wrapped multi-line body inside the cinema window
     let pad_y = 40.0 * win_scale;
@@ -2432,11 +2475,18 @@ fn render_story_card_cinema_scrim(
     let total_block_h = eyebrow_block_h + body_h;
     let mut cursor_y = (top_h as f32) + pad_y + ((avail_h - total_block_h) * 0.5).max(0.0);
 
+    let stroke_attr = if let Some(ref sc) = text_stroke {
+        let sw = (1.6 * win_scale).max(1.0);
+        format!(r#" stroke="{sc}" stroke-width="{sw:.2}" paint-order="stroke fill""#)
+    } else {
+        String::new()
+    };
+
     if has_eyebrow {
         let eyebrow_y = cursor_y + eyebrow_fs * 0.85;
         let _ = writeln!(
             svg,
-            r#"  <text id="eyebrow" x="{cx:.2}" y="{eyebrow_y:.2}" text-anchor="middle" font-family="{font_escaped}" font-size="{eyebrow_fs:.2}" font-weight="400" letter-spacing="{eyebrow_ls:.2}" fill="{}">{}</text>"#,
+            r#"  <text id="eyebrow" x="{cx:.2}" y="{eyebrow_y:.2}" text-anchor="middle" font-family="{font_escaped}" font-size="{eyebrow_fs:.2}" font-weight="400" letter-spacing="{eyebrow_ls:.2}" fill="{}"{stroke_attr}>{}</text>"#,
             palette.eyebrow,
             escape_xml(&eyebrow)
         );
@@ -2462,7 +2512,7 @@ fn render_story_card_cinema_scrim(
             let y = cursor_y + (idx as f32) * line_h + baseline_offset;
             let _ = writeln!(
                 svg,
-                r#"    <text x="{cx:.2}" y="{y:.2}" text-anchor="middle" font-family="{font_escaped}" font-size="{font_size:.2}" font-weight="400" letter-spacing="{letter_spacing:.2}" fill="{}">{}</text>"#,
+                r#"    <text x="{cx:.2}" y="{y:.2}" text-anchor="middle" font-family="{font_escaped}" font-size="{font_size:.2}" font-weight="400" letter-spacing="{letter_spacing:.2}" fill="{}"{stroke_attr}>{}</text>"#,
                 palette.title,
                 escape_xml(line)
             );
@@ -3628,6 +3678,49 @@ mod tests {
                 None,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn story_card_cinema_scrim_transparent_matte_leaves_bars_transparent_and_supports_gradient() {
+        let mut params = BTreeMap::new();
+        params.insert("eyebrow".to_string(), json!("序言"));
+        params.insert("lines".to_string(), json!(["有一天起床翻身", "整个房间开始天旋地转"]));
+        params.insert("transparent_matte".to_string(), json!(true));
+        params.insert("scrim_gradient".to_string(), json!(true));
+        params.insert("scrim_opacity".to_string(), json!(0.64));
+        params.insert("text_stroke".to_string(), json!("#101010"));
+
+        let rendered = render_template_svg(
+            "story_card",
+            Some("cinema_scrim"),
+            &params,
+            Some(1080),
+            Some(1920),
+            None,
+        )
+        .expect("cinema_scrim transparent_matte render");
+        assert!(!rendered.svg.contains(r#"id="matte-top""#));
+        assert!(!rendered.svg.contains(r#"id="matte-bottom""#));
+        assert!(rendered.svg.contains(r#"id="cinema-scrim-grad""#));
+        assert!(rendered.svg.contains(r##"stroke="#101010""##));
+
+        let frame = render_svg_str_rgba(&rendered.svg, Some(270), Some(480))
+            .expect("cinema_scrim transparent_matte rasterize");
+        // Top and bottom matte regions must stay 100% transparent (alpha == 0)
+        let top_idx = (30 * 270 + 135) * 4;
+        let bot_idx = (450 * 270 + 135) * 4;
+        assert_eq!(frame.rgba[top_idx + 3], 0, "top matte must be transparent");
+        assert_eq!(frame.rgba[bot_idx + 3], 0, "bottom matte must be transparent");
+        // Center cinema window must have translucent gradient scrim (middle darker than top edge)
+        let edge_idx = (170 * 270 + 10) * 4;
+        let mid_idx = (240 * 270 + 10) * 4;
+        assert!(frame.rgba[edge_idx + 3] > 60 && frame.rgba[edge_idx + 3] < 130);
+        assert!(
+            frame.rgba[mid_idx + 3] > frame.rgba[edge_idx + 3] + 30,
+            "gradient scrim should be denser at center ({}) than top edge ({})",
+            frame.rgba[mid_idx + 3],
+            frame.rgba[edge_idx + 3]
         );
     }
 }

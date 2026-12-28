@@ -431,7 +431,294 @@ impl TextOrientation {
     }
 }
 
-/// Typography and normalized screen placement for text title clips.
+/// Horizontal layout mode for single-clip text & dual-line styled subtitles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextLayoutMode {
+    /// Traditional centered layout (default, fully backward-compatible with legacy projects).
+    #[default]
+    Centered,
+    /// Split primary and secondary lines into equal phrase columns so each secondary phrase
+    /// centers directly beneath its corresponding primary phrase.
+    SplitColumns,
+}
+
+impl TextLayoutMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Centered)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Centered => "centered",
+            Self::SplitColumns => "split_columns",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "centered" | "center" | "default" => Some(Self::Centered),
+            "split_columns" | "split-columns" | "columns" | "split" => Some(Self::SplitColumns),
+            _ => None,
+        }
+    }
+}
+
+/// Geometry mode for optional subtitle background band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextBgBandMode {
+    /// Full canvas-width strip (e.g. 1964 poster paper strip).
+    #[default]
+    FullWidth,
+    /// Rounded-rectangle capsule hugging the text bounding box.
+    Pill,
+}
+
+impl TextBgBandMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullWidth => "full_width",
+            Self::Pill => "pill",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full_width" | "full-width" | "full" | "strip" | "band" => Some(Self::FullWidth),
+            "pill" | "capsule" | "box" => Some(Self::Pill),
+            _ => None,
+        }
+    }
+}
+
+/// Secondary line attached atomically to a single [`ClipKind::Text`] clip (pinyin, translation,
+/// romaji, etc.).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextSubLine {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub font_name: String,
+    #[serde(default)]
+    pub bold: bool,
+    /// Point size relative to a 1080px short canvas edge.
+    #[serde(default = "default_sub_size")]
+    pub size: f32,
+    #[serde(default = "default_white")]
+    pub color: Rgba,
+    /// Additional inter-character spacing (px relative to a 1080px short canvas edge).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub letter_spacing: f32,
+    /// Vertical gap between primary line bottom and secondary line top (px relative to 1080px).
+    #[serde(default = "default_sub_gap")]
+    pub gap: f32,
+    /// When `true`, the secondary text was manually edited (e.g. polyphone fix) and batch
+    /// auto-pinyin regeneration must not overwrite it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual_override: bool,
+}
+
+impl Default for TextSubLine {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            font_name: String::new(),
+            bold: false,
+            size: default_sub_size(),
+            color: Rgba::WHITE,
+            letter_spacing: 0.0,
+            gap: default_sub_gap(),
+            manual_override: false,
+        }
+    }
+}
+
+/// Optional solid background band rendered directly behind a text clip (and faded in lockstep).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextBgBand {
+    #[serde(default = "default_band_color")]
+    pub color: Rgba,
+    #[serde(default)]
+    pub mode: TextBgBandMode,
+    /// Vertical padding around text bounds (px relative to 1080px short edge) when `fixed_y_range`
+    /// is `None`.
+    #[serde(default = "default_band_pad_y")]
+    pub pad_y: f32,
+    /// Optional fixed normalized vertical band range `(y0, y1)` in `[0.0, 1.0]` for pixel-exact
+    /// poster strip alignment (e.g. `[0.5865, 0.6583]` for `y = 1126..1264` on 1080×1920).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_y_range: Option<(f32, f32)>,
+}
+
+impl Default for TextBgBand {
+    fn default() -> Self {
+        Self {
+            color: default_band_color(),
+            mode: TextBgBandMode::FullWidth,
+            pad_y: default_band_pad_y(),
+            fixed_y_range: None,
+        }
+    }
+}
+
+/// Built-in cross-platform styled subtitle presets for [`TextStyle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubtitleStylePreset {
+    DefaultPlain,
+    RetroPoster1964,
+    BilingualCinema,
+    EditorialMinimal,
+}
+
+impl SubtitleStylePreset {
+    pub const ALL: [Self; 4] = [
+        Self::DefaultPlain,
+        Self::RetroPoster1964,
+        Self::BilingualCinema,
+        Self::EditorialMinimal,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::DefaultPlain => "default",
+            Self::RetroPoster1964 => "retro_poster_1964",
+            Self::BilingualCinema => "bilingual_cinema",
+            Self::EditorialMinimal => "editorial_minimal",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "plain" | "default_plain" => Some(Self::DefaultPlain),
+            "retro_poster_1964" | "retro_poster" | "poster_1964" | "1964" => {
+                Some(Self::RetroPoster1964)
+            }
+            "bilingual_cinema" | "bilingual" | "cinema_bilingual" => Some(Self::BilingualCinema),
+            "editorial_minimal" | "editorial" | "minimal" => Some(Self::EditorialMinimal),
+            _ => None,
+        }
+    }
+
+    /// Returns a template [`TextStyle`] configured for this preset (with empty text fields).
+    pub fn to_style(self) -> TextStyle {
+        match self {
+            Self::DefaultPlain => TextStyle {
+                text: String::new(),
+                font_name: String::new(),
+                bold: true,
+                size: 54.0,
+                color: Rgba::WHITE,
+                x: 0.5,
+                y: 0.86,
+                orientation: TextOrientation::Horizontal,
+                animation: TextAnimation::None,
+                locked: false,
+                letter_spacing: 0.0,
+                shadow_opacity: default_shadow_opacity(),
+                stroke_color: None,
+                stroke_width: 0.0,
+                layout: TextLayoutMode::Centered,
+                column_separator: default_column_separator(),
+                column_gap: default_column_gap(),
+                sub_line: None,
+                bg_band: None,
+                style_preset: Some(self.slug().to_string()),
+            },
+            Self::RetroPoster1964 => TextStyle {
+                text: String::new(),
+                font_name: "Alimama DaoLiTi, Baoli SC, LiSu, Songti SC".to_string(),
+                bold: true,
+                size: 74.0,
+                color: Rgba::new(0xC9 as f32 / 255.0, 0x2B as f32 / 255.0, 0x1D as f32 / 255.0, 1.0),
+                x: 0.5,
+                y: 0.698,
+                orientation: TextOrientation::Horizontal,
+                animation: TextAnimation::None,
+                locked: false,
+                letter_spacing: 4.0,
+                shadow_opacity: 0.0,
+                stroke_color: None,
+                stroke_width: 0.0,
+                layout: TextLayoutMode::SplitColumns,
+                column_separator: default_column_separator(),
+                column_gap: 64.0,
+                sub_line: Some(TextSubLine {
+                    text: String::new(),
+                    font_name: "Georgia Bold, Iowan Old Style, Times New Roman".to_string(),
+                    bold: false,
+                    size: 27.0,
+                    color: Rgba::new(
+                        0x5D as f32 / 255.0,
+                        0x7F as f32 / 255.0,
+                        0x67 as f32 / 255.0,
+                        1.0,
+                    ),
+                    letter_spacing: 1.5,
+                    gap: 18.0,
+                    manual_override: false,
+                }),
+                bg_band: None,
+                style_preset: Some(self.slug().to_string()),
+            },
+            Self::BilingualCinema => TextStyle {
+                text: String::new(),
+                font_name: "PingFang SC, Microsoft YaHei, Noto Sans CJK".to_string(),
+                bold: false,
+                size: 52.0,
+                color: Rgba::WHITE,
+                x: 0.5,
+                y: 0.87,
+                orientation: TextOrientation::Horizontal,
+                animation: TextAnimation::None,
+                locked: false,
+                letter_spacing: 1.5,
+                shadow_opacity: 0.60,
+                stroke_color: None,
+                stroke_width: 0.0,
+                layout: TextLayoutMode::Centered,
+                column_separator: default_column_separator(),
+                column_gap: default_column_gap(),
+                sub_line: Some(TextSubLine {
+                    text: String::new(),
+                    font_name: "Helvetica Neue, Arial, DejaVu Sans".to_string(),
+                    bold: false,
+                    size: 28.0,
+                    color: Rgba::new(0.92, 0.90, 0.84, 0.94),
+                    letter_spacing: 0.5,
+                    gap: 10.0,
+                    manual_override: false,
+                }),
+                bg_band: None,
+                style_preset: Some(self.slug().to_string()),
+            },
+            Self::EditorialMinimal => TextStyle {
+                text: String::new(),
+                font_name: "Songti SC, SimSun, Noto Serif CJK".to_string(),
+                bold: false,
+                size: 56.0,
+                color: Rgba::new(0x3D as f32 / 255.0, 0x30 as f32 / 255.0, 0x24 as f32 / 255.0, 1.0),
+                x: 0.5,
+                y: 0.82,
+                orientation: TextOrientation::Horizontal,
+                animation: TextAnimation::None,
+                locked: false,
+                letter_spacing: 3.0,
+                shadow_opacity: 0.0,
+                stroke_color: None,
+                stroke_width: 0.0,
+                layout: TextLayoutMode::Centered,
+                column_separator: default_column_separator(),
+                column_gap: default_column_gap(),
+                sub_line: None,
+                bg_band: None,
+                style_preset: Some(self.slug().to_string()),
+            },
+        }
+    }
+}
+
+/// Typography and normalized screen placement for text title and styled subtitle clips.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
     #[serde(default = "default_text_string")]
@@ -460,6 +747,46 @@ pub struct TextStyle {
     /// When `true`, automated critique/auto-fix preserves explicit font sizing and placement.
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// Inter-character tracking (px relative to a 1080px short canvas edge).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub letter_spacing: f32,
+    /// Drop shadow opacity in `[0.0, 1.0]` (defaults to `0.55` for legacy compatibility;
+    /// set `0.0` for flat print / letterpress look).
+    #[serde(
+        default = "default_shadow_opacity",
+        skip_serializing_if = "is_default_shadow_opacity"
+    )]
+    pub shadow_opacity: f32,
+    /// Optional outline stroke color around glyphs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_color: Option<Rgba>,
+    /// Outline stroke thickness (px relative to a 1080px short canvas edge).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub stroke_width: f32,
+    /// Centered vs phrase-aligned split-column layout.
+    #[serde(default, skip_serializing_if = "TextLayoutMode::is_default")]
+    pub layout: TextLayoutMode,
+    /// Delimiter used to split phrases in [`TextLayoutMode::SplitColumns`] (default `"，"`).
+    #[serde(
+        default = "default_column_separator",
+        skip_serializing_if = "is_default_column_separator"
+    )]
+    pub column_separator: String,
+    /// Horizontal spacing between columns in [`TextLayoutMode::SplitColumns`] (px at 1080px).
+    #[serde(
+        default = "default_column_gap",
+        skip_serializing_if = "is_default_column_gap"
+    )]
+    pub column_gap: f32,
+    /// Optional secondary line (pinyin, translation, romaji) rendered atomically below `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_line: Option<TextSubLine>,
+    /// Optional solid background strip or rounded pill rendered beneath text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_band: Option<TextBgBand>,
+    /// Optional built-in preset identifier for UI recall (e.g. `"retro_poster_1964"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_preset: Option<String>,
 }
 
 impl Default for TextStyle {
@@ -475,8 +802,109 @@ impl Default for TextStyle {
             orientation: TextOrientation::Horizontal,
             animation: TextAnimation::None,
             locked: false,
+            letter_spacing: 0.0,
+            shadow_opacity: default_shadow_opacity(),
+            stroke_color: None,
+            stroke_width: 0.0,
+            layout: TextLayoutMode::Centered,
+            column_separator: default_column_separator(),
+            column_gap: default_column_gap(),
+            sub_line: None,
+            bg_band: None,
+            style_preset: None,
         }
     }
+}
+
+impl TextStyle {
+    /// Copies all typography, color, layout, background band, and secondary-line style settings
+    /// from `template` onto `self` while preserving `self.text` and (when `template.sub_line` is
+    /// present) preserving `self.sub_line.text` and `self.sub_line.manual_override`.
+    pub fn apply_style_from(&mut self, template: &TextStyle) {
+        self.font_name = template.font_name.clone();
+        self.bold = template.bold;
+        self.size = template.size;
+        self.color = template.color;
+        self.x = template.x;
+        self.y = template.y;
+        self.orientation = template.orientation;
+        self.animation = template.animation;
+        self.letter_spacing = template.letter_spacing;
+        self.shadow_opacity = template.shadow_opacity;
+        self.stroke_color = template.stroke_color;
+        self.stroke_width = template.stroke_width;
+        self.layout = template.layout;
+        self.column_separator = template.column_separator.clone();
+        self.column_gap = template.column_gap;
+        self.bg_band = template.bg_band.clone();
+        self.style_preset = template.style_preset.clone();
+        match (&template.sub_line, &mut self.sub_line) {
+            (Some(tpl_sub), Some(existing)) => {
+                existing.font_name = tpl_sub.font_name.clone();
+                existing.bold = tpl_sub.bold;
+                existing.size = tpl_sub.size;
+                existing.color = tpl_sub.color;
+                existing.letter_spacing = tpl_sub.letter_spacing;
+                existing.gap = tpl_sub.gap;
+            }
+            (Some(tpl_sub), None) => {
+                let mut sub = tpl_sub.clone();
+                sub.text.clear();
+                sub.manual_override = false;
+                self.sub_line = Some(sub);
+            }
+            (None, _) => {
+                self.sub_line = None;
+            }
+        }
+    }
+
+    /// Applies a built-in [`SubtitleStylePreset`] while preserving `self.text` and any existing
+    /// secondary-line text & manual override lock.
+    pub fn apply_preset(&mut self, preset: SubtitleStylePreset) {
+        let tpl = preset.to_style();
+        self.apply_style_from(&tpl);
+    }
+}
+
+fn default_shadow_opacity() -> f32 {
+    0.55
+}
+
+fn is_default_shadow_opacity(v: &f32) -> bool {
+    (*v - 0.55).abs() < 1e-5
+}
+
+fn default_column_separator() -> String {
+    "，".to_string()
+}
+
+fn is_default_column_separator(s: &String) -> bool {
+    s == "，"
+}
+
+fn default_column_gap() -> f32 {
+    72.0
+}
+
+fn is_default_column_gap(v: &f32) -> bool {
+    (*v - 72.0).abs() < 1e-5
+}
+
+fn default_sub_size() -> f32 {
+    28.0
+}
+
+fn default_sub_gap() -> f32 {
+    16.0
+}
+
+fn default_band_pad_y() -> f32 {
+    16.0
+}
+
+fn default_band_color() -> Rgba {
+    Rgba::new(0xEC as f32 / 255.0, 0xE4 as f32 / 255.0, 0xD1 as f32 / 255.0, 1.0)
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1908,5 +2336,74 @@ mod tests {
         let roundtrip: Clip =
             serde_json::from_str(&disabled_json).expect("deserialize preserve_pitch=false clip");
         assert!(!roundtrip.preserve_pitch);
+    }
+
+    #[test]
+    fn text_style_legacy_deserialization_and_dual_line_roundtrip() {
+        // Legacy JSON with zero new fields must deserialize with shadow_opacity == 0.55 and defaults.
+        let legacy_json = r#"{
+            "text": "老工程字幕",
+            "font_name": "PingFang SC",
+            "bold": true,
+            "size": 56.0,
+            "color": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0},
+            "x": 0.5,
+            "y": 0.85
+        }"#;
+        let legacy: TextStyle =
+            serde_json::from_str(legacy_json).expect("deserialize legacy TextStyle");
+        assert!((legacy.shadow_opacity - 0.55).abs() < 1e-6);
+        assert_eq!(legacy.letter_spacing, 0.0);
+        assert_eq!(legacy.stroke_color, None);
+        assert_eq!(legacy.stroke_width, 0.0);
+        assert_eq!(legacy.layout, TextLayoutMode::Centered);
+        assert_eq!(legacy.column_separator, "，");
+        assert_eq!(legacy.column_gap, 72.0);
+        assert_eq!(legacy.sub_line, None);
+        assert_eq!(legacy.bg_band, None);
+        assert_eq!(legacy.style_preset, None);
+
+        // Default TextStyle omits new default fields for compact JSON.
+        let default_json = serde_json::to_string(&TextStyle::default()).expect("serialize default");
+        assert!(!default_json.contains("shadow_opacity"));
+        assert!(!default_json.contains("sub_line"));
+        assert!(!default_json.contains("bg_band"));
+        assert!(!default_json.contains("layout"));
+
+        // Full dual-line poster style roundtrips losslessly.
+        let mut poster = SubtitleStylePreset::RetroPoster1964.to_style();
+        poster.text = "多喝牛奶，多补钙".into();
+        if let Some(ref mut sub) = poster.sub_line {
+            sub.text = "DUO HE NIU NAI|DUO BU GAI".into();
+            sub.manual_override = true;
+        }
+        poster.bg_band = Some(TextBgBand {
+            color: Rgba::new(0.925, 0.894, 0.820, 1.0),
+            mode: TextBgBandMode::FullWidth,
+            pad_y: 16.0,
+            fixed_y_range: Some((0.5865, 0.6583)),
+        });
+        let poster_json = serde_json::to_string(&poster).expect("serialize poster");
+        let parsed: TextStyle = serde_json::from_str(&poster_json).expect("deserialize poster");
+        assert_eq!(parsed, poster);
+        assert_eq!(parsed.shadow_opacity, 0.0);
+        assert_eq!(parsed.layout, TextLayoutMode::SplitColumns);
+
+        // apply_style_from copies visual style while preserving target text, sub_line.text & manual_override.
+        let mut target = TextStyle::default();
+        target.text = "唐长老".into();
+        target.sub_line = Some(TextSubLine {
+            text: "TANG ZHANG LAO".into(),
+            manual_override: true,
+            ..TextSubLine::default()
+        });
+        target.apply_style_from(&poster);
+        assert_eq!(target.text, "唐长老");
+        let sub = target.sub_line.as_ref().expect("sub_line preserved");
+        assert_eq!(sub.text, "TANG ZHANG LAO");
+        assert!(sub.manual_override);
+        assert_eq!(sub.font_name, poster.sub_line.as_ref().unwrap().font_name);
+        assert_eq!(target.bg_band, poster.bg_band);
+        assert_eq!(target.shadow_opacity, 0.0);
     }
 }
