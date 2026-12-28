@@ -190,7 +190,13 @@ impl ProjectHistory {
     }
 
     /// Atomically commits a [`DraftSession`] as a single undo step.
-    pub fn commit_draft(&mut self, session: DraftSession) -> &Arc<Project> {
-        self.commit(session.draft, session.label)
+    ///
+    /// Returns `None` when the live revision moved after the draft was opened, so a
+    /// concurrent edit is not overwritten.
+    pub fn commit_draft(&mut self, session: DraftSession) -> Option<&Arc<Project>> {
+        if session.base_revision != self.current_revision {
+            return None;
+        }
+        Some(self.commit(session.draft, session.label))
     }
 }

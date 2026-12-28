@@ -39,7 +39,8 @@ use serde_json::{Value, json};
 use speech_engine::{
     PluginCategory, TalkingHeadCutOptions, TranscriptCache, TtsProvider, TtsRequest, VadConfig,
     all_plugins, analyze_file_vad, default_plugins_dir, default_tts_output_path,
-    plan_talking_head_cut, plugins_by_category, synthesize_tts, transcribe_file,
+    plan_talking_head_cut, plugin_search_dirs, plugins_by_category, synthesize_tts,
+    transcribe_file,
 };
 use thiserror::Error;
 use timeline_engine::{

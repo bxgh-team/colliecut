@@ -101,6 +101,17 @@ impl DraftStore {
     ) -> Result<bool, McpToolError> {
         let entry = self
             .entries
+            .get(token)
+            .ok_or_else(|| McpToolError::DraftNotFound(token.to_string()))?;
+        let live_revision = live_history.current_revision();
+        if entry.base_revision != live_revision {
+            return Err(McpToolError::OperationFailed(format!(
+                "draft '{token}' was opened at revision {} but the live project is now at revision {live_revision}; commit refused so newer edits are not overwritten",
+                entry.base_revision
+            )));
+        }
+        let entry = self
+            .entries
             .remove(token)
             .ok_or_else(|| McpToolError::DraftNotFound(token.to_string()))?;
 
